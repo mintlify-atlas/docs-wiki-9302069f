@@ -1,0 +1,348 @@
+---
+title: "OpenIddict MongoDB Integration"
+description: "Volo.Abp.OpenIddict.MongoDB — OpenIddictMongoDbContext, collection mapping, MongoDB repository implementations and concurrency handling for ABP's OAuth/OIDC server."
+icon: "leaf"
+keywords: ["Volo.Abp.OpenIddict.MongoDB", "OpenIddictMongoDbContext", "openiddict mongo", "MongoOpenIddictApplicationRepository", "MongoOpenIddictTokenRepository", "openiddict collections"]
+---
+
+`Volo.Abp.OpenIddict.MongoDB` is the MongoDB persistence provider for the OpenIddict module. It mirrors the EF Core integration ([openiddict-ef-core](./openiddict-ef-core)) but stores the four OpenIddict aggregates as MongoDB documents.
+
+## Module class
+
+```csharp
+[DependsOn(
+    typeof(AbpOpenIddictDomainModule),
+    typeof(AbpMongoDbModule)
+)]
+public class AbpOpenIddictMongoDbModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMongoDbContext<OpenIddictMongoDbContext>(options =>
+        {
+            options.AddDefaultRepositories<IOpenIddictMongoDbContext>();
+
+            options.AddRepository<OpenIddictApplication,   MongoOpenIddictApplicationRepository>();
+            options.AddRepository<OpenIddictAuthorization, MongoOpenIddictAuthorizationRepository>();
+            options.AddRepository<OpenIddictScope,         MongoOpenIddictScopeRepository>();
+            options.AddRepository<OpenIddictToken,         MongoOpenIddictTokenRepository>();
+        });
+    }
+}
+```
+
+The four custom repositories are registered so the extra finders (`FindByClientIdAsync`, `FindByReferenceIdAsync`, `PruneAsync`, `Revoke*`, …) are available alongside the default `IRepository<TEntity, Guid>` resolved through `AddDefaultRepositories`.
+
+## `OpenIddictMongoDbContext`
+
+```csharp
+[IgnoreMultiTenancy]
+[ConnectionStringName(AbpOpenIddictDbProperties.ConnectionStringName)]
+public class OpenIddictMongoDbContext : AbpMongoDbContext, IOpenIddictMongoDbContext
+{
+    public IMongoCollection<OpenIddictApplication>   Applications   => Collection<OpenIddictApplication>();
+    public IMongoCollection<OpenIddictAuthorization> Authorizations => Collection<OpenIddictAuthorization>();
+    public IMongoCollection<OpenIddictScope>         Scopes         => Collection<OpenIddictScope>();
+    public IMongoCollection<OpenIddictToken>         Tokens         => Collection<OpenIddictToken>();
+
+    protected override void CreateModel(IMongoModelBuilder modelBuilder)
+    {
+        base.CreateModel(modelBuilder);
+        modelBuilder.ConfigureOpenIddict();
+    }
+}
+```
+
+| Aspect | Value | Meaning |
+| --- | --- | --- |
+| `[IgnoreMultiTenancy]` | – | OpenIddict collections live in the host database; they are not partitioned by tenant. |
+| `[ConnectionStringName]` | `"AbpOpenIddict"` | Dedicated connection string slot in `appsettings.json`. Falls back to `Default`. |
+
+The interface `IOpenIddictMongoDbContext` is what the repositories depend on, so any composite host context implementing the interface can be substituted for the dedicated one.
+
+## Collection mapping
+
+`OpenIddictMongoDbContextExtensions.ConfigureOpenIddict(this IMongoModelBuilder)` declares the four collection names — there is no schema, no FK and no indexes added at model-creating time (Mongo indexes are typically managed declaratively in your operations pipeline or seeded at first run).
+
+```csharp
+public static void ConfigureOpenIddict(this IMongoModelBuilder builder)
+{
+    Check.NotNull(builder, nameof(builder));
+
+    builder.Entity<OpenIddictApplication>(b =>
+    {
+        b.CollectionName = AbpOpenIddictDbProperties.DbTablePrefix + "Applications";
+    });
+
+    builder.Entity<OpenIddictAuthorization>(b =>
+    {
+        b.CollectionName = AbpOpenIddictDbProperties.DbTablePrefix + "Authorizations";
+    });
+
+    builder.Entity<OpenIddictScope>(b =>
+    {
+        b.CollectionName = AbpOpenIddictDbProperties.DbTablePrefix + "Scopes";
+    });
+
+    builder.Entity<OpenIddictToken>(b =>
+    {
+        b.CollectionName = AbpOpenIddictDbProperties.DbTablePrefix + "Tokens";
+    });
+}
+```
+
+Default collection names (driven by `AbpOpenIddictDbProperties.DbTablePrefix`, value `"OpenIddict"`):
+
+| Collection | Aggregate | Used for |
+| --- | --- | --- |
+| `OpenIddictApplications` | `OpenIddictApplication` | Clients / relying parties. |
+| `OpenIddictAuthorizations` | `OpenIddictAuthorization` | User consents. |
+| `OpenIddictScopes` | `OpenIddictScope` | OAuth scopes. |
+| `OpenIddictTokens` | `OpenIddictToken` | Issued tokens (access / refresh / authcode / device code / …). |
+
+You can override the prefix at startup before the module activates:
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    AbpOpenIddictDbProperties.DbTablePrefix = "Oidc_";
+}
+```
+
+## Recommended indexes
+
+Indexes are not created by the module itself. For production workloads you should at minimum add:
+
+| Collection | Index | Why |
+| --- | --- | --- |
+| `OpenIddictApplications` | `{ ClientId: 1 }` | Lookup by `client_id` on every token request. |
+| `OpenIddictAuthorizations` | `{ ApplicationId: 1, Subject: 1, Status: 1, Type: 1 }` | `FindAsync(subject, client, status, type)`. |
+| `OpenIddictAuthorizations` | `{ Subject: 1 }` | `FindBySubjectAsync`. |
+| `OpenIddictScopes` | `{ Name: 1 }` | `FindByNameAsync`. |
+| `OpenIddictTokens` | `{ ReferenceId: 1 }` | Every reference-token introspection. |
+| `OpenIddictTokens` | `{ ApplicationId: 1, Status: 1, Subject: 1, Type: 1 }` | `FindAsync`. |
+| `OpenIddictTokens` | `{ AuthorizationId: 1 }` | Token cleanup join + `DeleteManyByAuthorizationIdAsync`. |
+| `OpenIddictTokens` | `{ CreationDate: 1, ExpirationDate: 1 }` | `PruneAsync` predicate. |
+
+Create them once at deployment time, e.g. in a `IDataSeedContributor`:
+
+```csharp
+public class OpenIddictMongoIndexSeedContributor : IDataSeedContributor, ITransientDependency
+{
+    private readonly OpenIddictMongoDbContext _context;
+    public OpenIddictMongoIndexSeedContributor(OpenIddictMongoDbContext context) => _context = context;
+
+    public async Task SeedAsync(DataSeedContext context)
+    {
+        await _context.Applications.Indexes.CreateOneAsync(
+            new CreateIndexModel<OpenIddictApplication>(
+                Builders<OpenIddictApplication>.IndexKeys.Ascending(x => x.ClientId)));
+
+        await _context.Tokens.Indexes.CreateManyAsync(new[]
+        {
+            new CreateIndexModel<OpenIddictToken>(
+                Builders<OpenIddictToken>.IndexKeys.Ascending(x => x.ReferenceId)),
+            new CreateIndexModel<OpenIddictToken>(
+                Builders<OpenIddictToken>.IndexKeys.Combine(
+                    Builders<OpenIddictToken>.IndexKeys.Ascending(x => x.ApplicationId),
+                    Builders<OpenIddictToken>.IndexKeys.Ascending(x => x.Status),
+                    Builders<OpenIddictToken>.IndexKeys.Ascending(x => x.Subject),
+                    Builders<OpenIddictToken>.IndexKeys.Ascending(x => x.Type))),
+        });
+    }
+}
+```
+
+## Concurrency handler
+
+```csharp
+public class MongoOpenIddictDbConcurrencyExceptionHandler
+    : IOpenIddictDbConcurrencyExceptionHandler, ITransientDependency
+{
+    public virtual Task HandleAsync(AbpDbConcurrencyException exception)
+    {
+        return Task.CompletedTask;
+    }
+}
+```
+
+Unlike the EF Core variant — which has to reset the change tracker — MongoDB doesn't have entity-tracking state to reconcile. The handler is therefore a no-op. `AbpOpenIddictStoreBase`'s catch block still converts the `AbpDbConcurrencyException` into an `OpenIddictExceptions.ConcurrencyException` for OpenIddict-core to consume.
+
+## Mongo repositories
+
+All four repositories derive from `MongoDbRepository<OpenIddictMongoDbContext, TEntity, Guid>` and implement the matching `IOpenIddict*Repository`.
+
+### `MongoOpenIddictApplicationRepository`
+
+```csharp
+public virtual async Task<OpenIddictApplication> FindByClientIdAsync(
+    string clientId, CancellationToken cancellationToken = default)
+{
+    return await (await GetQueryableAsync(cancellationToken))
+        .FirstOrDefaultAsync(x => x.ClientId == clientId, cancellationToken);
+}
+
+public virtual async Task<List<OpenIddictApplication>> FindByPostLogoutRedirectUriAsync(
+    string address, CancellationToken cancellationToken = default)
+{
+    return await (await GetQueryableAsync(cancellationToken))
+        .Where(x => x.PostLogoutRedirectUris.Contains(address))
+        .ToListAsync(GetCancellationToken(cancellationToken));
+}
+
+public virtual async Task<List<OpenIddictApplication>> FindByRedirectUriAsync(
+    string address, CancellationToken cancellationToken = default)
+{
+    return await (await GetQueryableAsync(cancellationToken))
+        .Where(x => x.RedirectUris.Contains(address))
+        .ToListAsync(GetCancellationToken(cancellationToken));
+}
+```
+
+Like the EF Core variant, the redirect-URI finders perform a substring scan against the JSON-encoded property. Mongo executes this as a `$regex` server-side, so a partial index on the field is recommended if you have many clients.
+
+| Method | LINQ |
+| --- | --- |
+| `GetListAsync(sorting, skip, take, filter)` | `WhereIf(filter, x => x.ClientId.Contains(filter)).OrderBy(...).PageBy(skip, take)`. Same shape as EF Core. |
+| `GetCountAsync(filter)` | `WhereIf(filter, x => x.ClientId.Contains(filter)).LongCountAsync()`. |
+| `FindByClientIdAsync(clientId)` | `FirstOrDefaultAsync(x => x.ClientId == clientId)`. |
+| `FindByPostLogoutRedirectUriAsync(address)` | `Where(x => x.PostLogoutRedirectUris.Contains(address))`. |
+| `FindByRedirectUriAsync(address)` | `Where(x => x.RedirectUris.Contains(address))`. |
+| `GetAsync<TState,TResult>(query, state, ct)` | Returns `FirstOrDefaultAsync` of `query(IQueryable, state)`. |
+| `ListAsync(count, offset)` | `OrderBy(Id).SkipIf(offset).TakeIf(count)`. |
+
+### `MongoOpenIddictTokenRepository`
+
+The Mongo token repository is the most interesting because Mongo doesn't have EF Core's `ExecuteDeleteAsync` / `ExecuteUpdateAsync`. The implementation uses native driver bulk operations:
+
+```csharp
+public virtual async Task<long> PruneAsync(DateTime date, CancellationToken cancellationToken = default)
+{
+    var authorizationIds = await (await GetQueryableAsync<OpenIddictAuthorization>(cancellationToken))
+        .Where(x => x.Status != OpenIddictConstants.Statuses.Valid)
+        .Select(x => x.Id)
+        .ToListAsync(GetCancellationToken(cancellationToken));
+
+    var tokens = await (await GetQueryableAsync(GetCancellationToken(cancellationToken)))
+        .Where(x => x.CreationDate < date)
+        .Where(x => (x.Status != OpenIddictConstants.Statuses.Inactive &&
+                     x.Status != OpenIddictConstants.Statuses.Valid) ||
+                    authorizationIds.Contains(x.Id) ||
+                    x.ExpirationDate < DateTime.UtcNow)
+        .OrderBy(x => x.Id)
+        .ToListAsync(GetCancellationToken(cancellationToken));
+
+    await DeleteManyAsync(tokens, cancellationToken: cancellationToken);
+
+    return tokens.Count;
+}
+
+public virtual async ValueTask<long> RevokeAsync(string subject, Guid? applicationId, string status, string type,
+    CancellationToken cancellationToken = default)
+{
+    var filter = Builders<OpenIddictToken>.Filter.Empty;
+
+    if (!string.IsNullOrEmpty(subject))
+        filter &= Builders<OpenIddictToken>.Filter.Where(t => t.Subject == subject);
+    if (applicationId.HasValue)
+        filter &= Builders<OpenIddictToken>.Filter.Where(t => t.ApplicationId == applicationId);
+    if (!string.IsNullOrEmpty(status))
+        filter &= Builders<OpenIddictToken>.Filter.Where(t => t.Status == status);
+    if (!string.IsNullOrEmpty(type))
+        filter &= Builders<OpenIddictToken>.Filter.Where(t => t.Type == type);
+
+    return (await (await GetCollectionAsync(cancellationToken)).UpdateManyAsync(
+        filter           : filter,
+        update           : Builders<OpenIddictToken>.Update.Set(
+                                t => t.Status, OpenIddictConstants.Statuses.Revoked),
+        options          : null,
+        cancellationToken: cancellationToken)).MatchedCount;
+}
+
+public virtual async ValueTask<long> RevokeByAuthorizationIdAsync(Guid id, CancellationToken cancellationToken)
+{
+    return (await (await GetCollectionAsync(GetCancellationToken(cancellationToken))).UpdateManyAsync(
+        filter           : token => token.AuthorizationId == id,
+        update           : Builders<OpenIddictToken>.Update.Set(t => t.Status, OpenIddictConstants.Statuses.Revoked),
+        options          : null,
+        cancellationToken: GetCancellationToken(cancellationToken))).MatchedCount;
+}
+```
+
+Full surface mirrors the EF Core repository:
+
+| Method | Implementation note |
+| --- | --- |
+| `DeleteManyByApplicationIdAsync` | Materializes matching tokens, then `DeleteManyAsync`. |
+| `DeleteManyByAuthorizationIdAsync` | Idem. |
+| `DeleteManyByAuthorizationIdsAsync` | `authorizationIds.AsEnumerable().Contains(...)`. |
+| `FindAsync(subject, client, status, type)` | Filtered LINQ over `IQueryable<OpenIddictToken>`. |
+| `FindByApplicationIdAsync` | Single-field equality. |
+| `FindByAuthorizationIdAsync` | Single-field equality. |
+| `FindByIdAsync` | `FirstOrDefaultAsync(x => x.Id == id)`. |
+| `FindByReferenceIdAsync` | `FirstOrDefaultAsync(x => x.ReferenceId == referenceId)`. |
+| `FindBySubjectAsync` | `Where(x => x.Subject == subject)`. |
+| `ListAsync(count, offset)` | `OrderBy(Id).SkipIf.TakeIf`. |
+| `PruneAsync(threshold)` | Two-step: load orphan authorization ids, then materialize+delete the matching tokens. |
+| `RevokeAsync(...)` | `UpdateManyAsync` setting `Status = revoked` with a composed filter. |
+| `RevokeByAuthorizationIdAsync` | `UpdateManyAsync` with `AuthorizationId` filter. |
+| `RevokeByApplicationIdAsync` | `UpdateManyAsync` with `ApplicationId` filter. |
+| `RevokeBySubjectAsync` | `UpdateManyAsync` with `Subject` filter. |
+
+<Info>
+The `PruneAsync` implementation is **two-pass**: it first fetches the ids of orphan authorizations (`Status != "valid"`) in memory, then issues the delete. Compared to the EF Core single-statement `ExecuteDeleteAsync`, this introduces a server round-trip and an in-memory list — keep `MinimumTokenLifespan` high (the 14-day default is sensible) to bound the amount of data scanned per cleanup tick.
+</Info>
+
+### `MongoOpenIddictAuthorizationRepository` and `MongoOpenIddictScopeRepository`
+
+Same shape as their EF Core counterparts:
+
+- Authorization repository: `FindAsync(subject, client, status, type, scopes)`, `FindBySubjectAsync`, `PruneAsync` (analogous two-pass), `DeleteManyByApplicationIdAsync`.
+- Scope repository: `FindByNameAsync`, `FindByNamesAsync`, `FindByResourceAsync`, paged `GetListAsync`/`GetCountAsync`.
+
+## Wiring it in a host project
+
+1. Reference the package:
+
+   ```xml
+   <PackageReference Include="Volo.Abp.OpenIddict.MongoDB" Version="..." />
+   ```
+
+2. Add the dependency to your DB module:
+
+   ```csharp
+   [DependsOn(typeof(AbpOpenIddictMongoDbModule))]
+   public class MyMongoDbModule : AbpModule { }
+   ```
+
+3. Either let `OpenIddictMongoDbContext` be auto-registered, **or** make your application Mongo context implement `IOpenIddictMongoDbContext` and call `modelBuilder.ConfigureOpenIddict()` in `CreateModel`.
+
+4. Add a connection string named `AbpOpenIddict` in `appsettings.json` if you want a dedicated database:
+
+   ```json
+   {
+     "ConnectionStrings": {
+       "Default":       "mongodb://localhost:27017/MyApp",
+       "AbpOpenIddict": "mongodb://localhost:27017/MyAppOpenIddict"
+     }
+   }
+   ```
+
+## How it compares to EF Core
+
+| Feature | EF Core | MongoDB |
+| --- | --- | --- |
+| Per-aggregate uniqueness on `ClientId` / `Name` | Index without `IsUnique()` — enforced at the manager layer. | No index by default — enforced at the manager layer. |
+| Cascade delete on application removal | FK + manual `DeleteManyByApplicationIdAsync` from `AbpOpenIddictApplicationStore.DeleteAsync`. | Manual `DeleteManyByApplicationIdAsync` only (no FK). |
+| Bulk prune | `ExecuteDeleteAsync` (1 SQL statement). | Materialize-then-delete (2 round-trips). |
+| Bulk revoke | `ExecuteUpdateAsync` (1 SQL statement). | Driver `UpdateManyAsync` (1 round-trip, server-side update). |
+| Concurrency handler | Resets `EntityState` to `Unchanged`. | No-op. |
+| Multi-tenancy | `[IgnoreMultiTenancy]` on context. | `[IgnoreMultiTenancy]` on context. |
+| Object extensions | `b.ApplyObjectExtensionMappings()`. | Supported via Mongo's `BsonExtraElements` mapping convention (automatic for ABP). |
+
+## What's next
+
+- [openiddict-ef-core](./openiddict-ef-core) — the EF Core variant.
+- [openiddict-domain](./openiddict-domain) — entities, repository contracts, store/cache/manager design.
+- [openiddict-aspnetcore](./openiddict-aspnetcore) — controllers and server-side wiring.
+- [openiddict-module](./openiddict-module) — module overview.

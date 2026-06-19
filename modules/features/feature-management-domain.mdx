@@ -1,0 +1,297 @@
+---
+title: "Volo.Abp.FeatureManagement.Domain"
+sidebarTitle: "Domain"
+description: "FeatureValue aggregate, repository contracts, and the FeatureManager that resolves enabled features for tenants, editions, and custom providers."
+---
+
+## What this package provides
+
+`Volo.Abp.FeatureManagement.Domain` is the persistence-aware half of ABP's feature/SaaS-toggle
+stack. The thin [`Volo.Abp.Features`](/framework/core/features) abstractions define *what* a
+feature is (a tri-state value with a name and value type) and let modules check them via
+`IFeatureChecker`. This module adds the runtime needed to **store** a feature value per tenant,
+edition, or any custom scope, and the orchestrator that resolves the effective value through a
+fallback chain.
+
+The package ships:
+
+- The `FeatureValue` aggregate (`Name` + `Value` + `ProviderName` + `ProviderKey`)
+- The `FeatureDefinitionRecord` and `FeatureGroupDefinitionRecord` aggregates for the dynamic store
+- Repository contracts (`IFeatureValueRepository`, `IFeatureDefinitionRecordRepository`,
+  `IFeatureGroupDefinitionRecordRepository`)
+- The `FeatureManager` orchestrator with an `IFeatureManagementProvider` chain
+  (Default → Configuration → Edition → Tenant)
+- A `FeatureManagementStore` that implements `IFeatureStore`
+- A distributed `FeatureValueCacheItem` cache + invalidator
+- The dynamic feature initialiser that mirrors code-defined feature definitions into the DB
+
+## Module class
+
+```csharp Volo/Abp/FeatureManagement/AbpFeatureManagementDomainModule.cs
+[DependsOn(
+    typeof(AbpFeatureManagementDomainSharedModule),
+    typeof(AbpFeaturesModule),
+    typeof(AbpCachingModule)
+)]
+public class AbpFeatureManagementDomainModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<FeatureManagementOptions>(options =>
+        {
+            options.Providers.Add<DefaultValueFeatureManagementProvider>();
+            options.Providers.Add<ConfigurationFeatureManagementProvider>();
+            options.Providers.Add<EditionFeatureManagementProvider>();
+
+            //TODO: Should be moved to the Tenant Management module
+            options.Providers.Add<TenantFeatureManagementProvider>();
+            options.ProviderPolicies[TenantFeatureValueProvider.ProviderName]
+                = "AbpTenantManagement.Tenants.ManageFeatures";
+        });
+
+        Configure<AbpExceptionLocalizationOptions>(options =>
+        {
+            options.MapCodeNamespace("AbpFeatureManagement", typeof(AbpFeatureManagementResource));
+        });
+
+        if (context.Services.IsDataMigrationEnvironment())
+        {
+            Configure<FeatureManagementOptions>(options =>
+            {
+                options.SaveStaticFeaturesToDatabase = false;
+                options.IsDynamicFeatureStoreEnabled = false;
+            });
+        }
+    }
+
+    public override async Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+    {
+        var rootServiceProvider = context.ServiceProvider.GetRequiredService<IRootServiceProvider>();
+        var initializer = rootServiceProvider.GetRequiredService<FeatureDynamicInitializer>();
+        await initializer.InitializeAsync(true, _cancellationTokenSource.Token);
+    }
+}
+```
+
+The provider list above is the **read order** — `FeatureManager` walks them from most-specific
+(Tenant) back to least-specific (Default) and returns the first non-null match.
+
+`ProviderPolicies[TenantFeatureValueProvider.ProviderName]` wires the Tenant Management
+`Tenants.ManageFeatures` policy as the authorization gate for writes through the tenant provider.
+
+## Aggregates
+
+| Type | Base | Purpose |
+| --- | --- | --- |
+| `FeatureValue` | `Entity<Guid>`, `IAggregateRoot<Guid>` | A single stored feature value scoped by provider |
+| `FeatureDefinitionRecord` | `BasicAggregateRoot<Guid>`, `IHasExtraProperties` | DB-mirrored feature definition |
+| `FeatureGroupDefinitionRecord` | `BasicAggregateRoot<Guid>`, `IHasExtraProperties` | DB-mirrored feature group |
+
+### `FeatureValue`
+
+```csharp Volo/Abp/FeatureManagement/FeatureValue.cs
+public class FeatureValue : Entity<Guid>, IAggregateRoot<Guid>
+{
+    [NotNull]
+    public virtual string Name { get; protected set; }
+
+    [NotNull]
+    public virtual string Value { get; internal set; }
+
+    [NotNull]
+    public virtual string ProviderName { get; protected set; }
+
+    [CanBeNull]
+    public virtual string ProviderKey { get; protected set; }
+
+    public FeatureValue(
+        Guid id,
+        [NotNull] string name,
+        [NotNull] string value,
+        [NotNull] string providerName,
+        [CanBeNull] string providerKey)
+    {
+        Id = id;
+        Name = Check.NotNullOrWhiteSpace(name, nameof(name));
+        Value = Check.NotNullOrWhiteSpace(value, nameof(value));
+        ProviderName = Check.NotNullOrWhiteSpace(providerName, nameof(providerName));
+        ProviderKey = providerKey;
+    }
+}
+```
+
+`Value` is stored as a string regardless of the underlying value type — boolean features serialise
+as `"true"` / `"false"`, numeric features as `"42"`. The value type lives in the
+`FeatureDefinition` and is enforced by `FeatureManagementStore.SetAsync` via the
+`StringValueTypeSerializer`.
+
+## Repositories
+
+| Interface | Notes |
+| --- | --- |
+| `IFeatureValueRepository` | Lookup, list, and bulk-delete `FeatureValue` rows |
+| `IFeatureDefinitionRecordRepository` | CRUD for dynamic-feature records |
+| `IFeatureGroupDefinitionRecordRepository` | CRUD for dynamic-group records |
+
+```csharp Volo/Abp/FeatureManagement/IFeatureValueRepository.cs
+public interface IFeatureValueRepository : IBasicRepository<FeatureValue, Guid>
+{
+    Task<FeatureValue> FindAsync(string name, string providerName, string providerKey,
+        CancellationToken cancellationToken = default);
+
+    Task<List<FeatureValue>> FindAllAsync(string name, string providerName, string providerKey,
+        CancellationToken cancellationToken = default);
+
+    Task<List<FeatureValue>> GetListAsync(string providerName, string providerKey,
+        CancellationToken cancellationToken = default);
+
+    Task DeleteAsync(string providerName, string providerKey,
+        CancellationToken cancellationToken = default);
+}
+```
+
+The bulk `DeleteAsync(providerName, providerKey)` is what `FeatureManager.DeleteAsync` calls when
+the host clears all feature overrides for a tenant — for example after assigning it to a different
+edition.
+
+## The `FeatureManager`
+
+`IFeatureManager` is the developer-facing API for reading the *resolved* feature value or writing
+a new one at a chosen scope.
+
+```csharp Volo/Abp/FeatureManagement/IFeatureManager.cs
+public interface IFeatureManager
+{
+    Task<string> GetOrNullAsync(string name, string providerName,
+        string providerKey, bool fallback = true);
+
+    Task<List<FeatureNameValue>> GetAllAsync(string providerName,
+        string providerKey, bool fallback = true);
+
+    Task<FeatureNameValueWithGrantedProvider> GetOrNullWithProviderAsync(
+        string name, string providerName, string providerKey, bool fallback = true);
+
+    Task<List<FeatureNameValueWithGrantedProvider>> GetAllWithProviderAsync(
+        string providerName, string providerKey, bool fallback = true);
+
+    Task SetAsync(string name, string value, string providerName,
+        string providerKey, bool forceToSet = false);
+
+    Task DeleteAsync(string providerName, string providerKey);
+}
+```
+
+The `*WithProvider` variants are what powers the management UI — the editor needs to know *which*
+provider supplied the resolved value to render a "Inherited from edition: Premium" hint next to a
+toggle.
+
+```csharp Volo/Abp/FeatureManagement/FeatureManager.cs
+public class FeatureManager : IFeatureManager, ISingletonDependency
+{
+    protected IFeatureDefinitionManager FeatureDefinitionManager { get; }
+    protected List<IFeatureManagementProvider> Providers => _lazyProviders.Value;
+    protected FeatureManagementOptions Options { get; }
+
+    public virtual async Task<string> GetOrNullAsync(
+        string name, string providerName, string providerKey, bool fallback = true)
+    {
+        Check.NotNull(name, nameof(name));
+        Check.NotNull(providerName, nameof(providerName));
+
+        return (await GetOrNullInternalAsync(name, providerName, providerKey, fallback)).Value;
+    }
+}
+```
+
+### Provider chain & ordering
+
+The four built-in providers, in increasing scope precedence:
+
+| Provider | Name constant | Resolved from |
+| --- | --- | --- |
+| `DefaultValueFeatureManagementProvider` | `DefaultValueFeatureValueProvider.ProviderName` | `FeatureDefinition.DefaultValue` |
+| `ConfigurationFeatureManagementProvider` | `ConfigurationFeatureValueProvider.ProviderName` | `IConfiguration` (`appsettings.json`, env vars) |
+| `EditionFeatureManagementProvider` | `EditionFeatureValueProvider.ProviderName` | Per-edition row in `AbpFeatureValues` |
+| `TenantFeatureManagementProvider` | `TenantFeatureValueProvider.ProviderName` | Per-tenant row in `AbpFeatureValues` |
+
+Reads with `fallback = true` walk the chain Tenant → Edition → Configuration → Default and return
+the first non-null match. Writes target one specific provider — typically through one of the
+ergonomic extensions in `EditionFeatureManagerExtensions` / `TenantFeatureManagerExtensions`:
+
+```csharp
+await featureManager.SetForEditionAsync(editionId, MyFeatures.MaxUserCount, "100");
+await featureManager.SetForTenantAsync(tenantId, MyFeatures.MaxUserCount, "50");
+
+var value = await featureChecker.GetOrNullAsync(MyFeatures.MaxUserCount);
+```
+
+## `FeatureManagementProvider` base
+
+All four built-in providers extend the abstract `FeatureManagementProvider` that delegates
+persistence to `IFeatureManagementStore`:
+
+```csharp Volo/Abp/FeatureManagement/FeatureManagementProvider.cs
+public abstract class FeatureManagementProvider : IFeatureManagementProvider
+{
+    public abstract string Name { get; }
+    protected IFeatureManagementStore Store { get; }
+
+    public virtual bool Compatible(string providerName) => providerName == Name;
+
+    public virtual async Task<string> GetOrNullAsync(FeatureDefinition feature, string providerKey)
+        => await Store.GetOrNullAsync(feature.Name, Name, await NormalizeProviderKeyAsync(providerKey));
+
+    public virtual async Task SetAsync(FeatureDefinition feature, string value, string providerKey)
+        => await Store.SetAsync(feature.Name, value, Name, await NormalizeProviderKeyAsync(providerKey));
+
+    public virtual async Task ClearAsync(FeatureDefinition feature, string providerKey)
+        => await Store.DeleteAsync(feature.Name, Name, await NormalizeProviderKeyAsync(providerKey));
+}
+```
+
+`Compatible(providerName)` lets the orchestrator skip providers that don't apply to the current
+context — by default a provider matches its own name, but `TenantFeatureManagementProvider`
+overrides this so it can stand in for an edition lookup when a tenant is assigned to an edition.
+
+`FeatureManagementStore` translates these calls into `IFeatureValueRepository` operations,
+serialises values via the configured `StringValueTypeSerializer`, and invalidates the distributed
+`FeatureValueCacheItem` cache so the new value is visible across nodes immediately.
+
+## `FeatureManagementOptions`
+
+```csharp Volo/Abp/FeatureManagement/FeatureManagementOptions.cs
+public class FeatureManagementOptions
+{
+    public ITypeList<IFeatureManagementProvider> Providers { get; }
+    public Dictionary<string, string> ProviderPolicies { get; }
+
+    /// <summary>Default: true.</summary>
+    public bool SaveStaticFeaturesToDatabase { get; set; } = true;
+
+    /// <summary>Default: false.</summary>
+    public bool IsDynamicFeatureStoreEnabled { get; set; }
+}
+```
+
+| Member | Purpose |
+| --- | --- |
+| `Providers` | The fallback chain — add a custom provider for "per organization", "per edition tier", etc. |
+| `ProviderPolicies` | Maps `providerName` → permission name used to authorize writes from `FeatureAppService` |
+| `SaveStaticFeaturesToDatabase` | When `true`, sync code-defined features into the DB at startup |
+| `IsDynamicFeatureStoreEnabled` | When `true`, allow looking up unknown features via `DynamicFeatureDefinitionStore` |
+
+## Dynamic feature initialization
+
+`FeatureDynamicInitializer` walks every code-defined `FeatureDefinition`, serialises it via
+`FeatureDefinitionSerializer`, and asks `StaticFeatureSaver` to upsert the resulting records
+through `IFeatureDefinitionRecordRepository` / `IFeatureGroupDefinitionRecordRepository`.
+
+`StaticFeatureDefinitionChangedEventHandler` listens to entity events on `FeatureDefinitionRecord`
+and notifies the `DynamicFeatureDefinitionStoreInMemoryCache` on every node so all servers see the
+same dynamic definitions.
+
+## Where to go next
+
+- Application layer: [`Volo.Abp.FeatureManagement.Application`](/modules/features/feature-management-application)
+- Persistence: [`EntityFrameworkCore`](/modules/features/feature-management-ef-core)
+- Framework abstractions: [`Volo.Abp.Features`](/framework/core/features)

@@ -1,0 +1,301 @@
+---
+title: "CMS Kit Public Application Services Reference"
+sidebarTitle: "CMS Public App"
+description: "Reference for Volo.CmsKit.Public.Application — storefront-facing app services for pages, blogs, comments, ratings, reactions, marked items, menus, and global resources."
+---
+
+The **`Volo.CmsKit.Public.Application`** package is the **storefront-facing** application layer of the CMS Kit. Where [`Volo.CmsKit.Admin.Application`](./cms-kit-application.mdx) is what *editors* call to manage content, this layer is what *end users* (anonymous visitors, registered members) call to **read** content and **interact** with it through comments, ratings, reactions and bookmarks.
+
+It depends on `CmsKitDomainModule` and `CmsKitCommonApplicationModule` and exposes app services through `Volo.CmsKit.Public.Application.Contracts` and `Volo.CmsKit.Public.HttpApi`. Every service is wrapped in two attributes:
+
+* `[RequiresFeature(CmsKitFeatures.*Enable)]` — per-tenant kill switch.
+* `[RequiresGlobalFeature(typeof(*Feature))]` — host-level kill switch.
+
+Mutating endpoints additionally carry `[Authorize]` (any signed-in user); read endpoints typically allow anonymous access.
+
+<Info>
+Public app services share aggregates and repositories with the admin side. See [`CMS Public Domain Surface`](./cms-kit-public-domain.mdx) for how the read paths reuse `Volo.CmsKit.Domain`, and [`CMS App`](./cms-kit-application.mdx) for the moderation counterpart.
+</Info>
+
+## Public app services
+
+| Service | Key endpoints | Auth |
+| --- | --- | --- |
+| `PagePublicAppService` | `FindBySlugAsync`, `FindDefaultHomePageAsync`, `DoesSlugExistAsync` | anonymous |
+| `BlogPostPublicAppService` | `GetAsync(blogSlug, blogPostSlug)`, `GetListAsync(blogSlug, input)`, `GetAuthorsHasBlogPostsAsync`, `GetAuthorHasBlogPostAsync`, `DeleteAsync` | anonymous reads; `[Authorize]` delete (owner only) |
+| `CommentPublicAppService` | `GetListAsync(entityType, entityId)`, `CreateAsync`, `UpdateAsync`, `DeleteAsync` | anonymous reads; `[Authorize]` writes |
+| `ReactionPublicAppService` | `GetForSelectionAsync`, `CreateAsync`, `DeleteAsync` | anonymous read; `[Authorize]` writes |
+| `RatingPublicAppService` | `GetAsync(entityType, entityId)`, `CreateAsync`, `DeleteAsync` | anonymous read; `[Authorize]` writes |
+| `MarkedItemPublicAppService` | `GetForUserAsync`, `ToggleAsync` | anonymous read with empty result; `[Authorize]` toggle |
+| `TagPublicAppService` | `GetPopularAsync`, `GetAllRelatedTagsAsync` | anonymous |
+| `MenuItemPublicAppService` | `GetListAsync()` | anonymous |
+| `MediaDescriptorPublicAppService` | `DownloadAsync(id)` | anonymous |
+| `GlobalResourcePublicAppService` | `GetGlobalScriptAsync`, `GetGlobalStyleAsync` | anonymous |
+
+### PagePublicAppService
+
+The public page service is a thin cache wrapper around `IPageRepository`. The home-page key is treated specially so the layout can render the default landing page without a slug:
+
+```csharp
+[RequiresFeature(CmsKitFeatures.PageEnable)]
+[RequiresGlobalFeature(typeof(PagesFeature))]
+public class PagePublicAppService : CmsKitPublicAppServiceBase, IPagePublicAppService
+{
+    protected IPageRepository PageRepository { get; }
+    protected PageManager PageManager { get; }
+    protected IDistributedCache<PageCacheItem> PageCache { get; }
+
+    public virtual async Task<PageDto> FindBySlugAsync(string slug)
+    {
+        var cachedPage = await FindAndCacheBySlugAsync(slug);
+        return cachedPage == null ? null
+            : ObjectMapper.Map<PageCacheItem, PageDto>(cachedPage);
+    }
+
+    public virtual async Task<PageDto> FindDefaultHomePageAsync()
+    {
+        var pageCacheItem = await PageCache.GetAsync(
+            PageCacheItem.GetKey(PageConsts.DefaultHomePageCacheKey));
+
+        if (pageCacheItem is null)
+        {
+            var page = await PageManager.GetHomePageAsync();
+            if (page is null || page.Status != PageStatus.Publish)
+                return null;
+
+            pageCacheItem = ObjectMapper.Map<Page, PageCacheItem>(page);
+            await PageCache.SetAsync(
+                PageCacheItem.GetKey(PageConsts.DefaultHomePageCacheKey),
+                pageCacheItem,
+                new DistributedCacheEntryOptions
+                { AbsoluteExpiration = DateTimeOffset.Now.AddHours(1) });
+        }
+        return ObjectMapper.Map<PageCacheItem, PageDto>(pageCacheItem);
+    }
+}
+```
+
+`Find*` returning `null` (rather than throwing) is intentional — anonymous visitors should be served *404 Not Found*, not *500 Internal Server Error*, when a slug does not match a published page.
+
+### BlogPostPublicAppService
+
+End users browse blog posts by **blog slug + post slug**. The service resolves the blog first, then the post inside that blog:
+
+```csharp
+public virtual async Task<BlogPostCommonDto> GetAsync(
+    [NotNull] string blogSlug, [NotNull] string blogPostSlug)
+{
+    var blog     = await BlogRepository.GetBySlugAsync(blogSlug);
+    var blogPost = await BlogPostRepository.GetBySlugAsync(blog.Id, blogPostSlug);
+    return ObjectMapper.Map<BlogPost, BlogPostCommonDto>(blogPost);
+}
+
+public virtual async Task<PagedResultDto<BlogPostCommonDto>> GetListAsync(
+    [NotNull] string blogSlug, BlogPostGetListInput input)
+{
+    var blog = await BlogRepository.GetBySlugAsync(blogSlug);
+
+    Guid? favoriteUserId = await GetFavoriteUserIdAsync(input.FilterOnFavorites);
+
+    var blogPosts = await BlogPostRepository.GetListAsync(
+        null, blog.Id, input.AuthorId, input.TagId, favoriteUserId,
+        BlogPostStatus.Published,                                  // <-- always Published
+        input.MaxResultCount, input.SkipCount, input.Sorting);
+
+    return new PagedResultDto<BlogPostCommonDto>(
+        await BlogPostRepository.GetCountAsync(
+            blogId: blog.Id, tagId: input.TagId,
+            favoriteUserId: favoriteUserId,
+            statusFilter: BlogPostStatus.Published,
+            authorId: input.AuthorId),
+        ObjectMapper.Map<List<BlogPost>, List<BlogPostCommonDto>>(blogPosts));
+}
+```
+
+Notable details:
+
+* The status filter is **hard-coded** to `BlogPostStatus.Published`. Drafts and posts awaiting review are invisible to the public.
+* `FilterOnFavorites` swaps the query to the current user's bookmarked posts using `IUserMarkedItemRepository`.
+* `DeleteAsync` is authorized but additionally checks `rating.CreatorId != CurrentUser.GetId()` and throws `AbpAuthorizationException` — so a user can only delete their **own** blog posts.
+
+### CommentPublicAppService
+
+The most security-sensitive public service. It loads only approved comments by default and accepts new comments behind both `[Authorize]` and feature/global-feature gates:
+
+```csharp
+public virtual async Task<ListResultDto<CommentWithDetailsDto>> GetListAsync(
+    string entityType, string entityId)
+{
+    var isRequireApprovementEnabled = bool.Parse(
+        await SettingManager.GetOrNullGlobalAsync(
+            CmsKitSettings.Comments.RequireApprovement));
+
+    var commentsWithAuthor = isRequireApprovementEnabled
+        ? await CommentRepository.GetListWithAuthorsAsync(entityType, entityId,
+              CommentApproveState.Approved)
+        : await CommentRepository.GetListWithAuthorsAsync(entityType, entityId,
+              CommentApproveState.Approved | CommentApproveState.Waiting);
+
+    return new ListResultDto<CommentWithDetailsDto>(
+        ConvertCommentsToNestedStructure(commentsWithAuthor));
+}
+```
+
+`CreateAsync` runs four protections:
+
+1. `CheckExternalUrls` matches the body against `RegexUrlPattern` and rejects external links when the host has not allow-listed the entity type — a basic anti-spam.
+2. `RepliedCommentId.HasValue` triggers a load so reply chains cannot reference deleted parents.
+3. `CommentRepository.ExistsAsync(input.IdempotencyToken)` — the token is the client's anti-double-click guard.
+4. `CommentManager.CreateAsync(user, …)` validates the `EntityType` against `ICommentEntityTypeDefinitionStore`.
+
+After insertion the service publishes the comment over `IDistributedEventBus` so downstream modules (notifications, full-text search) can react.
+
+### ReactionPublicAppService
+
+```csharp
+public virtual async Task<ListResultDto<ReactionWithSelectionDto>> GetForSelectionAsync(
+    string entityType, string entityId)
+{
+    var summaries = await ReactionManager.GetSummariesAsync(entityType, entityId);
+
+    var userReactionsOrNull = CurrentUser.IsAuthenticated
+        ? (await UserReactionRepository
+            .GetListForUserAsync(CurrentUser.GetId(), entityType, entityId))
+            .GroupBy(x => x.ReactionName)
+            .ToDictionary(x => x.Key, x => x.First())
+        : null;
+
+    var dtos = new List<ReactionWithSelectionDto>();
+    foreach (var summary in summaries)
+    {
+        dtos.Add(new ReactionWithSelectionDto
+        {
+            Reaction = ConvertToReactionDto(summary.Reaction),
+            Count = summary.Count,
+            IsSelectedByCurrentUser =
+                userReactionsOrNull?.ContainsKey(summary.Reaction.Name) ?? false
+        });
+    }
+    return new ListResultDto<ReactionWithSelectionDto>(dtos);
+}
+
+[Authorize] public virtual async Task CreateAsync(
+    string entityType, string entityId, string reaction) =>
+    await ReactionManager.GetOrCreateAsync(
+        CurrentUser.GetId(), entityType, entityId, reaction);
+```
+
+`GetForSelectionAsync` returns the public counter plus a per-user `IsSelectedByCurrentUser` flag — the storefront uses it to highlight the reactions the current user has already chosen.
+
+### RatingPublicAppService
+
+```csharp
+[Authorize]
+public virtual async Task<RatingDto> CreateAsync(string entityType, string entityId,
+    CreateUpdateRatingInput input)
+{
+    var userId = CurrentUser.GetId();
+    var user   = await CmsUserLookupService.GetByIdAsync(userId);
+    var rating = await RatingManager.SetStarAsync(user, entityType, entityId, input.StarCount);
+    return ObjectMapper.Map<Rating, RatingDto>(rating);
+}
+```
+
+`SetStarAsync` is upsert — if the user has already rated, the existing row's `StarCount` is updated; if not, a new row is inserted. `Delete` reads the user's existing rating first and double-checks `CreatorId == CurrentUser.GetId()` before calling `RatingRepository.DeleteAsync`.
+
+### MarkedItemPublicAppService
+
+```csharp
+[AllowAnonymous]
+public virtual async Task<MarkedItemWithToggleDto> GetForUserAsync(
+    string entityType, string entityId)
+{
+    var markedItem = await MarkedItemDefinitionStore.GetAsync(entityType);
+
+    var userMarkedItem = CurrentUser.IsAuthenticated
+        ? await UserMarkedItemRepository.FindAsync(
+            CurrentUser.GetId(), entityType, entityId)
+        : null;
+
+    return new MarkedItemWithToggleDto
+    {
+        MarkedItem = ConvertToMarkedItemDto(markedItem),
+        IsMarkedByCurrentUser = userMarkedItem != null
+    };
+}
+```
+
+`ToggleAsync` (under `[Authorize]`) flips the row through `MarkedItemManager.ToggleAsync`, which inserts or deletes atomically.
+
+### MenuItemPublicAppService
+
+```csharp
+public virtual async Task<List<MenuItemDto>> GetListAsync()
+{
+    return await DistributedCache.GetOrAddAsync(
+        MenuApplicationConsts.MainMenuCacheKey,
+        async () =>
+        {
+            var menuItems = await MenuItemRepository.GetOrderedListAsync();
+            return menuItems == null ? new()
+                : ObjectMapper.Map<List<MenuItem>, List<MenuItemDto>>(menuItems);
+        });
+}
+```
+
+The single-key cache is invalidated by the admin's `MenuItemAdminAppService` on every create/update/delete, so storefront menus reflect editor changes immediately without per-request joins.
+
+### GlobalResourcePublicAppService
+
+```csharp
+public virtual async Task<GlobalResourceDto> GetGlobalScriptAsync()
+{
+    var globalScript = await GlobalResourceManager.GetGlobalScriptAsync();
+    return ObjectMapper.Map<GlobalResource, GlobalResourceDto>(globalScript);
+}
+
+public virtual async Task<GlobalResourceDto> GetGlobalStyleAsync()
+{
+    var globalStyle = await GlobalResourceManager.GetGlobalStyleAsync();
+    return ObjectMapper.Map<GlobalResource, GlobalResourceDto>(globalStyle);
+}
+```
+
+The two endpoints feed the `GlobalResourcesScript` and `GlobalResourcesStyle` view components rendered in the storefront layout. The values are loaded with the standard ABP `GlobalResourceEventHandler` so distributed cache stays in sync across the cluster.
+
+## Public DTOs
+
+| DTO | Purpose |
+| --- | --- |
+| `PageDto` | Storefront page render model. |
+| `BlogPostCommonDto`, `BlogPostGetListInput` | Blog post detail & list. |
+| `CmsUserDto` | Author projection joined into many list responses. |
+| `CommentWithDetailsDto`, `CreateCommentInput`, `UpdateCommentInput` | Nested comment threads. |
+| `ReactionDto`, `ReactionWithSelectionDto`, `ReactionCountWithCurrentUserReactionsDto` | Reactions widget. |
+| `RatingDto`, `CreateUpdateRatingInput` | Ratings widget. |
+| `MarkedItemDto`, `MarkedItemWithToggleDto` | Bookmarks widget. |
+| `MenuItemDto` | Tree of public menu items. |
+| `GlobalResourceDto` | Script/style payload for layout. |
+| `MediaDescriptorDto` | Inline media metadata. |
+| `PopularTagDto`, `TagDto` | Popular-tags widget and per-entity tags. |
+
+## Feature gates summary
+
+| Public service | `RequiresFeature` | `RequiresGlobalFeature` |
+| --- | --- | --- |
+| `PagePublicAppService` | `PageEnable` | `PagesFeature` |
+| `BlogPostPublicAppService` | `BlogEnable` | `BlogsFeature` |
+| `CommentPublicAppService` | `CommentEnable` | `CommentsFeature` |
+| `RatingPublicAppService` | `RatingEnable` | `RatingsFeature` |
+| `ReactionPublicAppService` | `ReactionEnable` | `ReactionsFeature` |
+| `MarkedItemPublicAppService` | `MarkedItemEnable` | `MarkedItemsFeature` |
+| `TagPublicAppService` | `TagEnable` | `TagsFeature` |
+| `MenuItemPublicAppService` | `MenuEnable` | `MenuFeature` |
+| `MediaDescriptorPublicAppService` | `MediaEnable` | `MediaFeature` |
+| `GlobalResourcePublicAppService` | `GlobalResourceEnable` | `GlobalResourcesFeature` |
+
+## See also
+
+* [CMS Kit Public Domain](./cms-kit-public-domain.mdx) — the shared read-side surface this layer consumes.
+* [CMS Kit Application (Admin)](./cms-kit-application.mdx) — moderation counterpart.
+* [CMS Kit Public Web UI](./cms-kit-public-web.mdx) — Razor pages and view components that call these services.

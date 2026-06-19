@@ -1,0 +1,400 @@
+---
+title: "OpenIddict EF Core Integration"
+description: "Volo.Abp.OpenIddict.EntityFrameworkCore — OpenIddictDbContext, table layout, indexes, repository implementations and concurrency handling."
+icon: "layer-group"
+keywords: ["Volo.Abp.OpenIddict.EntityFrameworkCore", "OpenIddictDbContext", "openiddict ef core", "EfCoreOpenIddictApplicationRepository", "EfCoreOpenIddictTokenRepository", "openiddict tables"]
+---
+
+`Volo.Abp.OpenIddict.EntityFrameworkCore` implements the persistence side of the OpenIddict module on top of Entity Framework Core. It exposes one `DbContext`, four EF Core repository implementations, the EF Core concurrency-exception handler, and a model-configuration extension.
+
+Everything is driven by the data shapes documented in [openiddict-domain](./openiddict-domain).
+
+## Module class
+
+```csharp
+[DependsOn(
+    typeof(AbpOpenIddictDomainModule),
+    typeof(AbpEntityFrameworkCoreModule)
+)]
+public class AbpOpenIddictEntityFrameworkCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<OpenIddictDbContext>(options =>
+        {
+            options.AddDefaultRepositories<IOpenIddictDbContext>();
+
+            options.AddRepository<OpenIddictApplication,   EfCoreOpenIddictApplicationRepository>();
+            options.AddRepository<OpenIddictAuthorization, EfCoreOpenIddictAuthorizationRepository>();
+            options.AddRepository<OpenIddictScope,         EfCoreOpenIddictScopeRepository>();
+            options.AddRepository<OpenIddictToken,         EfCoreOpenIddictTokenRepository>();
+        });
+
+        Configure<AbpEntityChangeOptions>(options =>
+        {
+            options.IgnoredNavigationEntitySelectors.Add(
+                "DisableOpenIddictApplication",
+                type => type == typeof(OpenIddictApplication));
+        });
+    }
+}
+```
+
+Two notable details:
+
+1. The four custom repositories are registered explicitly so their extra finder methods (`FindByClientIdAsync`, `FindByReferenceIdAsync`, `PruneAsync`, etc.) are available alongside the default `IRepository<TEntity, Guid>`.
+2. `AbpEntityChangeOptions.IgnoredNavigationEntitySelectors` is configured to **not** trigger entity-change events when an `OpenIddictApplication`'s related collections (tokens / authorizations) change. This keeps the local event bus quiet during high-volume token issuance.
+
+## `OpenIddictDbContext`
+
+```csharp
+[IgnoreMultiTenancy]
+[ConnectionStringName(AbpOpenIddictDbProperties.ConnectionStringName)]
+public class OpenIddictDbContext : AbpDbContext<OpenIddictDbContext>, IOpenIddictDbContext
+{
+    public DbSet<OpenIddictApplication>   Applications  { get; set; }
+    public DbSet<OpenIddictAuthorization> Authorizations { get; set; }
+    public DbSet<OpenIddictScope>         Scopes        { get; set; }
+    public DbSet<OpenIddictToken>         Tokens        { get; set; }
+
+    public OpenIddictDbContext(DbContextOptions<OpenIddictDbContext> options)
+        : base(options) { }
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+        builder.ConfigureOpenIddict();
+    }
+}
+```
+
+| Aspect | Value | Meaning |
+| --- | --- | --- |
+| `[IgnoreMultiTenancy]` | – | The OpenIddict store is host-only by default — applications, scopes and tokens are not tenant-scoped at the EF Core level. |
+| `[ConnectionStringName]` | `"AbpOpenIddict"` | A dedicated connection string can be supplied via `appsettings.json`. Falls back to the `Default` connection string. |
+
+The interface `IOpenIddictDbContext` is what the repositories take a dependency on (so a host `DbContext` that *implements* `IOpenIddictDbContext` can also be used through `AddDefaultRepositories<IOpenIddictDbContext>()`).
+
+## Model creating
+
+`OpenIddictDbContextModelCreatingExtensions.ConfigureOpenIddict(this ModelBuilder)` is the single entry point. The full table mapping:
+
+```csharp
+public static void ConfigureOpenIddict(this ModelBuilder builder)
+{
+    Check.NotNull(builder, nameof(builder));
+
+    if (builder.IsTenantOnlyDatabase())
+    {
+        return; // Skip OpenIddict tables in tenant-only databases.
+    }
+
+    builder.Entity<OpenIddictApplication>(b =>
+    {
+        b.ToTable(AbpOpenIddictDbProperties.DbTablePrefix + "Applications",
+                  AbpOpenIddictDbProperties.DbSchema);
+        b.ConfigureByConvention();
+        b.HasIndex(x => x.ClientId);
+
+        b.Property(x => x.ApplicationType).HasMaxLength(OpenIddictApplicationConsts.ApplicationTypeMaxLength);
+        b.Property(x => x.ClientId       ).HasMaxLength(OpenIddictApplicationConsts.ClientIdMaxLength);
+        b.Property(x => x.ConsentType    ).HasMaxLength(OpenIddictApplicationConsts.ConsentTypeMaxLength);
+        b.Property(x => x.ClientType     ).HasMaxLength(OpenIddictApplicationConsts.ClientTypeMaxLength);
+
+        b.ApplyObjectExtensionMappings();
+    });
+
+    builder.Entity<OpenIddictAuthorization>(b =>
+    {
+        b.ToTable(AbpOpenIddictDbProperties.DbTablePrefix + "Authorizations",
+                  AbpOpenIddictDbProperties.DbSchema);
+        b.ConfigureByConvention();
+
+        b.HasIndex(x => new { x.ApplicationId, x.Status, x.Subject, x.Type });
+
+        b.Property(x => x.Status ).HasMaxLength(OpenIddictAuthorizationConsts.StatusMaxLength);
+        b.Property(x => x.Subject).HasMaxLength(OpenIddictAuthorizationConsts.SubjectMaxLength);
+        b.Property(x => x.Type   ).HasMaxLength(OpenIddictAuthorizationConsts.TypeMaxLength);
+
+        b.HasOne<OpenIddictApplication>().WithMany()
+            .HasForeignKey(x => x.ApplicationId).IsRequired(false);
+
+        b.ApplyObjectExtensionMappings();
+    });
+
+    builder.Entity<OpenIddictScope>(b =>
+    {
+        b.ToTable(AbpOpenIddictDbProperties.DbTablePrefix + "Scopes",
+                  AbpOpenIddictDbProperties.DbSchema);
+        b.ConfigureByConvention();
+
+        b.HasIndex(x => x.Name);
+        b.Property(x => x.Name).HasMaxLength(OpenIddictScopeConsts.NameMaxLength);
+
+        b.ApplyObjectExtensionMappings();
+    });
+
+    builder.Entity<OpenIddictToken>(b =>
+    {
+        b.ToTable(AbpOpenIddictDbProperties.DbTablePrefix + "Tokens",
+                  AbpOpenIddictDbProperties.DbSchema);
+        b.ConfigureByConvention();
+
+        b.HasIndex(x => x.ReferenceId);
+        b.HasIndex(x => new { x.ApplicationId, x.Status, x.Subject, x.Type });
+
+        b.Property(x => x.ReferenceId).HasMaxLength(OpenIddictTokenConsts.ReferenceIdMaxLength);
+        b.Property(x => x.Status     ).HasMaxLength(OpenIddictTokenConsts.StatusMaxLength);
+        b.Property(x => x.Subject    ).HasMaxLength(OpenIddictTokenConsts.SubjectMaxLength);
+        b.Property(x => x.Type       ).HasMaxLength(OpenIddictTokenConsts.TypeMaxLength);
+
+        b.HasOne<OpenIddictApplication>().WithMany()
+            .HasForeignKey(x => x.ApplicationId).IsRequired(false);
+        b.HasOne<OpenIddictAuthorization>().WithMany()
+            .HasForeignKey(x => x.AuthorizationId).IsRequired(false);
+
+        b.ApplyObjectExtensionMappings();
+    });
+}
+```
+
+### Tables, schema and indexes
+
+| Default table | Indexes | FKs |
+| --- | --- | --- |
+| `OpenIddictApplications` | `IX(ClientId)` (non-unique by default — see note below). | – |
+| `OpenIddictAuthorizations` | `IX(ApplicationId, Status, Subject, Type)`. | FK → `OpenIddictApplications` (nullable). |
+| `OpenIddictScopes` | `IX(Name)`. | – |
+| `OpenIddictTokens` | `IX(ReferenceId)` + `IX(ApplicationId, Status, Subject, Type)`. | FK → `OpenIddictApplications` (nullable) + FK → `OpenIddictAuthorizations` (nullable). |
+
+Default schema is `AbpCommonDbProperties.DbSchema` (usually `null` for SQL Server, `"abp"` if you set it).
+
+<Info>
+The source explicitly comments out `.IsUnique()` on the `ClientId` and `Name` indexes:
+
+```csharp
+b.HasIndex(x => x.ClientId);
+    //.IsUnique();
+```
+
+The comment is intentional — uniqueness is enforced by the `AbpApplicationManager` / `AbpScopeManager` at the application layer (because OpenIddict-core wants to allow re-creating clients during a single transaction).
+</Info>
+
+### Tenant-only databases
+
+The very first guard in `ConfigureOpenIddict` is:
+
+```csharp
+if (builder.IsTenantOnlyDatabase())
+{
+    return;
+}
+```
+
+This means that when you use ABP's per-tenant database feature, the OpenIddict tables are only materialized in the **host** database. Tenant DbContexts simply skip the configuration.
+
+### Object extensions
+
+Every entity registration ends with `b.ApplyObjectExtensionMappings();`. Combined with the `ApplyEntityConfigurationToEntity` call in `AbpOpenIddictDomainModule.PostConfigureServices`, this means extra properties added through `ObjectExtensionManager.Instance.AddOrUpdate<OpenIddictApplication, OpenIddictApplicationModel>(...)` are automatically projected to extra columns / JSON properties — see [openiddict-domain](./openiddict-domain) for an example.
+
+## Concurrency handling
+
+```csharp
+public class EfCoreOpenIddictDbConcurrencyExceptionHandler
+    : IOpenIddictDbConcurrencyExceptionHandler, ITransientDependency
+{
+    public virtual Task HandleAsync(AbpDbConcurrencyException exception)
+    {
+        if (exception != null &&
+            exception.InnerException is DbUpdateConcurrencyException updateConcurrencyException)
+        {
+            foreach (var entry in updateConcurrencyException.Entries)
+            {
+                // Reset the state of the entity to prevents future calls to SaveChangesAsync() from failing.
+                entry.State = EntityState.Unchanged;
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+}
+```
+
+The handler resets `EntityState` to `Unchanged` for entries that raised `DbUpdateConcurrencyException`. This is critical: without it, a single concurrency failure would keep the EF Core change tracker dirty across retries, breaking the next `SaveChangesAsync`.
+
+The store base class (`AbpOpenIddictStoreBase`) is what calls into the handler:
+
+```csharp
+catch (AbpDbConcurrencyException e)
+{
+    Logger.LogException(e);
+    await ConcurrencyExceptionHandler.HandleAsync(e);
+    throw new OpenIddictExceptions.ConcurrencyException(e.Message, e.InnerException);
+}
+```
+
+## EF Core repositories
+
+All four repositories derive from `EfCoreRepository<IOpenIddictDbContext, TEntity, Guid>` and implement the matching `IOpenIddict*Repository`.
+
+### `EfCoreOpenIddictApplicationRepository`
+
+| Method | LINQ |
+| --- | --- |
+| `GetListAsync(sorting, skip, take, filter)` | `WhereIf(filter, x => x.ClientId.Contains(filter)).OrderBy(sorting ?? "CreationTime desc").PageBy(skip, take)`. |
+| `GetCountAsync(filter)` | `WhereIf(filter, x => x.ClientId.Contains(filter)).LongCountAsync()`. |
+| `FindByClientIdAsync(clientId)` | `FirstOrDefaultAsync(x => x.ClientId == clientId)`. |
+| `FindByPostLogoutRedirectUriAsync(address)` | `Where(x => x.PostLogoutRedirectUris.Contains(address))`. |
+| `FindByRedirectUriAsync(address)` | `Where(x => x.RedirectUris.Contains(address))`. |
+| `ListAsync(count, offset)` | `OrderBy(Id).SkipIf(offset).TakeIf(count)`. |
+
+The redirect-URI finders rely on the underlying JSON-text column. This works on every provider that supports `LIKE '%address%'` but is **not index-friendly** — see "Performance tips" below.
+
+### `EfCoreOpenIddictTokenRepository`
+
+The token repository contains the high-traffic queries. Highlights:
+
+```csharp
+public virtual async Task<long> PruneAsync(DateTime date, CancellationToken cancellationToken = default)
+{
+    return await (from token in await GetQueryableAsync()
+        join authorization in (await GetDbContextAsync()).Set<OpenIddictAuthorization>()
+            on token.AuthorizationId equals authorization.Id into tokenAuthorizations
+        from tokenAuthorization in tokenAuthorizations.DefaultIfEmpty()
+        where token.CreationDate < date
+        where (token.Status != OpenIddictConstants.Statuses.Inactive &&
+               token.Status != OpenIddictConstants.Statuses.Valid) ||
+              (tokenAuthorization != null &&
+               tokenAuthorization.Status != OpenIddictConstants.Statuses.Valid) ||
+              token.ExpirationDate < DateTime.UtcNow
+        select token)
+        .ExecuteDeleteAsync(GetCancellationToken(cancellationToken));
+}
+
+public virtual async ValueTask<long> RevokeAsync(string subject, Guid? applicationId,
+    string status, string type, CancellationToken cancellationToken = default)
+{
+    var query = (await GetQueryableAsync())
+        .WhereIf(!subject.IsNullOrWhiteSpace(),  x => x.Subject       == subject)
+        .WhereIf(applicationId.HasValue,         x => x.ApplicationId == applicationId)
+        .WhereIf(!status.IsNullOrWhiteSpace(),   x => x.Status        == status)
+        .WhereIf(!type.IsNullOrWhiteSpace(),     x => x.Type          == type);
+
+    return await query.ExecuteUpdateAsync(entity => entity.SetProperty(
+        token => token.Status, OpenIddictConstants.Statuses.Revoked), cancellationToken);
+}
+```
+
+Both `PruneAsync` and the `Revoke*` family use **EF Core 7+ `ExecuteDeleteAsync` / `ExecuteUpdateAsync`**. These bypass the change tracker entirely and translate to a single SQL `DELETE` / `UPDATE` statement — essential for the volume of rows OpenIddict can produce.
+
+The full token repository surface:
+
+| Method | Purpose |
+| --- | --- |
+| `DeleteManyByApplicationIdAsync` | Cascade from application deletion (called by `AbpOpenIddictApplicationStore.DeleteAsync`). |
+| `DeleteManyByAuthorizationIdAsync` | Cascade from authorization deletion. |
+| `DeleteManyByAuthorizationIdsAsync` | Batched cascade for ad-hoc authorization pruning. |
+| `FindAsync(subject, client, status, type)` | Filtered list for OpenIddict's token introspection. |
+| `FindByApplicationIdAsync` | All tokens for a client. |
+| `FindByAuthorizationIdAsync` | All tokens for a consent. |
+| `FindByIdAsync` | Single fetch by primary key. |
+| `FindByReferenceIdAsync` | Single fetch by reference id (for reference-style tokens). |
+| `FindBySubjectAsync` | All tokens for a user. |
+| `ListAsync(count, offset)` | Paged dump. |
+| `PruneAsync(threshold)` | Bulk delete of expired/inactive tokens — used by `TokenCleanupService`. |
+| `RevokeAsync(...)` | Bulk update `Status = revoked`. |
+| `RevokeByAuthorizationIdAsync` | Revoke every token under an authorization. |
+| `RevokeByApplicationIdAsync` | Revoke every token belonging to a client. |
+| `RevokeBySubjectAsync` | Revoke every token of a user. |
+
+### `EfCoreOpenIddictAuthorizationRepository` and `EfCoreOpenIddictScopeRepository`
+
+Same pattern — paged `GetListAsync`/`GetCountAsync` with an in-memory filter, plus the OpenIddict-mandated finder methods (`FindAsync`, `FindBySubjectAsync`, `FindByNameAsync`, `FindByNamesAsync`, `FindByResourceAsync`, `PruneAsync`). All implementations use straightforward `Where`/`FirstOrDefault` LINQ; see source for the exact bodies.
+
+## Wiring it in a host project
+
+1. Reference the package:
+
+   ```xml
+   <PackageReference Include="Volo.Abp.OpenIddict.EntityFrameworkCore" Version="..." />
+   ```
+
+2. Add the dependency to your DbContext module:
+
+   ```csharp
+   [DependsOn(typeof(AbpOpenIddictEntityFrameworkCoreModule))]
+   public class MyDbModule : AbpModule { }
+   ```
+
+3. Either let `OpenIddictDbContext` be auto-registered with its dedicated DbContext, **or** make your application DbContext implement `IOpenIddictDbContext`:
+
+   ```csharp
+   public class MyDbContext : AbpDbContext<MyDbContext>, IOpenIddictDbContext
+   {
+       public DbSet<OpenIddictApplication>   Applications   { get; set; }
+       public DbSet<OpenIddictAuthorization> Authorizations { get; set; }
+       public DbSet<OpenIddictScope>         Scopes         { get; set; }
+       public DbSet<OpenIddictToken>         Tokens         { get; set; }
+
+       protected override void OnModelCreating(ModelBuilder builder)
+       {
+           base.OnModelCreating(builder);
+           builder.ConfigureOpenIddict();
+       }
+   }
+   ```
+
+   Then register a `ReplaceDbContext<IOpenIddictDbContext>()`:
+
+   ```csharp
+   context.Services.AddAbpDbContext<MyDbContext>(options =>
+   {
+       options.ReplaceDbContext<IOpenIddictDbContext>();
+       // ...
+   });
+   ```
+
+   This is what the ABP startup templates do.
+
+4. Run an EF Core migration. A fresh migration after step 3 produces something like:
+
+   ```text
+   migrationBuilder.CreateTable(
+       name: "OpenIddictApplications",
+       columns: table => new
+       {
+           Id              = table.Column<Guid>(...),
+           ApplicationType = table.Column<string>(maxLength: 50, nullable: true),
+           ClientId        = table.Column<string>(maxLength: 100, nullable: true),
+           ClientSecret    = table.Column<string>(nullable: true),
+           ClientType      = table.Column<string>(maxLength: 50, nullable: true),
+           ConsentType     = table.Column<string>(maxLength: 50, nullable: true),
+           DisplayName     = table.Column<string>(nullable: true),
+           // ...
+       });
+   ```
+
+## Performance tips
+
+The high-traffic queries are:
+
+- **`AbpOpenIddictTokenStore.FindByReferenceIdAsync`** — used on every reference-token introspection. The `IX(ReferenceId)` index above takes care of it.
+- **`AbpOpenIddictApplicationStore.FindByClientIdAsync`** — used on every token request. Cached through `AbpOpenIddictApplicationCache`; the underlying SQL is a single-column lookup on the `IX(ClientId)` index.
+- **`TokenCleanupService` → `EfCoreOpenIddictTokenRepository.PruneAsync`** — runs every hour by default. Uses `ExecuteDeleteAsync` to avoid round-trips.
+
+The two queries that scan JSON strings:
+
+- `FindByRedirectUriAsync(address)` → `WHERE RedirectUris LIKE '%address%'`.
+- `FindByPostLogoutRedirectUriAsync(address)` → idem.
+
+If you have a large number of clients, consider:
+
+- Creating an index spanning the JSON column (SQL Server `OPENJSON` indexes, PostgreSQL GIN over `jsonb`, etc.).
+- Or splitting redirect URIs into their own table via an object-extension navigation.
+
+## What's next
+
+- [openiddict-mongodb](./openiddict-mongodb) — the equivalent MongoDB integration.
+- [openiddict-domain](./openiddict-domain) — entities, repository contracts, store/cache/manager design.
+- [openiddict-module](./openiddict-module) — module overview.
+- [openiddict-aspnetcore](./openiddict-aspnetcore) — server-side wiring and controllers.

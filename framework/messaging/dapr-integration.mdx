@@ -1,0 +1,367 @@
+---
+title: "Dapr Integration"
+description: "Build a Dapr-aware DaprClient, forward Abp correlation/tenant/culture headers and reuse Dapr API tokens with Volo.Abp.Dapr."
+sidebarTitle: "Dapr"
+keywords: ["ABP", "Dapr", "DaprClient", "IAbpDaprClientFactory", "AbpDaprOptions", "IDaprApiTokenProvider", "DAPR_API_TOKEN"]
+---
+
+The `Volo.Abp.Dapr` package is the foundation layer shared by every ABP module that talks to Dapr — distributed locking, pub/sub event bus, secret stores and HTTP service invocation. It owns four things:
+
+1. A typed options class (`AbpDaprOptions`) bound from `Dapr` and the standard `DAPR_API_TOKEN` / `APP_API_TOKEN` environment variables.
+2. A token provider (`IDaprApiTokenProvider`) used by every consumer to retrieve the Dapr / App API tokens.
+3. A `DaprClient` factory (`IAbpDaprClientFactory`) that injects the API token, JSON options, endpoints, and forwards ABP's correlation‑id, tenant‑id and culture headers on invocation HTTP clients.
+4. A JSON serializer (`IDaprSerializer` / `Utf8JsonDaprSerializer`) reused by higher‑level modules.
+
+<Info>
+This module is consumed by `Volo.Abp.DistributedLocking.Dapr`, `Volo.Abp.EventBus.Dapr` and other Dapr extensions. Reference it directly only when you need raw `DaprClient` access — otherwise depend on the higher‑level module you actually need.
+</Info>
+
+## Installation
+
+<Steps>
+  <Step title="Add the package">
+    ```bash
+    dotnet add package Volo.Abp.Dapr
+    ```
+  </Step>
+  <Step title="Depend on the module">
+    ```csharp
+    [DependsOn(typeof(AbpDaprModule))]
+    public class MyModule : AbpModule { }
+    ```
+  </Step>
+  <Step title="Configure (optional)">
+    Bind the `Dapr` section in `appsettings.json` or rely on Dapr's default ports plus the `DAPR_API_TOKEN` env var.
+  </Step>
+</Steps>
+
+## `AbpDaprModule`
+
+```csharp
+[DependsOn(
+    typeof(AbpJsonModule),
+    typeof(AbpMultiTenancyAbstractionsModule),
+    typeof(AbpHttpClientModule)
+)]
+public class AbpDaprModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+        ConfigureDaprOptions(configuration);
+    }
+
+    private void ConfigureDaprOptions(IConfiguration configuration)
+    {
+        Configure<AbpDaprOptions>(configuration.GetSection("Dapr"));
+        Configure<AbpDaprOptions>(options =>
+        {
+            if (options.DaprApiToken.IsNullOrWhiteSpace())
+            {
+                var confEnv = configuration["DAPR_API_TOKEN"];
+                if (!confEnv.IsNullOrWhiteSpace()) { options.DaprApiToken = confEnv!; }
+                else
+                {
+                    var env = Environment.GetEnvironmentVariable("DAPR_API_TOKEN");
+                    if (!env.IsNullOrWhiteSpace()) { options.DaprApiToken = env!; }
+                }
+            }
+
+            if (options.AppApiToken.IsNullOrWhiteSpace())
+            {
+                var confEnv = configuration["APP_API_TOKEN"];
+                if (!confEnv.IsNullOrWhiteSpace()) { options.AppApiToken = confEnv!; }
+                else
+                {
+                    var env = Environment.GetEnvironmentVariable("APP_API_TOKEN");
+                    if (!env.IsNullOrWhiteSpace()) { options.AppApiToken = env!; }
+                }
+            }
+        });
+    }
+}
+```
+
+Token resolution falls back from configuration values to standard Dapr environment variables, matching how Dapr's official client expects to be configured.
+
+## Configuration
+
+### `AbpDaprOptions`
+
+```csharp
+public class AbpDaprOptions
+{
+    public string? HttpEndpoint { get; set; }
+    public string? GrpcEndpoint { get; set; }
+    public string? DaprApiToken { get; set; }
+    public string? AppApiToken { get; set; }
+}
+```
+
+| Property | Source priority | Forwarded to |
+| --- | --- | --- |
+| `HttpEndpoint` | `Dapr:HttpEndpoint` in config | `DaprClientBuilder.UseHttpEndpoint` and the default endpoint for `CreateHttpClientAsync` |
+| `GrpcEndpoint` | `Dapr:GrpcEndpoint` in config | `DaprClientBuilder.UseGrpcEndpoint` |
+| `DaprApiToken` | 1. `Dapr:DaprApiToken` config<br/>2. `DAPR_API_TOKEN` config key<br/>3. `DAPR_API_TOKEN` env var | `DaprClientBuilder.UseDaprApiToken` and invocation HTTP clients |
+| `AppApiToken` | 1. `Dapr:AppApiToken` config<br/>2. `APP_API_TOKEN` config key<br/>3. `APP_API_TOKEN` env var | Used by ABP services that need to validate Dapr → app calls |
+
+```json
+{
+  "Dapr": {
+    "HttpEndpoint": "http://localhost:3500",
+    "GrpcEndpoint": "http://localhost:50001"
+  }
+}
+```
+
+<Note>
+If both `HttpEndpoint` and `GrpcEndpoint` are unset, the underlying `DaprClientBuilder` falls back to the Dapr SDK defaults derived from `DAPR_HTTP_PORT` / `DAPR_GRPC_PORT` environment variables.
+</Note>
+
+## Token Provider
+
+### `IDaprApiTokenProvider`
+
+```csharp
+public interface IDaprApiTokenProvider
+{
+    string? GetDaprApiToken();
+    string? GetAppApiToken();
+}
+```
+
+### `DaprApiTokenProvider`
+
+```csharp
+public class DaprApiTokenProvider : IDaprApiTokenProvider, ISingletonDependency
+{
+    protected AbpDaprOptions Options { get; }
+
+    public DaprApiTokenProvider(IOptions<AbpDaprOptions> options)
+    {
+        Options = options.Value;
+    }
+
+    public virtual string? GetDaprApiToken() => Options.DaprApiToken;
+
+    public virtual string? GetAppApiToken() => Options.AppApiToken;
+}
+```
+
+Override it to resolve tokens from another source — for example a secret store or per‑tenant credentials:
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class TenantAwareDaprApiTokenProvider : DaprApiTokenProvider
+{
+    private readonly ICurrentTenant _currentTenant;
+    public TenantAwareDaprApiTokenProvider(
+        IOptions<AbpDaprOptions> options, ICurrentTenant currentTenant) : base(options)
+    {
+        _currentTenant = currentTenant;
+    }
+
+    public override string? GetDaprApiToken()
+        => _currentTenant.Id.HasValue ? ResolveFromVault(_currentTenant.Id.Value)
+                                       : base.GetDaprApiToken();
+}
+```
+
+## Dapr Client Factory
+
+### `IAbpDaprClientFactory`
+
+```csharp
+public interface IAbpDaprClientFactory
+{
+    Task<DaprClient> CreateAsync(Action<DaprClientBuilder>? builderAction = null);
+
+    Task<HttpClient> CreateHttpClientAsync(
+        string? appId = null,
+        string? daprEndpoint = null,
+        string? daprApiToken = null);
+}
+```
+
+### `AbpDaprClientFactory`
+
+The factory builds a `DaprClient` configured with ABP's JSON options and pre‑injects the endpoint + API token from `AbpDaprOptions`:
+
+```csharp
+public virtual Task<DaprClient> CreateAsync(Action<DaprClientBuilder>? builderAction = null)
+{
+    var builder = new DaprClientBuilder()
+        .UseJsonSerializationOptions(JsonSerializerOptions);
+
+    if (!DaprOptions.HttpEndpoint.IsNullOrWhiteSpace())
+    {
+        builder.UseHttpEndpoint(DaprOptions.HttpEndpoint);
+    }
+
+    if (!DaprOptions.GrpcEndpoint.IsNullOrWhiteSpace())
+    {
+        builder.UseGrpcEndpoint(DaprOptions.GrpcEndpoint);
+    }
+
+    var apiToken = DaprApiTokenProvider.GetDaprApiToken();
+    if (!apiToken.IsNullOrWhiteSpace())
+    {
+        builder.UseDaprApiToken(apiToken);
+    }
+
+    builderAction?.Invoke(builder);
+    return Task.FromResult(builder.Build());
+}
+```
+
+The HTTP variant is for **service invocation**. It produces an `HttpClient` that calls `appId` through the Dapr sidecar and stamps every request with the ABP cross‑cutting headers:
+
+```csharp
+public virtual async Task<HttpClient> CreateHttpClientAsync(
+    string? appId = null,
+    string? daprEndpoint = null,
+    string? daprApiToken = null)
+{
+    if (daprEndpoint.IsNullOrWhiteSpace() &&
+        !DaprOptions.HttpEndpoint.IsNullOrWhiteSpace())
+    {
+        daprEndpoint = DaprOptions.HttpEndpoint;
+    }
+
+    var httpClient = DaprClient.CreateInvokeHttpClient(
+        appId,
+        daprEndpoint,
+        daprApiToken ?? DaprApiTokenProvider.GetDaprApiToken());
+
+    AddHeaders(httpClient);
+
+    var request = new HttpRequestMessage();
+    await RemoteServiceHttpClientAuthenticator.Authenticate(
+        new RemoteServiceHttpClientAuthenticateContext(
+            httpClient, request, new RemoteServiceConfiguration("/"), string.Empty));
+
+    var bearerToken = request.Headers.Authorization?.Parameter;
+    if (!bearerToken.IsNullOrWhiteSpace())
+    {
+        httpClient.SetBearerToken(bearerToken);
+    }
+
+    return httpClient;
+}
+```
+
+### Headers added by `AddHeaders`
+
+| Header | Source | Notes |
+| --- | --- | --- |
+| `AbpCorrelationIdOptions.HttpHeaderName` (default `X-Correlation-Id`) | `ICorrelationIdProvider.Get()` | End‑to‑end correlation across services. |
+| `__tenant` (`TenantResolverConsts.DefaultTenantKey`) | `ICurrentTenant.Id` when present | Lets the downstream app resolve the tenant. |
+| `Accept-Language` | `CultureInfo.CurrentUICulture.Name` | Forwards the current UI culture. |
+| `X-Requested-With` | constant `XMLHttpRequest` | Lets the downstream API distinguish AJAX‑style calls. |
+| `Authorization: Bearer …` | `IRemoteServiceHttpClientAuthenticator` | Same auth pipeline used by ABP's dynamic HTTP proxies. |
+
+### Using `IAbpDaprClientFactory`
+
+```csharp
+public class StateService : ITransientDependency
+{
+    private readonly IAbpDaprClientFactory _factory;
+
+    public StateService(IAbpDaprClientFactory factory) => _factory = factory;
+
+    public async Task SaveAsync(string key, object value)
+    {
+        var dapr = await _factory.CreateAsync();
+        await dapr.SaveStateAsync("statestore", key, value);
+    }
+
+    public async Task<HttpResponseMessage> CallOrderingAsync(int orderId)
+    {
+        var http = await _factory.CreateHttpClientAsync(appId: "ordering");
+        return await http.GetAsync($"/api/orders/{orderId}");
+    }
+}
+```
+
+```mermaid
+flowchart LR
+    App[Application code] -->|CreateAsync| F[IAbpDaprClientFactory]
+    App -->|CreateHttpClientAsync appId| F
+
+    Opts[AbpDaprOptions<br/>HttpEndpoint, GrpcEndpoint] --> F
+    Tok[IDaprApiTokenProvider] --> F
+    Json[AbpSystemTextJsonSerializerOptions] --> F
+
+    F -->|UseDaprApiToken<br/>UseHttp/Grpc endpoint| DC[DaprClient]
+    F -->|CreateInvokeHttpClient + ABP headers + bearer| HC[HttpClient → appId]
+
+    DC --> Sidecar[(Dapr Sidecar)]
+    HC --> Sidecar
+    Sidecar --> Down[Downstream app]
+```
+
+## Serialization
+
+### `IDaprSerializer`
+
+```csharp
+public interface IDaprSerializer
+{
+    byte[] Serialize(object obj);
+    string SerializeToString(object obj);
+
+    object Deserialize(byte[] value, Type type);
+    object Deserialize(string value, Type type);
+}
+```
+
+### `Utf8JsonDaprSerializer`
+
+```csharp
+public class Utf8JsonDaprSerializer : IDaprSerializer, ITransientDependency
+{
+    public byte[] Serialize(object obj)
+        => Encoding.UTF8.GetBytes(_jsonSerializer.Serialize(obj));
+
+    public string SerializeToString(object obj)
+        => _jsonSerializer.Serialize(obj);
+
+    public object Deserialize(byte[] value, Type type)
+        => _jsonSerializer.Deserialize(type, Encoding.UTF8.GetString(value));
+
+    public object Deserialize(string value, Type type)
+        => _jsonSerializer.Deserialize(type, value);
+}
+```
+
+Higher‑level Dapr modules (event bus, state, locking) take an `IDaprSerializer` dependency — swap the registration to change wire format globally.
+
+## Environment variables reference
+
+| Variable | Consumed by | Maps to |
+| --- | --- | --- |
+| `DAPR_API_TOKEN` | `AbpDaprModule` configuration callback | `AbpDaprOptions.DaprApiToken` |
+| `APP_API_TOKEN` | `AbpDaprModule` configuration callback | `AbpDaprOptions.AppApiToken` |
+| `DAPR_HTTP_PORT` | Dapr SDK fallback when `HttpEndpoint` is unset | `DaprClient` HTTP endpoint |
+| `DAPR_GRPC_PORT` | Dapr SDK fallback when `GrpcEndpoint` is unset | `DaprClient` gRPC endpoint |
+
+## Public API Summary
+
+| Type | Kind | Lifetime | Purpose |
+| --- | --- | --- | --- |
+| `AbpDaprModule` | Module | — | Binds `Dapr` section and the two API token env vars |
+| `AbpDaprOptions` | Options | Singleton | Endpoints + tokens used by the factory |
+| `IDaprApiTokenProvider` / `DaprApiTokenProvider` | Service | Singleton | Returns Dapr / App API tokens (override to plug a secret store) |
+| `IAbpDaprClientFactory` / `AbpDaprClientFactory` | Service | Singleton | Builds `DaprClient` and ABP‑aware invocation `HttpClient` |
+| `IDaprSerializer` / `Utf8JsonDaprSerializer` | Service | Transient | UTF‑8 JSON over `IJsonSerializer`; used by all Dapr submodules |
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Dapr Distributed Locking" href="/framework/messaging/distributed-locking-dapr">
+    `IAbpDistributedLock` backed by Dapr's distributed lock component.
+  </Card>
+  <Card title="Azure Service Bus Integration" href="/framework/messaging/azure-servicebus-integration">
+    Comparison of options + pool patterns used across messaging modules.
+  </Card>
+</CardGroup>

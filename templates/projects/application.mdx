@@ -1,0 +1,230 @@
+---
+title: "Application Project"
+description: "The Application project hosts application services — the classes that implement the use cases of your system, orchestrate domain logic, enforce authorization, and map entities to DTOs."
+seoTitle: "ABP Application Project — App Services, Mapperly, Authorization"
+seoDescription: "Inside MyCompanyName.MyProjectName.Application: csproj references, MyProjectNameApplicationModule, MyProjectNameAppService base class, MyProjectNameApplicationMappers, and Mapperly object‑mapper registration."
+---
+
+## Purpose
+
+`MyCompanyName.MyProjectName.Application` is where **use cases** are implemented. Each application service consumes domain entities and repositories, runs validation and authorization, and returns DTOs declared in `Application.Contracts`.
+
+It depends on `Application.Contracts` (for the interfaces it implements and the DTOs it maps to) and on `Domain` (for entities, repositories, domain services).
+
+<Info>
+You write the bulk of your business‑facing code in this project. Keep services thin: validate → call into the domain → map → return.
+</Info>
+
+## Project file layout
+
+| Path                                          | Purpose                                                                  |
+| --------------------------------------------- | ------------------------------------------------------------------------ |
+| `MyProjectNameApplicationModule.cs`           | ABP module — wires Mapperly and depends on every `*.Application` module. |
+| `MyProjectNameAppService.cs`                  | Abstract base class every concrete `XxxAppService` inherits from.        |
+| `MyProjectNameApplicationMappers.cs`          | Mapperly partial class holding object‑mapping configuration.             |
+| `Properties/AssemblyInfo.cs`                  | Standard .NET assembly metadata.                                         |
+
+## csproj — package references
+
+```xml MyCompanyName.MyProjectName.Application.csproj
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Domain\MyCompanyName.MyProjectName.Domain.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Application.Contracts\MyCompanyName.MyProjectName.Application.Contracts.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Volo.Abp.Account.Application" />
+    <PackageReference Include="Volo.Abp.Identity.Application" />
+    <PackageReference Include="Volo.Abp.PermissionManagement.Application" />
+    <PackageReference Include="Volo.Abp.TenantManagement.Application" />
+    <PackageReference Include="Volo.Abp.FeatureManagement.Application" />
+    <PackageReference Include="Volo.Abp.SettingManagement.Application" />
+  </ItemGroup>
+
+</Project>
+```
+
+| Reference                                     | Why                                                           |
+| --------------------------------------------- | ------------------------------------------------------------- |
+| `MyProjectName.Domain`                        | Entities, repository interfaces, domain services.             |
+| `MyProjectName.Application.Contracts`         | DTOs and the service interfaces this project implements.      |
+| `Volo.Abp.Account.Application`                | `AccountAppService` (register, login, profile).               |
+| `Volo.Abp.Identity.Application`               | `IdentityUserAppService`, `IdentityRoleAppService`.           |
+| `Volo.Abp.PermissionManagement.Application`   | `PermissionAppService` (read/grant permissions).              |
+| `Volo.Abp.TenantManagement.Application`       | `TenantAppService` (CRUD tenants).                            |
+| `Volo.Abp.FeatureManagement.Application`      | `FeatureAppService`.                                          |
+| `Volo.Abp.SettingManagement.Application`      | `EmailSettingsAppService`, etc.                              |
+
+## The `MyProjectNameApplicationModule`
+
+```csharp MyProjectNameApplicationModule.cs
+[DependsOn(
+    typeof(MyProjectNameDomainModule),
+    typeof(AbpAccountApplicationModule),
+    typeof(MyProjectNameApplicationContractsModule),
+    typeof(AbpIdentityApplicationModule),
+    typeof(AbpPermissionManagementApplicationModule),
+    typeof(AbpTenantManagementApplicationModule),
+    typeof(AbpFeatureManagementApplicationModule),
+    typeof(AbpSettingManagementApplicationModule)
+)]
+public class MyProjectNameApplicationModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMapperlyObjectMapper<MyProjectNameApplicationModule>();
+    }
+}
+```
+
+The single line of configuration registers ABP's **Mapperly** integration. `AddMapperlyObjectMapper<TModule>` scans the assembly that contains `TModule` for classes annotated with Mapperly's `[Mapper]` attribute and wires them into ABP's `IObjectMapper` so you can call `ObjectMapper.Map<Book, BookDto>(book)` from any application service.
+
+<Tip>
+The ABP application template uses **Mapperly** (a Roslyn source generator) by default — it generates compile‑time mapping code, so there is no runtime reflection and no `AutoMapper` profile to maintain. Mapping errors become compile errors.
+</Tip>
+
+## The `MyProjectNameAppService` base class
+
+```csharp MyProjectNameAppService.cs
+public abstract class MyProjectNameAppService : ApplicationService
+{
+    protected MyProjectNameAppService()
+    {
+        LocalizationResource = typeof(MyProjectNameResource);
+    }
+}
+```
+
+Every concrete application service in your solution inherits from this class — not directly from `ApplicationService`. Two reasons:
+
+1. **Single localization root.** Setting `LocalizationResource` in the constructor means `L["SomeKey"]` inside any derived service is resolved against `MyProjectNameResource` without per‑class boilerplate.
+2. **Future‑proofing.** If you later want every service to share a logger, current user, or audit setting, you only change this base class.
+
+A typical derived service looks like:
+
+```csharp
+public class BookAppService :
+    CrudAppService<Book, BookDto, Guid, PagedAndSortedResultRequestDto, CreateUpdateBookDto>,
+    IBookAppService
+{
+    public BookAppService(IRepository<Book, Guid> repository)
+        : base(repository)
+    {
+        GetPolicyName = MyProjectNamePermissions.Books.Default;
+        GetListPolicyName = MyProjectNamePermissions.Books.Default;
+        CreatePolicyName = MyProjectNamePermissions.Books.Create;
+        UpdatePolicyName = MyProjectNamePermissions.Books.Edit;
+        DeletePolicyName = MyProjectNamePermissions.Books.Delete;
+
+        LocalizationResource = typeof(MyProjectNameResource);
+    }
+}
+```
+
+Note: `CrudAppService` is from `Volo.Abp.Application.Services`, not from `MyProjectNameAppService` — you can derive from whichever base fits, but always set the localization resource (or inherit through `MyProjectNameAppService` for non‑CRUD services).
+
+## The `MyProjectNameApplicationMappers` partial class
+
+```csharp MyProjectNameApplicationMappers.cs
+[Mapper]
+public partial class MyProjectNameApplicationMappers
+{
+    /* You can configure your Mapperly mapping configuration here.
+     * Alternatively, you can split your mapping configurations
+     * into multiple mapper classes for a better organization. */
+}
+```
+
+How Mapperly works in ABP:
+
+1. The `[Mapper]` attribute marks the class as a source‑generator target.
+2. You declare partial methods on it; Mapperly fills in the bodies at compile time.
+3. `AddMapperlyObjectMapper<MyProjectNameApplicationModule>` (from the module above) discovers every `[Mapper]`-annotated class in the assembly and registers them with `IObjectMapper`.
+
+Example after you add an entity:
+
+```csharp
+[Mapper]
+public partial class MyProjectNameApplicationMappers
+{
+    public partial BookDto MapToBookDto(Book book);
+    public partial Book MapToBook(CreateUpdateBookDto input);
+
+    [MapperIgnoreSource(nameof(Book.ConcurrencyStamp))]
+    public partial void UpdateBook(CreateUpdateBookDto source, Book target);
+}
+```
+
+`ObjectMapper.Map<Book, BookDto>(book)` then routes through the generated implementation of `MapToBookDto`.
+
+You can split mappers per aggregate root (`BookMappers`, `AuthorMappers`, …) — Mapperly and ABP both support multiple `[Mapper]` classes in the same assembly.
+
+## Authorization, validation, unit of work
+
+Application services automatically benefit from three ABP cross‑cutting concerns:
+
+- **Authorization.** Use `[Authorize(name)]` on a method or set `*PolicyName` properties when deriving from `CrudAppService`. ABP throws `AbpAuthorizationException` before the method runs.
+- **Validation.** Data annotations on DTOs (`[Required]`, `[StringLength(128)]`) are enforced through ABP's validation interceptor; `IValidatableObject` is also supported.
+- **Unit of work.** Every public application‑service method is wrapped in a unit of work by default, so `SaveChangesAsync` is called for you on success and rolled back on exception.
+
+You don't write any code for these — they're enabled because your service derives from `ApplicationService` (directly or through `MyProjectNameAppService` / `CrudAppService`).
+
+## Multi‑tenancy
+
+Because `MyProjectNameDomainModule` configured `AbpMultiTenancyOptions.IsEnabled = MultiTenancyConsts.IsEnabled`, every repository call in an application service is automatically filtered by the **current tenant**. To opt out of the filter for an admin operation:
+
+```csharp
+using (DataFilter.Disable<IMultiTenant>())
+{
+    var allBooks = await _bookRepository.GetListAsync();
+}
+```
+
+Or to change the tenant in‑flight (host operating on a tenant):
+
+```csharp
+using (CurrentTenant.Change(tenantId))
+{
+    // _bookRepository now sees tenant‑scoped data only.
+}
+```
+
+## Conventions
+
+<CardGroup cols={2}>
+  <Card title="Thin app services" icon="feather">
+    Use the application service as a **coordinator**: validate, authorize, call into the domain, map, return.
+  </Card>
+  <Card title="No SQL here" icon="database">
+    Don't import `Microsoft.EntityFrameworkCore` — query through repositories. If you need IQueryable, expose `GetQueryableAsync` from a custom repository in the EF Core project.
+  </Card>
+  <Card title="One DTO per direction" icon="arrows-left-right">
+    `BookDto` for reads, `CreateUpdateBookDto` for writes. Don't reuse one DTO for everything.
+  </Card>
+  <Card title="Use the base class" icon="sitemap">
+    Inherit from `MyProjectNameAppService` (or set `LocalizationResource` yourself) so error messages localize correctly.
+  </Card>
+</CardGroup>
+
+## How the application is exposed
+
+The `HttpApi.Host` module finishes the wiring:
+
+```csharp
+Configure<AbpAspNetCoreMvcOptions>(options =>
+{
+    options.ConventionalControllers.Create(typeof(MyProjectNameApplicationModule).Assembly);
+});
+```
+
+That single call scans this assembly for application services (concrete or via interface) and exposes them as REST controllers — no `[ApiController]` or `[Route]` attributes required. Combined with `AddHttpClientProxies` in `HttpApi.Client`, the same interface is both the server endpoint and the client proxy.

@@ -1,0 +1,309 @@
+---
+title: "RabbitMQ Distributed Event Bus for ABP Applications"
+description: "Use RabbitMQ as the transport for the ABP distributed event bus with exchange, queue and consumer wiring from Volo.Abp.EventBus.RabbitMQ."
+sidebarTitle: "RabbitMQ Bus"
+keywords: ["ABP", "RabbitMQ", "EventBus", "RabbitMqDistributedEventBus", "AbpRabbitMqEventBusOptions", "IConnectionPool", "IRabbitMqMessageConsumer", "AMQP"]
+---
+
+`Volo.Abp.EventBus.RabbitMQ` plugs RabbitMQ in as the transport for `IDistributedEventBus`. It declares a single exchange, opens a dedicated consumer queue per service, binds each subscribed event type as a routing key, and reuses the connection/channel pools from [`Volo.Abp.RabbitMQ`](/framework/messaging/rabbitmq-integration).
+
+## Module
+
+```csharp
+[DependsOn(typeof(AbpEventBusModule), typeof(AbpRabbitMqModule))]
+public class AbpEventBusRabbitMqModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+        Configure<AbpRabbitMqEventBusOptions>(configuration.GetSection("RabbitMQ:EventBus"));
+        context.Services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IPostConfigureOptions<AbpRabbitMqEventBusOptions>,
+                                        PostConfigureAbpRabbitMqEventBusOptions>());
+    }
+
+    public override void OnApplicationInitialization(ApplicationInitializationContext context)
+    {
+        context.ServiceProvider
+            .GetRequiredService<IRabbitMqDistributedEventBus>()
+            .Initialize();
+    }
+}
+```
+
+Three takeaways:
+
+- Options are bound from the `RabbitMQ:EventBus` configuration section.
+- A `PostConfigureOptions` step coerces well-known queue arguments (e.g. `x-message-ttl`, `x-max-length`, `x-single-active-consumer`) from their string representations in JSON into the integer/boolean types the AMQP client expects.
+- The exchange + consumer queue are declared on application start by `IRabbitMqDistributedEventBus.Initialize()`.
+
+## Options
+
+```csharp
+public class AbpRabbitMqEventBusOptions
+{
+    public const string DefaultExchangeType = RabbitMqConsts.ExchangeTypes.Direct;
+
+    public string? ConnectionName { get; set; }
+    public string ClientName { get; set; } = default!;
+    public string ExchangeName { get; set; } = default!;
+    public string? ExchangeType { get; set; }
+    public ushort? PrefetchCount { get; set; }
+    public IDictionary<string, object?> QueueArguments { get; set; } = new Dictionary<string, object?>();
+    public IDictionary<string, object?> ExchangeArguments { get; set; } = new Dictionary<string, object?>();
+
+    public string GetExchangeTypeOrDefault()
+        => string.IsNullOrEmpty(ExchangeType) ? DefaultExchangeType : ExchangeType!;
+}
+```
+
+| Property | Default | Description |
+| --- | --- | --- |
+| `ConnectionName` | `null` (uses default connection from `AbpRabbitMqOptions`) | Logical connection name in the `Volo.Abp.RabbitMQ` pool. |
+| `ClientName` | required | Queue name **per consumer**. Use a stable, deployment-unique value — RabbitMQ binds the routing keys here. |
+| `ExchangeName` | required | Direct/topic exchange that every event passes through. Should be the same across services that exchange messages. |
+| `ExchangeType` | `direct` | Any AMQP exchange type (`direct`, `topic`, `fanout`, `headers`). |
+| `PrefetchCount` | `null` | Per-consumer prefetch limit; tune for fan-out + handler latency. |
+| `QueueArguments` | `{}` | x-arguments applied to the consumer queue (TTL, length limits, quorum settings). |
+| `ExchangeArguments` | `{}` | x-arguments applied to the exchange (alternate exchange, etc.). |
+
+Example `appsettings.json`:
+
+```json
+{
+  "RabbitMQ": {
+    "Connections": { "Default": { "HostName": "rabbit" } },
+    "EventBus": {
+      "ClientName": "orders.service",
+      "ExchangeName": "Abp.Events",
+      "ExchangeType": "direct",
+      "PrefetchCount": 10,
+      "QueueArguments": { "x-message-ttl": "86400000" }
+    }
+  }
+}
+```
+
+### `PostConfigureAbpRabbitMqEventBusOptions`
+
+A small but important post-configuration pass: configuration providers deserialize JSON values as strings, but the AMQP client requires native CLR types for known x-arguments. The post-configure step looks for known names and converts them:
+
+```csharp
+private readonly HashSet<string> _uint64QueueArguments =
+[
+    "x-delivery-limit", "x-expires", "x-message-ttl",
+    "x-max-length", "x-max-length-bytes",
+    "x-quorum-initial-group-size", "x-quorum-target-group-size",
+    "x-stream-filter-size-bytes", "x-stream-max-segment-size-bytes",
+];
+
+private readonly HashSet<string> _boolQueueArguments = [ "x-single-active-consumer" ];
+```
+
+You can still set the values to `int`/`bool` in code; the converter is a safety net for config-file scenarios.
+
+## Routing and naming conventions
+
+| Concept | Wire value | Source |
+| --- | --- | --- |
+| Exchange | `AbpRabbitMqEventBusOptions.ExchangeName` (durable, declared with the configured type) | Lazily declared on first publish in `EnsureExchangeExistsAsync`. |
+| Consumer queue | `AbpRabbitMqEventBusOptions.ClientName` (durable, non-exclusive, non-auto-delete) | Created during `Initialize()`. |
+| Routing key (publish + bind) | `EventNameAttribute.GetNameOrDefault(eventType)` | Defaults to the CLR full name; override with `[EventName("acme.order.placed")]`. |
+| Message ID | `eventId.ToString("N")` or `GuidGenerator.Create().ToString("N")` | Used by the inbox for idempotency. |
+| Delivery mode | Persistent (`DeliveryModes.Persistent`) | Hard-coded — events are durable on the broker. |
+| `CorrelationId` | Captured via `ICorrelationIdProvider` | Propagated through the AMQP basic properties. |
+
+## Bootstrapping: `Initialize`
+
+```csharp
+public virtual void Initialize()
+{
+    Consumer = MessageConsumerFactory.Create(
+        new ExchangeDeclareConfiguration(
+            AbpRabbitMqEventBusOptions.ExchangeName,
+            type: AbpRabbitMqEventBusOptions.GetExchangeTypeOrDefault(),
+            durable: true,
+            arguments: AbpRabbitMqEventBusOptions.ExchangeArguments),
+        new QueueDeclareConfiguration(
+            AbpRabbitMqEventBusOptions.ClientName,
+            durable: true,
+            exclusive: false,
+            autoDelete: false,
+            prefetchCount: AbpRabbitMqEventBusOptions.PrefetchCount,
+            arguments: AbpRabbitMqEventBusOptions.QueueArguments),
+        AbpRabbitMqEventBusOptions.ConnectionName);
+
+    Consumer.OnMessageReceived(ProcessEventAsync);
+
+    SubscribeHandlers(AbpDistributedEventBusOptions.Handlers);
+}
+```
+
+`Initialize` declares the exchange and queue, attaches the `ProcessEventAsync` callback to handle incoming messages, then wires every handler registered in `AbpDistributedEventBusOptions.Handlers`. The consumer is a single `IRabbitMqMessageConsumer` reused for the life of the process.
+
+## Publishing
+
+`PublishToEventBusAsync` (delegated from `DistributedEventBusBase.PublishAsync`) gets a channel from the pool and serializes:
+
+```csharp
+protected virtual async Task PublishAsync(
+    IChannel channel, string eventName, byte[] body,
+    Dictionary<string, object>? headersArguments = null,
+    Guid? eventId = null, string? correlationId = null)
+{
+    await EnsureExchangeExistsAsync(channel);
+
+    var properties = new BasicProperties { DeliveryMode = DeliveryModes.Persistent };
+
+    if (properties.MessageId.IsNullOrEmpty())
+        properties.MessageId = (eventId ?? GuidGenerator.Create()).ToString("N");
+
+    if (correlationId != null)
+        properties.CorrelationId = correlationId;
+
+    SetEventMessageHeaders(properties, headersArguments);
+
+    await channel.BasicPublishAsync(
+        exchange: AbpRabbitMqEventBusOptions.ExchangeName,
+        routingKey: eventName,
+        mandatory: false,
+        basicProperties: properties,
+        body: body);
+}
+```
+
+`EnsureExchangeExistsAsync` first tries `ExchangeDeclarePassive` (cheap if it already exists) and falls back to a full declare on failure — so newly deployed services do not race on broker setup.
+
+`Serialize` defers to `IRabbitMqSerializer`, the same abstraction used by the lower-level `Volo.Abp.RabbitMQ` package. The default implementation is JSON.
+
+## Consuming
+
+```csharp
+private async Task ProcessEventAsync(IChannel channel, BasicDeliverEventArgs ea)
+{
+    var eventName = ea.RoutingKey;
+    var eventType = EventTypes.GetOrDefault(eventName);
+    if (eventType == null) return;
+
+    var eventData = Serializer.Deserialize(ea.Body.ToArray(), eventType);
+
+    var correlationId = ea.BasicProperties.CorrelationId;
+    if (await AddToInboxAsync(ea.BasicProperties.MessageId, eventName, eventType, eventData, correlationId))
+    {
+        return;
+    }
+
+    using (CorrelationIdProvider.Change(correlationId))
+    {
+        await TriggerHandlersDirectAsync(eventType, eventData);
+    }
+}
+```
+
+The consumer:
+
+1. Reads the routing key to determine which CLR event type to deserialize into (subscribers know it because they called `Consumer.BindAsync(EventNameAttribute.GetNameOrDefault(eventType))` during `Subscribe`).
+2. Pushes the message into every registered inbox; if an inbox accepts it, processing happens asynchronously through `InboxProcessor`.
+3. Otherwise dispatches handlers immediately under the captured correlation id.
+
+When the **first handler** for an event type subscribes, the consumer binds the routing key:
+
+```csharp
+public override IDisposable Subscribe(Type eventType, IEventHandlerFactory factory)
+{
+    var handlerFactories = GetOrCreateHandlerFactories(eventType);
+    if (factory.IsInFactories(handlerFactories)) return NullDisposable.Instance;
+
+    handlerFactories.Add(factory);
+
+    if (handlerFactories.Count == 1)
+    {
+        Consumer.BindAsync(EventNameAttribute.GetNameOrDefault(eventType));
+    }
+
+    return new EventHandlerFactoryUnregistrar(this, eventType, factory);
+}
+```
+
+## Outbox publication
+
+`PublishFromOutboxAsync` / `PublishManyFromOutboxAsync` reuse `PublishAsync(eventName, body, ...)` so the broker path is identical to direct publishes. The outgoing event's `Id` becomes the AMQP `MessageId` so consumers can dedupe through the inbox.
+
+## Sequence: publish through RabbitMQ
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Svc as Producer service
+    participant Bus as RabbitMqDistributedEventBus
+    participant Out as EfCoreEventOutbox
+    participant Send as OutboxSender
+    participant CH as IChannel (from IConnectionPool)
+    participant MQ as RabbitMQ exchange
+    participant Cons as IRabbitMqMessageConsumer
+    participant CBus as Consumer's RabbitMqDistributedEventBus
+    participant In as EfCoreEventInbox
+    participant H as IDistributedEventHandler
+
+    Svc->>Bus: PublishAsync(event, useOutbox:true)
+    Bus->>Out: EnqueueAsync(OutgoingEventInfo)
+    loop OutboxSender cycle
+        Send->>Bus: PublishManyFromOutboxAsync
+        Bus->>CH: BasicPublishAsync(exchange, routingKey=eventName)
+        CH->>MQ: persistent message + MessageId + CorrelationId
+    end
+    MQ-->>Cons: deliver(routingKey -> bound queue)
+    Cons->>CBus: ProcessEventAsync(channel, ea)
+    CBus->>In: AddToInboxAsync(MessageId, EventName)
+    Note over In,H: InboxProcessor picks it up<br/>and calls ProcessFromInboxAsync
+    CBus->>H: HandleEventAsync(event)
+```
+
+## Operational notes
+
+<AccordionGroup>
+  <Accordion title="Per-service queue lifetime">
+    `ClientName` should be deterministic — when a service restarts it must rebind to the **same** queue, otherwise messages published in the meantime are lost. Use a name like `<service>.<environment>`.
+  </Accordion>
+  <Accordion title="Adding new event subscriptions">
+    On the first subscribe call the consumer binds the routing key. Old messages routed to the exchange before the binding existed are not retained — boot the service before producers start publishing the new event type.
+  </Accordion>
+  <Accordion title="Headers exchange variation">
+    Set `ExchangeType = "headers"` to receive based on header arguments instead of routing keys. Use the `PublishAsync(..., Dictionary<string,object> headersArguments, ...)` overload to set those headers.
+  </Accordion>
+  <Accordion title="Quorum queues / streams">
+    Set `QueueArguments["x-queue-type"] = "quorum"` (and the related limits) to get replicated queues. The post-configure converter handles the numeric x-arguments automatically.
+  </Accordion>
+  <Accordion title="Multiple connections">
+    Define more than one connection in `AbpRabbitMqOptions.Connections` and point each module at the right one with `ConnectionName`. Useful when separating control-plane and high-throughput data-plane traffic.
+  </Accordion>
+</AccordionGroup>
+
+## Inheritance and generics
+
+The RabbitMQ implementation **does not auto-republish base events** the way the in-process bus does — bindings are exact strings:
+
+```csharp
+// Comment from the source
+//TODO: Support inheritance? But it does not support on subscription to RabbitMq!
+if (handlerEventType.IsAssignableFrom(targetEventType)) return true;
+```
+
+If you depend on base-class handlers, either subscribe to each concrete event explicitly or publish a common base ETO with the polymorphic data inside.
+
+## Related references
+
+<CardGroup cols={2}>
+  <Card title="Distributed Bus" icon="bell" href="/framework/eventbus/distributed-eventbus">
+    Inbox/outbox semantics shared by every broker.
+  </Card>
+  <Card title="RabbitMQ Integration" icon="rabbit" href="/framework/messaging/rabbitmq-integration">
+    Connection / channel pool used by this module.
+  </Card>
+  <Card title="Kafka Bus" icon="bolt-lightning" href="/framework/eventbus/kafka">
+    Alternative transport.
+  </Card>
+  <Card title="MultiTenancy Core" icon="users" href="/framework/multitenancy/multitenancy-core">
+    Tenant scope flowing through events.
+  </Card>
+</CardGroup>

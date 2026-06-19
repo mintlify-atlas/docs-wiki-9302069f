@@ -1,0 +1,371 @@
+---
+title: "Volo.Abp.AspNetCore.Mvc.UI.Bundling.Abstractions contracts"
+sidebarTitle: "Bundling Abs"
+description: "Contracts for ABP bundle definitions — IBundleContributor, BundleConfiguration, BundleConfigurationContext, BundleFileContributor and the options primitives reused by every bundling backend."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Mvc.UI.Bundling.Abstractions` carries **only contracts and DTOs** — no
+runtime engine, no DI registrations beyond the empty module. Everything in
+[Bundling Core](/aspnetcore/bundling/bundling-core), [MVC Bundling](/aspnetcore/bundling/mvc-ui-bundling),
+the Blazor / MAUI bundling modules and the [UI Packages](/aspnetcore/bundling/mvc-ui-packages)
+build on this layer.
+
+Splitting these types into a leaf assembly means:
+
+- Class libraries that only **define** contributors (e.g. each `Volo.Abp.AspNetCore.Mvc.UI.Packages.*` package) can reference contracts without dragging in the bundling pipeline, ASP.NET MVC, or NUglify.
+- The same `IBundleContributor` type works for MVC and Blazor; the engine is swapped, not the contributor.
+
+## Module
+
+```csharp
+public class AbpAspNetCoreMvcUiBundlingAbstractionsModule : AbpModule
+{
+}
+```
+
+No `ConfigureServices` body — every option type is `[OptionsAttribute]`-discoverable through DI and every interface is constructed by the engine on demand.
+
+## Public surface
+
+<CardGroup cols={2}>
+  <Card title="IBundleContributor" icon="puzzle-piece">The four-method contract that adds files (and optionally dynamic resources) to a bundle.</Card>
+  <Card title="BundleContributor" icon="diagram-project">Async/sync convenience base class.</Card>
+  <Card title="BundleConfiguration" icon="list">A named bundle with contributor list and base-bundle references.</Card>
+  <Card title="BundleConfigurationContext" icon="file-lines">The mutable state passed through the contributor pipeline.</Card>
+</CardGroup>
+
+| Type | Kind | Role |
+| --- | --- | --- |
+| `IBundleContributor` | interface | Pre/Configure/Post + DynamicResources hooks. |
+| `BundleContributor` | abstract class | Sync→async bridges so simple contributors stay sync. |
+| `BundleFileContributor` | class | One-liner contributor that adds a fixed file list. |
+| `BundleConfiguration` | class | Named bundle (`Name`, `Contributors`, `BaseBundles`). |
+| `BundleConfigurationCollection` | class | Concurrent dictionary of bundles + lazy `Configure` actions. |
+| `BundleContributorCollection` | class | Ordered list of contributors with dependency resolution & file removal helpers. |
+| `BundleContributorCollectionExtensions` | static class | `AddFiles`, `AddExternalFiles`, `AddIfNotContains`. |
+| `BundleConfigurationExtensions` | static class | `AddContributors`, `AddBaseBundles`, `RemoveFiles`. |
+| `IBundleConfigurationContext` | interface | Marker on the context that exposes `Files` and `IServiceProvider`. |
+| `BundleConfigurationContext` | class | Concrete context. Also exposes `IAbpLazyServiceProvider`. |
+| `BundleFile` | class | `FileName` + `IsExternalFile`; implicit `string` cast. |
+| `BundleParameterDictionary` | class | `Dictionary<string,string>` with strongly-typed `InteractiveAuto` accessor. |
+| `BundlingMode` | enum | `None`, `Auto`, `Bundle`, `BundleAndMinify`. |
+| `AbpBundlingOptions` | class | Top-level options. |
+| `AbpBundleContributorOptions` | class | `Extensions(type)` hook to inject extra contributors into any other contributor. |
+| `AbpBundlingGlobalAssetsOptions` | class | Boot-time `global.js` / `global.css` emission. |
+
+## `IBundleContributor`
+
+```csharp
+public interface IBundleContributor
+{
+    Task PreConfigureBundleAsync(BundleConfigurationContext context);
+    Task ConfigureBundleAsync(BundleConfigurationContext context);
+    Task PostConfigureBundleAsync(BundleConfigurationContext context);
+    Task ConfigureDynamicResourcesAsync(BundleConfigurationContext context);
+}
+```
+
+| Phase | Typical use |
+| --- | --- |
+| `PreConfigureBundleAsync` | Reserved for global tweaks (rarely used). |
+| `ConfigureBundleAsync` | Add the contributor's own files — the common case. |
+| `PostConfigureBundleAsync` | Reorder / replace files contributed earlier (RTL/LTR theme swaps, dev-only debug files). |
+| `ConfigureDynamicResourcesAsync` | Add resources that vary per request (e.g. per-culture language JS, per-tenant overrides). These are never bundled. |
+
+Each method receives a **fresh** `BundleConfigurationContext` per phase (so `ConfigureDynamicResourcesAsync` does not see the bundled files in `context.Files`).
+
+## `BundleContributor`
+
+```csharp
+public abstract class BundleContributor : IBundleContributor
+{
+    public virtual Task PreConfigureBundleAsync(BundleConfigurationContext context)
+    {
+        PreConfigureBundle(context);
+        return Task.CompletedTask;
+    }
+    public virtual void PreConfigureBundle(BundleConfigurationContext context) { }
+
+    public virtual Task ConfigureBundleAsync(BundleConfigurationContext context)
+    {
+        ConfigureBundle(context);
+        return Task.CompletedTask;
+    }
+    public virtual void ConfigureBundle(BundleConfigurationContext context) { }
+
+    public virtual Task PostConfigureBundleAsync(BundleConfigurationContext context) { ... }
+    public virtual Task ConfigureDynamicResourcesAsync(BundleConfigurationContext context) { ... }
+}
+```
+
+Concrete contributors override the sync overload when they don't need `await`; the async one
+when they do. Every UI package contributor is just five lines:
+
+```csharp
+public class JQueryScriptContributor : BundleContributor
+{
+    public override void ConfigureBundle(BundleConfigurationContext context)
+    {
+        context.Files.AddIfNotContains("/libs/jquery/jquery.js");
+        context.Files.AddIfNotContains("/libs/abp/jquery/abp.jquery.js");
+    }
+}
+```
+
+## `BundleFileContributor`
+
+Convenience contributor for "just add these files":
+
+```csharp
+public class BundleFileContributor : BundleContributor
+{
+    public List<BundleFile> Files { get; }
+
+    public BundleFileContributor(params BundleFile[] files) { ... }
+    public BundleFileContributor(params string[] files) { ... }
+
+    public override void ConfigureBundle(BundleConfigurationContext context)
+    {
+        foreach (var file in Files)
+        {
+            context.Files.AddIfNotContains(
+                x => x.FileName.Equals(file.FileName, StringComparison.OrdinalIgnoreCase),
+                () => file);
+        }
+    }
+}
+```
+
+`BundleContributorCollectionExtensions.AddFiles(params string[] files)` registers an instance of this contributor — that's why `bundle.AddFiles("/x.js", "/y.js")` works.
+
+## `BundleConfiguration`
+
+```csharp
+public class BundleConfiguration
+{
+    public string Name { get; }
+    public BundleContributorCollection Contributors { get; }
+    public List<string> BaseBundles { get; }
+
+    public BundleConfiguration(string name) { ... }
+}
+```
+
+| Property | Purpose |
+| --- | --- |
+| `Name` | Stable identifier (e.g. `"Global"`, `"Modal"`). |
+| `Contributors` | Ordered, dependency-aware list of contributors. |
+| `BaseBundles` | Bundle names whose contributors should run **before** this bundle's contributors. |
+
+`AbpBundleContributorOptions.Extensions(t).Add<X>()` from another module is what actually
+inserts extension contributors at request time — the contributor list itself is fixed at
+configure-time.
+
+## `BundleContributorCollection`
+
+The ordered list with dependency resolution. Key API:
+
+```csharp
+public void Add(IBundleContributor contributor);    // instance, deps resolved by [DependsOn] on its type
+public void Add<TContributor>() where TContributor : IBundleContributor, new();
+public void Add(Type contributorType);
+
+public void Replace<TSource, TDest>(bool includeDependencies = false)
+    where TSource : IBundleContributor, new()
+    where TDest   : IBundleContributor, new();
+
+public void Remove<TContributor>(bool includeDependencies = false)
+    where TContributor : IBundleContributor, new();
+
+public void RemoveBundleFile(string fileName);
+public void RemoveBundleFile(string[] fileNames);
+public void RemoveBundleFile(Func<string, bool> predicate);
+
+public IReadOnlyList<IBundleContributor> GetAll();
+```
+
+Dependencies are read from `IDependedTypesProvider` attributes (i.e. `[DependsOn]`) on the
+contributor's `Type`:
+
+```csharp
+private IEnumerable<Type> GetDirectDependencies(Type contributorType)
+{
+    var dependsOnAttributes = contributorType
+        .GetCustomAttributes(true)
+        .OfType<IDependedTypesProvider>()
+        .ToList();
+
+    return dependsOnAttributes.SelectMany(a => a.GetDependedTypes());
+}
+```
+
+So `[DependsOn(typeof(JQueryScriptContributor))]` on `BootstrapScriptContributor` causes
+jQuery to be inserted automatically if not already in the collection.
+
+Contributors are **instantiated via `Activator.CreateInstance`**, so they need a public
+parameterless constructor:
+
+```csharp
+private void AddInstanceToContributors(Type contributorType)
+{
+    if (!typeof(IBundleContributor).IsAssignableFrom(contributorType))
+        throw new AbpException(...);
+
+    try   { _contributors.Add((IBundleContributor)Activator.CreateInstance(contributorType)!); }
+    catch { throw new AbpException($"Can not instantiate {contributorType.AssemblyQualifiedName}", ex); }
+}
+```
+
+`RemoveBundleFile(...)` reaches into every `BundleFileContributor` in the collection and
+deletes matching files from `Files`. This is the supported way to drop, say,
+`bootstrap.css` when a custom theme has its own.
+
+## `BundleConfigurationCollection`
+
+The keyed bag of `BundleConfiguration` instances:
+
+```csharp
+public BundleConfigurationCollection Add(string bundleName, Action<BundleConfiguration>? configureAction = null);
+public bool TryAdd(string bundleName, Action<BundleConfiguration>? configureAction = null, bool overrideIfExists = false);
+public BundleConfigurationCollection Configure(string bundleName, Action<BundleConfiguration> configureAction);
+public BundleConfigurationCollection ConfigureAll(Action<BundleConfiguration> configureAction);
+public BundleConfiguration Get(string bundleName); // throws if missing
+```
+
+| Method | Behavior |
+| --- | --- |
+| `Add` | Throws if a bundle with the name already exists. |
+| `TryAdd` | Returns `false` instead of throwing; `overrideIfExists` clobbers an existing bundle (intended for development reloads only). |
+| `Configure` | Configures an existing bundle **or queues** the action to run when it's added later (works for "lazy" bundles created via Razor tag helpers). |
+| `ConfigureAll` | Applies an action to every existing bundle and queues it for future ones. |
+| `Get` | Strict lookup — throws an `AbpException` if not found. |
+
+The lazy-queue pattern in `Configure` is the reason module load order doesn't matter:
+
+```csharp
+var configurationActions = _lazyBundleConfigurationActions
+    .GetOrAdd(bundleName, () => new List<Action<BundleConfiguration>>());
+
+lock (configurationActions)
+{
+    configurationActions.Add(configureAction);
+}
+```
+
+When the bundle is eventually `Add`-ed, `CreateBundle` replays every queued action against the new instance.
+
+## `BundleConfigurationContext`
+
+```csharp
+public class BundleConfigurationContext : IBundleConfigurationContext
+{
+    public List<BundleFile> Files { get; }
+    public IFileProvider FileProvider { get; }
+    public IServiceProvider ServiceProvider { get; }
+    public IAbpLazyServiceProvider LazyServiceProvider { get; }
+    public BundleParameterDictionary Parameters { get; set; }
+}
+```
+
+Contributors mutate `Files` directly. `LazyServiceProvider` is the common way to fetch
+collaborators (e.g. `ICurrentTenant`, `IStringLocalizer`) without `GetRequiredService`
+boilerplate.
+
+`Parameters` is propagated from `AbpBundlingOptions.Parameters` — it's how an app can pass
+"flags" (interactive Blazor render mode, dark/light pre-selected theme, etc.) into
+contributors that need to vary their output.
+
+## `BundleFile`
+
+```csharp
+public class BundleFile : IEquatable<BundleFile>, IComparable<BundleFile>
+{
+    public string FileName { get; }
+    public bool IsExternalFile { get; }
+
+    public BundleFile(string fileName) { ... }                // auto-detects http(s):// prefix
+    public BundleFile(string fileName, bool isExternalFile) { ... }
+
+    public static implicit operator BundleFile(string fileName) => new BundleFile(fileName);
+}
+```
+
+`Equals` compares only `FileName` (case-sensitive). That's what makes
+`IWebRequestResources.TryAdd(... Except(res) ...)` deduplication work.
+
+`IsExternalFile` is auto-detected from the URL scheme — contributors that need to force the
+flag for a relative URL can use the `(string, bool)` constructor explicitly.
+
+## `BundleParameterDictionary`
+
+```csharp
+public class BundleParameterDictionary : Dictionary<string, string>
+{
+    public const string InteractiveAutoPropertyName = "InteractiveAuto";
+
+    public bool InteractiveAuto
+    {
+        get => TryGetValue(InteractiveAutoPropertyName, out var v) && bool.Parse(v);
+        set => this[InteractiveAutoPropertyName] = value.ToString();
+    }
+}
+```
+
+Used by Blazor bundling to decide which JS interop file to include. The dictionary itself is
+public so any custom contributor can declare its own keys.
+
+## `BundleConfigurationExtensions`
+
+Fluent helpers used in `Configure<AbpBundlingOptions>(...)`:
+
+```csharp
+public static BundleConfiguration AddFiles(this BundleConfiguration, params string[] files);
+public static BundleConfiguration AddFiles(this BundleConfiguration, params BundleFile[] files);
+public static BundleConfiguration AddExternalFiles(this BundleConfiguration, params string[] files);
+public static BundleConfiguration RemoveFiles(this BundleConfiguration, params string[] files);
+public static BundleConfiguration RemoveFiles(this BundleConfiguration, Func<string, bool> predicate);
+public static BundleConfiguration AddContributors(this BundleConfiguration, params IBundleContributor[] contributors);
+public static BundleConfiguration AddContributors(this BundleConfiguration, params Type[] contributorTypes);
+public static BundleConfiguration AddBaseBundles(this BundleConfiguration, params string[] bundleNames);
+```
+
+`AddExternalFiles` wraps each string in `new BundleFile(x, isExternalFile: true)` so a URL
+without a scheme prefix is still treated as external (e.g. a `//cdn.example.com/...` reference).
+
+## Putting it together
+
+Defining a brand-new bundle in an application module:
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    Configure<AbpBundlingOptions>(options =>
+    {
+        options.ScriptBundles.Add("MyApp.Reports", bundle =>
+        {
+            bundle
+                .AddBaseBundles(StandardBundles.Scripts.Global)
+                .AddContributors(typeof(ChartJsScriptContributor))
+                .AddFiles("/scripts/reports/index.js")
+                .AddExternalFiles("https://example.com/reports-shim.js");
+        });
+
+        options.StyleBundles.Configure("MyApp.Reports", bundle =>
+        {
+            bundle.AddFiles("/styles/reports/index.css");
+        });
+    });
+
+    Configure<AbpBundleContributorOptions>(options =>
+    {
+        // Every bundle that uses JQuery now also gets our jQuery extras.
+        options.Extensions<JQueryScriptContributor>()
+            .Add<MyAppJQueryExtrasContributor>();
+    });
+}
+```
+
+The same definition is consumed unchanged by the MVC bundling engine and the Blazor server
+bundling engine — only the concrete `BundleManager` and `IFileProvider` differ between hosts.

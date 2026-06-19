@@ -1,0 +1,287 @@
+---
+title: "@abp/blogging — Blogging Client Pack"
+sidebarTitle: "Blogging Pack"
+description: "Reference for the @abp/blogging npm package — the Blogging module's client side: OWL carousel hero, Prism syntax highlighting, TUI editor for posts, and the post detail / new / edit page scripts."
+---
+
+[`@abp/blogging`](https://github.com/abpframework/abp/tree/dev/npm/packs/blogging) is the npm
+companion to the
+[`Volo.Blogging.Web`](https://github.com/abpframework/abp/tree/dev/modules/blogging/src/Volo.Blogging.Web)
+C# project. It is a meta-package that bundles the third-party libraries the blogging UI uses
+plus the umbrella Theme Shared dependency.
+
+The actual page scripts (post detail, new, edit) live under
+`modules/blogging/src/Volo.Blogging.Web/Pages/Blogs/` and are shipped with the C# project — but
+they assume the npm-side libraries are available under `wwwroot/libs/` via the standard
+resource-mapping pipeline.
+
+```json packs/blogging/package.json
+{
+  "version": "10.1.0",
+  "name": "@abp/blogging",
+  "dependencies": {
+    "@abp/aspnetcore.mvc.ui.theme.shared": "~10.1.0",
+    "@abp/owl.carousel":                   "~10.1.0",
+    "@abp/prismjs":                        "~10.1.0",
+    "@abp/tui-editor":                     "~10.1.0"
+  }
+}
+```
+
+| Dependency | Used by | What it does |
+| --- | --- | --- |
+| `@abp/aspnetcore.mvc.ui.theme.shared` | Every blogging page | SweetAlert, modal manager, datatable extensions, jQuery glue. |
+| `@abp/owl.carousel` | Blog landing hero | Slideshow of featured posts. |
+| `@abp/prismjs` | Post detail | Syntax-highlighting of code blocks rendered from markdown. |
+| `@abp/tui-editor` | New / edit post | TOAST UI markdown editor with code-syntax-highlight plugin. |
+
+The Theme Shared transitive dependency in turn brings 15 more vendored libs (Bootstrap, jQuery,
+Select2, DataTables, …) so a blogging install nets about 25 packs.
+
+## Pages and their scripts
+
+| Route | Script | Highlights |
+| --- | --- | --- |
+| `/Blogs/{blogShortName}` | [`Pages/Blogs/Shared/Scripts/blog.js`](https://github.com/abpframework/abp/blob/dev/modules/blogging/src/Volo.Blogging.Web/Pages/Blogs/Shared/Scripts/blog.js) | OWL carousel for the hero strip. |
+| `/Blogs/{blogShortName}/{postUrl}` | [`Pages/Blogs/Posts/detail.js`](https://github.com/abpframework/abp/blob/dev/modules/blogging/src/Volo.Blogging.Web/Pages/Blogs/Posts/detail.js) | Social-share permalinks, "Copy link", comment edit / delete via `serializeFormToObject`. |
+| `/Blogs/{blogShortName}/new-post` | [`Pages/Blogs/Posts/new.js`](https://github.com/abpframework/abp/blob/dev/modules/blogging/src/Volo.Blogging.Web/Pages/Blogs/Posts/new.js) | TOAST UI editor instantiation, cover-image upload, URL auto-slug from title. |
+| `/Blogs/{blogShortName}/edit-post` | [`Pages/Blogs/Posts/edit.js`](https://github.com/abpframework/abp/blob/dev/modules/blogging/src/Volo.Blogging.Web/Pages/Blogs/Posts/edit.js) | Editor pre-populated with existing markdown, same upload pipeline. |
+
+## OWL carousel hero
+
+The landing page wires an OWL carousel for the featured-articles strip and a separate one for
+each card's inline image stack:
+
+```js Pages/Blogs/Shared/Scripts/blog.js
+(function () {
+    function handleArrows() {
+        var herosWidth      = $('.hero-articles').width();
+        var arrowsPosition  = herosWidth / 2 - 90;
+        $('.owl-next').css('right', arrowsPosition);
+        $('.owl-prev').css('left',  arrowsPosition);
+    }
+
+    function handleOwlCarousel() {
+        $('.hero-section .owl-carousel').owlCarousel({
+            loop:           true,
+            margin:         0,
+            nav:            false,
+            dots:           false,
+            autoplay:       true,
+            autoHeight:     true,
+            autoplaySpeed:  1000,
+            items:          1,
+        });
+        $('.card-article-container .owl-carousel').owlCarousel({
+            loop:           true,
+            margin:         0,
+            nav:            false,
+            dots:           false,
+            autoplay:       true,
+            autoplaySpeed:  1000,
+            responsive: { 0: { items: 1 } },
+        });
+    }
+
+    $(function () {
+        handleOwlCarousel();
+
+        $(window).resize(function () {
+            setTimeout(function () { handleArrows(); }, 500);
+        });
+
+        setTimeout(function () { handleArrows(); }, 500);
+    });
+})();
+```
+
+The carousels share four conventions:
+
+| Convention | Why |
+| --- | --- |
+| `loop: true` | Heroes wrap forever. |
+| `nav: false, dots: false` | Custom CSS arrows are positioned absolutely via `handleArrows`. |
+| `autoplay: true, autoplaySpeed: 1000` | One second between slides — matches the blogging template design. |
+| `autoHeight: true` for hero | Slides may differ in size; the carousel grows to fit. |
+
+## Social share permalinks
+
+`detail.js` builds share-target URLs for Twitter / Facebook / LinkedIn / email by reading the
+post title and blog name from the DOM:
+
+```js Pages/Blogs/Posts/detail.js
+var initSocialShareLinks = function () {
+    var rootUrl    = /^.*\//.exec(window.location.href);
+    var pageHeader = $('#PostTitle').text().trim();
+    var blogName   = $('#BlogFullName').attr('name');
+
+    $('#TwitterShareLink').attr('href',
+        'https://twitter.com/intent/tweet?text=' +
+        encodeURI(pageHeader + ' | ' + blogName + ' | ' + window.location.href));
+
+    $('#FacebookShareLink').attr('href',
+        'https://www.facebook.com/sharer/sharer.php?u=' + encodeURI(window.location.href));
+
+    $('#LinkedinShareLink').attr('href',
+        'https://www.linkedin.com/shareArticle?url=' + encodeURI(window.location.href) +
+        '&mini=true&summary=' + encodeURI(blogName) +
+        '&title=' + encodeURI(pageHeader) +
+        '&source=' + encodeURI(rootUrl));
+
+    $('#EmailShareLink').attr('href',
+        'mailto:?body=' + encodeURI('I want you to look at ' + window.location.href) +
+        '&subject=' + encodeURI(pageHeader + ' | ' + blogName));
+};
+```
+
+The "Copy link" button uses the legacy `document.execCommand('copy')` fallback to remain
+compatible with environments where the async Clipboard API is gated by permissions:
+
+```js Pages/Blogs/Posts/detail.js
+$('#CopyLink').click(function (event) {
+    event.preventDefault();
+    var $temp = $('<input>');
+    $('body').append($temp);
+    $temp.val(window.location.href).select();
+    document.execCommand('copy');
+    $temp.remove();
+});
+```
+
+The `@abp/clipboard` library is **not** pulled in transitively by the blogging pack — the docs
+pack uses it instead. Blogging deliberately keeps its dependency surface lean.
+
+## TOAST UI editor
+
+The new-post page bootstraps a TOAST UI markdown editor with the code-syntax-highlight plugin
+and a custom `addImageBlobHook` that uploads pasted / dropped images to the blogging API:
+
+```js Pages/Blogs/Posts/new.js (editor instantiation)
+var newPostEditor = new toastui.Editor({
+    el:              $editorContainer[0],
+    usageStatistics: false,
+    initialEditType: 'markdown',
+    previewStyle:    'tab',
+    height:          'auto',
+    plugins:         [toastui.Editor.plugin.codeSyntaxHighlight],
+    hooks: {
+        addImageBlobHook: function (blob, callback, source) {
+            var imageAltText = blob.name;
+            uploadImage(blob, function (webUrl) {
+                callback(webUrl, imageAltText);
+            });
+        }
+    },
+    events: {
+        load: function () {
+            $editorContainer.find('.loading-cover').remove();
+            $submitButton.prop('disabled', false);
+            $form.data('validator').settings.ignore = '.ignore';
+            $editorContainer.find(':input').addClass('ignore');
+        }
+    }
+});
+```
+
+Three things worth flagging:
+
+| Detail | Significance |
+| --- | --- |
+| `usageStatistics: false` | TOAST UI's anonymous telemetry is disabled to comply with ABP's privacy stance. |
+| `previewStyle: 'tab'` | Edit / preview swap via tabs — mobile-friendly. The CMS Kit admin uses `'vertical'`. |
+| `events.load` flips `validator.settings.ignore = '.ignore'` and tags every input inside the editor with `.ignore` | Stops `jquery-validate` from reporting "required" errors on TOAST UI's internal hidden inputs. |
+
+### Image upload pipeline
+
+The editor's `addImageBlobHook` delegates to a plain `$.ajax` call that posts to
+`/api/blogging/files/images/upload`:
+
+```js Pages/Blogs/Posts/new.js (upload)
+var uploadImage = function (file, callbackFn) {
+    var formData = new FormData();
+    formData.append('file', file);
+    formData.append('name', file.name);
+    $.ajax({
+        type:        'POST',
+        url:         '/api/blogging/files/images/upload',
+        data:        formData,
+        contentType: false,
+        processData: false,
+        success:     function (response) { callbackFn(response.webUrl); }
+    });
+};
+```
+
+The same uploader handles the cover-image picker outside the editor:
+
+```js Pages/Blogs/Posts/new.js (cover image)
+$coverImageFile.change(function () {
+    if (!$coverImageFile.prop('files').length) { return; }
+    $postFormSubmitButton.attr('disabled', true);
+    var file = $coverImageFile.prop('files')[0];
+    uploadCoverImage(file);
+});
+
+var setCoverImage = function (file) {
+    $postCoverImage.val(file.webUrl);
+    $coverImage.attr('src', file.webUrl);
+    $coverImage.show();
+    $postFormSubmitButton.removeAttr('disabled');
+};
+```
+
+### Submission
+
+On submit the page snapshots the markdown out of the editor and stuffs it into the hidden
+`Post.Content` input, then runs the standard `$form.valid()` validation gate with a fallback
+to a SweetAlert warning for the first error message:
+
+```js Pages/Blogs/Posts/new.js (submit)
+$container.find('form#new-post-form').submit(function (e) {
+    var $postTextInput = $form.find("input[name='Post.Content']");
+    var postText       = newPostEditor.getMarkdown();
+    $postTextInput.val(postText);
+
+    if (!$form.valid()) {
+        var validationResult = $form.validate();
+        abp.message.warn(validationResult.errorList[0].message);
+        e.preventDefault();
+        return false;
+    }
+
+    $submitButton.buttonBusy();
+    $(this).off('submit').submit();
+    return true;
+});
+```
+
+`buttonBusy` comes from Theme Shared's `jquery-extensions.js`.
+
+## Prism for rendered posts
+
+The post-detail page assumes Prism is already loaded — the blogging Razor layout includes
+`<script src="/libs/prismjs/prism.js">` from the bundling pipeline. The CSS theme matches the
+TOAST UI code-syntax-highlight CSS so a code block looks the same in the editor preview as on
+the rendered page.
+
+## Dependency graph at a glance
+
+```text
+@abp/blogging
+├── @abp/aspnetcore.mvc.ui.theme.shared
+│   └── 15 vendored libs (Bootstrap, jQuery, Select2, DataTables, etc.)
+├── @abp/owl.carousel       ──> owl.carousel
+├── @abp/prismjs            ──> prismjs
+└── @abp/tui-editor         ──> @toast-ui/editor + @toast-ui/editor-plugin-code-syntax-highlight
+```
+
+That's about it — the blogging module's client side is intentionally small. Comment edit /
+delete / reply is implemented with vanilla jQuery against the
+`/Blog/Comments/*` Razor handlers; there's no rich client state or framework.
+
+## See also
+
+- [Theme Shared Pack](/frontend/mvc/theme-shared) — the umbrella this pack extends.
+- [CMS Kit Pack](/frontend/mvc/cms-kit-pack) — the alternative blog platform, with richer
+  client-side widgets.
+- [3rd Party Libs](/frontend/mvc/third-party-libraries) — OWL, Prism, TOAST UI deep dives.

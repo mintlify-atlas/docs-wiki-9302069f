@@ -1,0 +1,262 @@
+---
+title: "CMS Kit MongoDB Persistence Reference"
+sidebarTitle: "CMS Mongo"
+description: "Reference for Volo.CmsKit.MongoDB — CmsKitMongoDbContext, collection mapping, and MongoDB repository implementations for the CMS Kit module."
+---
+
+The **`Volo.CmsKit.MongoDB`** package is the MongoDB persistence backend for the CMS Kit. It mirrors [`Volo.CmsKit.EntityFrameworkCore`](./cms-kit-ef-core.mdx) one-for-one — same aggregates, same repository contracts, same connection string name — so a host can switch storage providers by changing module dependencies and a connection string without touching application code.
+
+It depends on `CmsKitDomainModule`, `AbpUsersMongoDbModule` (so `CmsUser` shares the standard ABP user collection configuration) and `AbpMongoDbModule`.
+
+## Module wiring
+
+```csharp
+[DependsOn(
+    typeof(CmsKitDomainModule),
+    typeof(AbpUsersMongoDbModule),
+    typeof(AbpMongoDbModule))]
+public class CmsKitMongoDbModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMongoDbContext<CmsKitMongoDbContext>(options =>
+        {
+            options.AddRepository<CmsUser, MongoCmsUserRepository>();
+            options.AddRepository<UserReaction, MongoUserReactionRepository>();
+            options.AddRepository<Comment, MongoCommentRepository>();
+            options.AddRepository<Rating, MongoRatingRepository>();
+            options.AddRepository<Tag, MongoTagRepository>();
+            options.AddRepository<EntityTag, MongoEntityTagRepository>();
+            options.AddRepository<Page, MongoPageRepository>();
+            options.AddRepository<Blog, MongoBlogRepository>();
+            options.AddRepository<BlogPost, MongoBlogPostRepository>();
+            options.AddRepository<MediaDescriptor, MongoMediaDescriptorRepository>();
+            options.AddRepository<MenuItem, MongoMenuItemRepository>();
+            options.AddRepository<GlobalResource, MongoGlobalResourceRepository>();
+            options.AddRepository<UserMarkedItem, MongoUserMarkedItemRepository>();
+        });
+    }
+}
+```
+
+## CmsKitMongoDbContext
+
+The Mongo context inherits `AbpMongoDbContext` and exposes one `IMongoCollection<T>` per aggregate, with `[ConnectionStringName(AbpCmsKitDbProperties.ConnectionStringName)]` so the same `"AbpCmsKit"` connection key drives both backends:
+
+```csharp
+[ConnectionStringName(AbpCmsKitDbProperties.ConnectionStringName)]
+public class CmsKitMongoDbContext : AbpMongoDbContext, ICmsKitMongoDbContext
+{
+    public IMongoCollection<Comment>          Comments          => Collection<Comment>();
+    public IMongoCollection<UserReaction>     UserReactions     => Collection<UserReaction>();
+    public IMongoCollection<CmsUser>          CmsUsers          => Collection<CmsUser>();
+    public IMongoCollection<Rating>           Ratings           => Collection<Rating>();
+    public IMongoCollection<Tag>              Tags              => Collection<Tag>();
+    public IMongoCollection<EntityTag>        EntityTags        => Collection<EntityTag>();
+    public IMongoCollection<Page>             Pages             => Collection<Page>();
+    public IMongoCollection<Blog>             Blogs             => Collection<Blog>();
+    public IMongoCollection<BlogPost>         BlogPosts         => Collection<BlogPost>();
+    public IMongoCollection<BlogFeature>      BlogFeatures      => Collection<BlogFeature>();
+    public IMongoCollection<MediaDescriptor>  MediaDescriptors  => Collection<MediaDescriptor>();
+    public IMongoCollection<MenuItem>         MenuItems         => Collection<MenuItem>();
+    public IMongoCollection<GlobalResource>   GlobalResources   => Collection<GlobalResource>();
+    public IMongoCollection<UserMarkedItem>   UserMarkedItems   => Collection<UserMarkedItem>();
+
+    protected override void CreateModel(IMongoModelBuilder modelBuilder)
+    {
+        base.CreateModel(modelBuilder);
+        modelBuilder.ConfigureCmsKit();
+    }
+}
+```
+
+`ICmsKitMongoDbContext` exposes the same collection properties so repositories take a dependency on the interface.
+
+## Collection layout
+
+`CmsKitMongoDbContextExtensions.ConfigureCmsKit` assigns every aggregate to its collection name (the same `AbpCmsKitDbProperties.DbTablePrefix` ("Cms") prefix as EF Core):
+
+```csharp
+public static void ConfigureCmsKit(this IMongoModelBuilder builder)
+{
+    builder.Entity<CmsUser>(x          => x.CollectionName = "CmsUsers");
+    builder.Entity<UserReaction>(x     => x.CollectionName = "CmsUserReactions");
+    builder.Entity<Comment>(x          => x.CollectionName = "CmsComments");
+    builder.Entity<Rating>(x           => x.CollectionName = "CmsRatings");
+    builder.Entity<Tag>(x              => x.CollectionName = "CmsTags");
+    builder.Entity<EntityTag>(x        => x.CollectionName = "CmsEntityTags");
+    builder.Entity<Page>(x             => x.CollectionName = "CmsPages");
+    builder.Entity<Blog>(x             => x.CollectionName = "CmsBlogs");
+    builder.Entity<BlogPost>(x         => x.CollectionName = "CmsBlogPosts");
+    builder.Entity<BlogFeature>(x      => x.CollectionName = "CmsBlogFeatures");
+    builder.Entity<MediaDescriptor>(x  => x.CollectionName = "CmsMediaDescriptors");
+    builder.Entity<MenuItem>(x         => x.CollectionName = "CmsMenuItems");
+    builder.Entity<GlobalResource>(x   => x.CollectionName = "CmsGlobalResources");
+    builder.Entity<UserMarkedItem>(x   => x.CollectionName = "CmsUserMarkedItems");
+}
+```
+
+| Aggregate | Mongo collection | Stored properties |
+| --- | --- | --- |
+| `Page` | `CmsPages` | All `Page` fields from [domain layer](./cms-kit-domain.mdx) including `Status`, `IsHomePage`, `EntityVersion`. |
+| `Blog` | `CmsBlogs` | `Name`, `Slug`. |
+| `BlogPost` | `CmsBlogPosts` | All `BlogPost` fields plus the `CmsUser Author` navigation is stored by id (`AuthorId`). |
+| `Comment` | `CmsComments` | `EntityType`, `EntityId`, `Text`, `RepliedCommentId`, `Url`, `IdempotencyToken`, `IsApproved`. |
+| `Tag` / `EntityTag` | `CmsTags` / `CmsEntityTags` | `EntityType`, `Name`; `(TagId, EntityId)` composite identity. |
+| `Rating` | `CmsRatings` | `EntityType`, `EntityId`, `StarCount`, `CreatorId`. |
+| `UserReaction` | `CmsUserReactions` | `EntityType`, `EntityId`, `ReactionName`, `CreatorId`. |
+| `UserMarkedItem` | `CmsUserMarkedItems` | `EntityType`, `EntityId`, `CreatorId`. |
+| `MediaDescriptor` | `CmsMediaDescriptors` | `EntityType`, `Name`, `MimeType`, `Size`. |
+| `MenuItem` | `CmsMenuItems` | Tree fields; `ParentId` stored as `Guid`. |
+| `GlobalResource` | `CmsGlobalResources` | `Name`, `Value`. |
+| `CmsUser` | `CmsUsers` | Standard ABP user fields. |
+
+<Info>
+Unlike the EF Core mapping, the Mongo `ConfigureCmsKit` does **not** gate collections on `GlobalFeatureManager`. Mongo collections are created lazily on first write, so unused features simply never produce a collection.
+</Info>
+
+## Repositories
+
+Every repository derives from `MongoDbRepository<ICmsKitMongoDbContext, TEntity, Guid>` and implements the same `I*Repository` interface as the EF Core implementation. The query logic is reimplemented against `IMongoQueryable<>` but exposes the same method signatures so [application services](./cms-kit-application.mdx) and [public services](./cms-kit-public-application.mdx) work identically on either backend.
+
+`MongoPageRepository` is representative:
+
+```csharp
+public class MongoPageRepository :
+    MongoDbRepository<ICmsKitMongoDbContext, Page, Guid>, IPageRepository
+{
+    public MongoPageRepository(IMongoDbContextProvider<ICmsKitMongoDbContext> p) : base(p) { }
+
+    public virtual async Task<int> GetCountAsync(string filter = null,
+        PageStatus? status = null, CancellationToken cancellationToken = default)
+    {
+        var cancellation = GetCancellationToken(cancellationToken);
+        return await (await GetQueryableAsync(cancellation))
+            .WhereIf(!filter.IsNullOrWhiteSpace(),
+                u => u.Title.ToLower().Contains(filter.ToLower())
+                  || u.Slug.ToLower().Contains(filter.ToLower()))
+            .WhereIf(status.HasValue, u => u.Status == status)
+            .CountAsync(cancellation);
+    }
+
+    public virtual async Task<List<Page>> GetListAsync(string filter = null,
+        PageStatus? status = null, int maxResultCount = int.MaxValue,
+        int skipCount = 0, string sorting = null,
+        CancellationToken cancellationToken = default)
+    {
+        var cancellation = GetCancellationToken(cancellationToken);
+        return await (await GetQueryableAsync(cancellation))
+            .WhereIf(!filter.IsNullOrWhiteSpace(),
+                u => u.Title.ToLower().Contains(filter.ToLower())
+                  || u.Slug.ToLower().Contains(filter.ToLower()))
+            .WhereIf(status.HasValue, u => u.Status == status)
+            .OrderBy(sorting.IsNullOrEmpty() ? nameof(Page.Title) : sorting)
+            .PageBy(skipCount, maxResultCount)
+            .ToListAsync(cancellation);
+    }
+}
+```
+
+Key differences from the EF Core flavor:
+
+| Concern | EF Core | MongoDB |
+| --- | --- | --- |
+| Base type | `EfCoreRepository<ICmsKitDbContext, T, Guid>` | `MongoDbRepository<ICmsKitMongoDbContext, T, Guid>` |
+| Query entry point | `await GetDbSetAsync()` | `await GetQueryableAsync(cancellationToken)` |
+| LINQ provider | EF Core | MongoDB driver (`IMongoQueryable<T>`) |
+| Joins | EF Core navigation properties | Manual: load both collections, `Join` on `Guid` ids. |
+| Optimistic concurrency | `IHasEntityVersion` mapped as a row version | `IHasEntityVersion` checked as a discriminator before update. |
+| Migrations | EF Core migrations | None — collections created on demand. |
+
+`MongoBlogPostRepository.GetListAsync` is the most complex case: when `favoriteUserId` is passed it manually fetches the user's `UserMarkedItem` ids from `UserMarkedItems` and uses an `Contains(...)` filter on the `BlogPost.Id` set:
+
+```csharp
+if (favoriteUserId.HasValue)
+{
+    var markedIds = await (await GetMongoQueryableAsync<UserMarkedItem>(cancellation))
+        .Where(x => x.CreatorId == favoriteUserId
+                 && x.EntityType == BlogPostConsts.EntityType)
+        .Select(x => x.EntityId)
+        .ToListAsync(cancellation);
+
+    var guids = markedIds.Select(Guid.Parse).ToList();
+    query = query.Where(x => guids.Contains(x.Id));
+}
+```
+
+`MongoCommentRepository.GetListWithAuthorsAsync` performs the equivalent of a join: it loads matching `Comment` documents and the related `CmsUser` documents in two queries and stitches them into `CommentWithAuthorQueryResultItem` in memory.
+
+`MongoCmsUserRepository` inherits the shared `MongoUserRepositoryBase<ICmsKitMongoDbContext, CmsUser>` from the [Users module](./users-module.mdx) so `FindByUserNameAsync`, `SearchAsync`, etc. work without re-implementation.
+
+## Indexes
+
+Mongo indexes are conventionally created from the host's bootstrap code (typically a `Volo.CmsKit.MongoDB.CmsKitMongoDbCollectionExtensions` or the host's own `ApplicationInitialization`). The recommended set mirrors the EF Core indexes:
+
+| Collection | Index |
+| --- | --- |
+| `CmsPages` | `{ TenantId: 1, Slug: 1 }` |
+| `CmsBlogPosts` | `{ Slug: 1, BlogId: 1 }`, `{ AuthorId: 1 }` |
+| `CmsComments` | `{ TenantId: 1, EntityType: 1, EntityId: 1 }`, `{ TenantId: 1, RepliedCommentId: 1 }` |
+| `CmsTags` | `{ TenantId: 1, Name: 1 }` |
+| `CmsEntityTags` | `{ TenantId: 1, EntityId: 1, TagId: 1 }` |
+| `CmsRatings` | `{ TenantId: 1, EntityType: 1, EntityId: 1, CreatorId: 1 }` |
+| `CmsUserReactions` | `{ TenantId: 1, EntityType: 1, EntityId: 1, ReactionName: 1 }` |
+| `CmsUserMarkedItems` | `{ TenantId: 1, CreatorId: 1, EntityType: 1, EntityId: 1 }` |
+| `CmsUsers` | `{ TenantId: 1, UserName: 1 }`, `{ TenantId: 1, Email: 1 }` |
+
+## Multi-tenancy
+
+`AbpCmsKitDbProperties` does *not* mark CMS Kit data with `[IgnoreMultiTenancy]`, so every aggregate that implements `IMultiTenant` (which is almost all of them) is filtered automatically by the current tenant's `CurrentTenant.Id`. Cross-tenant queries must use the standard ABP `IDataFilter.Disable<IMultiTenant>()` block.
+
+The standard ABP `AbpMongoDbContext` base class applies global filters on `IMultiTenant` for both `Find` and `Aggregate` pipelines, so a `var posts = await BlogPostRepository.GetListAsync(...)` call in tenant context only returns documents whose `TenantId` matches `CurrentTenant.Id`.
+
+## Object extensions and serialization
+
+`MongoDB.Driver` serializes `IHasExtraProperties.ExtraProperties` (an `ExtraPropertyDictionary`) as a sub-document on each aggregate. The ABP Mongo serializer registers the dictionary discriminator at module startup so a host can keep adding extension properties without re-registering BSON class maps. The mapping is identical to EF Core's `ApplyObjectExtensionMappings()` so a project that switches stores keeps the same `ExtraProperties` contracts.
+
+## Distributed events
+
+`CmsKitDomainModule` does not declare any `EtoMappings` of its own, so changes to `Page`, `BlogPost`, `Comment`, `MenuItem`, etc. ride on the standard ABP `EntityCreatedEto<>` / `EntityUpdatedEto<>` / `EntityDeletedEto<>` events when the host opts in to entity event publishing. The MongoDB backend uses the same in-memory `IUnitOfWorkEventPublisher` as the EF Core backend so cluster-wide cache invalidation behaves identically on either store.
+
+## Performance notes
+
+A few patterns in the MongoDB repositories are worth knowing about:
+
+* **In-memory joins** — `MongoCommentRepository.GetListWithAuthorsAsync` runs two queries (comments + users) and joins in C#. For very high-volume sites consider running a `$lookup` aggregation; the default avoids it for predictability.
+* **Two-step bookmark filter** — `MongoBlogPostRepository.GetListAsync` with `favoriteUserId` first projects `EntityId` from `UserMarkedItems` and then uses `Contains` against `BlogPost.Id`. The set size is bounded by *one user's* bookmarks, so this is normally cheap.
+* **No `IHasEntityVersion` enforcement** — `Page` and `BlogPost` implement `IHasEntityVersion` but the Mongo driver does not natively support optimistic concurrency. The repository performs an explicit version check before update; for higher contention use a custom transactional session.
+
+## Switching providers in a host
+
+Because both backends implement the same `I*Repository` contracts and use the same `[ConnectionStringName(AbpCmsKitDbProperties.ConnectionStringName)]`, a host application chooses its store purely by module dependency:
+
+```csharp
+// EF Core flavor
+[DependsOn(typeof(CmsKitEntityFrameworkCoreModule))]
+public class MyHostModule : AbpModule { }
+
+// MongoDB flavor
+[DependsOn(typeof(CmsKitMongoDbModule))]
+public class MyHostModule : AbpModule { }
+```
+
+The application and admin layers ([`CMS App`](./cms-kit-application.mdx), [`CMS Public App`](./cms-kit-public-application.mdx)) never reference either persistence package, so swapping back-ends does not change any service code.
+
+## Indexes
+
+Mongo indexes are conventionally created from the host's bootstrap code (typically a `Volo.CmsKit.MongoDB.CmsKitMongoDbCollectionExtensions` or the host's own `ApplicationInitialization`). The recommended set mirrors the EF Core indexes:
+
+| Collection | Index |
+| --- | --- |
+| `CmsPages` | `{ TenantId: 1, Slug: 1 }` (replaces the earlier duplicate definition above) |
+| `CmsBlogPosts` | additionally `{ BlogId: 1, Status: 1 }` for the published filter |
+| `CmsComments` | additionally `{ TenantId: 1, IsApproved: 1 }` for moderation queries |
+| `CmsUsers` | unique `{ TenantId: 1, UserName: 1 }` and unique `{ TenantId: 1, Email: 1 }` |
+
+When the host enables full-text on a content collection (for the [Docs module](./docs-module.mdx) or for CMS Kit page search) a text index over `Content`, `Title`, `Slug` is the typical addition.
+
+## See also
+
+* [CMS Kit EF Core](./cms-kit-ef-core.mdx) — the EF Core equivalent of this layer.
+* [CMS Kit Domain](./cms-kit-domain.mdx) — entities and repository contracts.
+* [Users module](./users-module.mdx) — `MongoUserRepositoryBase<TDbContext, TUser>` that `MongoCmsUserRepository` inherits.

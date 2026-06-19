@@ -1,0 +1,359 @@
+---
+title: "Imaging in ASP.NET Core — [ResizeImage] and [CompressImage] Action Filters"
+sidebarTitle: "Imaging Web"
+description: "How Volo.Abp.Imaging.AspNetCore exposes ResizeImageAttribute and CompressImageAttribute that transparently process IFormFile, IRemoteStreamContent, Stream and byte[] action parameters."
+---
+
+## Overview
+
+`Volo.Abp.Imaging.AspNetCore` brings two action-filter attributes that let
+controllers and Razor handlers process uploaded images **declaratively** — no
+explicit `IImageResizer` or `IImageCompressor` calls in the action body.
+
+| File | Role |
+| --- | --- |
+| `AbpImagingAspNetCoreModule.cs` | `AbpModule` depending on `AbpImagingAbstractionsModule`. |
+| `ResizeImageAttribute.cs` | `ActionFilterAttribute` that resizes selected action parameters. |
+| `CompressImageAttribute.cs` | `ActionFilterAttribute` that compresses selected action parameters. |
+
+Both attributes resolve `IImageResizer` / `IImageCompressor` from the request's
+`IServiceProvider`, so whichever provider package you wired
+([ImageSharp](/framework/imaging/imagesharp-provider),
+[SkiaSharp](/framework/imaging/skiasharp-provider) or
+[Magick.NET](/framework/imaging/magicknet-provider)) is used transparently.
+
+## `AbpImagingAspNetCoreModule`
+
+```csharp
+[DependsOn(typeof(AbpImagingAbstractionsModule))]
+public class AbpImagingAspNetCoreModule : AbpModule
+{
+}
+```
+
+Empty module — the attributes do not need DI registration because they are
+created by MVC, and they pull services from `context.HttpContext.RequestServices`
+at execution time.
+
+## Supported parameter types
+
+Both filters use the same `switch` to detect which action arguments to
+transform:
+
+```csharp
+object? compressedValue = value switch {
+    IFormFile file                            => await CompressImageAsync(file, imageCompressor),
+    IRemoteStreamContent remoteStreamContent  => await CompressImageAsync(remoteStreamContent, imageCompressor),
+    Stream stream                             => await CompressImageAsync(stream, imageCompressor),
+    IEnumerable<byte> bytes                   => await CompressImageAsync(bytes.ToArray(), imageCompressor),
+    _ => null
+};
+```
+
+| Parameter type | Source | What the filter returns |
+| --- | --- | --- |
+| `IFormFile` | Multipart form upload. | New `FormFile` wrapping the processed stream, original headers preserved. |
+| `IRemoteStreamContent` | ABP HTTP API stream content. | New `RemoteStreamContent` with original file name and content type. |
+| `Stream` | Raw stream parameter. | The processed stream — the original is disposed. |
+| `IEnumerable<byte>` (incl. `byte[]`) | Raw payload. | Processed byte array (length 0 if compression failed and we returned `Canceled` with original). |
+
+Anything else (string, complex DTO, primitive) is left untouched. The filter
+walks `ActionArguments` and replaces only matching entries.
+
+## `CompressImageAttribute`
+
+### Definition
+
+```csharp
+public class CompressImageAttribute : ActionFilterAttribute
+{
+    public string[] Parameters { get; }
+
+    public CompressImageAttribute(params string[] parameters)
+    {
+        Parameters = parameters;
+    }
+
+    public async override Task OnActionExecutionAsync(ActionExecutingContext context,
+                                                      ActionExecutionDelegate next)
+    {
+        var parameters = Parameters.Any()
+            ? context.ActionArguments.Where(x => Parameters.Contains(x.Key)).ToArray()
+            : context.ActionArguments.ToArray();
+
+        var imageCompressor = context.HttpContext.RequestServices.GetRequiredService<IImageCompressor>();
+
+        foreach (var (key, value) in parameters)
+        {
+            object? compressedValue = value switch {
+                IFormFile file                           => await CompressImageAsync(file, imageCompressor),
+                IRemoteStreamContent remoteStreamContent => await CompressImageAsync(remoteStreamContent, imageCompressor),
+                Stream stream                            => await CompressImageAsync(stream, imageCompressor),
+                IEnumerable<byte> bytes                  => await CompressImageAsync(bytes.ToArray(), imageCompressor),
+                _ => null
+            };
+
+            if (compressedValue != null)
+            {
+                context.ActionArguments[key] = compressedValue;
+            }
+        }
+
+        await next();
+    }
+```
+
+Two important behaviours:
+
+* **Empty `Parameters` ⇒ all arguments inspected.** Pass parameter names to
+  restrict the filter to specific arguments (`[CompressImage("avatar")]`).
+* **Content-type guarding.** Each helper short-circuits if the file is not an
+  image — for example `IFormFile`:
+
+```csharp
+protected virtual async Task<IFormFile> CompressImageAsync(IFormFile file, IImageCompressor imageCompressor)
+{
+    if (file.Headers == null || file.ContentType == null || !file.ContentType.StartsWith("image/"))
+        return file;
+
+    var result = await imageCompressor.CompressAsync(file.OpenReadStream(), file.ContentType);
+
+    if (result.State != ImageProcessState.Done)
+        return file;
+
+    return new FormFile(result.Result, 0, result.Result.Length, file.Name, file.FileName)
+    {
+        Headers = file.Headers,
+    };
+}
+```
+
+So a multipart upload that includes a PDF and a JPEG only has its JPEG
+compressed — the PDF passes through. If `CompressAsync` returns
+`ImageProcessState.Canceled` (already optimised) or `Unsupported`, the
+original `IFormFile` is returned unchanged.
+
+### `IRemoteStreamContent` handling
+
+```csharp
+protected virtual async Task<IRemoteStreamContent> CompressImageAsync(
+    IRemoteStreamContent remoteStreamContent, IImageCompressor imageCompressor)
+{
+    if (remoteStreamContent.ContentType == null ||
+        !remoteStreamContent.ContentType.StartsWith("image/"))
+        return remoteStreamContent;
+
+    var result = await imageCompressor.CompressAsync(
+        remoteStreamContent.GetStream(), remoteStreamContent.ContentType);
+
+    if (result.State != ImageProcessState.Done)
+        return remoteStreamContent;
+
+    var fileName    = remoteStreamContent.FileName;
+    var contentType = remoteStreamContent.ContentType;
+    remoteStreamContent.Dispose();
+    return new RemoteStreamContent(result.Result, fileName, contentType);
+}
+```
+
+Note that the **original** `IRemoteStreamContent` is `Dispose()`d on the
+success path — the new content owns a different stream, and leaving the
+original undisposed would leak the upload buffer.
+
+### Raw stream handling
+
+```csharp
+protected virtual async Task<Stream> CompressImageAsync(Stream stream, IImageCompressor imageCompressor)
+{
+    var result = await imageCompressor.CompressAsync(stream);
+
+    if (result.State != ImageProcessState.Done)
+        return stream;
+
+    await stream.DisposeAsync();
+    return result.Result;
+}
+```
+
+For raw stream parameters there is no MIME hint, so the compressor's
+contributor chain detects the format itself.
+
+### Usage
+
+```csharp
+[HttpPost]
+[CompressImage]                       // compress every IFormFile / Stream / etc.
+public Task UploadAsync(IFormFile avatar) => _service.SaveAsync(avatar);
+
+[HttpPost]
+[CompressImage("avatar")]             // restrict to a specific parameter
+public Task UploadAsync(IFormFile avatar, IFormFile cv) => _service.SaveAsync(avatar, cv);
+```
+
+## `ResizeImageAttribute`
+
+### Definition
+
+```csharp
+public class ResizeImageAttribute : ActionFilterAttribute
+{
+    public uint? Width  { get; }
+    public uint? Height { get; }
+
+    public ImageResizeMode Mode { get; set; }
+    public string[] Parameters  { get; }
+
+    public ResizeImageAttribute(uint width, uint height, params string[] parameters)
+    {
+        Width      = width;
+        Height     = height;
+        Parameters = parameters;
+    }
+
+    public ResizeImageAttribute(uint size, params string[] parameters)
+    {
+        Width      = size;
+        Height     = size;
+        Parameters = parameters;
+    }
+```
+
+Two constructor flavours:
+
+* **`(width, height, params parameters)`** — explicit dimensions.
+* **`(size, params parameters)`** — square output of `size × size`. Convenient
+  for thumbnails.
+
+`Mode` is a settable property (not a constructor argument), defaulting to
+`ImageResizeMode.None` because attribute literals cannot include defaults for
+nullable enums portably.
+
+### Execution
+
+```csharp
+public override async Task OnActionExecutionAsync(ActionExecutingContext context,
+                                                  ActionExecutionDelegate next)
+{
+    var parameters = Parameters.Any()
+        ? context.ActionArguments.Where(x => Parameters.Contains(x.Key)).ToArray()
+        : context.ActionArguments.ToArray();
+
+    var imageResizer = context.HttpContext.RequestServices.GetRequiredService<IImageResizer>();
+
+    foreach (var (key, value) in parameters)
+    {
+        object? resizedValue = value switch {
+            IFormFile file                           => await ResizeImageAsync(file, imageResizer),
+            IRemoteStreamContent remoteStreamContent => await ResizeImageAsync(remoteStreamContent, imageResizer),
+            Stream stream                            => await ResizeImageAsync(stream, imageResizer),
+            IEnumerable<byte> bytes                  => await ResizeImageAsync(bytes.ToArray(), imageResizer),
+            _ => null
+        };
+
+        if (resizedValue != null)
+        {
+            context.ActionArguments[key] = resizedValue;
+        }
+    }
+
+    await next();
+}
+```
+
+The same per-type helpers — only the inner call differs:
+
+```csharp
+protected virtual async Task<IFormFile> ResizeImageAsync(IFormFile file, IImageResizer imageResizer)
+{
+    if (file.Headers == null || file.ContentType == null || !file.ContentType.StartsWith("image/"))
+        return file;
+
+    var result = await imageResizer.ResizeAsync(
+        file.OpenReadStream(),
+        new ImageResizeArgs(Width, Height, Mode),
+        file.ContentType);
+
+    if (result.State != ImageProcessState.Done)
+        return file;
+
+    return new FormFile(result.Result, 0, result.Result.Length, file.Name, file.FileName)
+    {
+        Headers = file.Headers
+    };
+}
+```
+
+### Usage
+
+```csharp
+[HttpPost]
+[ResizeImage(240, 240, Mode = ImageResizeMode.Crop)]
+public Task UploadAvatarAsync(IFormFile avatar) => _service.SaveAsync(avatar);
+
+[HttpPost]
+[ResizeImage(800)]                                          // 800×800 (square)
+public Task UploadHeroAsync(IFormFile hero) => _service.SaveAsync(hero);
+
+[HttpPost]
+[ResizeImage(width: 1200, height: 600, "banner")]           // only one of two parameters
+public Task UploadAsync(IFormFile banner, IFormFile icon)   // icon left alone
+    => _service.SaveAsync(banner, icon);
+```
+
+## Stacking the two filters
+
+The attributes are completely independent and can be combined. MVC applies
+filters in the order they are declared, so:
+
+```csharp
+[HttpPost]
+[ResizeImage(800, 600, Mode = ImageResizeMode.Max)]
+[CompressImage]
+public Task UploadAsync(IFormFile photo) => _service.SaveAsync(photo);
+```
+
+resizes to fit 800×600 first, then compresses the resized result. Reverse the
+order if you want the (cheaper) compression to run first — but typically you
+should resize **before** compressing, otherwise you waste effort compressing
+pixels you'll discard.
+
+## Wiring example
+
+```csharp
+[DependsOn(
+    typeof(AbpImagingAbstractionsModule),
+    typeof(AbpImagingImageSharpModule),
+    typeof(AbpImagingAspNetCoreModule))]
+public class MyWebModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<ImageResizeOptions>(o => o.DefaultResizeMode = ImageResizeMode.Max);
+    }
+}
+```
+
+Now `[ResizeImage]` and `[CompressImage]` work in every controller without
+further plumbing. The provider behind them is whichever
+[`IImageResizerContributor`](/framework/imaging/imaging-abstractions#the-contributor-chain)
+chain you registered.
+
+## What the filters are *not*
+
+* **They don't add endpoints.** There is no `/api/imaging/resize` route — both
+  attributes are pure parameter rewriters.
+* **They don't replace controller logic.** The action still receives an
+  `IFormFile` and saves it; the filter just hands it a smaller / re-encoded
+  version.
+* **They don't enforce a particular provider.** ImageSharp, SkiaSharp and
+  Magick.NET all work — pick one in your `[DependsOn(...)]` graph.
+
+## Related pages
+
+* [Imaging abstractions](/framework/imaging/imaging-abstractions) — `IImageResizer`,
+  `IImageCompressor`, `ImageResizeArgs`, `ImageResizeMode`.
+* [ImageSharp provider](/framework/imaging/imagesharp-provider) — managed
+  implementation, default for cross-platform.
+* [SkiaSharp provider](/framework/imaging/skiasharp-provider) — native, fastest.
+* [Magick.NET provider](/framework/imaging/magicknet-provider) — broadest format
+  and mode coverage.

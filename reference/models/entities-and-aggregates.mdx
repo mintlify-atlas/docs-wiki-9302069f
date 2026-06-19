@@ -1,0 +1,298 @@
+---
+title: "Entities and aggregate roots"
+sidebarTitle: "Entities & aggregates"
+description: "Reference for the base entity and aggregate-root classes shipped in Volo.Abp.Ddd.Domain — Entity, AggregateRoot, BasicAggregateRoot and the auditing variants (CreationAuditedEntity, AuditedEntity, FullAuditedAggregateRoot)."
+icon: "cube"
+keywords:
+  - "ABP Entity"
+  - "AggregateRoot"
+  - "BasicAggregateRoot"
+  - "FullAuditedAggregateRoot"
+  - "ICreationAuditedObject"
+  - "IFullAuditedObject"
+  - "ExtraPropertyDictionary"
+  - "ConcurrencyStamp"
+  - "Domain events"
+---
+
+ABP follows Domain-Driven Design (DDD) and ships a small but rigid hierarchy of base classes that every domain object in the framework, every pre-built module and every application solution inherits from. The whole hierarchy lives in **`Volo.Abp.Ddd.Domain`** under [`framework/src/Volo.Abp.Ddd.Domain/Volo/Abp/Domain/Entities/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.Ddd.Domain/Volo/Abp/Domain/Entities).
+
+This page is the authoritative reference for *what* each base class gives you, *which interfaces* it implements, and which properties end up on every aggregate root used by ABP modules (Identity, Tenant Management, OpenIddict, CMS Kit, …).
+
+<Info>
+The DDD building blocks documented here are non-optional. Every ABP repository (`IRepository<TEntity, TKey>`, EF Core / MongoDB / Dapper variants), every CRUD application service and every auto‑generated dynamic HTTP API endpoint discovers entities by walking these interfaces.
+</Info>
+
+## Interface hierarchy
+
+```mermaid
+classDiagram
+    IKeyedObject <|-- IEntity
+    IEntity <|-- IEntity~TKey~
+    IEntity <|-- IAggregateRoot
+    IEntity~TKey~ <|-- IAggregateRoot~TKey~
+    IAggregateRoot <|-- IAggregateRoot~TKey~
+    class IKeyedObject{
+        +string? GetObjectKey()
+    }
+    class IEntity{
+        +object?[] GetKeys()
+    }
+    class IEntity~TKey~{
+        +TKey Id
+    }
+```
+
+### `IEntity` / `IEntity<TKey>`
+
+Defined in [`IEntity.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Ddd.Domain/Volo/Abp/Domain/Entities/IEntity.cs):
+
+```csharp
+public interface IEntity : IKeyedObject
+{
+    object?[] GetKeys();
+}
+
+public interface IEntity<TKey> : IEntity
+{
+    TKey Id { get; }
+}
+```
+
+| Member | Purpose |
+| --- | --- |
+| `GetKeys()` | Returns ordered primary-key parts. Composite keys are supported by returning multiple values. |
+| `Id` | Single primary key — required for typed repositories (`IRepository<TEntity, TKey>`), dynamic API id-route binding (`/{id}`) and equality checks. |
+| `GetObjectKey()` (from `IKeyedObject`) | Returns a single string representation of the key — composite keys are encoded by `KeyedObjectHelper.EncodeCompositeKey`. |
+
+### `IAggregateRoot` / `IAggregateRoot<TKey>`
+
+```csharp
+public interface IAggregateRoot : IEntity { }
+public interface IAggregateRoot<TKey> : IEntity<TKey>, IAggregateRoot { }
+```
+
+These are *marker* interfaces. Repositories are only generated for aggregate roots (`IRepository<TEntity>` requires `TEntity : class, IEntity`, but most provider implementations restrict it to `IAggregateRoot` for correct unit-of-work boundary handling, eager loading and domain event flushing).
+
+## Base classes
+
+### `Entity` / `Entity<TKey>`
+
+[`Entity.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Ddd.Domain/Volo/Abp/Domain/Entities/Entity.cs):
+
+```csharp
+[Serializable]
+public abstract class Entity : IEntity
+{
+    protected Entity()
+    {
+        EntityHelper.TrySetTenantId(this);
+    }
+
+    public abstract object?[] GetKeys();
+    public bool EntityEquals(IEntity other) => EntityHelper.EntityEquals(this, other);
+}
+
+[Serializable]
+public abstract class Entity<TKey> : Entity, IEntity<TKey>
+{
+    public virtual TKey Id { get; protected set; } = default!;
+
+    protected Entity() { }
+    protected Entity(TKey id) { Id = id; }
+
+    public override object?[] GetKeys() => [Id];
+}
+```
+
+Key observations:
+
+- The parameterless constructor calls `EntityHelper.TrySetTenantId(this)` — if the type implements `IMultiTenant`, `TenantId` is automatically populated from `ICurrentTenant` at construction time.
+- `Id` has a *protected* setter — derived classes can assign it (typically via the constructor that takes `TKey id`) but external code cannot.
+- `EntityEquals` performs key-based equality through `EntityHelper.EntityEquals`. Two entity instances are equal iff their concrete types are compatible (proxy-aware) **and** their keys match.
+
+<Tip>
+For *child* entities of an aggregate root (such as `IdentityUserClaim` or `OpenIddictApplicationToken`) you typically inherit from `Entity` (non-aggregate) or `Entity<TKey>`. Only the aggregate root itself inherits from `AggregateRoot<TKey>`.
+</Tip>
+
+### `BasicAggregateRoot` / `BasicAggregateRoot<TKey>`
+
+[`BasicAggregateRoot.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Ddd.Domain/Volo/Abp/Domain/Entities/BasicAggregateRoot.cs) adds **domain event** support:
+
+```csharp
+public abstract class BasicAggregateRoot<TKey> : Entity<TKey>,
+    IAggregateRoot<TKey>,
+    IGeneratesDomainEvents
+{
+    public IEnumerable<DomainEventRecord> GetLocalEvents();
+    public IEnumerable<DomainEventRecord> GetDistributedEvents();
+    public void ClearLocalEvents();
+    public void ClearDistributedEvents();
+
+    protected void AddLocalEvent(object eventData);
+    protected void AddDistributedEvent(object eventData);
+}
+```
+
+| Capability | Notes |
+| --- | --- |
+| Local events | Published in-process by `ILocalEventBus` on the same unit of work / transaction. |
+| Distributed events | Published by `IDistributedEventBus` (RabbitMQ, Kafka, AzureServiceBus, …) on commit. |
+| Event ordering | Events are stamped with `EventOrderGenerator.GetNext()` so the bus replays them in deterministic order. |
+
+`BasicAggregateRoot` is the lean choice when you need domain events but **do not** want `ExtraProperties` or `ConcurrencyStamp` overhead. Examples in the framework: `IdentityLinkUser`, `BackgroundJobRecord`, `Setting`, `FeatureValue` — see [Identity entities](./identity-entities.mdx) and [Permission/Setting/Feature entities](./permission-setting-feature-entities.mdx).
+
+### `AggregateRoot` / `AggregateRoot<TKey>`
+
+[`AggregateRoot.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Ddd.Domain/Volo/Abp/Domain/Entities/AggregateRoot.cs) extends `BasicAggregateRoot` with `IHasExtraProperties` and `IHasConcurrencyStamp`:
+
+```csharp
+public abstract class AggregateRoot<TKey> : BasicAggregateRoot<TKey>,
+    IHasExtraProperties,
+    IHasConcurrencyStamp
+{
+    public virtual ExtraPropertyDictionary ExtraProperties { get; protected set; }
+
+    [DisableAuditing]
+    public virtual string ConcurrencyStamp { get; set; }
+
+    protected AggregateRoot()
+    {
+        ConcurrencyStamp = Guid.NewGuid().ToString("N");
+        ExtraProperties = new ExtraPropertyDictionary();
+        this.SetDefaultsForExtraProperties();
+    }
+
+    public virtual IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+        => ExtensibleObjectValidator.GetValidationErrors(this, validationContext);
+}
+```
+
+| Property | Type | Behaviour |
+| --- | --- | --- |
+| `ExtraProperties` | `ExtraPropertyDictionary` | JSON-serialised bag for module-extension fields (e.g. `IdentityUser.SetProperty("Department", "Finance")`). EF Core maps the column to `nvarchar(max)` JSON; MongoDB maps it as a sub-document. |
+| `ConcurrencyStamp` | `string` (GUID-N) | EF Core uses it as a concurrency token. Updated on every `SaveChanges` so optimistic concurrency `DbUpdateConcurrencyException` surfaces as `AbpDbConcurrencyException`. Decorated with `[DisableAuditing]` so it is excluded from audit-log property diffs. |
+
+### Auditing variants
+
+The `Auditing` subfolder layers in interfaces from `Volo.Abp.Auditing`:
+
+| Class | Adds | Interfaces |
+| --- | --- | --- |
+| `CreationAuditedEntity` / `CreationAuditedEntity<TKey>` | `CreationTime`, `CreatorId` | `ICreationAuditedObject` |
+| `CreationAuditedEntityWithUser<TUser, TKey>` | `Creator` navigation | `ICreationAuditedObject<TUser>` |
+| `AuditedEntity` / `AuditedEntity<TKey>` | + `LastModificationTime`, `LastModifierId` | `IAuditedObject` |
+| `FullAuditedEntity` / `FullAuditedEntity<TKey>` | + `IsDeleted`, `DeleterId`, `DeletionTime` | `IFullAuditedObject` + `ISoftDelete` |
+| `CreationAuditedAggregateRoot` … `FullAuditedAggregateRoot` | Same fields applied to an aggregate root (adds `ExtraProperties`, `ConcurrencyStamp`, events) | `IAggregateRoot`, plus the relevant audit interface |
+
+[`FullAuditedAggregateRoot.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Ddd.Domain/Volo/Abp/Domain/Entities/Auditing/FullAuditedAggregateRoot.cs):
+
+```csharp
+public abstract class FullAuditedAggregateRoot<TKey> : AuditedAggregateRoot<TKey>, IFullAuditedObject
+{
+    public virtual bool IsDeleted { get; set; }
+    public virtual Guid? DeleterId { get; set; }
+    public virtual DateTime? DeletionTime { get; set; }
+}
+```
+
+Adding `ISoftDelete` (which `IFullAuditedObject` extends) flips on the **soft-delete filter**: `AbpDataFilter.Enable<ISoftDelete>()` adds `WHERE IsDeleted = 0` to every EF Core query for the entity, and `Delete()` flips the flag instead of issuing `DELETE`.
+
+## Quick decision matrix
+
+<Tabs>
+<Tab title="Tracking only">
+Use **`Entity<TKey>`** when you have a value-object-like child entity that does not need audit or events. Example: `TenantConnectionString`, `EntityTag`, `IdentityUserRole`.
+</Tab>
+<Tab title="Aggregate, no audit">
+Use **`BasicAggregateRoot<TKey>`** for aggregates that participate in event bus traffic but do not need timestamp columns. Example: `BackgroundJobRecord`, `UserReaction`, `UserMarkedItem`.
+</Tab>
+<Tab title="Auditing & extensions">
+Use **`AggregateRoot<TKey>`** for cross-cutting infrastructure aggregates that need extensions or concurrency tokens but explicit timestamps. Example: `AuditLog`, `IdentitySecurityLog`, `Comment`.
+</Tab>
+<Tab title="Default">
+Use **`FullAuditedAggregateRoot<TKey>`** for every line-of-business aggregate (Tenants, Users, Roles, Pages, BlogPosts). Soft delete + creation + modification + extra properties + concurrency in one base class.
+</Tab>
+</Tabs>
+
+## Cross-cutting auxiliary interfaces
+
+Every aggregate in an ABP module typically combines a base class with one or more of these flags:
+
+| Interface | Where | What it does |
+| --- | --- | --- |
+| `IMultiTenant` | `Volo.Abp.MultiTenancy` | Adds `Guid? TenantId`. Activates the `IMultiTenant` data filter so queries are scoped to the current tenant. Required for tenant-aware modules. |
+| `IHasEntityVersion` | `Volo.Abp.Data` | Adds `int EntityVersion`. Incremented on every save, used by [`IIdentityUserAppService`](./identity-endpoints.mdx) to detect stale concurrent edits in dashboards. |
+| `IHasExtraProperties` | `Volo.Abp.Data` | Adds `ExtraPropertyDictionary` (free-form JSON). Built into `AggregateRoot` already. |
+| `IHasConcurrencyStamp` | `Volo.Abp.Data` | Adds `ConcurrencyStamp`. Built into `AggregateRoot` already. |
+| `ISoftDelete` | `Volo.Abp.Data` | Adds `IsDeleted`. Built into `IFullAuditedObject`. |
+| `IMustHaveCreator` | `Volo.Abp.Auditing` | Same as `ICreationAuditedObject` but makes `CreatorId` non-nullable. Used by user-generated content (`Comment`, `UserReaction`, `Rating`). |
+| `IHasCreationTime` | `Volo.Abp.Auditing` | Only `CreationTime` — when you don't need a creator id (events, infrastructure logs). |
+| `IUser` | `Volo.Abp.Users` | Marks an aggregate as a user (lookup, claims sync). Implemented by `IdentityUser`, `CmsUser`. |
+
+## Domain events on aggregates
+
+Every `BasicAggregateRoot` (and therefore every `AggregateRoot`) can publish events from its methods:
+
+```csharp
+public class BlogPost : FullAuditedAggregateRoot<Guid>, IMultiTenant
+{
+    public virtual void SetPublished()
+    {
+        if (Status == BlogPostStatus.Published) return;
+
+        Status = BlogPostStatus.Published;
+
+        AddLocalEvent(new BlogPostPublishedEto { Id = Id, Slug = Slug });
+        AddDistributedEvent(new BlogPostPublishedEto { Id = Id, Slug = Slug });
+    }
+}
+```
+
+When the surrounding unit of work commits:
+
+1. `ILocalEventBus` raises in-process handlers (CMS Kit cache invalidators, search re-index handlers, …).
+2. `IDistributedEventBus` raises out-of-process handlers (microservice fan-out via inbox/outbox).
+
+`ClearLocalEvents()` / `ClearDistributedEvents()` are called by the UoW after dispatch so the same instance won't re-fire on subsequent saves.
+
+## EF Core / MongoDB column conventions
+
+The audit and extension properties are persisted with the same column names across all ABP modules. Knowing them is essential when writing migrations or hand-tuned queries.
+
+| C# property | SQL column | MongoDB field | Notes |
+| --- | --- | --- | --- |
+| `Id` | `Id` | `_id` | `Guid` for almost every ABP aggregate. |
+| `TenantId` | `TenantId` | `TenantId` | Filtered out of queries when `IDataFilter<IMultiTenant>.IsEnabled` is true. |
+| `ConcurrencyStamp` | `ConcurrencyStamp` | n/a (MongoDB uses `_etag`) | EF Core `[ConcurrencyCheck]`. |
+| `ExtraProperties` | `ExtraProperties` | `ExtraProperties` | Stored as JSON. Use `entity.SetProperty(name, value)` / `entity.GetProperty<T>(name)`. |
+| `CreationTime` / `CreatorId` | `CreationTime` / `CreatorId` | same | Set by `AuditPropertySetter`. |
+| `LastModificationTime` / `LastModifierId` | same | same | Updated on every `SaveChanges`. |
+| `IsDeleted` / `DeleterId` / `DeletionTime` | same | same | `IsDeleted = 1` filters the row out by default. |
+
+<Warning>
+Never write SQL `DELETE FROM AbpUsers` against a `FullAuditedAggregateRoot`. The framework's audit log, soft-delete filter and event handlers all assume soft-delete semantics. Use the repository (`IRepository<IdentityUser, Guid>.DeleteAsync`) which honours those invariants.
+</Warning>
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Identity entities" icon="user-shield" href="./identity-entities">
+    `IdentityUser`, `IdentityRole`, `OrganizationUnit`, sessions and security logs.
+  </Card>
+  <Card title="OpenIddict entities" icon="key" href="./openiddict-entities">
+    Applications, scopes, authorisations and tokens for OAuth/OIDC.
+  </Card>
+  <Card title="Tenant entities" icon="building" href="./tenant-entities">
+    `Tenant` and `TenantConnectionString`.
+  </Card>
+  <Card title="Audit-log entities" icon="clipboard-list" href="./audit-log-entities">
+    `AuditLog`, `EntityChange`, `EntityPropertyChange`, `AuditLogAction`.
+  </Card>
+  <Card title="CMS Kit entities" icon="newspaper" href="./cmskit-entities">
+    Pages, blogs, comments, ratings, reactions and tags.
+  </Card>
+  <Card title="Application service conventions" icon="plug" href="../api/application-services-conventions">
+    How these entities become CRUD app services and dynamic HTTP endpoints.
+  </Card>
+</CardGroup>

@@ -1,0 +1,345 @@
+---
+title: "AI Abstractions — IChatClient, IKernelAccessor, Workspaces"
+sidebarTitle: "AI Abstractions"
+description: "The Volo.Abp.AI.Abstractions package: typed IChatClient<TWorkspace> and IKernelAccessor<TWorkspace> abstractions, AbpAIOptions, WorkspaceNameAttribute, and the Null accessors that keep DI honest when no workspace is configured."
+---
+
+## Overview
+
+`Volo.Abp.AI.Abstractions` defines the **provider-neutral surface** that ABP
+applications use to talk to LLMs. It exposes two key collaborators —
+`IChatClient` and `Kernel` — through accessors that are aware of ABP's
+*workspace* concept: a named group of AI configuration (model, system prompt,
+tools, etc.). The companion package [`Volo.Abp.AI`](/framework/ai/ai-module)
+provides the actual wiring; the abstractions package is what your
+*business* assemblies should reference so they can be re-targeted between
+local Ollama, Azure OpenAI and OpenAI without recompilation.
+
+The package builds on two upstream contracts:
+
+* [`Microsoft.Extensions.AI.IChatClient`](https://www.nuget.org/packages/Microsoft.Extensions.AI/) — the chat completion abstraction shared by Azure OpenAI, OpenAI, Ollama, Anthropic and others.
+* [`Microsoft.SemanticKernel.Kernel`](https://www.nuget.org/packages/Microsoft.SemanticKernel.Abstractions) — the Semantic Kernel host that bundles services, plugins and prompt templates.
+
+The abstractions package therefore has hard NuGet dependencies on
+`Microsoft.Extensions.AI` and `Microsoft.SemanticKernel.Abstractions`.
+
+## File inventory
+
+| File | Role |
+| --- | --- |
+| `AbpAIAbstractionsModule.cs` | Empty `AbpModule`. |
+| `AbpAIOptions.cs` | Tracks workspace names registered at startup. |
+| `IChatClient.cs` | `IChatClient<TWorkSpace>` typed marker. |
+| `IChatClientAccessor.cs` | `IChatClientAccessor` and `IChatClientAccessor<TWorkSpace>`. |
+| `IKernelAccessor.cs` | `IKernelAccessor` and `IKernelAccessor<TWorkSpace>`. |
+| `NullChatClientAccessor.cs` | Default `IChatClient = null` accessors. |
+| `NullKernelAccessor.cs` | Default `Kernel = null` accessors. |
+| `WorkspaceNameAttribute.cs` | `[WorkspaceName("Customers")]` to override the type name. |
+
+> The abstractions package does not define an `IAbpAiClient` type or a
+> `KernelConfiguration` / `ChatClientConfiguration` type — those classes live
+> in [`Volo.Abp.AI`](/framework/ai/ai-module). It also does not define an
+> `AbpAiOptions abstractions` class; the relevant type here is
+> `AbpAIOptions` (with capitalised `AI`) and it carries a single
+> `ConfiguredWorkspaceNames` hash set.
+
+## `IChatClientAccessor`
+
+```csharp
+public interface IChatClientAccessor
+{
+    IChatClient? ChatClient { get; }
+}
+
+public interface IChatClientAccessor<TWorkSpace> : IChatClientAccessor
+    where TWorkSpace : class
+{
+}
+```
+
+Two interfaces, one shape. The **non-generic** form returns the chat client
+bound to the **default** workspace. The **generic** form is parameterised by
+a marker `TWorkSpace` type that addresses one specific configured workspace
+(see [`WorkspaceNameAttribute`](#workspacenameattribute) below).
+
+Why two? Because most business code only cares "give me *the* chat client" —
+that's the non-generic. Specialised flows that need to pick between multiple
+configurations (a "customer support" workspace versus a "billing" workspace,
+each with different prompts and rate limits) request the typed form.
+
+## `IKernelAccessor`
+
+```csharp
+public interface IKernelAccessor
+{
+    Kernel? Kernel { get; }
+}
+
+public interface IKernelAccessor<TWorkSpace> : IKernelAccessor
+    where TWorkSpace : class
+{
+}
+```
+
+Same pattern — non-generic returns the default workspace's `Kernel`, generic
+returns a named one. `Kernel` is the Semantic Kernel container; you go
+through `IKernelAccessor` (rather than `Kernel` directly) so that the
+application boots cleanly even when no AI provider is configured.
+
+## Why "accessor", not the service directly?
+
+The accessor pattern lets the AI module use **keyed service registrations**
+internally — `services.AddKeyedTransient<Kernel>("Abp.AI.Kernel_Customers", ...)`
+— while still presenting a familiar non-keyed dependency to application code.
+Without the accessor, every consumer would need `[FromKeyedServices("Abp.AI.Kernel_…")]`
+on its constructor parameter, breaking the standard ABP "request an
+interface" idiom.
+
+The accessor implementations live in [`Volo.Abp.AI`](/framework/ai/ai-module#chatclientaccessor)
+— see `ChatClientAccessor`, `ChatClientAccessor<TWorkSpace>`,
+`DefaultKernelAccessor`, and `KernelAccessor<TWorkSpace>`.
+
+## Null accessors — the safe defaults
+
+```csharp
+[Dependency(TryRegister = true)]
+[ExposeServices(typeof(IChatClientAccessor))]
+public class NullChatClientAccessor : IChatClientAccessor
+{
+    public IChatClient? ChatClient => null;
+}
+
+[Dependency(TryRegister = true)]
+[ExposeServices(typeof(IChatClientAccessor<>))]
+public class NullChatClientAccessor<TWorkSpace> : IChatClientAccessor<TWorkSpace>
+    where TWorkSpace : class
+{
+    public IChatClient? ChatClient => null;
+}
+```
+
+```csharp
+[Dependency(TryRegister = true)]
+[ExposeServices(typeof(IKernelAccessor))]
+public class NullKernelAccessor : IKernelAccessor
+{
+    public Kernel? Kernel => null;
+}
+
+[Dependency(TryRegister = true)]
+[ExposeServices(typeof(IKernelAccessor<>))]
+public class NullKernelAccessor<TWorkSpace> : IKernelAccessor<TWorkSpace>
+    where TWorkSpace : class
+{
+    public Kernel? Kernel => null;
+}
+```
+
+Two design points:
+
+* **`[Dependency(TryRegister = true)]`** — these registrations are only
+  installed if no other accessor has been registered yet. Adding
+  `Volo.Abp.AI` and configuring a workspace replaces them automatically.
+* **`null` return on `ChatClient` / `Kernel`** — application code can take a
+  hard `IChatClientAccessor` dependency without crashing at construction
+  time. It must, however, **null-check** at call time and degrade gracefully:
+
+```csharp
+public class SummaryService : ITransientDependency
+{
+    private readonly IChatClientAccessor _chat;
+
+    public SummaryService(IChatClientAccessor chat) => _chat = chat;
+
+    public Task<string?> SummariseAsync(string text)
+    {
+        if (_chat.ChatClient is null) return Task.FromResult<string?>(null);
+
+        return _chat.ChatClient.GetResponseAsync(text)
+                     .ContinueWith(t => t.Result.Message?.Text);
+    }
+}
+```
+
+This is the **only** safe pattern — the accessor's `null` is the framework's
+way of saying "no provider was configured", not an error.
+
+## `IChatClient<TWorkSpace>` — the typed marker
+
+```csharp
+public interface IChatClient<TWorkSpace> : IChatClient
+    where TWorkSpace : class
+{
+}
+```
+
+A pure marker. Used by [`TypedChatClient<TWorkSpace>`](/framework/ai/ai-module#typedchatclient)
+in the runtime package — it delegates every `IChatClient` call to whichever
+keyed registration matches the workspace, falling back to the default
+workspace's client if the typed one isn't configured. Application code
+typically takes `IChatClient` (default) or `IChatClient<TMyWorkspace>` (typed)
+rather than going through the accessor.
+
+## `AbpAIOptions`
+
+```csharp
+public class AbpAIOptions
+{
+    public HashSet<string> ConfiguredWorkspaceNames { get; } = new();
+}
+```
+
+A single property — the set of workspace names that have been wired by
+`AbpAIModule.ConfigureServices`. The set is populated by the AI module:
+
+```csharp
+context.Services.Configure<AbpAIOptions>(workspaceOptions =>
+{
+    workspaceOptions.ConfiguredWorkspaceNames.AddIfNotContains(
+        options.Workspaces.Select(x => x.Key)
+    );
+});
+```
+
+Application code can inspect this set to discover which workspaces are alive
+without trying — and failing — to resolve their accessors:
+
+```csharp
+public class WorkspaceAuditService : ITransientDependency
+{
+    private readonly AbpAIOptions _options;
+
+    public WorkspaceAuditService(IOptions<AbpAIOptions> options) => _options = options.Value;
+
+    public IReadOnlyCollection<string> ConfiguredWorkspaces
+        => _options.ConfiguredWorkspaceNames.ToList();
+}
+```
+
+## `WorkspaceNameAttribute`
+
+```csharp
+[AttributeUsage(AttributeTargets.Class)]
+public class WorkspaceNameAttribute : Attribute
+{
+    public string Name { get; }
+
+    public WorkspaceNameAttribute(string name)
+    {
+        Check.NotNull(name, nameof(name));
+        Name = name;
+    }
+
+    private static readonly ConcurrentDictionary<Type, string> _nameCache = new();
+
+    public static string GetWorkspaceName<TWorkspace>() => GetWorkspaceName(typeof(TWorkspace));
+
+    public static string GetWorkspaceName(Type workspaceType)
+    {
+        return _nameCache.GetOrAdd(workspaceType, type =>
+        {
+            var workspaceNameAttribute = type
+                .GetCustomAttributes(true)
+                .OfType<WorkspaceNameAttribute>()
+                .FirstOrDefault();
+
+            return workspaceNameAttribute?.Name ?? type.FullName!;
+        });
+    }
+}
+```
+
+How it's used:
+
+```csharp
+[WorkspaceName("Customers")]
+public class CustomerSupportWorkspace { }
+
+[WorkspaceName("Billing")]
+public class BillingWorkspace { }
+```
+
+Then in code:
+
+```csharp
+public class TicketReplyService : ITransientDependency
+{
+    private readonly IChatClient<CustomerSupportWorkspace> _support;
+    private readonly IChatClient<BillingWorkspace>         _billing;
+
+    public TicketReplyService(
+        IChatClient<CustomerSupportWorkspace> support,
+        IChatClient<BillingWorkspace> billing)
+    {
+        _support = support;
+        _billing = billing;
+    }
+}
+```
+
+Both clients are real `IChatClient` instances pointing at different keyed
+registrations.
+
+Without the attribute, `GetWorkspaceName` falls back to `type.FullName` —
+useful for prototype code, but you should annotate production workspaces
+explicitly so renames don't silently change the workspace key.
+
+The cache is a `ConcurrentDictionary` — name lookups are O(1) after the first
+hit per type.
+
+## `AbpAIAbstractionsModule`
+
+```csharp
+public class AbpAIAbstractionsModule : AbpModule
+{
+}
+```
+
+Empty. All four null accessors carry their own DI metadata
+(`[Dependency(TryRegister = true)]`, `[ExposeServices(...)]`); the module
+exists solely to anchor the `[DependsOn(typeof(AbpAIAbstractionsModule))]`
+attribute on `AbpAIModule` and on consumer modules.
+
+## Consumer pattern
+
+Take dependencies on the abstractions package — never on `Volo.Abp.AI`:
+
+```csharp
+// In MyApp.Domain (abstractions package referenced)
+public class ReviewModerationService : ITransientDependency
+{
+    private readonly IChatClient _chat;
+    private readonly IKernelAccessor _kernelAccessor;
+
+    public ReviewModerationService(IChatClient chat, IKernelAccessor kernelAccessor)
+    {
+        _chat            = chat;
+        _kernelAccessor  = kernelAccessor;
+    }
+
+    public async Task<bool> IsAcceptableAsync(string review)
+    {
+        var response = await _chat.GetResponseAsync(
+            $"Is the following review acceptable? Answer YES or NO.\n\n{review}");
+
+        return response.Message?.Text?.Trim().Equals("YES",
+                   StringComparison.OrdinalIgnoreCase) == true;
+    }
+}
+```
+
+This service compiles and runs even when the host hasn't loaded any AI
+provider — the null accessor satisfies the `IChatClient` injection... wait,
+actually it doesn't. **`IChatClient` itself** is *not* registered by the
+abstractions module — only the *accessors* are. Taking a direct `IChatClient`
+dependency requires the runtime [`Volo.Abp.AI`](/framework/ai/ai-module)
+module to be loaded and a workspace configured. If you want pure
+abstractions-only safety, take an `IChatClientAccessor` and null-check.
+
+## Related pages
+
+* [AI Module](/framework/ai/ai-module) — the runtime that wires keyed
+  registrations, `KernelAccessor`, `ChatClientAccessor`,
+  `AbpAIWorkspaceOptions` and `WorkspaceConfigurationDictionary`.
+* [Studio integration](/framework/ai/studio-integration) — the `Volo.Abp.Studio`
+  namespace pieces inside `Volo.Abp.Core`.

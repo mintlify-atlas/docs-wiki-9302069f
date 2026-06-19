@@ -1,0 +1,374 @@
+---
+title: "NuGet and NPM publishing"
+sidebarTitle: "Publish"
+description: "How abpframework/abp's deploy pipeline produces and pushes hundreds of .nupkg files via nupkg/pack.ps1 + nupkg/push_packages.ps1 and stamps/publishes NPM packages via npm/publish-mvc.ps1 + npm/publish-ng.ps1."
+---
+
+The packaging story splits cleanly into two halves: **.NET (NuGet)** and **JavaScript (NPM)**. Both are driven from the maintainer's machine via the `deploy/*.ps1` pipeline (see [Deploy CI](/reference/build/deploy-pipeline)), but the per-half details live in `nupkg/` and `npm/`.
+
+## NuGet side
+
+### Sources of truth
+
+| File | Holds |
+| --- | --- |
+| `common.props/Version` | The package version stamped on every output. |
+| `nupkg/common.ps1` | `$solutions` (list of solution folders to restore) and `$projects` (list of csproj folders to pack/push). |
+| `nupkg/pack.ps1` | The pack driver. |
+| `nupkg/push_packages.ps1` | The push driver. |
+| `nupkg/*.txt` (e.g. `nuget-api-key.txt`) | Sensitive inputs, `.gitignore`d. |
+
+### Pack stage
+
+```powershell deploy/2-nuget-pack.ps1
+. ..\nupkg\common.ps1
+Write-Info "Creating NuGet packages"
+
+cd ..\nupkg
+powershell -File pack.ps1
+
+cd ..\deploy
+```
+
+`nupkg/pack.ps1` (excerpt):
+
+```powershell nupkg/pack.ps1
+. ".\common.ps1"
+del *.nupkg
+
+# Restore each solution first so dotnet pack --no-build can succeed
+foreach($solution in $solutions) {
+    $solutionFolder = Join-Path $rootFolder $solution
+    Set-Location $solutionFolder
+    dotnet restore
+}
+
+# Pack each project listed in $projects
+$i = 0
+$projectsCount = $projects.length
+Write-Info "Running dotnet pack on $projectsCount projects..."
+
+foreach($project in $projects) {
+    $i += 1
+    $projectFolder = Join-Path $rootFolder $project
+    $projectName = ($project -split '/')[-1]
+
+    Write-Info "[$i / $projectsCount] - Packing project: $projectName"
+    Set-Location $projectFolder
+
+    dotnet pack -c Release --no-build -- /maxcpucount
+
+    if (-Not $?) {
+        Write-Error "Packaging failed for the project: $projectName"
+        exit $LASTEXITCODE
+    }
+
+    # Move the produced nupkg from bin/Release into the central nupkg folder
+    $projectName = $project.Substring($project.LastIndexOf("/") + 1)
+    $projectPackPath = Join-Path $projectFolder ("/bin/Release/" + $projectName + ".*.nupkg")
+    Move-Item -Force $projectPackPath $packFolder
+
+    Seperator
+}
+
+Set-Location $packFolder
+```
+
+Key choices:
+
+| Choice | Why |
+| --- | --- |
+| `del *.nupkg` first | Avoids picking up a stale package from a previous run. |
+| `dotnet restore` per solution before packing | The build was done by `build-all-release.ps1` (Stage 1); restore separately so `--no-build` is safe. |
+| `dotnet pack -c Release --no-build -- /maxcpucount` | Reuses Stage 1's binaries (faster, avoids re-emitting `Version` differently). |
+| `Move-Item` into the central folder | All `.nupkg` files land alongside `pack.ps1` so the push step doesn't have to walk `bin/Release` directories. |
+
+The `Version` baked into each `.nupkg` comes from `common.props/Version` (rewritten by Stage 1).
+
+### Push stage
+
+```powershell nupkg/push_packages.ps1
+. ".\common.ps1"
+$apiKey = $args[0]
+
+[xml]$commonPropsXml = Get-Content (Join-Path $rootFolder "common.props")
+$version = $commonPropsXml.Project.PropertyGroup.Version
+
+$nugetUrl = "https://api.nuget.org/v3/index.json"
+Set-Location $packFolder
+
+foreach($project in $projects) {
+    $i += 1
+    $projectFolder = Join-Path $rootFolder $project
+    $projectName = ($project -split '/')[-1]
+    $nugetPackageName = $projectName + "." + $version + ".nupkg"
+    $nugetPackageExists = Test-Path $nugetPackageName -PathType leaf
+
+    Write-Info "[$i / $totalProjectsCount] - Pushing: $nugetPackageName"
+
+    if ($nugetPackageExists) {
+        dotnet nuget push $nugetPackageName --skip-duplicate -s $nugetUrl --api-key "$apiKey"
+    }
+    else {
+        Write-Host ("********** ERROR PACKAGE NOT FOUND: " + $nugetPackageName) -ForegroundColor red
+        $errorCount += 1
+    }
+}
+
+if ($errorCount > 0)
+{
+    Write-Host ("******* $errorCount error(s) occured *******") -ForegroundColor red
+}
+```
+
+Properties:
+
+- **`--skip-duplicate`** — re-running after a partial failure is safe.
+- **Per-project file presence check** — missing packages are reported, not fatal. Useful when some projects don't pack (e.g. test base classes).
+- **Configurable feed** is the constant `https://api.nuget.org/v3/index.json` — for private feeds, swap it.
+
+The API key is sourced from `nuget-api-key.txt` (file in `.gitignore`) or prompted for.
+
+### Files produced
+
+After Stage 2, the `nupkg/` folder contains hundreds of files like:
+
+```text
+Volo.Abp.Core.10.1.0.nupkg
+Volo.Abp.AspNetCore.10.1.0.nupkg
+Volo.Abp.AspNetCore.Mvc.10.1.0.nupkg
+Volo.Abp.EntityFrameworkCore.10.1.0.nupkg
+Volo.Abp.EntityFrameworkCore.SqlServer.10.1.0.nupkg
+Volo.Abp.Identity.10.1.0.nupkg
+Volo.Abp.OpenIddict.AspNetCore.10.1.0.nupkg
+…
+```
+
+The trailing `.10.1.0` is the value of `<Version>` from `common.props`.
+
+### What each `.nupkg` ships
+
+ABP's `common.props` enforces uniform NuGet package metadata:
+
+```xml common.props (NuGet-relevant)
+<Version>10.1.0</Version>
+<PackageIconUrl>https://abp.io/assets/abp_nupkg.png</PackageIconUrl>
+<PackageProjectUrl>https://abp.io/</PackageProjectUrl>
+<PackageLicenseExpression>LGPL-3.0-only</PackageLicenseExpression>
+<RepositoryUrl>https://github.com/abpframework/abp/</RepositoryUrl>
+<PackageReadmeFile>NuGet.md</PackageReadmeFile>
+<GenerateDocumentationFile>true</GenerateDocumentationFile>
+<AllowedOutputExtensionsInPackageBuildOutputFolder>
+  $(AllowedOutputExtensionsInPackageBuildOutputFolder);.pdb
+</AllowedOutputExtensionsInPackageBuildOutputFolder>
+```
+
+And:
+
+```xml common.props (resource items)
+<None Include="..\..\NuGet.md" Pack="true" PackagePath="\" />
+<PackageReference Include="Microsoft.SourceLink.GitHub">
+  <PrivateAssets>all</PrivateAssets>
+  <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
+</PackageReference>
+
+<Content Include="*.abppkg" Pack="true" PackagePath="content\" />
+<Content Include="*.abppkg.analyze.json" Pack="true" PackagePath="content\" />
+```
+
+So every produced `.nupkg`:
+
+1. Has SourceLink (`.pdb`s point back to commit on github.com/abpframework/abp).
+2. Carries the repo's `NuGet.md` as its package README.
+3. Ships the project's `.abppkg` and `.abppkg.analyze.json` files under `content/`, which ABP Studio reads to render dependency graphs.
+4. Includes the generated XML doc file.
+
+## NPM side
+
+There are two npm publish flows because the JS code lives in two trees:
+
+| Tree | Workspaces | Driver |
+| --- | --- | --- |
+| `npm/packs/` | `@abp/aspnetcore.mvc.ui`, `@abp/utils`, `@abp/jquery`, etc. — MVC-side packages bundled into Razor views | `npm/publish-mvc.ps1` |
+| `npm/ng-packs/` | `@abp/ng.core`, `@abp/ng.identity`, `@abp/ng.account`, …schematics, themes | `npm/publish-ng.ps1` |
+
+### MVC NPM publish (`publish-mvc.ps1`)
+
+```powershell npm/publish-mvc.ps1 (excerpt)
+param(
+  [string]$Version,
+  [string]$Registry
+)
+
+yarn install
+
+$NextVersion = $(node publish-utils.js --nextVersion)
+$RootFolder = (Get-Item -Path "./" -Verbose).FullName
+
+if (-Not $Version)  { $Version = $NextVersion }
+if (-Not $Registry) { $Registry = "https://registry.npmjs.org" }
+
+$PacksPublishCommand = "npm run lerna -- exec 'npm publish --registry $Registry'"
+
+$IsPrerelease = $(node publish-utils.js --prerelease --customVersion $Version) -eq "true"
+
+if ($IsPrerelease) {
+    # Re-shape the publish command to add --tag next
+    $PacksPublishCommand = $PacksPublishCommand.Substring(0, $PacksPublishCommand.Length - 1) + " --tag next'"
+}
+
+$commands = (
+  "npm run lerna -- version $Version --yes --no-commit-hooks --no-git-tag-version --no-push --force-publish",
+  "yarn replace-with-tilde",
+  "cd scripts",
+  "yarn install",
+  "yarn validate-versions --compareVersion $Version --path ../packs",
+  "cd ..",
+  $PacksPublishCommand
+)
+
+foreach ($command in $commands) {
+    Write-Host $command
+    Invoke-Expression $command
+    if ($LASTEXITCODE -ne '0' -And $command -notlike '*cd *') {
+        Write-Host ("Process failed! " + $command)
+        Set-Location $RootFolder
+        exit $LASTEXITCODE
+    }
+}
+```
+
+Steps explained:
+
+| Step | Effect |
+| --- | --- |
+| `node publish-utils.js --nextVersion` | Calculates the next version. The Node script lives in `npm/publish-utils.js`. |
+| `npm run lerna -- version $Version` | Lerna stamps `version` into every workspace `package.json`. `--no-git-tag-version --no-push` because git ops happen later in Stage 6. |
+| `yarn replace-with-tilde` | Rewrites inter-package references from `^X.Y.Z` to `~X.Y.Z` so an `@abp/jquery@10.1.0` doesn't accept `@abp/utils@10.2.0`. |
+| `yarn validate-versions --compareVersion $Version --path ../packs` | Custom script that hard-fails the pipeline if any `package.json` doesn't match the target version. |
+| `npm run lerna -- exec 'npm publish'` | Iterates workspaces and publishes each, tagging `next` for prereleases. |
+
+### Angular NPM publish (`publish-ng.ps1`)
+
+Similar structure, more steps because Angular packs depend on Nx affected logic and pull the LeptonX theme version:
+
+```powershell npm/publish-ng.ps1 (excerpt)
+param(
+  [string]$Version,
+  [string]$Registry,
+  [string]$LeptonXVersion
+)
+
+yarn install
+$NextVersion = $(node publish-utils.js --nextVersion)
+if (-Not $Version)  { $Version = $NextVersion }
+if (-Not $Registry) { $Registry = "https://registry.npmjs.org" }
+
+$UpdateNgPacksCommand   = "yarn update-version $Version"
+$NgPacksPublishCommand  = "npm run publish-packages -- --nextVersion $Version --skipGit --registry $Registry --skipVersionValidation"
+$UpdateGulpCommand      = "yarn update-gulp --registry $Registry"
+$UpdateLeptonXCommand   = "yarn update-lepton-x-versions -v $LeptonXVersion"
+
+$IsPrerelease = $(node publish-utils.js --prerelease --customVersion $Version) -eq "true"
+if ($IsPrerelease) {
+    $UpdateGulpCommand    += " --prerelease"
+    $UpdateNgPacksCommand += " --prerelease"
+}
+
+$commands = (
+  "cd ng-packs",
+  "yarn install",
+  $UpdateNgPacksCommand,
+  "cd scripts",
+  "yarn install",
+  $NgPacksPublishCommand,
+  "cd ../../",
+  "cd scripts",
+  # ... continues with gulp + LeptonX sync
+)
+```
+
+| Step | Effect |
+| --- | --- |
+| `yarn update-version $Version` | Custom Nx-aware version stamp across `@abp/ng.*`. |
+| `npm run publish-packages -- --skipGit --skipVersionValidation` | Lerna-style publish with extra ABP knobs (`--skipGit` because the maintainer runs `git push` in Stage 6). |
+| `yarn update-gulp --registry $Registry` | Bumps `@abp/cli`-managed gulp wiring used inside generated MVC solutions. |
+| `yarn update-lepton-x-versions -v $LeptonXVersion` | Cross-syncs LeptonX (a separately-published theme) into `ng-packs`. Reads `common.props/LeptonXVersion`. |
+
+### Authentication
+
+Stage 4 / 5 in the deploy pipeline run:
+
+```powershell deploy/4-npm-publish-mvc.ps1 (effective bit)
+npm set //registry.npmjs.org/:_authToken $npmAuthToken
+```
+
+The token comes from `npm-auth-token.txt` (gitignored). Then `publish-mvc.ps1` runs in the same shell so `npm publish` sees the auth.
+
+## End-to-end view
+
+```mermaid
+flowchart LR
+  subgraph NuGet
+    N1[deploy/2-nuget-pack.ps1] --> N2[nupkg/pack.ps1<br/>dotnet pack × ~250 projects]
+    N2 --> N3[nupkg/*.nupkg]
+    N4[deploy/3-nuget-push.ps1] --> N5[nupkg/push_packages.ps1<br/>dotnet nuget push --skip-duplicate]
+    N3 -.consumed by.-> N5
+    N5 --> N6[nuget.org]
+  end
+
+  subgraph NPM
+    M1[deploy/4-npm-publish-mvc.ps1] --> M2[npm/publish-mvc.ps1<br/>lerna version + npm publish]
+    M2 --> M3[npmjs.com<br/>@abp/aspnetcore.mvc.ui, etc.]
+    M4[deploy/5-npm-publish-angular.ps1] --> M5[npm/publish-ng.ps1<br/>update-version + Nx publish]
+    M5 --> M6[npmjs.com<br/>@abp/ng.core, @abp/ng.identity, ...]
+  end
+
+  V[common.props/Version<br/>10.1.0] -.read by.-> N1
+  V -.read by.-> M2
+  V -.read by.-> M5
+```
+
+## Pre-release flow
+
+The pipeline detects RC/preview via `publish-utils.js`:
+
+```javascript npm/publish-utils.js (intent)
+// Given a version like 10.2.0-rc.1, --prerelease returns "true"
+// Otherwise "false"
+```
+
+When it returns `true`:
+
+- **NuGet**: `dotnet pack` still produces a versioned package; nothing changes — NuGet handles prereleases by semver convention.
+- **NPM (MVC)**: the publish command appends `--tag next`, so `npm install @abp/utils` keeps resolving to the latest stable.
+- **NPM (Angular)**: the same is done by the underlying `publish-packages` script.
+
+## Re-running after partial failure
+
+The pipeline is designed to be re-run safely:
+
+| Stage | Re-run effect |
+| --- | --- |
+| Pack | Deletes `nupkg/*.nupkg` first, re-packs everything. Idempotent. |
+| NuGet push | `--skip-duplicate` ignores already-uploaded packages. |
+| NPM publish | The `validate-versions` script will fail early if a previous run left package.jsons at a different version, prompting the operator to reset. `force-publish` recovers from "no diff" failures. |
+| GitHub release | Stage 7 will fail if a release with the same tag already exists — that's intentional. |
+
+## What downstream forks usually copy
+
+If you maintain a derivative or commercial fork, the pieces worth reusing are:
+
+1. **Centralised version file** (`common.props/Version`) read by every pack/publish step.
+2. **`$projects` list** in a single script — much simpler than per-csproj `<IsPackable>` toggles.
+3. **`del *.nupkg` then `Move-Item` to a central folder** — prevents stale or accidentally-cached packages.
+4. **`--skip-duplicate`** + re-runnability.
+5. **NPM tilde rewriting** (`replace-with-tilde`) if you publish a family of inter-dependent packages.
+6. **Pre-release detection** via a small Node utility, not pipeline YAML — the same logic is shared by MVC and Angular flows.
+
+## Related references
+
+- [Deploy CI](/reference/build/deploy-pipeline) — the full Stage 1–8 pipeline that orchestrates these scripts.
+- [Central Pkgs](/reference/config/directory-packages-and-versions) — the central versions story upstream.
+- [Sln Layout](/reference/build/solution-and-csproj-layout) — where the projects live before they get packed.
+- [Build CI](/reference/build/build-pipelines) — what builds run on PRs (no publishing happens there).

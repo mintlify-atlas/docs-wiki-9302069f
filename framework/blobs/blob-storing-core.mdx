@@ -1,0 +1,219 @@
+---
+title: "BLOB storing core"
+sidebarTitle: "BLOB Core"
+description: "Volo.Abp.BlobStoring defines the provider-agnostic BLOB container abstraction, configuration model, and provider selection pipeline used by every ABP storage backend."
+---
+
+`Volo.Abp.BlobStoring` is the abstraction layer behind every ABP BLOB provider (FileSystem, Azure, AWS, Google, Aliyun, Minio, Bunny, Memory). Application code only ever talks to `IBlobContainer` / `IBlobContainer<TContainer>` — the concrete `IBlobProvider` that does the I/O is resolved per‑container from `AbpBlobStoringOptions`, and tenant isolation is applied automatically by the runtime container.
+
+## Public surface
+
+### Container API
+
+| Type | Kind | Role |
+| --- | --- | --- |
+| `IBlobContainer` | interface | The non‑generic container contract: `SaveAsync`, `DeleteAsync`, `ExistsAsync`, `GetAsync`, `GetOrNullAsync`. |
+| `IBlobContainer<TContainer>` | interface | Strongly‑typed marker that resolves to a container named after `TContainer` (or its `[BlobContainerName]`). |
+| `BlobContainer` | class | The default `IBlobContainer` — holds the resolved `IBlobProvider`, `BlobContainerConfiguration`, `ICurrentTenant`, naming service. |
+| `BlobContainer<TContainer>` | class | Generic wrapper that delegates every call to the container created by `IBlobContainerFactory.Create<TContainer>()`. |
+| `IBlobContainerFactory` | interface | `IBlobContainer Create(string name)` — entry point used by `BlobContainer<TContainer>`. |
+| `BlobContainerFactory` | class | `ITransientDependency` implementation that asks `IBlobContainerConfigurationProvider` and `IBlobProviderSelector` to assemble a container. |
+| `BlobContainerNameAttribute` | attribute | `[BlobContainerName("my-container")]` on a marker class; static helpers `GetContainerName<T>()` / `GetContainerName(Type)` fall back to `type.FullName`. |
+| `DefaultContainer` | class | Internal marker used by `IBlobContainer` (no generic) — represents the unnamed default container. |
+| `BlobContainerExtensions` | static | `SaveAsync(string, byte[], …)`, `GetAllBytesAsync`, `GetAllBytesOrNullAsync` shortcuts over the `Stream`‑based API. |
+
+### Provider API
+
+| Type | Role |
+| --- | --- |
+| `IBlobProvider` | The provider contract: `SaveAsync`, `DeleteAsync`, `ExistsAsync`, `GetOrNullAsync` — all take a typed `BlobProviderArgs` derivative. |
+| `BlobProviderBase` | Abstract base that providers extend; exposes `TryCopyToMemoryStreamAsync` for buffering. |
+| `BlobProviderArgs` | Abstract carrier of `ContainerName`, `BlobContainerConfiguration`, `BlobName`, `CancellationToken`. |
+| `BlobProviderSaveArgs` | Adds `Stream BlobStream` and `bool OverrideExisting`. |
+| `BlobProviderGetArgs` / `BlobProviderDeleteArgs` / `BlobProviderExistsArgs` | Marker subclasses — same shape as the base. |
+| `IBlobProviderSelector` | `IBlobProvider Get(string containerName)` — chooses the provider for a container name. |
+| `DefaultBlobProviderSelector` | `ITransientDependency` implementation that matches the configured `ProviderType` against the registered `IEnumerable<IBlobProvider>` via `ProxyHelper.GetUnProxiedType`. |
+
+### Configuration
+
+| Type | Role |
+| --- | --- |
+| `AbpBlobStoringOptions` | Root options object — only holds `BlobContainerConfigurations Containers`. |
+| `BlobContainerConfigurations` | Dictionary of `name → BlobContainerConfiguration`; exposes `Configure<TContainer>`, `Configure(name, …)`, `ConfigureDefault`, `ConfigureAll`, `GetConfiguration<TContainer>`, `GetConfiguration(name)`. |
+| `BlobContainerConfiguration` | Per‑container settings: `Type? ProviderType`, `bool IsMultiTenant = true`, `ITypeList<IBlobNamingNormalizer> NamingNormalizers`, plus a free‑form `GetConfigurationOrDefault<T>` / `SetConfiguration` bag with fallback to a parent configuration. |
+| `IBlobContainerConfigurationProvider` | `BlobContainerConfiguration Get(string name)`. |
+| `DefaultBlobContainerConfigurationProvider` | Reads from `IOptions<AbpBlobStoringOptions>.Value.Containers`. |
+| `BlobContainerConfigurationProviderExtensions` | `provider.Get<TContainer>()` overload that looks up the name via `BlobContainerNameAttribute.GetContainerName<TContainer>()`. |
+| `BlobContainerConfigurationExtensions` | Provider‑agnostic helpers used by providers to read typed values out of the configuration bag. |
+
+### Naming and exceptions
+
+| Type | Role |
+| --- | --- |
+| `IBlobNamingNormalizer` | `string NormalizeContainerName(string)` / `string NormalizeBlobName(string)`. Implemented per provider (Azure, AWS, …) to enforce backend naming rules. |
+| `IBlobNormalizeNamingService` | High‑level service: `NormalizeNaming(configuration, container, blob)`, `NormalizeContainerName`, `NormalizeBlobName`. |
+| `BlobNormalizeNamingService` | `ITransientDependency` default; runs every `IBlobNamingNormalizer` configured for the container in a DI scope. |
+| `BlobNormalizeNaming` | Immutable pair `(ContainerName, BlobName)` returned by the service. |
+| `BlobAlreadyExistsException` | `AbpException` — thrown by `SaveAsync` when the blob exists and `OverrideExisting == false`. |
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpMultiTenancyModule),
+    typeof(AbpThreadingModule)
+)]
+public class AbpBlobStoringModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddTransient(
+            typeof(IBlobContainer<>),
+            typeof(BlobContainer<>)
+        );
+
+        context.Services.AddTransient(
+            typeof(IBlobContainer),
+            serviceProvider => serviceProvider
+                .GetRequiredService<IBlobContainer<DefaultContainer>>()
+        );
+    }
+}
+```
+
+The module only wires the generic open‑type registration. Every provider package (`AbpBlobStoringFileSystemModule`, `AbpBlobStoringAzureModule`, …) depends on this module and contributes a single `IBlobProvider` to the DI container.
+
+## Provider resolution flow
+
+When you call `IBlobContainer<TContainer>.SaveAsync(...)`, the runtime resolves a concrete `IBlobProvider` per‑call using the container name attached to `TContainer`:
+
+```mermaid
+flowchart TD
+    A["IBlobContainer&lt;TContainer&gt;.SaveAsync(name, stream)"] --> B["BlobContainer&lt;TContainer&gt; ctor: factory.Create&lt;TContainer&gt;()"]
+    B --> C["BlobContainerFactory.Create(containerName)"]
+    C --> D["ConfigurationProvider.Get(containerName)"]
+    D --> E["ProviderSelector.Get(containerName)"]
+    E --> F{"configuration.ProviderType set?"}
+    F -- "no" --> G["throw AbpException — no provider configured"]
+    F -- "yes" --> H["scan IEnumerable&lt;IBlobProvider&gt; for ProxyHelper.GetUnProxiedType == ProviderType"]
+    H --> I["return matching IBlobProvider"]
+    C --> J["new BlobContainer(name, config, provider, currentTenant, …)"]
+    J --> K["SaveAsync: ICurrentTenant.Change(GetTenantIdOrNull())"]
+    K --> L["BlobNormalizeNamingService.NormalizeNaming(config, container, blob)"]
+    L --> M["provider.SaveAsync(new BlobProviderSaveArgs(…))"]
+```
+
+`GetTenantIdOrNull()` returns `null` when `configuration.IsMultiTenant == false`, so a non‑multi‑tenant container shares a single physical bucket across every tenant.
+
+## Configuring containers
+
+You configure containers in your module's `ConfigureServices` by mutating `AbpBlobStoringOptions.Containers`. Configuration is keyed by the container's **name** — the type name (or `[BlobContainerName(...)]`) when you use the generic API, or any string when you use `Configure(name, …)`.
+
+```csharp
+[BlobContainerName("profile-pictures")]
+public class ProfilePictureContainer { }
+
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    Configure<AbpBlobStoringOptions>(options =>
+    {
+        // The default container — used by IBlobContainer (no generic).
+        options.Containers.ConfigureDefault(container =>
+        {
+            container.UseFileSystem(fs =>
+            {
+                fs.BasePath = "C:/my-files";
+            });
+        });
+
+        // A named container, picked up by IBlobContainer<ProfilePictureContainer>.
+        options.Containers.Configure<ProfilePictureContainer>(container =>
+        {
+            container.IsMultiTenant = false;
+            container.UseAzure(azure =>
+            {
+                azure.ConnectionString = "...";
+                azure.ContainerName = "profiles";
+                azure.CreateContainerIfNotExists = true;
+            });
+        });
+    });
+}
+```
+
+`BlobContainerConfigurations` always seeds a default `DefaultContainer` configuration. Any new container created with `Configure(name, …)` falls back to the default for any value not set explicitly — that fallback chain is what `BlobContainerConfiguration.GetConfigurationOrNull` walks.
+
+## Using a container
+
+```csharp
+public class ProfileAppService : ApplicationService
+{
+    private readonly IBlobContainer<ProfilePictureContainer> _container;
+
+    public ProfileAppService(IBlobContainer<ProfilePictureContainer> container)
+    {
+        _container = container;
+    }
+
+    public async Task SaveAsync(Guid userId, Stream picture)
+    {
+        await _container.SaveAsync(userId.ToString(), picture, overrideExisting: true);
+    }
+
+    public async Task<Stream?> GetAsync(Guid userId)
+    {
+        return await _container.GetOrNullAsync(userId.ToString());
+    }
+}
+```
+
+Behind the scenes every call flows through `BlobContainer`:
+
+```csharp
+public virtual async Task SaveAsync(
+    string name, Stream stream, bool overrideExisting = false,
+    CancellationToken cancellationToken = default)
+{
+    using (CurrentTenant.Change(GetTenantIdOrNull()))
+    {
+        var blobNormalizeNaming = BlobNormalizeNamingService.NormalizeNaming(
+            Configuration, ContainerName, name);
+
+        await Provider.SaveAsync(new BlobProviderSaveArgs(
+            blobNormalizeNaming.ContainerName!,
+            Configuration,
+            blobNormalizeNaming.BlobName!,
+            stream,
+            overrideExisting,
+            CancellationTokenProvider.FallbackToProvider(cancellationToken)
+        ));
+    }
+}
+```
+
+* `ICurrentTenant.Change(...)` switches the ambient tenant if `IsMultiTenant` is true on the configuration.
+* `IBlobNormalizeNamingService` runs every `IBlobNamingNormalizer` in `configuration.NamingNormalizers` — providers register their own normalizer through `Use<Provider>()` so e.g. AWS lowercases bucket names automatically.
+* The provider receives a `BlobProviderSaveArgs` carrying the normalized names and the full `BlobContainerConfiguration` (so it can call `containerConfiguration.GetAzureConfiguration()` etc.).
+
+## Provider selection error modes
+
+`DefaultBlobProviderSelector.Get(containerName)` throws `AbpException` in three cases:
+
+| Condition | Message |
+| --- | --- |
+| No `IBlobProvider` registered in DI | `"No BLOB Storage provider was registered! At least one provider must be registered to be able to use the BLOB Storing System."` |
+| `configuration.ProviderType == null` | `"No BLOB Storage provider was used! At least one provider must be configured to be able to use the BLOB Storing System."` |
+| `ProviderType` set but no registered provider derives from it | `"Could not find the BLOB Storage provider with the type (…) configured for the container … and no default provider was set."` |
+
+In practice this means you must depend on at least one `AbpBlobStoring<Provider>Module` **and** call `container.Use<Provider>(...)` for at least the default container.
+
+## See also
+
+* [File System provider](/framework/blobs/file-system-provider)
+* [Azure provider](/framework/blobs/azure-provider)
+* [AWS S3 provider](/framework/blobs/aws-provider)
+* [Google Cloud Storage provider](/framework/blobs/google-provider)
+* [Aliyun OSS provider](/framework/blobs/aliyun-provider)
+* [MinIO provider](/framework/blobs/minio-provider)
+* [bunny.net provider](/framework/blobs/bunny-provider)
+* [In‑memory provider](/framework/blobs/memory-provider)

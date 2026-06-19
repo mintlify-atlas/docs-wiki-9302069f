@@ -1,0 +1,453 @@
+---
+title: "Kafka Integration"
+description: "Pool Confluent.Kafka producers and consumers, declare topics, and serialize messages with Volo.Abp.Kafka."
+sidebarTitle: "Kafka"
+keywords: ["ABP", "Kafka", "Confluent.Kafka", "IProducerPool", "IConsumerPool", "AbpKafkaOptions", "IKafkaSerializer"]
+---
+
+The `Volo.Abp.Kafka` package wraps the official `Confluent.Kafka` client library with the same pooling and options pattern ABP uses for RabbitMQ. It gives you:
+
+- A typed `AbpKafkaOptions` bound from configuration.
+- Singleton pools for `IProducer<string, byte[]>` and `IConsumer<string, byte[]>`.
+- A consumer factory that creates topics on demand and pumps messages to your callbacks.
+- A UTF‑8 JSON serializer plugged into ABP's `IJsonSerializer`.
+
+<Info>
+The pools standardize on `(string, byte[])` keys/values. Higher‑level serialization is done by `IKafkaSerializer`, which keeps the transport client cheap and reusable while leaving payload format up to you.
+</Info>
+
+## Installation
+
+<Steps>
+  <Step title="Add the package">
+    ```bash
+    dotnet add package Volo.Abp.Kafka
+    ```
+  </Step>
+  <Step title="Depend on the module">
+    ```csharp
+    [DependsOn(typeof(AbpKafkaModule))]
+    public class MyMessagingModule : AbpModule { }
+    ```
+  </Step>
+  <Step title="Configure the Kafka section">
+    Provide `Kafka:Connections:Default:BootstrapServers` (and any other `ClientConfig` keys) in `appsettings.json`.
+  </Step>
+</Steps>
+
+## `AbpKafkaModule`
+
+```csharp
+[DependsOn(
+    typeof(AbpJsonModule),
+    typeof(AbpThreadingModule)
+)]
+public class AbpKafkaModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+        Configure<AbpKafkaOptions>(configuration.GetSection("Kafka"));
+    }
+
+    public override void OnApplicationShutdown(ApplicationShutdownContext context)
+    {
+        context.ServiceProvider.GetRequiredService<IConsumerPool>().Dispose();
+        context.ServiceProvider.GetRequiredService<IProducerPool>().Dispose();
+    }
+}
+```
+
+The module is intentionally minimal: it binds the `Kafka` configuration section and disposes both pools at shutdown (consumers first, then producers).
+
+## Configuration
+
+### `AbpKafkaOptions`
+
+```csharp
+public class AbpKafkaOptions
+{
+    public KafkaConnections Connections { get; }
+
+    public Action<ProducerConfig>? ConfigureProducer { get; set; }
+
+    public Action<ConsumerConfig>? ConfigureConsumer { get; set; }
+
+    public Action<TopicSpecification>? ConfigureTopic { get; set; }
+
+    public AbpKafkaOptions()
+    {
+        Connections = new KafkaConnections();
+    }
+}
+```
+
+| Member | Type | Purpose |
+| --- | --- | --- |
+| `Connections` | `KafkaConnections` | Dictionary of named `ClientConfig` instances. Always contains a `Default` entry. |
+| `ConfigureProducer` | `Action<ProducerConfig>` | Called by `ProducerPool` once per connection before building the producer. |
+| `ConfigureConsumer` | `Action<ConsumerConfig>` | Called by `ConsumerPool` once per connection before building the consumer. |
+| `ConfigureTopic` | `Action<TopicSpecification>` | Called by `KafkaMessageConsumer.CreateTopicAsync` before topic creation. |
+
+### `KafkaConnections`
+
+```csharp
+[Serializable]
+public class KafkaConnections : Dictionary<string, ClientConfig>
+{
+    public const string DefaultConnectionName = "Default";
+
+    [NotNull]
+    public ClientConfig Default {
+        get => this[DefaultConnectionName];
+        set => this[DefaultConnectionName] = Check.NotNull(value, nameof(value));
+    }
+
+    public KafkaConnections()
+    {
+        Default = new ClientConfig();
+    }
+
+    public ClientConfig GetOrDefault(string? connectionName)
+    {
+        connectionName ??= DefaultConnectionName;
+
+        if (TryGetValue(connectionName, out var connectionFactory))
+        {
+            return connectionFactory;
+        }
+
+        return Default;
+    }
+}
+```
+
+Every entry is a Confluent `ClientConfig`, so anything the client library supports is configurable from `appsettings.json`:
+
+```json
+{
+  "Kafka": {
+    "Connections": {
+      "Default": {
+        "BootstrapServers": "localhost:9092"
+      },
+      "Audit": {
+        "BootstrapServers": "kafka-1:9092,kafka-2:9092",
+        "SecurityProtocol": "SaslSsl",
+        "SaslMechanism": "Plain",
+        "SaslUsername": "audit",
+        "SaslPassword": "***"
+      }
+    }
+  }
+}
+```
+
+| Common `ClientConfig` key | Description |
+| --- | --- |
+| `BootstrapServers` | Comma‑separated `host:port` bootstrap list. |
+| `SecurityProtocol` | `Plaintext`, `Ssl`, `SaslPlaintext`, `SaslSsl`. |
+| `SaslMechanism` | `Plain`, `ScramSha256`, `ScramSha512`, `Gssapi`, `OAuthBearer`. |
+| `SaslUsername` / `SaslPassword` | Credentials when using SASL. |
+| `SslCaLocation` | Path to the CA bundle when terminating TLS. |
+| `ClientId` | Application identifier reported to the broker. |
+
+### Producer / consumer defaults applied by ABP
+
+```csharp
+producerConfig.Acks ??= Acks.All;
+producerConfig.EnableIdempotence ??= true;
+```
+
+```csharp
+var config = new ConsumerConfig(connection.ToDictionary(...))
+{
+    GroupId = groupId,
+    EnableAutoCommit = false
+};
+```
+
+| Setting | Default | Why |
+| --- | --- | --- |
+| `Acks` (producer) | `Acks.All` | Wait for in‑sync replicas — safest delivery semantics. |
+| `EnableIdempotence` (producer) | `true` | Exactly‑once producer with sequence numbers. |
+| `EnableAutoCommit` (consumer) | `false` | ABP commits offsets only after each callback runs successfully (see `KafkaMessageConsumer.HandleIncomingMessage`). |
+| `GroupId` (consumer) | from `Get(groupId)` | Pool key includes the group id implicitly through the consumer's lifetime. |
+
+You can override any of these by setting `ConfigureProducer` / `ConfigureConsumer`:
+
+```csharp
+Configure<AbpKafkaOptions>(options =>
+{
+    options.ConfigureProducer = cfg => cfg.MessageTimeoutMs = 30_000;
+    options.ConfigureConsumer = cfg => cfg.AutoOffsetReset = AutoOffsetReset.Earliest;
+    options.ConfigureTopic    = ts  => { ts.NumPartitions = 6; ts.ReplicationFactor = 3; };
+});
+```
+
+## Producer Pool
+
+### `IProducerPool`
+
+```csharp
+public interface IProducerPool : IDisposable
+{
+    IProducer<string, byte[]> Get(string? connectionName = null);
+}
+```
+
+### `ProducerPool`
+
+`ProducerPool` lazily constructs one producer per connection name and disposes them all on shutdown.
+
+```csharp
+public class ProducerPool : IProducerPool, ISingletonDependency
+{
+    public virtual IProducer<string, byte[]> Get(string? connectionName = null)
+    {
+        connectionName ??= KafkaConnections.DefaultConnectionName;
+
+        return Producers.GetOrAdd(connectionName,
+            connection => new Lazy<IProducer<string, byte[]>>(() =>
+            {
+                var producerConfig = new ProducerConfig(
+                    Options.Connections.GetOrDefault(connection).ToDictionary(k => k.Key, v => v.Value));
+                Options.ConfigureProducer?.Invoke(producerConfig);
+                producerConfig.Acks ??= Acks.All;
+                producerConfig.EnableIdempotence ??= true;
+                return new ProducerBuilder<string, byte[]>(producerConfig).Build();
+            })).Value;
+    }
+}
+```
+
+### `IConsumerPool` / `ConsumerPool`
+
+The consumer pool follows the same shape but keys on connection name and stamps `GroupId` / `EnableAutoCommit = false` onto the cloned `ConsumerConfig`.
+
+```csharp
+public interface IConsumerPool : IDisposable
+{
+    IConsumer<string, byte[]> Get(string groupId, string? connectionName = null);
+}
+```
+
+```csharp
+public virtual IConsumer<string, byte[]> Get(string groupId, string? connectionName = null)
+{
+    connectionName ??= KafkaConnections.DefaultConnectionName;
+
+    return Consumers.GetOrAdd(connectionName,
+        connection => new Lazy<IConsumer<string, byte[]>>(() =>
+        {
+            var config = new ConsumerConfig(
+                Options.Connections.GetOrDefault(connection).ToDictionary(k => k.Key, v => v.Value))
+            {
+                GroupId = groupId,
+                EnableAutoCommit = false
+            };
+
+            Options.ConfigureConsumer?.Invoke(config);
+            return new ConsumerBuilder<string, byte[]>(config).Build();
+        })).Value;
+}
+```
+
+### Pool topology
+
+```mermaid
+flowchart LR
+    P[Producer caller] -->|Get connectionName| PP[IProducerPool]
+    PP -->|Lazy build per connection| Prod[(IProducer<br/>string, byte[]>)]
+
+    C[Consumer caller] -->|Get groupId, connectionName| CP[IConsumerPool]
+    CP -->|Lazy build per connection| Cons[(IConsumer<br/>string, byte[]>)]
+
+    Opts[AbpKafkaOptions] --> PP
+    Opts --> CP
+    Conn[(KafkaConnections<br/>name → ClientConfig)] --> Opts
+
+    PP -->|Dispose at shutdown| Prod
+    CP -->|Unsubscribe + Close + Dispose at shutdown| Cons
+```
+
+<Warning>
+`IConsumer<TKey, TValue>` is keyed by **connection name only** in the pool. The `groupId` parameter is captured on first build — calling `Get("group-A", "Default")` and then `Get("group-B", "Default")` will reuse the consumer built for **group‑A**. If you need multiple consumer groups against the same connection, configure them as separate named connections.
+</Warning>
+
+## Topics and Conventions
+
+| Item | Default applied by ABP | How to override |
+| --- | --- | --- |
+| Topic creation | `NumPartitions = 1`, `ReplicationFactor = 1` | `AbpKafkaOptions.ConfigureTopic` |
+| Existing topics | Skipped if the broker reports `TopicAlreadyExists` | — |
+| Offset commit | Manual, after callbacks run | Replace `KafkaMessageConsumer` |
+| Key type | `string` | Pools are typed; replace if you need other key types |
+| Value type | `byte[]` | Serialize via `IKafkaSerializer` |
+
+```csharp
+protected virtual async Task CreateTopicAsync()
+{
+    using var adminClient = new AdminClientBuilder(
+        Options.Connections.GetOrDefault(ConnectionName)).Build();
+
+    var topic = new TopicSpecification
+    {
+        Name = TopicName,
+        NumPartitions = 1,
+        ReplicationFactor = 1
+    };
+
+    Options.ConfigureTopic?.Invoke(topic);
+
+    try
+    {
+        await adminClient.CreateTopicsAsync(new[] { topic });
+    }
+    catch (CreateTopicsException e)
+    {
+        if (e.Results.Any(x => x.Error.Code != ErrorCode.TopicAlreadyExists))
+        {
+            throw;
+        }
+    }
+}
+```
+
+## Consuming Messages
+
+### `IKafkaMessageConsumerFactory`
+
+```csharp
+public interface IKafkaMessageConsumerFactory
+{
+    /// <summary>
+    /// Creates a new <see cref="IKafkaMessageConsumer"/>.
+    /// Avoid creating too many consumers since they are
+    /// not disposed until end of the application.
+    /// </summary>
+    IKafkaMessageConsumer Create(
+        string topicName,
+        string groupId,
+        string? connectionName = null);
+}
+```
+
+### `KafkaMessageConsumerFactory`
+
+```csharp
+public class KafkaMessageConsumerFactory
+    : IKafkaMessageConsumerFactory, ISingletonDependency, IDisposable
+{
+    protected IServiceScope ServiceScope { get; }
+
+    public KafkaMessageConsumerFactory(IServiceScopeFactory serviceScopeFactory)
+    {
+        ServiceScope = serviceScopeFactory.CreateScope();
+    }
+
+    public IKafkaMessageConsumer Create(string topicName, string groupId, string? connectionName = null)
+    {
+        var consumer = ServiceScope.ServiceProvider.GetRequiredService<KafkaMessageConsumer>();
+        consumer.Initialize(topicName, groupId, connectionName);
+        return consumer;
+    }
+
+    public void Dispose() => ServiceScope?.Dispose();
+}
+```
+
+### Subscribing
+
+```csharp
+public class TelemetryWorker : IHostedService, ISingletonDependency
+{
+    private readonly IKafkaMessageConsumerFactory _factory;
+    private readonly IKafkaSerializer _serializer;
+    private IKafkaMessageConsumer? _consumer;
+
+    public TelemetryWorker(IKafkaMessageConsumerFactory factory, IKafkaSerializer serializer)
+    {
+        _factory = factory;
+        _serializer = serializer;
+    }
+
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        _consumer = _factory.Create("telemetry", "telemetry-ingest");
+        _consumer.OnMessageReceived(async message =>
+        {
+            var dto = _serializer.Deserialize<TelemetryEto>(message.Value);
+            // process ...
+            await Task.CompletedTask;
+        });
+        return Task.CompletedTask;
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+```
+
+<Note>
+`KafkaMessageConsumer` runs its poll loop on a long‑running task and only commits the offset after **all** registered callbacks succeed. Exceptions raised by your callback are surfaced through `IExceptionNotifier` and logged, and the offset is committed in a `finally` block so the consumer does not get stuck on a poison message — design idempotent handlers accordingly.
+</Note>
+
+## Serialization
+
+### `IKafkaSerializer`
+
+```csharp
+public interface IKafkaSerializer
+{
+    byte[] Serialize(object obj);
+    object Deserialize(byte[] value, Type type);
+    T Deserialize<T>(byte[] value);
+}
+```
+
+### `Utf8JsonKafkaSerializer`
+
+```csharp
+public class Utf8JsonKafkaSerializer : IKafkaSerializer, ITransientDependency
+{
+    public byte[] Serialize(object obj)
+        => Encoding.UTF8.GetBytes(_jsonSerializer.Serialize(obj));
+
+    public object Deserialize(byte[] value, Type type)
+        => _jsonSerializer.Deserialize(type, Encoding.UTF8.GetString(value));
+
+    public T Deserialize<T>(byte[] value)
+        => _jsonSerializer.Deserialize<T>(Encoding.UTF8.GetString(value));
+}
+```
+
+Replace it for binary formats:
+
+```csharp
+context.Services.Replace(
+    ServiceDescriptor.Transient<IKafkaSerializer, MyMessagePackKafkaSerializer>());
+```
+
+## Public API Summary
+
+| Type | Kind | Lifetime | Purpose |
+| --- | --- | --- | --- |
+| `AbpKafkaModule` | Module | — | Binds `Kafka` section, disposes pools |
+| `AbpKafkaOptions` | Options | Singleton | Connections plus producer/consumer/topic hooks |
+| `KafkaConnections` | Collection | — | `Dictionary<string, ClientConfig>` |
+| `IProducerPool` / `ProducerPool` | Service | Singleton | One `IProducer<string, byte[]>` per connection |
+| `IConsumerPool` / `ConsumerPool` | Service | Singleton | One `IConsumer<string, byte[]>` per connection |
+| `IKafkaMessageConsumerFactory` / `KafkaMessageConsumerFactory` | Service | Singleton | Creates long‑lived `KafkaMessageConsumer` instances |
+| `IKafkaMessageConsumer` / `KafkaMessageConsumer` | Service | Transient | Polls a topic, dispatches to callbacks, manual commit |
+| `IKafkaSerializer` / `Utf8JsonKafkaSerializer` | Service | Transient | UTF‑8 JSON via ABP `IJsonSerializer` |
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="RabbitMQ Integration" href="/framework/messaging/rabbitmq-integration">
+    AMQP equivalent with channel/connection pooling.
+  </Card>
+  <Card title="Azure Service Bus Integration" href="/framework/messaging/azure-servicebus-integration">
+    Publisher / processor pools over `ServiceBusClient`.
+  </Card>
+</CardGroup>

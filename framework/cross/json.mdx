@@ -1,0 +1,451 @@
+---
+title: "Volo.Abp.Json"
+sidebarTitle: "JSON"
+description: "IJsonSerializer — ABP's pluggable JSON façade — with two implementations (System.Text.Json by default, Newtonsoft on demand), shared options, and DateTime / enum / Guid / boolean converters."
+---
+
+## Purpose
+
+`Volo.Abp.Json` is the package-of-packages that gives ABP a single, opinionated JSON contract.
+Three packages cooperate:
+
+| Package | Contains |
+| --- | --- |
+| `Volo.Abp.Json.Abstractions` | `IJsonSerializer` and `AbpJsonOptions`. |
+| `Volo.Abp.Json.SystemTextJson` | `AbpSystemTextJsonSerializer` (default), the converters, the `JsonTypeInfo` modifiers. |
+| `Volo.Abp.Json.Newtonsoft` | `AbpNewtonsoftJsonSerializer` — opt-in replacement that uses `Newtonsoft.Json`. |
+
+The umbrella `Volo.Abp.Json` package itself simply depends on the System.Text.Json one:
+
+```csharp framework/src/Volo.Abp.Json/Volo/Abp/Json/AbpJsonModule.cs
+[DependsOn(typeof(AbpJsonSystemTextJsonModule))]
+public class AbpJsonModule : AbpModule { }
+```
+
+There is no `AbpHybridJsonSerializer` class shipped in current ABP — the "hybrid" behavior in
+older docs refers to the layered options below (modifier-based type-info customization plus
+explicit converters), not a separate type.
+
+## Contract — `IJsonSerializer`
+
+```csharp framework/src/Volo.Abp.Json.Abstractions/Volo/Abp/Json/IJsonSerializer.cs
+public interface IJsonSerializer
+{
+    string Serialize(object obj, bool camelCase = true, bool indented = false);
+    T Deserialize<T>(string jsonString, bool camelCase = true);
+    object Deserialize(Type type, string jsonString, bool camelCase = true);
+}
+```
+
+Three calls. Two options. The `camelCase` flag is honored by both implementations; the
+`indented` flag controls pretty-printing on the way out.
+
+## Cross-cutting options — `AbpJsonOptions`
+
+```csharp framework/src/Volo.Abp.Json.Abstractions/Volo/Abp/Json/AbpJsonOptions.cs
+public class AbpJsonOptions
+{
+    /// <summary>
+    /// Formats of input JSON date, Empty string means default format.
+    /// </summary>
+    public List<string> InputDateTimeFormats { get; set; }
+
+    /// <summary>
+    /// Format of output json date, Null or empty string means default format.
+    /// </summary>
+    public string? OutputDateTimeFormat { get; set; }
+
+    public AbpJsonOptions()
+    {
+        InputDateTimeFormats = new List<string>();
+    }
+}
+```
+
+| Option | Used by |
+| --- | --- |
+| `InputDateTimeFormats` | `AbpDateTimeConverter` (System.Text.Json) and the Newtonsoft contract resolver. The deserializer tries each format in order before falling back to `DateTime.Parse`. |
+| `OutputDateTimeFormat` | Same converters on the way out — when set, the converter writes the formatted string instead of the default ISO 8601. |
+
+Configure once:
+
+```csharp
+Configure<AbpJsonOptions>(options =>
+{
+    options.InputDateTimeFormats.Add("yyyy-MM-dd");
+    options.InputDateTimeFormats.Add("yyyy-MM-ddTHH:mm:ssZ");
+    options.OutputDateTimeFormat = "yyyy-MM-ddTHH:mm:ssZ";
+});
+```
+
+## Default: `AbpSystemTextJsonSerializer`
+
+### Module wiring
+
+```csharp framework/src/Volo.Abp.Json.SystemTextJson/Volo/Abp/Json/SystemTextJson/AbpJsonSystemTextJsonModule.cs
+[DependsOn(typeof(AbpJsonAbstractionsModule), typeof(AbpTimingModule), typeof(AbpDataModule))]
+public class AbpJsonSystemTextJsonModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpOptions<AbpSystemTextJsonSerializerOptions>()
+            .Configure<IServiceProvider>((options, rootServiceProvider) =>
+            {
+                options.JsonSerializerOptions.Encoder ??= JavaScriptEncoder.UnsafeRelaxedJsonEscaping;
+
+                options.JsonSerializerOptions.Converters.Add(new AbpStringToEnumFactory());
+                options.JsonSerializerOptions.Converters.Add(new AbpStringToBooleanConverter());
+                options.JsonSerializerOptions.Converters.Add(new AbpStringToGuidConverter());
+                options.JsonSerializerOptions.Converters.Add(new AbpNullableStringToGuidConverter());
+                options.JsonSerializerOptions.Converters.Add(new ObjectToInferredTypesConverter());
+
+                options.JsonSerializerOptions.TypeInfoResolver = new AbpDefaultJsonTypeInfoResolver(
+                    rootServiceProvider.GetRequiredService<IOptions<AbpSystemTextJsonSerializerModifiersOptions>>());
+
+                var dateTimeConverter = rootServiceProvider
+                    .GetRequiredService<AbpDateTimeConverter>().SkipDateTimeNormalization();
+                var nullableDateTimeConverter = rootServiceProvider
+                    .GetRequiredService<AbpNullableDateTimeConverter>().SkipDateTimeNormalization();
+
+                options.JsonSerializerOptions.TypeInfoResolver
+                    .As<AbpDefaultJsonTypeInfoResolver>().Modifiers.Add(
+                    new AbpDateTimeConverterModifier(dateTimeConverter, nullableDateTimeConverter)
+                        .CreateModifyAction());
+            });
+    }
+}
+```
+
+The module performs three coordinated steps:
+
+1. **Sets the encoder** to `UnsafeRelaxedJsonEscaping` so non-ASCII (Turkish, CJK, emoji) is
+   not double-escaped — only the standard JSON danger characters (`"`, `\`, control chars) are.
+2. **Adds the converter pack** — see [Converters](#converters).
+3. **Registers a `JsonTypeInfo` resolver with modifiers** so the per-property
+   `[DisableDateTimeNormalization]` attribute and `IHasExtraProperties` flattening apply
+   without a contract-resolver subclass.
+
+### Options
+
+```csharp framework/src/Volo.Abp.Json.SystemTextJson/Volo/Abp/Json/SystemTextJson/AbpSystemTextJsonSerializerOptions.cs
+public class AbpSystemTextJsonSerializerOptions
+{
+    public JsonSerializerOptions JsonSerializerOptions { get; }
+
+    public AbpSystemTextJsonSerializerOptions()
+    {
+        JsonSerializerOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            ReadCommentHandling = JsonCommentHandling.Skip,
+            AllowTrailingCommas = true
+        };
+    }
+}
+```
+
+Starts from `JsonSerializerDefaults.Web` (case-insensitive property matching, camelCase),
+permits comments and trailing commas (for tolerant configuration parsing), then layers in the
+encoder/converters/resolver above.
+
+### Serializer
+
+```csharp framework/src/Volo.Abp.Json.SystemTextJson/Volo/Abp/Json/SystemTextJson/AbpSystemTextJsonSerializer.cs
+public class AbpSystemTextJsonSerializer : IJsonSerializer, ITransientDependency
+{
+    public string Serialize(object obj, bool camelCase = true, bool indented = false)
+        => JsonSerializer.Serialize(obj, CreateJsonSerializerOptions(camelCase, indented));
+
+    public T Deserialize<T>(string jsonString, bool camelCase = true)
+        => JsonSerializer.Deserialize<T>(jsonString, CreateJsonSerializerOptions(camelCase))!;
+
+    public object Deserialize(Type type, string jsonString, bool camelCase = true)
+        => JsonSerializer.Deserialize(jsonString, type, CreateJsonSerializerOptions(camelCase))!;
+
+    protected virtual JsonSerializerOptions CreateJsonSerializerOptions(bool camelCase = true, bool indented = false)
+    {
+        return JsonSerializerOptionsCache.GetOrAdd(new
+        {
+            camelCase,
+            indented,
+            Options.JsonSerializerOptions
+        }, _ => new JsonSerializerOptions(Options.JsonSerializerOptions)
+        {
+            PropertyNamingPolicy = camelCase ? JsonNamingPolicy.CamelCase : null,
+            WriteIndented = indented
+        });
+    }
+}
+```
+
+The `JsonSerializerOptionsCache` (a static `ConcurrentDictionary`) keys on the
+`(camelCase, indented, root options)` tuple — derived `JsonSerializerOptions` instances are
+expensive to construct because they freeze converter state, so this avoids that per call.
+
+### Converters
+
+ABP's System.Text.Json layer ships these:
+
+| Converter | Purpose |
+| --- | --- |
+| `AbpDateTimeConverter` | Parses any format in `InputDateTimeFormats`, falls back to `DateTime.TryParse`; on the way out applies `OutputDateTimeFormat`; calls `IClock.Normalize` unless the type/property is decorated with `[DisableDateTimeNormalization]`. |
+| `AbpNullableDateTimeConverter` | Same logic, for `DateTime?`. |
+| `AbpStringToBooleanConverter` | Accepts JSON `true`/`false` **or** string `"true"`/`"false"` (and other shapes via `Utf8Parser`). |
+| `AbpStringToGuidConverter` / `AbpNullableStringToGuidConverter` | Parses a JSON string into a Guid; lets clients send Guids as strings. |
+| `AbpStringToEnumFactory` (+ `AbpStringToEnumConverter`) | Accepts enum values as integer or string (case-insensitive). |
+| `ObjectToInferredTypesConverter` | When the property type is `object`, deserialize JSON primitives into the closest CLR type instead of leaving them as `JsonElement`. |
+
+The full `AbpDateTimeConverter.Read` excerpt:
+
+```csharp framework/src/Volo.Abp.Json.SystemTextJson/Volo/Abp/Json/SystemTextJson/JsonConverters/AbpDateTimeConverter.cs
+public override DateTime Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+{
+    if (_options.InputDateTimeFormats.Any())
+    {
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            foreach (var format in _options.InputDateTimeFormats)
+            {
+                var s = reader.GetString();
+                if (DateTime.TryParseExact(s, format, CultureInfo.CurrentUICulture,
+                        DateTimeStyles.None, out var d1))
+                    return Normalize(d1);
+            }
+        }
+        ...
+    }
+
+    if (reader.TryGetDateTime(out var d3)) return Normalize(d3);
+
+    var dateText = reader.GetString();
+    if (!dateText.IsNullOrWhiteSpace())
+    {
+        if (DateTime.TryParse(dateText, CultureInfo.CurrentUICulture, DateTimeStyles.None, out var d4))
+        ...
+}
+```
+
+And the boolean tolerance — useful when a legacy form posts `"true"` / `"false"`:
+
+```csharp framework/src/Volo.Abp.Json.SystemTextJson/Volo/Abp/Json/SystemTextJson/JsonConverters/AbpStringToBooleanConverter.cs
+public override bool Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+{
+    if (reader.TokenType == JsonTokenType.String)
+    {
+        var span = reader.HasValueSequence ? reader.ValueSequence.ToArray() : reader.ValueSpan;
+        if (Utf8Parser.TryParse(span, out bool b1, out var bytesConsumed) && span.Length == bytesConsumed)
+            return b1;
+        if (bool.TryParse(reader.GetString(), out var b2)) return b2;
+    }
+    return reader.GetBoolean();
+}
+```
+
+The `object`-inferring converter, which fixes the common surprise of getting a `JsonElement`
+from `public object Value { get; set; }`:
+
+```csharp framework/src/Volo.Abp.Json.SystemTextJson/Volo/Abp/Json/SystemTextJson/JsonConverters/ObjectToInferredTypesConverter.cs
+public override object Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    => (reader.TokenType switch
+{
+    JsonTokenType.True   => true,
+    JsonTokenType.False  => false,
+    JsonTokenType.Number when reader.TryGetInt64(out long l) => l,
+    JsonTokenType.Number => reader.GetDouble(),
+    JsonTokenType.String when reader.TryGetDateTime(out DateTime datetime) => datetime,
+    JsonTokenType.String => reader.GetString(),
+    _ => JsonDocument.ParseValue(ref reader).RootElement.Clone()
+})!;
+```
+
+### Modifiers
+
+```csharp framework/src/Volo.Abp.Json.SystemTextJson/Volo/Abp/Json/SystemTextJson/AbpSystemTextJsonSerializerModifiersOptions.cs
+public class AbpSystemTextJsonSerializerModifiersOptions
+{
+    public List<Action<JsonTypeInfo>> Modifiers { get; }
+
+    public AbpSystemTextJsonSerializerModifiersOptions()
+    {
+        Modifiers = new List<Action<JsonTypeInfo>>
+        {
+            AbpIncludeExtraPropertiesModifiers.Modify,
+        };
+    }
+}
+```
+
+```csharp framework/src/Volo.Abp.Json.SystemTextJson/Volo/Abp/Json/SystemTextJson/AbpDefaultJsonTypeInfoResolver.cs
+public class AbpDefaultJsonTypeInfoResolver : DefaultJsonTypeInfoResolver
+{
+    public AbpDefaultJsonTypeInfoResolver(IOptions<AbpSystemTextJsonSerializerModifiersOptions> options)
+    {
+        foreach (var modifier in options.Value.Modifiers)
+        {
+            Modifiers.Add(modifier);
+        }
+    }
+}
+```
+
+Modifiers run after the default `JsonTypeInfo` is built for a type and can mutate it.
+Default modifiers:
+
+| Modifier | Effect |
+| --- | --- |
+| `AbpIncludeExtraPropertiesModifiers.Modify` | Inlines `IHasExtraProperties.ExtraProperties` so values appear as siblings of the typed properties, not nested under `"extraProperties"`. |
+| `AbpIgnorePropertiesModifiers.Modify` (when added) | Skips serialization of properties marked with framework-specific opt-out attributes. |
+| `AbpIncludeNonPublicPropertiesModifiers.Modify` (when added) | Surfaces non-public properties — handy for DDD entities with internal setters. |
+| `AbpDateTimeConverterModifier(...).CreateModifyAction()` | Attaches `AbpDateTimeConverter` / `AbpNullableDateTimeConverter` per property (rather than as global converters), so `[DisableDateTimeNormalization]` can opt out at the property level. |
+
+Extending is straightforward:
+
+```csharp
+Configure<AbpSystemTextJsonSerializerModifiersOptions>(options =>
+{
+    options.Modifiers.Add(AbpIncludeNonPublicPropertiesModifiers.Modify);
+
+    options.Modifiers.Add(typeInfo =>
+    {
+        if (typeInfo.Type == typeof(LegacyDto))
+        {
+            // remove a property unconditionally
+            var legacyName = typeInfo.Properties.FirstOrDefault(p => p.Name == "secret");
+            if (legacyName != null) typeInfo.Properties.Remove(legacyName);
+        }
+    });
+});
+```
+
+## Opt-in: `AbpNewtonsoftJsonSerializer`
+
+When you need Newtonsoft features (`JsonExtensionData` shapes, certain polymorphism patterns,
+F# discriminated unions, …), depend on the Newtonsoft module:
+
+```csharp framework/src/Volo.Abp.Json.Newtonsoft/Volo/Abp/Json/Newtonsoft/AbpJsonNewtonsoftModule.cs
+[DependsOn(typeof(AbpJsonAbstractionsModule), typeof(AbpTimingModule))]
+public class AbpJsonNewtonsoftModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpOptions<AbpNewtonsoftJsonSerializerOptions>()
+            .Configure<IServiceProvider>((options, rootServiceProvider) =>
+            {
+                options.JsonSerializerSettings.ContractResolver =
+                    new AbpCamelCasePropertyNamesContractResolver(
+                        rootServiceProvider.GetRequiredService<AbpDateTimeConverter>()
+                            .SkipDateTimeNormalization());
+            });
+    }
+}
+```
+
+```csharp framework/src/Volo.Abp.Json.Newtonsoft/Volo/Abp/Json/Newtonsoft/AbpNewtonsoftJsonSerializer.cs
+[Dependency(ReplaceServices = true)]
+public class AbpNewtonsoftJsonSerializer : IJsonSerializer, ITransientDependency
+{
+    public string Serialize(object obj, bool camelCase = true, bool indented = false)
+        => JsonConvert.SerializeObject(obj, CreateJsonSerializerOptions(camelCase, indented));
+
+    public T Deserialize<T>(string jsonString, bool camelCase = true)
+        => JsonConvert.DeserializeObject<T>(jsonString, CreateJsonSerializerOptions(camelCase))!;
+
+    public object Deserialize(Type type, string jsonString, bool camelCase = true)
+        => JsonConvert.DeserializeObject(jsonString, type, CreateJsonSerializerOptions(camelCase))!;
+    ...
+}
+```
+
+Notice `[Dependency(ReplaceServices = true)]` — pulling the Newtonsoft module replaces
+`AbpSystemTextJsonSerializer` as the `IJsonSerializer` registration. Calls to
+`IJsonSerializer.Serialize(...)` from any package now go through Newtonsoft.
+
+### Newtonsoft options
+
+```csharp framework/src/Volo.Abp.Json.Newtonsoft/Volo/Abp/Json/Newtonsoft/AbpNewtonsoftJsonSerializerOptions.cs
+public class AbpNewtonsoftJsonSerializerOptions
+{
+    public JsonSerializerSettings JsonSerializerSettings { get; }
+
+    public AbpNewtonsoftJsonSerializerOptions()
+    {
+        JsonSerializerSettings = new JsonSerializerSettings();
+    }
+}
+```
+
+The module configures `AbpCamelCasePropertyNamesContractResolver` as the resolver. That class
+applies the same DateTime normalization gates as the System.Text.Json side — `ShouldNormalize`
+checks `[DisableDateTimeNormalization]` and feeds in `AbpDateTimeConverter`.
+
+## End-to-end use
+
+```csharp
+public class BookExporter : ITransientDependency
+{
+    private readonly IJsonSerializer _json;
+    public BookExporter(IJsonSerializer json) => _json = json;
+
+    public string Export(Book book)
+    {
+        // camelCase by default; pretty-print on demand
+        return _json.Serialize(book, indented: true);
+    }
+
+    public Book Import(string text)
+    {
+        // case-insensitive, comments allowed, dates normalized via IClock
+        return _json.Deserialize<Book>(text);
+    }
+}
+```
+
+A controller relying on ABP's MVC integration also goes through the same serializer (the
+ASP.NET Core Mvc integration wires `IJsonSerializer` into the input/output formatters), so
+manual `IJsonSerializer.Serialize` and `await controller.Ok(model)` produce **bit-identical**
+JSON for the same input.
+
+## Pipeline summary
+
+```mermaid
+flowchart LR
+    Call[IJsonSerializer.Serialize] --> Impl{Active impl}
+    Impl -->|default| STJ[AbpSystemTextJsonSerializer]
+    Impl -->|module added| NJ[AbpNewtonsoftJsonSerializer]
+    STJ -->|"JsonSerializerOptions cache"| Opts[AbpSystemTextJsonSerializerOptions]
+    Opts --> Converters[Converters: DateTime, Bool, Guid, Enum, object]
+    Opts --> Resolver[AbpDefaultJsonTypeInfoResolver]
+    Resolver --> Modifiers[Modifiers: ExtraProperties, NonPublic, DateTime per-property]
+    STJ --> Out[(JSON)]
+    NJ --> Out
+```
+
+## Decision points
+
+| Question | Default answer |
+| --- | --- |
+| Should I customize property names? | The Web defaults — `JsonSerializerDefaults.Web` + `JsonNamingPolicy.CamelCase` — apply. Override `CreateJsonSerializerOptions` if a single payload needs PascalCase. |
+| Should I add a global `JsonConverter`? | `Configure<AbpSystemTextJsonSerializerOptions>(o => o.JsonSerializerOptions.Converters.Add(new MyConverter()))`. |
+| Should I exclude a property from serialization? | Add a modifier (preferred) or use `[JsonIgnore]`. Modifiers are runtime-conditional, attributes are not. |
+| Should I keep dates unchanged at the boundary? | Decorate the property/class with `[DisableDateTimeNormalization]` — the converter checks the attribute via the modifier. |
+| Should I switch the whole app to Newtonsoft? | Add `Volo.Abp.Json.Newtonsoft` to your host module's `DependsOn`. |
+
+<Tip>
+The default System.Text.Json setup uses `UnsafeRelaxedJsonEscaping`. This is a deliberate
+trade-off that prefers compact, human-readable output over the strictest possible
+escaping. If you embed your JSON directly into HTML without sanitization, switch back to
+`JavaScriptEncoder.Default`:
+
+```csharp
+Configure<AbpSystemTextJsonSerializerOptions>(options =>
+{
+    options.JsonSerializerOptions.Encoder = JavaScriptEncoder.Default;
+});
+```
+</Tip>
+
+<Info>
+The Newtonsoft side uses `AbpCamelCasePropertyNamesContractResolver` by default and
+swaps to `AbpDefaultContractResolver` when `camelCase: false` is passed. Both consult
+`AbpDateTimeConverter.ShouldNormalize` to decide whether to attach the date-time converter
+per property — the same `[DisableDateTimeNormalization]` opt-out works on both code paths.
+</Info>

@@ -1,0 +1,309 @@
+---
+title: "Components Web — Cookies, Local Storage, Anti-forgery & HTTP Pipeline"
+sidebarTitle: "Components Web"
+description: "The Volo.Abp.AspNetCore.Components.Web package: shared infrastructure used by Blazor Server and Blazor WebAssembly — cookie/storage services, the AbpBlazorClientHttpMessageHandler, exception logger, authentication options, and the extensibility primitives."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Components.Web` is the **server-and-WASM-shared** Blazor layer.
+It sits on top of [`Volo.Abp.AspNetCore.Components`](/aspnetcore/components/components-core)
+and adds the JS-interop-dependent services that any Blazor host needs — cookies, local storage,
+the global JS utilities helper, the anti-forgery / language / time-zone HTTP handler, the
+authentication state listener, the exception logger, and the extensibility dictionaries
+consumed by `AbpExtensibleDataGrid`.
+
+All source lives under
+[`framework/src/Volo.Abp.AspNetCore.Components.Web/Volo/Abp/AspNetCore/Components/Web/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Components.Web).
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpUiModule),
+    typeof(AbpAspNetCoreComponentsModule)
+)]
+public class AbpAspNetCoreComponentsWebModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.Replace(ServiceDescriptor.Transient<IComponentActivator, ServiceProviderComponentActivator>());
+
+        var preActions = context.Services.GetPreConfigureActions<AbpAspNetCoreComponentsWebOptions>();
+        Configure<AbpAspNetCoreComponentsWebOptions>(options => preActions.Configure(options));
+    }
+}
+```
+
+Two things to notice:
+
+1. The default `IComponentActivator` is replaced with `ServiceProviderComponentActivator` so every
+   Razor component is created through ABP's scope. This is what allows interception, conventional
+   registration, and `IOptions<T>` to flow naturally into components.
+2. Pre-configure actions for `AbpAspNetCoreComponentsWebOptions` are collected and applied; this is
+   how downstream modules can flip the `IsBlazorWebApp` flag *before* `ConfigureServices` runs.
+
+## Options
+
+| Type | Properties | Default | Notes |
+| --- | --- | --- | --- |
+| `AbpAspNetCoreComponentsWebOptions` | `bool IsBlazorWebApp` | `false` | Set to `true` for **Blazor Web App** (.NET 8+) projects. Server/WASM modules adapt routing, login URLs and bundling based on this flag. |
+| `AbpAuthenticationOptions` | `string LoginUrl`, `string LogoutUrl` | `"Account/Login"`, `"Account/Logout"` | URLs used by `AbpAuthenticationState` to react to login/logout navigation. Overridden to `authentication/login` and `authentication/logout` by the WebAssembly module unless the project is a Blazor Web App. |
+| `CookieOptions` | `DateTimeOffset? ExpireDate`, `string? Path`, `bool Secure` | — | Passed to `ICookieService.SetAsync` to drive `document.cookie`. |
+| `AbpAspNetCoreApplicationCreationOptions` | derived from `AbpApplicationCreationOptions` | — | Carries the WASM host builder reference so module authors can register host-builder services from `ConfigureServices`. |
+
+## `IServerUrlProvider`
+
+```csharp
+public interface IServerUrlProvider
+{
+    Task<string> GetBaseUrlAsync(string? remoteServiceName = null);
+}
+
+public class DefaultServerUrlProvider : IServerUrlProvider, ISingletonDependency
+{
+    public Task<string> GetBaseUrlAsync(string? remoteServiceName = null)
+        => Task.FromResult("/");
+}
+```
+
+`DefaultServerUrlProvider` returns `"/"`, which is correct for Blazor Server projects where the API
+runs in-process. The WebAssembly package provides a `WebAssemblyServerUrlProvider` that reads
+`AbpRemoteServiceOptions.RemoteServices` to support tiered deployments; the MAUI Blazor package
+provides one backed by user-configurable preferences for connecting to a remote backend.
+
+## `ICookieService` & `ILocalStorageService`
+
+```csharp
+public interface ICookieService
+{
+    Task<string?> GetAsync(string name);
+    Task SetAsync(string name, string value, CookieOptions? options = null);
+    Task DeleteAsync(string name, string? path = null);
+}
+
+public interface ILocalStorageService
+{
+    ValueTask<string?> GetItemAsync(string key);
+    ValueTask SetItemAsync(string key, string value);
+    ValueTask RemoveItemAsync(string key);
+}
+```
+
+Both are thin `IJSRuntime` wrappers that hide the `document.cookie` / `localStorage` boilerplate.
+`AbpAuthenticationState` uses local storage to broadcast login/logout events across browser tabs;
+`AbpBlazorClientHttpMessageHandler` uses `Abp.SelectedLanguage` from local storage to attach an
+`Accept-Language` header to outbound HTTP calls.
+
+## `IAbpUtilsService`
+
+```csharp
+public interface IAbpUtilsService
+{
+    ValueTask AddClassToTagAsync(string tagName, string className);
+    ValueTask RemoveClassFromTagAsync(string tagName, string className);
+    ValueTask SetCookieAsync(string key, string value, int? expireInDays = null);
+    ValueTask<string?> GetCookieAsync(string name);
+    ValueTask<bool> IsCookieEnabledAsync();
+}
+```
+
+Implementation calls into JS helpers under
+`/_content/Volo.Abp.AspNetCore.Components.Web/libs/abp/js/abp.js`. The startup logic of the
+WebAssembly and MAUI Blazor modules uses `AddClassToTagAsync("body", "rtl")` when the current
+UI culture is right-to-left.
+
+## `AbpBlazorClientHttpMessageHandler`
+
+The single most important type in this package — a `DelegatingHandler` registered onto every
+ABP-generated client proxy via `AbpHttpClientBuilderOptions.ProxyClientBuildActions`. It:
+
+| Concern | What it does |
+| --- | --- |
+| **Progress indicator** | Calls `IUiPageProgressService.Go(null, Info)` before sending and `Go(-1)` in `finally`. |
+| **Language** | Reads `Abp.SelectedLanguage` from local storage and sets `Accept-Language`. |
+| **Anti-forgery** | When the request is non-safe (`POST`/`PUT`/`PATCH`/`DELETE`) and same-origin, reads the `XSRF-TOKEN` cookie and adds `RequestVerificationToken` header. |
+| **Time zone** | Adds the `__tenant`-style time zone header from `ICurrentTimezoneProvider`. |
+
+```csharp
+protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+{
+    try
+    {
+        await _uiPageProgressService.Go(null, o => o.Type = UiPageProgressType.Info);
+        await SetLanguageAsync(request, ct);
+        await SetAntiForgeryTokenAsync(request);
+        await SetTimeZoneAsync(request);
+        return await base.SendAsync(request, ct);
+    }
+    finally
+    {
+        await _uiPageProgressService.Go(-1);
+    }
+}
+
+private const string AntiForgeryCookieName = "XSRF-TOKEN";
+private const string AntiForgeryHeaderName = "RequestVerificationToken";
+```
+
+The anti-forgery short-circuit is important — same-origin only:
+
+```csharp
+if (request.RequestUri!.Host != selfUri.Host || request.RequestUri.Port != selfUri.Port)
+    return; // don't leak tokens to third-party APIs
+```
+
+## Exception handling
+
+| Type | Role |
+| --- | --- |
+| `AbpExceptionHandlingLoggerProvider` | `ILoggerProvider` registered onto the host builder by the WebAssembly module. |
+| `AbpExceptionHandlingLogger` | The actual logger: rewrites unhandled exceptions into `IUserExceptionInformer.InformAsync(...)` calls and pushes them to the user. |
+| `UserExceptionInformer` | Default implementation. Recognises `IUserFriendlyException`, `IHasErrorCode`, `IBusinessException`, applies `IExceptionToErrorInfoConverter`, and shows the result via `IUiMessageService.Error`. |
+
+This loop is what lets a thrown `BusinessException("MyApp:010001")` from your application service
+turn into a localized modal dialog without writing a single line of UI code on the page.
+
+## Security helpers
+
+| Type | Role |
+| --- | --- |
+| `AbpAuthenticationState` | `ComponentBase` rendered globally by the layout. Registers a `LocationChangingHandler`, listens to `localStorage` changes via JS and propagates login/logout to *other* tabs of the SPA. |
+| `AbpComponentsClaimsCache` | Per-circuit cache of `ICurrentPrincipalAccessor`'s claims; reloaded on `ApplicationConfigurationChangedService` events. |
+| `ApplicationConfigurationChangedService` | Singleton event hub that other components can subscribe to in order to refresh themselves when the cached application configuration is invalidated (login, tenant change, language change). |
+
+## Configuration cache reset
+
+```csharp
+public interface ICurrentApplicationConfigurationCacheResetService
+{
+    Task ResetAsync(Guid? userId = null);
+}
+```
+
+Default: `NullCurrentApplicationConfigurationCacheResetService`. The Server module replaces it
+with `BlazorServerCurrentApplicationConfigurationCacheResetService` (which publishes a local event
+bus message) and the WebAssembly module replaces it with a JS-interop-driven implementation that
+reloads `WebAssemblyCachedApplicationConfigurationClient`.
+
+## Extensibility primitives
+
+These are the building blocks the [BlazoriseUI](/aspnetcore/components/blazorise-ui) `AbpExtensibleDataGrid`
+component renders against:
+
+### Entity actions
+
+```csharp
+public class EntityAction
+{
+    public string? Text { get; set; }
+    public Action<object>? Clicked { get; set; }
+    public Func<object, Task>? ClickedAsync { get; set; }
+    public Func<object, bool>? Visible { get; set; }
+    public string[]? RequiredPolicies { get; set; }
+    public string? ConfirmationMessage { get; set; }
+    public string? Icon { get; set; }
+    public int Order { get; set; }
+}
+
+public class EntityActionDictionary : Dictionary<Type, EntityActionList>
+{
+    public EntityActionList Get<TComponent>() where TComponent : ComponentBase;
+    public EntityActionList GetOrNull<TComponent>() where TComponent : ComponentBase;
+}
+```
+
+### Table columns
+
+```csharp
+public class TableColumn
+{
+    public string? Title { get; set; }
+    public string? Data { get; set; }
+    public Type? Component { get; set; }
+    public string? ValueConverter { get; set; }
+    public bool Sortable { get; set; } = true;
+    public bool Searchable { get; set; } = true;
+    public Func<object, object?>? Visible { get; set; }
+    public int Order { get; set; }
+    public string[]? Permissions { get; set; }
+}
+
+public class TableColumnDictionary : Dictionary<Type, TableColumnList>
+{
+    public TableColumnList Get<TComponent>() where TComponent : ComponentBase;
+}
+```
+
+Modules use these in their `*UiModuleExtensionConfigurator` to **inject** columns and row-level
+actions into shared pages without modifying the original Razor markup:
+
+```csharp
+ObjectExtensionManager.Instance
+    .AddOrUpdateProperty<IdentityUserDto, string>("LicensePlate");
+
+context.Services.Configure<AbpTableColumnOptions>(o =>
+{
+    o.TableColumnDictionary
+        .Get<UserManagement>()
+        .AddAfter("UserName", new TableColumn { Title = "Plate", Data = "LicensePlate" });
+});
+```
+
+## `ILookupApiRequestService`
+
+```csharp
+public interface ILookupApiRequestService
+{
+    Task<string> SendAsync(string url);
+}
+```
+
+Used by lookup property pickers (e.g. an `EmployeeDto.ManagerId` lookup) to fetch options from a
+remote service. The Server module implements it with cookie auth + `IHttpContextAccessor`; the
+WASM module implements it through the standard `RemoteServiceHttpClient`.
+
+## `AbpBlazorMessageLocalizerHelper<T>`
+
+Singleton helper used by `AbpCrudPageBase` and friends to localize validation error messages from
+the DataAnnotations stack against an arbitrary `IStringLocalizer<T>` resource — bridging the gap
+between System.ComponentModel.DataAnnotations and ABP's resource-driven localization.
+
+## Module dependency snapshot
+
+```mermaid
+flowchart LR
+    Core[Volo.Abp.AspNetCore.Components]
+    Ui[Volo.Abp.UI]
+    Web[Volo.Abp.AspNetCore.Components.Web]
+    Theming[Volo.Abp.AspNetCore.Components.Web.Theming]
+    Blazorise[Volo.Abp.BlazoriseUI]
+    Server[Volo.Abp.AspNetCore.Components.Server]
+    Wasm[Volo.Abp.AspNetCore.Components.WebAssembly]
+    Maui[Volo.Abp.AspNetCore.Components.MauiBlazor]
+    Core --> Web
+    Ui --> Web
+    Web --> Theming
+    Web --> Server
+    Web --> Wasm
+    Web --> Maui
+    Theming --> Blazorise
+    Blazorise --> Theming
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+<Card title="Web Theming" icon="palette" href="/aspnetcore/components/components-web-theming">
+`ITheme`, page header, layout hooks, and the dynamic layout component.
+</Card>
+<Card title="Server Module" icon="server" href="/aspnetcore/components/components-server">
+Wires `AddServerSideBlazor`, `MapBlazorHub`, and the cookie introspection extension.
+</Card>
+<Card title="WebAssembly Module" icon="cube" href="/aspnetcore/components/components-webassembly">
+`AddApplicationAsync<TStartupModule>` and friends for `WebAssemblyHostBuilder`.
+</Card>
+<Card title="Components Core" icon="layer-group" href="/aspnetcore/components/components-core">
+The base class & service contracts these Web types build on.
+</Card>
+</CardGroup>

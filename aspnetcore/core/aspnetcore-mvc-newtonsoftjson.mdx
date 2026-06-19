@@ -1,0 +1,170 @@
+---
+title: "Volo.Abp.AspNetCore.Mvc.NewtonsoftJson — Json.NET in MVC"
+sidebarTitle: "MVC Newtonsoft"
+description: "Wires Newtonsoft.Json into ABP's MVC pipeline using AbpCamelCasePropertyNamesContractResolver and AbpDateTimeConverter for Json.NET-only third parties."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Mvc.NewtonsoftJson` is a **thin adapter** that swaps ASP.NET Core MVC's
+default `System.Text.Json` formatter for `Newtonsoft.Json`, while preserving ABP's
+camelCase + DateTime normalization conventions. You only reference it when interoperating
+with a third-party SDK or legacy client that requires Json.NET output (for example, some
+older Azure SDKs and certain `[FromBody]` payloads that rely on `JObject`).
+
+```csharp
+namespace Volo.Abp.AspNetCore.Mvc.NewtonsoftJson;
+
+[DependsOn(typeof(AbpJsonNewtonsoftModule), typeof(AbpAspNetCoreMvcModule))]
+public class AbpAspNetCoreMvcNewtonsoftModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMvcCore().AddNewtonsoftJson();
+
+        context.Services.AddAbpOptions<MvcNewtonsoftJsonOptions>()
+            .Configure<IServiceProvider>((options, rootServiceProvider) =>
+            {
+                options.SerializerSettings.ContractResolver =
+                    new AbpCamelCasePropertyNamesContractResolver(
+                        rootServiceProvider.GetRequiredService<AbpDateTimeConverter>());
+            });
+    }
+}
+```
+
+<Note>
+The whole module is just **one** `ConfigureServices` — but it's exposed via the
+`AbpAspNetCoreMvcNewtonsoftModule` so its DI side-effects land in the correct order,
+*after* `AbpAspNetCoreMvcModule` and *after* `AbpJsonNewtonsoftModule`. The DependsOn
+attributes guarantee that.
+</Note>
+
+## What it does, step by step
+
+<Steps>
+<Step title="Bring in Newtonsoft via MvcCore">
+`AddMvcCore().AddNewtonsoftJson()` registers `NewtonsoftJsonInputFormatter` /
+`NewtonsoftJsonOutputFormatter` and pushes them ahead of the built-in System.Text.Json
+formatters, so anything that doesn't explicitly opt into another formatter falls back to
+Json.NET.
+</Step>
+
+<Step title="Configure MvcNewtonsoftJsonOptions">
+`AddAbpOptions<MvcNewtonsoftJsonOptions>().Configure<IServiceProvider>(...)` lets ABP's
+options pipeline hand the root service provider into the configuration callback. ABP needs
+this because `AbpDateTimeConverter` is a DI-scoped service that depends on `IClock`,
+`ITimezoneProvider` and the `AbpClockOptions` for normalization.
+</Step>
+
+<Step title="Install AbpCamelCasePropertyNamesContractResolver">
+The contract resolver is the bridge between Json.NET and ABP conventions. It applies
+camelCase property naming **and** attaches `AbpDateTimeConverter` to every `DateTime`
+property in the contract — including `DateTime?`, collections of `DateTime`, and members
+discovered through inheritance.
+</Step>
+</Steps>
+
+## Components brought in via dependencies
+
+These types are declared in the underlying `Volo.Abp.Json.Newtonsoft` package
+(`AbpJsonNewtonsoftModule`) and are surfaced here once the MVC pipeline picks them up:
+
+| Type                                          | Origin                       | Purpose                                                                |
+| --------------------------------------------- | ---------------------------- | ---------------------------------------------------------------------- |
+| `AbpCamelCasePropertyNamesContractResolver`   | `Volo.Abp.Json.Newtonsoft`   | Default contract resolver: camelCase + DateTime converter attachment   |
+| `AbpDateTimeConverter`                        | `Volo.Abp.Json.Newtonsoft`   | Normalizes `DateTime` to clock kind + culture-aware format             |
+| `AbpJsonNewtonsoftModule`                     | `Volo.Abp.Json.Newtonsoft`   | Registers the contract resolver + converter as DI services             |
+| `MvcNewtonsoftJsonOptions`                    | `Microsoft.AspNetCore.Mvc`   | The framework-level options object the module customises               |
+| `AbpAspNetCoreMvcModule`                      | `Volo.Abp.AspNetCore.Mvc`    | The MVC base — must run first so this module can rewrite its options   |
+
+<Tip>
+ABP also has a similar module for **System.Text.Json**
+(`Volo.Abp.AspNetCore.Mvc.SystemTextJson` is built into `Volo.Abp.AspNetCore.Mvc` itself,
+no separate module). System.Text.Json is the default — only add the Newtonsoft module if you
+truly need Json.NET semantics (e.g. `JObject` model binding or `JsonConverter` libraries that
+target Newtonsoft only).
+</Tip>
+
+## Usage
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreMvcNewtonsoftModule),
+    typeof(MyApplicationModule)
+)]
+public class MyHttpApiHostModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        // Optional: tweak Newtonsoft further
+        Configure<MvcNewtonsoftJsonOptions>(options =>
+        {
+            options.SerializerSettings.NullValueHandling   = NullValueHandling.Ignore;
+            options.SerializerSettings.ReferenceLoopHandling = ReferenceLoopHandling.Ignore;
+            options.SerializerSettings.Converters.Add(new StringEnumConverter());
+        });
+    }
+}
+```
+
+Your existing `[FromBody] MyDto` and `[ProducesResponseType]` actions keep working unchanged —
+they just go through Json.NET now. The ABP camelCase + clock-aware DateTime behaviour is
+preserved because the contract resolver is installed *before* your `Configure<>` call runs
+inside the pipeline (you only need to **augment** settings, never re-create them).
+
+## How `AbpAspNetCoreMvcNewtonsoftModule` integrates `AbpJsonOptions`
+
+ABP's higher-level `AbpJsonOptions` (used by `IJsonSerializer`, the application services
+return-value serialization, and the OpenAPI body schema generator) is **not** directly
+overridden by this module. Instead:
+
+1. The contracts module continues to drive `AbpJsonOptions.UseHybridSerializer` (default
+   `true` for tiered apps), so non-MVC code paths use the hybrid serializer.
+2. MVC's pipeline-level formatter is swapped to Newtonsoft.
+3. The contract resolver attaches `AbpDateTimeConverter`, which itself reads
+   `AbpClockOptions`. So even though the formatter is Json.NET, **the date format you see
+   on the wire matches the System.Text.Json formatter** — the two paths converge on the
+   same `IClock`/timezone logic.
+
+```mermaid
+flowchart LR
+    Request[HTTP request] --> Mvc[NewtonsoftJson input formatter]
+    Mvc --> Action[Controller action]
+    Action --> Service[Application service]
+    Service --> JsonSer[IJsonSerializer\nhybrid System.Text.Json + Newtonsoft]
+    Action --> Out[NewtonsoftJson output formatter]
+    Out --> Resolver[AbpCamelCasePropertyNamesContractResolver]
+    Resolver --> DateConv[AbpDateTimeConverter]
+    DateConv --> Response[HTTP response]
+```
+
+## When **not** to use it
+
+| Scenario                                                                            | Add the module? |
+| ----------------------------------------------------------------------------------- | --------------- |
+| New project, standard ABP UI clients (Angular/Blazor/MVC/Razor Pages)               | No              |
+| You need to receive `JObject`/`JArray` directly in a controller action              | Yes             |
+| Third-party SDK ships a `JsonConverter` (Newtonsoft) you must apply to incoming DTOs | Yes             |
+| You only need a custom System.Text.Json converter                                   | No — configure `JsonOptions.SerializerOptions.Converters` instead |
+| You need Newtonsoft only in *unit-tests*                                            | No — call `JsonConvert.SerializeObject` directly                  |
+
+## Module dependency chart
+
+```mermaid
+flowchart TD
+    Self["AbpAspNetCoreMvcNewtonsoftModule"]
+    Self --> NewtonsoftJson["AbpJsonNewtonsoftModule\n(Volo.Abp.Json.Newtonsoft)"]
+    Self --> Mvc["AbpAspNetCoreMvcModule"]
+    NewtonsoftJson --> Json["AbpJsonModule"]
+```
+
+## Related pages
+
+<Card title="Volo.Abp.AspNetCore.Mvc" href="/aspnetcore/core/aspnetcore-mvc">
+  The MVC base whose formatters are being replaced.
+</Card>
+
+<Card title="Volo.Abp.AspNetCore.Mvc.Abstractions" href="/aspnetcore/core/aspnetcore-mvc-abstractions">
+  Service conventions and contracts used by the MVC pipeline.
+</Card>

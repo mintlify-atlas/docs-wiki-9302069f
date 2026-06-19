@@ -1,0 +1,398 @@
+---
+title: "abp generate-proxy / remove-proxy — service-proxy generators"
+sidebarTitle: "generate-proxy"
+description: "How ProxyCommandBase resolves a generator (CSHARP / JS / NG) from AbpCliServiceProxyOptions, builds GenerateProxyArgs, downloads the application API description and emits client proxies. Plus the matching remove-proxy reverse path."
+---
+
+`abp generate-proxy` and `abp remove-proxy` are the two verbs ABP ships for turning a
+running back end's `/api-definition` endpoint into typed client code. Both inherit from
+`ProxyCommandBase<T>` and differ only in the verb name they bind: the rest of the work
+happens inside one of three swappable `IServiceProxyGenerator` implementations
+(`CSharpServiceProxyGenerator`, `JavaScriptServiceProxyGenerator`,
+`AngularServiceProxyGenerator`).
+
+| Aspect | Value |
+| --- | --- |
+| Verbs | `generate-proxy`, `remove-proxy` |
+| Classes | `GenerateProxyCommand`, `RemoveProxyCommand` |
+| Base | `ProxyCommandBase<T> : IConsoleCommand, ITransientDependency` |
+| Options | `Volo.Abp.Cli.ServiceProxying.AbpCliServiceProxyOptions.Generators` |
+| Contract | `IServiceProxyGenerator.GenerateProxyAsync(GenerateProxyArgs args)` |
+| API contract source | `ApplicationApiDescriptionModelRequestDto` → `CliUrls.GetApiDefinitionUrl(url, dto)` |
+
+## Three generators, one selector
+
+`AbpCliCoreModule.ConfigureServices` populates the generator map:
+
+```csharp
+Configure<AbpCliServiceProxyOptions>(options =>
+{
+    options.Generators[JavaScriptServiceProxyGenerator.Name] = typeof(JavaScriptServiceProxyGenerator);
+    options.Generators[AngularServiceProxyGenerator.Name]    = typeof(AngularServiceProxyGenerator);
+    options.Generators[CSharpServiceProxyGenerator.Name]     = typeof(CSharpServiceProxyGenerator);
+});
+```
+
+The keys are the **uppercased** values you pass via `-t`:
+
+| Value of `-t` / `--type` | Generator class | `Name` constant |
+| --- | --- | --- |
+| `csharp` | `CSharpServiceProxyGenerator` | `"CSHARP"` |
+| `js` | `JavaScriptServiceProxyGenerator` | `"JS"` |
+| `ng` | `AngularServiceProxyGenerator` | `"NG"` |
+
+`ProxyCommandBase.ExecuteAsync` uppercases the value before dictionary lookup:
+
+```csharp
+var generateType = commandLineArgs.Options
+    .GetOrNull(Options.GenerateType.Short, Options.GenerateType.Long)
+    ?.ToUpper();
+
+if (string.IsNullOrWhiteSpace(generateType))
+{
+    throw new CliUsageException("Option Type is required"
+        + Environment.NewLine + GetUsageInfo());
+}
+
+if (!ServiceProxyOptions.Generators.ContainsKey(generateType))
+{
+    throw new CliUsageException("Option Type value is invalid"
+        + Environment.NewLine + GetUsageInfo());
+}
+```
+
+## Options surface (shared)
+
+The `Options` inner class on `ProxyCommandBase<T>` exposes every flag for both verbs:
+
+| Flag | Argument | Default | Used by | Behaviour |
+| --- | --- | --- | --- | --- |
+| `-t` / `--type` | `csharp` / `js` / `ng` | required | all | Picks the generator. |
+| `-m` / `--module` | `<module-name>` | `app` | all | Backend module key to extract from the api-definition response. |
+| `-u` / `--url` | `<url>` | required | all | URL of the API host serving `/api/abp/api-definition`. |
+| `-o` / `--output` | `<path>` | generator-default | js / csharp | Output file or folder. |
+| `--folder` | `<folder>` | `ClientProxies` | csharp | Target folder for the generated `.cs` files. |
+| `-a` / `--api-name` | `<api-name>` | `default` | ng | Angular environment entry to use (`environment.ts` key). |
+| `-s` / `--source` | `<angular-project>` | `defaultProject` | ng | Angular project name to resolve root namespace from. |
+| `--target` | `<angular-project>` | `defaultProject` | ng | Angular project name where the generated code lands. |
+| `-p` / `--prompt` | — | off | ng | Forwarded to ng schematics so it asks for missing options. |
+| `-wd` / `--working-directory` | `<path>` | current directory | all | Execution directory. |
+| `-st` / `--service-type` | `application` / `integration` / `all` | generator-default | all | Filter controllers by `IsIntegrationService`. |
+| `-c` / `--without-contracts` | — | off | csharp | Skip generating interfaces, enums and DTOs (when the contracts come from a NuGet package). |
+| `-ep` / `--entry-point` | `<entry-point>` | (unset) | ng | Forwarded to ng schematics as `--entry-point`. |
+
+The full options class:
+
+```csharp
+public static class Options
+{
+    public static class Module           { public const string Short = "m";   public const string Long = "module"; }
+    public static class GenerateType     { public const string Short = "t";   public const string Long = "type"; }
+    public static class ApiName          { public const string Short = "a";   public const string Long = "api-name"; }
+    public static class Source           { public const string Short = "s";   public const string Long = "source"; }
+    public static class Output           { public const string Short = "o";   public const string Long = "output"; }
+    public static class Target           {                                     public const string Long = "target"; }
+    public static class Prompt           { public const string Short = "p";   public const string Long = "prompt"; }
+    public static class Folder           {                                     public const string Long = "folder"; }
+    public static class Url              { public const string Short = "u";   public const string Long = "url"; }
+    public static class WorkDirectory    { public const string Short = "wd";  public const string Long = "working-directory"; }
+    public static class ServiceType      { public const string Short = "st";  public const string Long = "service-type"; }
+    public static class WithoutContracts { public const string Short = "c";   public const string Long = "without-contracts"; }
+    public static class EntryPoint       { public const string Short = "ep";  public const string Long = "entry-point"; }
+}
+```
+
+## Building `GenerateProxyArgs`
+
+Every option is decoded into a `GenerateProxyArgs` and passed to the generator:
+
+```csharp
+private GenerateProxyArgs BuildArgs(CommandLineArgs commandLineArgs)
+{
+    var url           = commandLineArgs.Options.GetOrNull(Options.Url.Short, Options.Url.Long);
+    var target        = commandLineArgs.Options.GetOrNull(Options.Target.Long);
+    var module        = commandLineArgs.Options.GetOrNull(Options.Module.Short, Options.Module.Long) ?? "app";
+    var output        = commandLineArgs.Options.GetOrNull(Options.Output.Short, Options.Output.Long);
+    var apiName       = commandLineArgs.Options.GetOrNull(Options.ApiName.Short, Options.ApiName.Long);
+    var source        = commandLineArgs.Options.GetOrNull(Options.Source.Short, Options.Source.Long);
+    var workDirectory = commandLineArgs.Options.GetOrNull(Options.WorkDirectory.Short, Options.WorkDirectory.Long)
+                        ?? Directory.GetCurrentDirectory();
+    var folder        = commandLineArgs.Options.GetOrNull(Options.Folder.Long);
+    var serviceTypeArg = commandLineArgs.Options.GetOrNull(Options.ServiceType.Short, Options.ServiceType.Long);
+    var entryPointArg = commandLineArgs.Options.GetOrNull(Options.EntryPoint.Short, Options.EntryPoint.Long);
+
+    ServiceType? serviceType = null;
+    if (!serviceTypeArg.IsNullOrWhiteSpace())
+    {
+        serviceType = serviceTypeArg.ToLower() == "application"
+            ? ServiceType.Application
+            : serviceTypeArg.ToLower() == "integration"
+                ? ServiceType.Integration
+                : ServiceType.All;
+    }
+
+    var withoutContracts = commandLineArgs.Options.ContainsKey(Options.WithoutContracts.Short)
+                        || commandLineArgs.Options.ContainsKey(Options.WithoutContracts.Long);
+
+    return new GenerateProxyArgs(CommandName, workDirectory, module, url, output, target,
+        apiName, source, folder, serviceType, entryPointArg, withoutContracts,
+        commandLineArgs.Options);
+}
+```
+
+The full `ExtraProperties` dictionary (every raw option pair) is also passed through —
+this is how Angular's `--prompt` propagates without `ProxyCommandBase` knowing about it.
+
+## The shared base flow — `GenerateProxyAsync`
+
+`ServiceProxyGeneratorBase<T>.GetApplicationApiDescriptionModelAsync` is the single source
+of truth for "what does the back end look like":
+
+```csharp
+protected virtual async Task<ApplicationApiDescriptionModel> GetApplicationApiDescriptionModelAsync(
+    GenerateProxyArgs args, ApplicationApiDescriptionModelRequestDto requestDto = null)
+{
+    Check.NotNull(args.Url, nameof(args.Url));
+
+    var client = CliHttpClientFactory.CreateClient(needsAuthentication: false);
+    var apiDefinitionResult = await client.GetStringAsync(
+        CliUrls.GetApiDefinitionUrl(args.Url, requestDto));
+    var apiDefinition = JsonSerializer.Deserialize<ApplicationApiDescriptionModel>(apiDefinitionResult);
+
+    var moduleDefinition = apiDefinition.Modules.FirstOrDefault(
+        x => string.Equals(x.Key, args.Module, StringComparison.CurrentCultureIgnoreCase)).Value;
+    if (moduleDefinition == null)
+    {
+        throw new CliUsageException($"Module name: {args.Module} is invalid");
+    }
+
+    var serviceType = GetServiceType(args);
+    switch (serviceType)
+    {
+        case ServiceType.Application:
+            moduleDefinition.Controllers.RemoveAll(x => x.Value.IsIntegrationService);
+            break;
+        case ServiceType.Integration:
+            moduleDefinition.Controllers.RemoveAll(x => !x.Value.IsIntegrationService);
+            break;
+    }
+
+    var apiDescriptionModel = ApplicationApiDescriptionModel.Create();
+    apiDescriptionModel.Types = apiDefinition.Types;
+    apiDescriptionModel.AddModule(moduleDefinition);
+    return apiDescriptionModel;
+}
+```
+
+The flow is identical regardless of target:
+
+1. Compose the API-definition URL via `CliUrls.GetApiDefinitionUrl`.
+2. GET it through `CliHttpClientFactory.CreateClient(needsAuthentication: false)` — i.e. no
+   token attached; the endpoint must be anonymous or the dev environment.
+3. Deserialize into `ApplicationApiDescriptionModel`.
+4. Locate the requested module key (case-insensitive).
+5. Filter `moduleDefinition.Controllers` by the `--service-type` filter using
+   `ApplicationApiDescriptionModel.AddModule`.
+6. Return the trimmed model to the generator.
+
+Each generator then decides what to emit from that model.
+
+## CSharp generator — `CSharpServiceProxyGenerator`
+
+```csharp
+public class CSharpServiceProxyGenerator
+    : ServiceProxyGeneratorBase<CSharpServiceProxyGenerator>, ITransientDependency
+{
+    public const string Name = "CSHARP";
+
+    private const string ProxyDirectory = "ClientProxies";
+    private static readonly string[] ServicePostfixes =
+        { "AppService", "ApplicationService", "IntService", "IntegrationService", "Service" };
+    private const string AppServicePrefix = "Volo.Abp.Application.Services";
+    // …
+}
+```
+
+| Trait | Value |
+| --- | --- |
+| Default `--folder` | `ClientProxies` |
+| Default service type | `ServiceType.Integration` (override via `-st`) |
+| Output | One `.cs` file per controller, plus interfaces and DTOs unless `--without-contracts`. |
+| Generated class shape | `public partial class … : ClientProxyBase<I…> , I…`, annotated `[Dependency(ReplaceServices = true)] [ExposeServices(typeof(I…), typeof(…)] [IntegrationService]`. |
+
+`CSharpServiceProxyGenerator` uses a set of string templates (`ClassTemplate`,
+`ClassTemplateEmptyPart`, `InterfaceTemplate`, `DtoTemplate`) with placeholders like
+`<namespace>`, `<className>`, `<serviceInterface>`, `<method>`, `<property>`, `<using>` and
+`<dtoName>`. It emits two files per controller: the auto-generated `partial` and an empty
+"you can customize it here" partial so re-running the generator does not stomp user edits.
+
+The service-name normalizer strips the `ServicePostfixes` array (`AppService`,
+`ApplicationService`, `IntService`, `IntegrationService`, `Service`) before re-emitting so
+the proxy file names match the convention.
+
+When `--without-contracts` is set, the generator skips the interface and DTO files — useful
+when the contracts already ship as a separate NuGet package and the proxy just needs to be
+re-bound to it.
+
+## JavaScript generator — `JavaScriptServiceProxyGenerator`
+
+```csharp
+public class JavaScriptServiceProxyGenerator
+    : ServiceProxyGeneratorBase<JavaScriptServiceProxyGenerator>, ITransientDependency
+{
+    public const string Name = "JS";
+    private const string EventTriggerScript =
+        "abp.event.trigger('abp.serviceProxyScriptInitialized');";
+    private const string DefaultOutput = "wwwroot/client-proxies";
+    // …
+}
+```
+
+| Trait | Value |
+| --- | --- |
+| Default `--output` | `wwwroot/client-proxies/{module}-proxy.js` |
+| Default service type | `ServiceType.Application` |
+| Generator helper | `JQueryProxyScriptGenerator` from `Volo.Abp.Http.ProxyScripting` |
+| Output | A single `.js` file with `abp.ajax(...)` wrappers for every endpoint. |
+
+The flow:
+
+```csharp
+public async override Task GenerateProxyAsync(GenerateProxyArgs args)
+{
+    CheckWorkDirectory(args.WorkDirectory);
+
+    var output = Path.Combine(args.WorkDirectory, DefaultOutput, $"{args.Module}-proxy.js");
+    if (!args.Output.IsNullOrWhiteSpace())
+    {
+        output = args.Output.EndsWith(".js")
+            ? Path.Combine(args.WorkDirectory, args.Output)
+            : Path.Combine(args.WorkDirectory, Path.GetDirectoryName(args.Output), $"{args.Module}-proxy.js");
+    }
+
+    if (args.CommandName == RemoveProxyCommand.Name)
+    {
+        RemoveProxy(args, output);
+        return;
+    }
+
+    var applicationApiDescriptionModel = await GetApplicationApiDescriptionModelAsync(args);
+    var script = RemoveInitializedEventTrigger(
+        _jQueryProxyScriptGenerator.CreateScript(applicationApiDescriptionModel));
+
+    Directory.CreateDirectory(Path.GetDirectoryName(output));
+
+    using (var writer = new StreamWriter(output))
+    {
+        await writer.WriteAsync(script);
+    }
+
+    Logger.LogInformation($"Create {GetLoggerOutputPath(output, args.WorkDirectory)}");
+}
+```
+
+A nice detail: the trailing `abp.event.trigger('abp.serviceProxyScriptInitialized');`
+emitted by `JQueryProxyScriptGenerator` is stripped (`RemoveInitializedEventTrigger`)
+because the generated file is meant to be `<script>`-included once at startup, not loaded
+multiple times.
+
+## Angular generator — `AngularServiceProxyGenerator`
+
+The Angular path is different: it does not write files directly. Instead it shells out to
+`@abp/ng.schematics` and lets Angular CLI generate the proxy code.
+
+```csharp
+public async override Task GenerateProxyAsync(GenerateProxyArgs args)
+{
+    CheckAngularJsonFile();
+    await CheckNgSchematicsAsync();
+
+    var schematicsCommandName = args.CommandName == RemoveProxyCommand.Name
+        ? "proxy-remove"
+        : "proxy-add";
+
+    var prompt       = args.ExtraProperties.ContainsKey("p")
+                    || args.ExtraProperties.ContainsKey("prompt");
+    var defaultValue = prompt ? null : "__default";
+
+    var module = defaultValue;
+    if (args.ExtraProperties.ContainsKey("t") || args.ExtraProperties.ContainsKey("module"))
+    {
+        module = args.Module;
+    }
+
+    var apiName    = args.ApiName    ?? defaultValue;
+    var source     = args.Source     ?? defaultValue;
+    var target     = args.Target     ?? defaultValue;
+    var url        = args.Url        ?? defaultValue;
+    var entryPoint = args.EntryPoint ?? defaultValue;
+
+    var commandBuilder = new StringBuilder("npx ng g @abp/ng.schematics:"
+        + schematicsCommandName);
+
+    if (module     != null) commandBuilder.Append($" --module {module}");
+    if (apiName    != null) commandBuilder.Append($" --api-name {apiName}");
+    if (source     != null) commandBuilder.Append($" --source {source}");
+    if (target     != null) commandBuilder.Append($" --target {target}");
+    if (url        != null) commandBuilder.Append($" --url {url}");
+    // … entry-point, etc.
+}
+```
+
+| Behaviour | Detail |
+| --- | --- |
+| Pre-flight | `CheckAngularJsonFile()` ensures the current directory is an Angular workspace. |
+| Pre-flight | `CheckNgSchematicsAsync()` verifies `@abp/ng.schematics` is installed and at a matching version. |
+| Schematics chosen | `proxy-add` for `generate-proxy`, `proxy-remove` for `remove-proxy`. |
+| Sentinel value | When the corresponding flag is **not** present and `--prompt` is **not** set, the generator passes `"__default"` so the schematic uses its own default. With `--prompt`, the flag is omitted entirely so the schematic asks the user. |
+
+The actual file writing happens inside the schematic, which is part of the
+[abpframework/abp Angular packages](https://github.com/abpframework/abp/tree/dev/npm/ng-packs).
+
+## Remove-proxy: same path, reversed
+
+`RemoveProxyCommand` overrides only the verb name; `ProxyCommandBase<T>.ExecuteAsync` is
+shared. Each generator inspects `args.CommandName` to decide:
+
+- `JavaScriptServiceProxyGenerator.GenerateProxyAsync` calls `RemoveProxy(...)` when
+  `args.CommandName == RemoveProxyCommand.Name`, deleting the previously emitted `.js`.
+- `AngularServiceProxyGenerator` shells `npx ng g @abp/ng.schematics:proxy-remove …`.
+- `CSharpServiceProxyGenerator` removes the `.cs` files it would have emitted.
+
+This means there is exactly **one** code path for resolving target / module / URL across
+both verbs — the only difference is which method on the generator runs at the end.
+
+## Examples — from the source
+
+`GenerateProxyCommand.GetUsageInfo` and `RemoveProxyCommand.GetUsageInfo` ship these
+canonical samples:
+
+```bash
+# generate
+abp generate-proxy -t ng
+abp generate-proxy -t js -m identity -o Pages/Identity/client-proxies.js -url https://localhost:44302/
+abp generate-proxy -t csharp --folder MyProxies/InnerFolder -url https://localhost:44302/
+abp generate-proxy -t csharp -url https://localhost:44302/ --without-contracts
+
+# remove
+abp remove-proxy -t ng
+abp remove-proxy -t js -m identity -o Pages/Identity/client-proxies.js
+abp remove-proxy -t csharp --folder MyProxies/InnerFolder
+```
+
+## Failure modes
+
+| Symptom | Cause |
+| --- | --- |
+| `Option Type is required` | `-t` / `--type` was missing. |
+| `Option Type value is invalid` | `-t` did not match `csharp` / `js` / `ng` (case-insensitive). |
+| `Module name: {x} is invalid` | The given `--module` key is not present in the API-definition response. |
+| `Specified directory does not exist.` (JS generator) | The working directory passed to the command does not exist. |
+| 401 / 403 from the back end | `CliHttpClientFactory.CreateClient(needsAuthentication: false)` was used; if your `/api/abp/api-definition` is gated, expose it without auth in dev. |
+| `angular.json file is not found` (NG generator) | `CheckAngularJsonFile()` failed because the working directory is not an Angular workspace root. |
+
+## Where to go next
+
+- [`abp new`](/tooling/cli/new-command) — for the parent solution that defines the modules.
+- [CLI Overview](/tooling/cli/cli-overview) — `AbpCliServiceProxyOptions.Generators` is one
+  of the extension points listed there.

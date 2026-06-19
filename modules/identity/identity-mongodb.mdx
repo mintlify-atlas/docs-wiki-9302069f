@@ -1,0 +1,222 @@
+---
+title: "Identity MongoDB Integration"
+sidebarTitle: "MongoDB"
+description: "Reference for Volo.Abp.Identity.MongoDB — AbpIdentityMongoDbContext, IAbpIdentityMongoDbContext, ConfigureIdentity model-builder extension, and the Mongo* repository implementations."
+---
+
+The **`Volo.Abp.Identity.MongoDB`** package is the document-database counterpart to [`Volo.Abp.Identity.EntityFrameworkCore`](./identity-ef-core.mdx). It exposes the same repository contracts ([`IIdentityUserRepository`](./identity-domain.mdx#repository-abstractions), `IIdentityRoleRepository`, …) backed by the MongoDB C# driver, plus the bundled `AbpIdentityMongoDbContext` and the `ConfigureIdentity()` extension that names every collection.
+
+```csharp
+[DependsOn(
+    typeof(AbpIdentityDomainModule),
+    typeof(AbpUsersMongoDbModule))]
+public class AbpIdentityMongoDbModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMongoDbContext<AbpIdentityMongoDbContext>(options =>
+        {
+            options.AddRepository<IdentityUser, MongoIdentityUserRepository>();
+            options.AddRepository<IdentityRole, MongoIdentityRoleRepository>();
+            options.AddRepository<IdentityClaimType, MongoIdentityClaimTypeRepository>();
+            options.AddRepository<OrganizationUnit, MongoOrganizationUnitRepository>();
+            options.AddRepository<IdentitySecurityLog, MongoIdentitySecurityLogRepository>();
+            options.AddRepository<IdentityLinkUser, MongoIdentityLinkUserRepository>();
+            options.AddRepository<IdentityUserDelegation, MongoIdentityUserDelegationRepository>();
+            options.AddRepository<IdentitySession, MongoIdentitySessionRepository>();
+        });
+    }
+}
+```
+
+## `IAbpIdentityMongoDbContext`
+
+```csharp
+[ConnectionStringName(AbpIdentityDbProperties.ConnectionStringName)]
+public interface IAbpIdentityMongoDbContext : IAbpMongoDbContext
+{
+    IMongoCollection<IdentityUser>           Users { get; }
+    IMongoCollection<IdentityRole>           Roles { get; }
+    IMongoCollection<IdentityClaimType>      ClaimTypes { get; }
+    IMongoCollection<OrganizationUnit>       OrganizationUnits { get; }
+    IMongoCollection<IdentitySecurityLog>    SecurityLogs { get; }
+    IMongoCollection<IdentityLinkUser>       LinkUsers { get; }
+    IMongoCollection<IdentityUserDelegation> UserDelegations { get; }
+    IMongoCollection<IdentitySession>        Sessions { get; }
+}
+```
+
+`[ConnectionStringName("AbpIdentity")]` enables splitting the Identity collections into a separate Mongo database by adding `ConnectionStrings:AbpIdentity` to configuration.
+
+## `AbpIdentityMongoDbContext`
+
+```csharp
+[ConnectionStringName(AbpIdentityDbProperties.ConnectionStringName)]
+public class AbpIdentityMongoDbContext : AbpMongoDbContext, IAbpIdentityMongoDbContext
+{
+    public IMongoCollection<IdentityUser>           Users           => Collection<IdentityUser>();
+    public IMongoCollection<IdentityRole>           Roles           => Collection<IdentityRole>();
+    public IMongoCollection<IdentityClaimType>      ClaimTypes      => Collection<IdentityClaimType>();
+    public IMongoCollection<OrganizationUnit>       OrganizationUnits => Collection<OrganizationUnit>();
+    public IMongoCollection<IdentitySecurityLog>    SecurityLogs    => Collection<IdentitySecurityLog>();
+    public IMongoCollection<IdentityLinkUser>       LinkUsers       => Collection<IdentityLinkUser>();
+    public IMongoCollection<IdentityUserDelegation> UserDelegations => Collection<IdentityUserDelegation>();
+    public IMongoCollection<IdentitySession>        Sessions        => Collection<IdentitySession>();
+
+    protected override void CreateModel(IMongoModelBuilder modelBuilder)
+    {
+        base.CreateModel(modelBuilder);
+        modelBuilder.ConfigureIdentity();
+    }
+}
+```
+
+Like the EF Core counterpart, you can either use this bundled context as-is (microservice deployment) or share a single Mongo database with your business module by implementing `IAbpIdentityMongoDbContext` on your own context.
+
+## `ConfigureIdentity` — model builder extension
+
+The MongoDB equivalent of `IdentityDbContextModelBuilderExtensions.ConfigureIdentity()` only needs to map **collection names** (no schema, no FK, no indexes — the C# driver builds those automatically). The single concern here is making sure every aggregate ends up in a collection prefixed with `AbpIdentityDbProperties.DbTablePrefix` (default `"Abp"`):
+
+```csharp
+public static void ConfigureIdentity(this IMongoModelBuilder builder)
+{
+    Check.NotNull(builder, nameof(builder));
+
+    builder.Entity<IdentityUser>(b => b.CollectionName = AbpIdentityDbProperties.DbTablePrefix + "Users");
+    builder.Entity<IdentityRole>(b => b.CollectionName = AbpIdentityDbProperties.DbTablePrefix + "Roles");
+    builder.Entity<IdentityClaimType>(b => b.CollectionName = AbpIdentityDbProperties.DbTablePrefix + "ClaimTypes");
+    builder.Entity<OrganizationUnit>(b => b.CollectionName = AbpIdentityDbProperties.DbTablePrefix + "OrganizationUnits");
+    builder.Entity<IdentitySecurityLog>(b => b.CollectionName = AbpIdentityDbProperties.DbTablePrefix + "SecurityLogs");
+    builder.Entity<IdentityLinkUser>(b => b.CollectionName = AbpIdentityDbProperties.DbTablePrefix + "LinkUsers");
+    builder.Entity<IdentityUserDelegation>(b => b.CollectionName = AbpIdentityDbProperties.DbTablePrefix + "UserDelegations");
+    builder.Entity<IdentitySession>(b => b.CollectionName = AbpIdentityDbProperties.DbTablePrefix + "Sessions");
+}
+```
+
+### Collection map
+
+| Aggregate | Default collection |
+| --- | --- |
+| `IdentityUser` | `AbpUsers` |
+| `IdentityRole` | `AbpRoles` |
+| `IdentityClaimType` | `AbpClaimTypes` |
+| `OrganizationUnit` | `AbpOrganizationUnits` |
+| `IdentitySecurityLog` | `AbpSecurityLogs` |
+| `IdentityLinkUser` | `AbpLinkUsers` |
+| `IdentityUserDelegation` | `AbpUserDelegations` |
+| `IdentitySession` | `AbpSessions` |
+
+> Unlike the EF Core mapping, `IdentityUser` is stored as a **single denormalised document** — its `Claims`, `Roles`, `Logins`, `Tokens`, `OrganizationUnits`, `PasswordHistories` and `Passkeys` are embedded sub-documents on the user, not separate collections. This trades query flexibility for read efficiency on the most common operation (load a user by id/normalized username).
+
+## Repositories
+
+All repositories derive from `MongoDbRepository<IAbpIdentityMongoDbContext, TEntity, TKey>` and implement the same interfaces declared in the domain layer — so consumer code is agnostic of which persistence provider is active.
+
+### `MongoIdentityUserRepository`
+
+```csharp
+public class MongoIdentityUserRepository
+    : MongoDbRepository<IAbpIdentityMongoDbContext, IdentityUser, Guid>, IIdentityUserRepository
+{
+    public virtual Task<IdentityUser> FindByNormalizedUserNameAsync(string normalizedUserName, bool includeDetails = true, CancellationToken ct = default);
+    public virtual Task<List<string>> GetRoleNamesAsync(Guid id, CancellationToken ct = default);
+    public virtual Task<List<string>> GetRoleNamesInOrganizationUnitAsync(Guid id, CancellationToken ct = default);
+    public virtual Task<IdentityUser> FindByLoginAsync(string loginProvider, string providerKey, bool includeDetails = true, CancellationToken ct = default);
+    public virtual Task<IdentityUser> FindByNormalizedEmailAsync(string normalizedEmail, bool includeDetails = true, CancellationToken ct = default);
+    public virtual Task<List<IdentityUser>> GetListByClaimAsync(Claim claim, bool includeDetails = false, CancellationToken ct = default);
+    public virtual Task RemoveClaimFromAllUsersAsync(string claimType, bool autoSave, CancellationToken ct = default);
+    public virtual Task<List<IdentityUser>> GetListByNormalizedRoleNameAsync(string normalizedRoleName, bool includeDetails = false, CancellationToken ct = default);
+    public virtual Task<List<Guid>> GetUserIdListByRoleIdAsync(Guid roleId, CancellationToken ct = default);
+
+    public virtual Task<List<IdentityUser>> GetListAsync(
+        string sorting = null,
+        int maxResultCount = int.MaxValue,
+        int skipCount = 0,
+        string filter = null,
+        bool includeDetails = false,
+        CancellationToken ct = default,
+        Guid? roleId = null,
+        Guid? organizationUnitId = null,
+        string userName = null,
+        string phoneNumber = null,
+        string emailAddress = null,
+        string name = null,
+        string surname = null,
+        bool? isLockedOut = null,
+        bool? notActive = null,
+        bool? emailConfirmed = null,
+        bool? isExternal = null,
+        DateTime? maxCreationTime = null,
+        DateTime? minCreationTime = null,
+        DateTime? maxModifitionTime = null,
+        DateTime? minModifitionTime = null);
+
+    public virtual Task<List<IdentityRole>> GetRolesAsync(Guid id, bool includeDetails = false, CancellationToken ct = default);
+    public virtual Task<List<OrganizationUnit>> GetOrganizationUnitsAsync(Guid id, bool includeDetails = false, CancellationToken ct = default);
+    public virtual Task<long> GetCountAsync(/* same filter signature */);
+
+    public virtual Task<List<IdentityUser>> GetUsersInOrganizationUnitAsync(Guid organizationUnitId, CancellationToken ct = default);
+    public virtual Task<List<IdentityUser>> GetUsersInOrganizationsListAsync(List<Guid> organizationUnitIds, CancellationToken ct = default);
+    public virtual Task<List<IdentityUser>> GetUsersInOrganizationUnitWithChildrenAsync(string code, CancellationToken ct = default);
+
+    public virtual Task<IdentityUser> FindByTenantIdAndUserNameAsync(string userName, Guid? tenantId, bool includeDetails = true, CancellationToken ct = default);
+    public virtual Task<List<IdentityUser>> GetListByIdsAsync(IEnumerable<Guid> ids, bool includeDetails = false, CancellationToken ct = default);
+
+    public virtual Task UpdateRoleAsync(Guid sourceRoleId, Guid? targetRoleId, CancellationToken ct = default);
+    public virtual Task UpdateOrganizationAsync(Guid sourceOrganizationId, Guid? targetOrganizationId, CancellationToken ct = default);
+
+    public virtual Task<List<IdentityUserIdWithRoleNames>> GetRoleNamesAsync(IEnumerable<Guid> userIds, CancellationToken ct = default);
+    public virtual Task<IdentityUser> FindByPasskeyIdAsync(byte[] credentialId, bool includeDetails = true, CancellationToken ct = default);
+}
+```
+
+The signature is identical to `EfCoreIdentityUserRepository` so a feature implemented against `IIdentityUserRepository` works on both providers without conditional code.
+
+### Other Mongo repositories
+
+| Class | Implements |
+| --- | --- |
+| `MongoIdentityRoleRepository` | `IIdentityRoleRepository` |
+| `MongoIdentityClaimTypeRepository` | `IIDentityClaimTypeRepository` |
+| `MongoOrganizationUnitRepository` | `IOrganizationUnitRepository` |
+| `MongoIdentitySecurityLogRepository` | `IIdentitySecurityLogRepository` |
+| `MongoIdentityLinkUserRepository` | `IIdentityLinkUserRepository` |
+| `MongoIdentityUserDelegationRepository` | `IIdentityUserDelegationRepository` |
+| `MongoIdentitySessionRepository` | `IIdentitySessionRepository` |
+
+## Multi-tenancy
+
+`MongoDbRepository<TContext, TEntity, TKey>` applies the same `IMultiTenant` data filter as the EF Core repository — queries are scoped to `CurrentTenant.Id` automatically. To opt out (host-only admin queries) wrap the call in `IDataFilter.Disable<IMultiTenant>()`.
+
+## Index recommendations
+
+The package does **not** create indexes automatically — your DBA / DevOps step should run an `IndexBuilder` script on first deploy. A reasonable set of recommended indexes:
+
+| Collection | Index | Purpose |
+| --- | --- | --- |
+| `AbpUsers` | `{ NormalizedUserName: 1 }` (unique per `TenantId`) | Sign-in & uniqueness validation. |
+| `AbpUsers` | `{ NormalizedEmail: 1 }` (unique per `TenantId`) | E-mail lookup & uniqueness. |
+| `AbpUsers` | `{ TenantId: 1 }` | Multi-tenant scoping. |
+| `AbpUsers` | `{ Logins.LoginProvider: 1, Logins.ProviderKey: 1 }` | `FindByLoginAsync`. |
+| `AbpUsers` | `{ Passkeys.CredentialId: 1 }` | WebAuthn passkey lookup. |
+| `AbpRoles` | `{ NormalizedName: 1 }` (unique per `TenantId`) | Role lookup. |
+| `AbpOrganizationUnits` | `{ Code: 1 }` | Hierarchical traversal. |
+| `AbpSecurityLogs` | `{ CreationTime: -1, TenantId: 1 }` | Time-range queries. |
+
+## Picking EF Core vs. MongoDB
+
+The two providers offer **functional parity**. Choose Mongo if:
+
+- You already operate a MongoDB cluster and don't want to introduce a relational store.
+- You expect to do mostly identity reads (sign-in, claim enrichment) and want the single-document layout of `IdentityUser` for cheap round trips.
+- Your business module also uses Mongo and you want a single connection model.
+
+Choose EF Core if:
+
+- You need cross-table SQL queries (security log analytics, ad-hoc reporting).
+- You rely on a relational SQL store for your business module.
+- You need richer migration tooling (`dotnet ef migrations`).
+
+Either way, the upper layers (Application, HTTP API, Web, Blazor) are identical.
+
+Continue to [Web UI](./identity-web.mdx) for the Razor Pages, [Blazor UI](./identity-blazor.mdx) for the Blazor components, or [HTTP API](./identity-http-api.mdx) for the REST surface.

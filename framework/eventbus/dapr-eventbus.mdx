@@ -1,0 +1,255 @@
+---
+title: "Dapr Distributed Event Bus for ABP Sidecar Services"
+description: "Use the Dapr pub/sub building block as a sidecar-driven transport for the ABP distributed event bus through Volo.Abp.EventBus.Dapr."
+sidebarTitle: "Dapr Bus"
+keywords: ["ABP", "Dapr", "EventBus", "DaprDistributedEventBus", "AbpDaprEventBusOptions", "AbpDaprEventData", "PubSub"]
+---
+
+`Volo.Abp.EventBus.Dapr` is the **sidecar-based** transport for `IDistributedEventBus`. It publishes via the Dapr pub/sub building block and receives events through HTTP endpoints exposed by the host. The transport abstraction means the same application binary works against Redis, RabbitMQ, Kafka, Pulsar, NATS, or Azure Service Bus — whatever the Dapr component is configured for.
+
+## Module
+
+```csharp
+[DependsOn(typeof(AbpEventBusModule), typeof(AbpDaprModule))]
+public class AbpEventBusDaprModule : AbpModule
+{
+    public override void OnApplicationInitialization(ApplicationInitializationContext context)
+    {
+        context.ServiceProvider
+            .GetRequiredService<DaprDistributedEventBus>()
+            .Initialize();
+    }
+}
+```
+
+The module reuses `Volo.Abp.Dapr` for the Dapr client / serializer plumbing and only adds the event-bus glue on top.
+
+## Options
+
+```csharp
+public class AbpDaprEventBusOptions
+{
+    public string PubSubName { get; set; }
+
+    public AbpDaprEventBusOptions()
+    {
+        PubSubName = "pubsub";
+    }
+}
+```
+
+Only one knob: `PubSubName` selects the Dapr pub/sub component declared in `components/pubsub.yaml`. The default `"pubsub"` matches the standard Dapr quickstart name.
+
+```yaml
+# components/pubsub.yaml
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: pubsub
+spec:
+  type: pubsub.redis
+  version: v1
+  metadata:
+    - name: redisHost
+      value: redis:6379
+```
+
+## Wire format: `AbpDaprEventData`
+
+Every published event is wrapped in a JSON envelope so message metadata travels alongside the payload:
+
+```csharp
+public class AbpDaprEventData
+{
+    public string PubSubName { get; set; }
+    public string Topic { get; set; }
+    public string MessageId { get; set; }
+    public string JsonData { get; set; }
+    public string? CorrelationId { get; set; }
+
+    public AbpDaprEventData(string pubSubName, string topic, string messageId, string jsonData, string? correlationId)
+    {
+        PubSubName = pubSubName;
+        Topic = topic;
+        MessageId = messageId;
+        JsonData = jsonData;
+        CorrelationId = correlationId;
+    }
+}
+```
+
+| Field | Role |
+| --- | --- |
+| `PubSubName` | Mirror of the configured component name (lets receivers cross-check). |
+| `Topic` | `EventNameAttribute.GetNameOrDefault(eventType)` — also the Dapr topic. |
+| `MessageId` | Used by inbox idempotency. |
+| `JsonData` | UTF-8 JSON payload (the actual event). |
+| `CorrelationId` | Distributed trace id captured from `ICorrelationIdProvider`. |
+
+The HTTP consumer endpoint provided by the ABP MVC/Dapr integration unwraps `AbpDaprEventData`, deserializes `JsonData` to the CLR event type, then calls `TriggerHandlersAsync(...)` on the bus.
+
+## Producing
+
+```csharp
+protected virtual async Task PublishToDaprAsync(
+    string eventName, object eventData, Guid? messageId = null, string? correlationId = null)
+{
+    var client = await DaprClientFactory.CreateAsync();
+    var data = new AbpDaprEventData(
+        DaprEventBusOptions.PubSubName,
+        eventName,
+        (messageId ?? GuidGenerator.Create()).ToString("N"),
+        Serializer.SerializeToString(eventData),
+        correlationId);
+
+    await client.PublishEventAsync(
+        pubsubName: DaprEventBusOptions.PubSubName,
+        topicName: eventName,
+        data: data);
+}
+```
+
+The serializer (`IDaprSerializer`) is taken from the `Volo.Abp.Dapr` package — JSON by default. The bus calls `DaprClient.PublishEventAsync(pubsubName, topicName, data)` so the message lands on whichever broker the sidecar is configured for.
+
+Outbox publishing reuses the same primitive:
+
+```csharp
+public async override Task PublishFromOutboxAsync(OutgoingEventInfo outgoingEvent, OutboxConfig outboxConfig)
+{
+    var eventType = GetEventType(outgoingEvent.EventName);
+    if (eventType == null) return;
+
+    await PublishToDaprAsync(
+        outgoingEvent.EventName,
+        Serializer.Deserialize(outgoingEvent.EventData, eventType),
+        outgoingEvent.Id,
+        outgoingEvent.GetCorrelationId());
+
+    using (CorrelationIdProvider.Change(outgoingEvent.GetCorrelationId()))
+    {
+        await TriggerDistributedEventSentAsync(new DistributedEventSent {
+            Source = DistributedEventSource.Outbox,
+            EventName = outgoingEvent.EventName,
+            EventData = outgoingEvent.EventData
+        });
+    }
+}
+```
+
+## Consuming
+
+Dapr posts incoming events to an HTTP endpoint on the host. The ASP.NET integration exposes a route that calls the bus's `TriggerHandlersAsync`:
+
+```csharp
+public virtual async Task TriggerHandlersAsync(
+    Type eventType, object eventData, string? messageId = null, string? correlationId = null)
+{
+    if (await AddToInboxAsync(messageId, EventNameAttribute.GetNameOrDefault(eventType),
+                              eventType, eventData, correlationId))
+    {
+        return;
+    }
+
+    using (CorrelationIdProvider.Change(correlationId))
+    {
+        await TriggerHandlersDirectAsync(eventType, eventData);
+    }
+}
+```
+
+Hosts that wire the inbox persist the message before processing it; hosts without an inbox dispatch handlers inline. The inbox `messageId` is the GUID generated at produce time, so re-deliveries from Dapr are deduplicated.
+
+For the consumer endpoint shape and `[Topic]` registration see [ASP.NET Core Dapr Event Bus](/aspnetcore/dapr/mvc-dapr-eventbus).
+
+## Sequence: publish through Dapr
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Svc as Producer
+    participant Bus as DaprDistributedEventBus
+    participant Out as EfCoreEventOutbox
+    participant Send as OutboxSender
+    participant Side as Dapr sidecar (producer)
+    participant Broker as Underlying broker (Redis/RabbitMQ/Kafka/...)
+    participant CSide as Dapr sidecar (consumer)
+    participant Http as Consumer HTTP endpoint
+    participant CBus as Consumer's DaprDistributedEventBus
+    participant In as EfCoreEventInbox
+    participant H as IDistributedEventHandler
+
+    Svc->>Bus: PublishAsync(event, useOutbox:true)
+    Bus->>Out: EnqueueAsync(OutgoingEventInfo)
+    loop OutboxSender cycle
+        Send->>Bus: PublishFromOutboxAsync
+        Bus->>Side: PublishEventAsync(pubsubName, topic=eventName, AbpDaprEventData)
+        Side->>Broker: protocol-specific publish
+    end
+    Broker-->>CSide: deliver message
+    CSide->>Http: POST /topic-route { AbpDaprEventData }
+    Http->>CBus: TriggerHandlersAsync(eventType, data, messageId, correlationId)
+    CBus->>In: AddToInboxAsync
+    Note over In,H: InboxProcessor runs handlers asynchronously
+    CBus->>H: HandleEventAsync(event)
+```
+
+## Inheritance and event types
+
+The Dapr bus maintains an in-memory `EventTypes` map populated as handlers subscribe (and when an event is enqueued in the outbox). An incoming `Topic` that the local process has no handler for is dropped — the equivalent of a routing-key miss in RabbitMQ.
+
+Cross-type subscription rules:
+
+```csharp
+private static bool ShouldTriggerEventForHandler(Type targetEventType, Type handlerEventType)
+{
+    if (handlerEventType == targetEventType) return true;
+    if (handlerEventType.IsAssignableFrom(targetEventType)) return true;
+    return false;
+}
+```
+
+In-process polymorphic dispatch works — but the sidecar only delivers based on the configured topic, so cross-service polymorphism still requires explicit `[EventName]` agreements.
+
+## Configuration cheat sheet
+
+| Setting | Where | Notes |
+| --- | --- | --- |
+| Pub/sub component | `components/pubsub.yaml` | Selects the actual broker. |
+| `AbpDaprEventBusOptions.PubSubName` | `appsettings.json` or `Configure<>` | Must match the component name. |
+| Topic route | `[Topic("pubsub", "event.name")]` on a controller action | Wired by the ASP.NET Dapr integration. |
+| Sidecar URL | `Volo.Abp.Dapr` options | Used by `IAbpDaprClientFactory`. |
+| `messageId` header | Inside `AbpDaprEventData.MessageId` | Used by inbox dedupe. |
+
+## Operational notes
+
+<AccordionGroup>
+  <Accordion title="Local development">
+    Run the app with <code>dapr run --app-id orders --app-port 5000 -- dotnet run</code>. The default sidecar handles pub/sub via Redis out of the box.
+  </Accordion>
+  <Accordion title="Bulk publish">
+    The current implementation publishes one event at a time. If you need batching, override <code>PublishManyFromOutboxAsync</code> to use <code>DaprClient.BulkPublishEventAsync</code>.
+  </Accordion>
+  <Accordion title="Multiple components">
+    You can register more than one Dapr pub/sub component (e.g. <code>pubsub-critical</code> + <code>pubsub-bulk</code>) and select which one each event uses by subclassing and overriding <code>PublishToDaprAsync</code> per event type.
+  </Accordion>
+  <Accordion title="Tenant context">
+    Tenancy still travels through the event payload (<code>IMultiTenant</code> / <code>IEventDataMayHaveTenantId</code>) — Dapr metadata does not need to carry it.
+  </Accordion>
+</AccordionGroup>
+
+## Related references
+
+<CardGroup cols={2}>
+  <Card title="Distributed Bus" icon="bell" href="/framework/eventbus/distributed-eventbus">
+    Inbox/outbox semantics shared by every broker.
+  </Card>
+  <Card title="Dapr Integration" icon="layer-group" href="/framework/messaging/dapr-integration">
+    Client factory and serializer used by this module.
+  </Card>
+  <Card title="ASP.NET Dapr Event Bus" icon="square-c" href="/aspnetcore/dapr/mvc-dapr-eventbus">
+    HTTP topic-route plumbing for consumers.
+  </Card>
+  <Card title="Distributed Locking (Dapr)" icon="lock" href="/framework/messaging/distributed-locking-dapr">
+    Sister abstraction over the Dapr building blocks.
+  </Card>
+</CardGroup>

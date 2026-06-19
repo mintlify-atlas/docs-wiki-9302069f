@@ -1,0 +1,231 @@
+---
+title: "SMS — ISmsSender, SmsMessage, and Provider Abstractions"
+sidebarTitle: "SMS"
+description: "How Volo.Abp.Sms exposes the provider-neutral ISmsSender contract, SmsMessage payload with provider properties, and the NullSmsSender default that logs delivery requests."
+---
+
+## Purpose
+
+The `Volo.Abp.Sms` package is the provider-neutral surface that ABP applications
+depend on whenever they need to send a short message. It deliberately ships **no**
+delivery implementation — only the contract — so business code can stay agnostic to
+Aliyun, Tencent Cloud, Twilio, or any in-house gateway. Concrete senders such as
+[`AliyunSmsSender`](/framework/comms/sms-aliyun) and
+[`TencentCloudSmsSender`](/framework/comms/sms-tencentcloud) ship in companion
+packages and register themselves through ABP's conventional DI.
+
+The whole package is five small files:
+
+| File | Role |
+| --- | --- |
+| `ISmsSender.cs` | The single-method contract: `Task SendAsync(SmsMessage)`. |
+| `SmsMessage.cs` | Phone number + text + open property bag. |
+| `SmsSenderExtensions.cs` | Convenience overload that takes `(phoneNumber, text)`. |
+| `NullSmsSender.cs` | Logs the message and returns; default registration. |
+| `AbpSmsModule.cs` | Empty `AbpModule` — the module exists only to anchor `[DependsOn(...)]`. |
+
+## `ISmsSender`
+
+```csharp
+public interface ISmsSender
+{
+    Task SendAsync(SmsMessage smsMessage);
+}
+```
+
+That is the entire contract. Application code resolves `ISmsSender` from DI and
+calls a single method — provider differences (template IDs, signature names,
+endpoint URLs) live inside `SmsMessage.Properties`.
+
+## `SmsMessage`
+
+```csharp
+public class SmsMessage
+{
+    public string PhoneNumber { get; }
+    public string Text { get; }
+    public IDictionary<string, object> Properties { get; }
+
+    public SmsMessage([NotNull] string phoneNumber, [NotNull] string text)
+    {
+        PhoneNumber = Check.NotNullOrWhiteSpace(phoneNumber, nameof(phoneNumber));
+        Text        = Check.NotNullOrWhiteSpace(text,        nameof(text));
+        Properties  = new Dictionary<string, object>();
+    }
+}
+```
+
+Three things to notice:
+
+* **Both required fields are validated up-front** with `Check.NotNullOrWhiteSpace`,
+  so a malformed message throws `AbpException` before it reaches the network.
+* **`PhoneNumber` and `Text` are read-only** — every `SmsMessage` is effectively
+  immutable from the caller's perspective; mutate `Properties` to add provider
+  hints.
+* **`Properties` is an open dictionary**, not a typed options object. This is the
+  extension point providers use to attach template IDs and signature names:
+
+| Provider | Property key | Example value |
+| --- | --- | --- |
+| Aliyun | `"SignName"` | `"My Company"` |
+| Aliyun | `"TemplateCode"` | `"SMS_153055065"` |
+| Tencent Cloud | `"SignName"` (constant `TencentCloudSmsProperties.SignName`) | `"My Company"` |
+| Tencent Cloud | `"TemplateId"` (constant `TencentCloudSmsProperties.TemplateId`) | `"1110235"` |
+
+For the dictionary-based property convention, see the
+[Aliyun](/framework/comms/sms-aliyun#how-the-message-is-mapped) and
+[Tencent Cloud](/framework/comms/sms-tencentcloud#how-the-message-is-mapped) pages.
+
+## `SmsSenderExtensions`
+
+```csharp
+public static class SmsSenderExtensions
+{
+    public static Task SendAsync(
+        [NotNull] this ISmsSender smsSender,
+        [NotNull] string phoneNumber,
+        [NotNull] string text)
+    {
+        Check.NotNull(smsSender, nameof(smsSender));
+        return smsSender.SendAsync(new SmsMessage(phoneNumber, text));
+    }
+}
+```
+
+Convenience for the common case where you do not need provider properties — you
+write `_smsSender.SendAsync("+15551234567", "Your code: 1234")` and the extension
+builds the `SmsMessage` for you.
+
+## `NullSmsSender` — the safe default
+
+```csharp
+[Dependency(TryRegister = true)]
+public class NullSmsSender : ISmsSender, ISingletonDependency
+{
+    public ILogger<NullSmsSender> Logger { get; set; }
+
+    public NullSmsSender()
+    {
+        Logger = NullLogger<NullSmsSender>.Instance;
+    }
+
+    public Task SendAsync(SmsMessage smsMessage)
+    {
+        Logger.LogWarning($"SMS Sending was not implemented! Using {nameof(NullSmsSender)}:");
+        Logger.LogWarning("Phone Number : " + smsMessage.PhoneNumber);
+        Logger.LogWarning("SMS Text     : " + smsMessage.Text);
+        return Task.CompletedTask;
+    }
+}
+```
+
+Three design decisions worth flagging:
+
+* **`[Dependency(TryRegister = true)]`** — `NullSmsSender` is only registered if
+  no other `ISmsSender` is. As soon as you add `AbpSmsAliyunModule` or
+  `AbpSmsTencentCloudModule` the conventional registration for those providers
+  takes over and the null sender disappears.
+* **`ISingletonDependency`** — there is no per-call state, so the same instance
+  serves the whole process.
+* **Logs to warning, not debug** — accidental production deployment without a
+  configured provider is *very* visible in logs. The message includes the
+  literal class name so log searches like `NullSmsSender` find it immediately.
+
+## `AbpSmsModule`
+
+```csharp
+public class AbpSmsModule : AbpModule
+{
+}
+```
+
+The module is intentionally empty. Its only job is to provide a type for
+`[DependsOn(typeof(AbpSmsModule))]` on consumer modules and provider modules. All
+registrations come from convention:
+
+* `NullSmsSender` registers itself as `ISmsSender` via `ISingletonDependency` and
+  `[Dependency(TryRegister = true)]`.
+* `SmsSenderExtensions` is static — no DI needed.
+* `SmsMessage` is a POCO instantiated by the caller.
+
+## End-to-end usage
+
+<CodeGroup>
+```csharp Simple call
+public class OtpService : ITransientDependency
+{
+    private readonly ISmsSender _smsSender;
+
+    public OtpService(ISmsSender smsSender) => _smsSender = smsSender;
+
+    public Task SendCodeAsync(string phoneNumber, string code) =>
+        _smsSender.SendAsync(phoneNumber, $"Your verification code: {code}");
+}
+```
+
+```csharp With provider properties
+public Task SendOtpAsync(string phoneNumber, string code)
+{
+    var message = new SmsMessage(phoneNumber, JsonSerializer.Serialize(new { code }));
+    message.Properties["SignName"]     = "MyCompany";
+    message.Properties["TemplateCode"] = "SMS_153055065";
+    return _smsSender.SendAsync(message);
+}
+```
+
+```csharp Module wire-up
+[DependsOn(
+    typeof(AbpSmsModule),
+    typeof(AbpSmsAliyunModule))]   // Aliyun replaces NullSmsSender
+public class MyModule : AbpModule
+{
+}
+```
+</CodeGroup>
+
+## Choosing a provider
+
+| Provider package | Provider | Best for |
+| --- | --- | --- |
+| (none) | `NullSmsSender` | Local development, integration tests. |
+| [`Volo.Abp.Sms.Aliyun`](/framework/comms/sms-aliyun) | Aliyun Dysmsapi | China / APAC; templated messages with `SignName` + `TemplateCode`. |
+| [`Volo.Abp.Sms.TencentCloud`](/framework/comms/sms-tencentcloud) | Tencent Cloud SMS | China / APAC; templated messages with `SignName` + `TemplateId`. |
+| Custom | your own `ISmsSender` | Twilio, MessageBird, internal SMSC; subclass `ISmsSender` and register with `[Dependency(ReplaceServices = true)]`. |
+
+## Building a custom provider
+
+Anything that implements `ISmsSender` can become a provider. The minimum:
+
+```csharp
+[Dependency(ReplaceServices = true)]
+[ExposeServices(typeof(ISmsSender))]
+public class MySmsSender : ISmsSender, ITransientDependency
+{
+    private readonly IMyClient _client;
+
+    public MySmsSender(IMyClient client) => _client = client;
+
+    public Task SendAsync(SmsMessage smsMessage)
+    {
+        return _client.SendAsync(
+            smsMessage.PhoneNumber,
+            smsMessage.Text,
+            template: smsMessage.Properties.GetOrDefault("TemplateId") as string);
+    }
+}
+```
+
+`[Dependency(ReplaceServices = true)]` removes `NullSmsSender` and any other
+provider that may have been registered earlier in the module graph. Use
+`[ExposeServices(typeof(ISmsSender))]` if your concrete class is not named
+identically to the interface (the convention only registers an interface whose
+name matches).
+
+## Related packages
+
+* [`Volo.Abp.Sms.Aliyun`](/framework/comms/sms-aliyun) — Alibaba Cloud Dysmsapi
+  implementation.
+* [`Volo.Abp.Sms.TencentCloud`](/framework/comms/sms-tencentcloud) — Tencent
+  Cloud SMS implementation.
+* [`Volo.Abp.Emailing`](/framework/comms/emailing-module) — the sibling messaging
+  abstraction for e‑mail.

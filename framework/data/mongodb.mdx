@@ -1,0 +1,438 @@
+---
+title: "MongoDB"
+sidebarTitle: "MongoDB"
+description: "Volo.Abp.MongoDB provides AbpMongoDbContext, MongoDbRepository, a global filterer that reuses IDataFilter, a BSON-class-map registry, and the distributed event outbox/inbox for Mongo collections."
+---
+
+`Volo.Abp.MongoDB` is the MongoDB sibling of `Volo.Abp.EntityFrameworkCore`. It plugs the [official MongoDB .NET driver](https://www.mongodb.com/docs/drivers/csharp/current/) into the ABP module system, gives you an `AbpMongoDbContext` base class, a `MongoDbRepository<TContext, TEntity, TKey>` that satisfies `IRepository<TEntity, TKey>`, and the same set of cross-cutting concerns the EF Core integration ships (multi-tenancy filter, soft-delete filter, audit fields, entity events, distributed event outbox/inbox).
+
+## File inventory
+
+| Path | Purpose |
+| --- | --- |
+| `Volo/Abp/MongoDB/AbpMongoDbModule.cs` | Module registration; wires the conventional registrar and the outbox/inbox; runs static BSON serializer setup. |
+| `Volo/Abp/MongoDB/IAbpMongoDbContext.cs`, `AbpMongoDbContext.cs` | Abstract base class — owns `IMongoClient`, `IMongoDatabase`, optional `IClientSessionHandle`. |
+| `Volo/Abp/MongoDB/AbpMongoDbContextOptions.cs` | Per-host options: `MongoClientSettingsConfigurer`, multi-tenant `DbContextReplacements`. |
+| `Volo/Abp/MongoDB/AbpMongoDbOptions.cs` | Single boolean `UseAbpClockHandleDateTime`. |
+| `Volo/Abp/MongoDB/AbpMongoDbConsts.cs` | `ProviderName = "Volo.Abp.MongoDB"`. |
+| `Volo/Abp/MongoDB/AbpMongoModelBuilderConfigurationOptions.cs` | `CollectionPrefix` for collection-name conventions. |
+| `Volo/Abp/MongoDB/MongoCollectionAttribute.cs` | Per-entity collection name override. |
+| `Volo/Abp/MongoDB/AbpBsonSerializer.cs` | Reflection-driven removal/replacement of cached BSON serializers (used to swap the default GUID serializer). |
+| `Volo/Abp/MongoDB/AbpBsonClassMapExtensions.cs`, `IHasBsonClassMap.cs`, `IHasCreateCollectionOptions.cs`, `IHasMongoIndexManagerAction.cs` | Hooks for entity-specific BSON maps, create-collection options, and index registration. |
+| `Volo/Abp/MongoDB/AbpMongoDbContextExtensions.cs` | `dbContext.Collection<T>()` helpers. |
+| `Volo/Abp/MongoDB/IMongoModelBuilder.cs`, `IMongoEntityModelBuilder.cs`, `IMongoEntityModel.cs`, `IMongoModelSource.cs` | Model-building primitives equivalent to EF Core's `ModelBuilder`. |
+| `Volo/Abp/MongoDB/Clients/AbpMongoClientFactory.cs`, `IAbpMongoClientFactory.cs` | Builds a cached `IMongoClient` per connection string. |
+| `Volo/Abp/MongoDB/ConnectionStrings/MongoDBConnectionStringChecker.cs` | `MongoUrl`/`MongoClient`-based `IConnectionStringChecker`. |
+| `Volo/Abp/MongoDB/DependencyInjection/AbpMongoDbContextRegistrationOptions.cs`, `MongoDbRepositoryRegistrar.cs`, `AbpMongoDbConventionalRegistrar.cs` | Bind a `DbContext` and auto-register `IRepository<TEntity>` for every entity. |
+| `Volo/Abp/MongoDB/DistributedEvents/*` | `IMongoDbContextEventOutbox`, `IMongoDbContextEventInbox`, the `OutgoingEventRecord`/`IncomingEventRecord` collections, model-builder helpers, and the outbox/inbox config extensions. |
+| `Volo/Abp/MongoDB/Migrations/MongoDatabaseMigrationEventHandlerBase.cs` | Listens to `ApplyDatabaseMigrationsEto` and re-applies indexes/seeds for new tenants. |
+| `Volo/Abp/Domain/Repositories/MongoDB/MongoDbRepository.cs`, `IMongoDbRepository.cs`, `IMongoDbBulkOperationProvider.cs`, `MongoDbRepositoryFilterer.cs`, `IMongoDbRepositoryFilterer.cs` | Repository, bulk-op plug-point, and filterer. |
+| `Microsoft/Extensions/DependencyInjection/AbpMongoDbServiceCollectionExtensions.cs` | `services.AddAbpMongoDbContext<...>(...)`. |
+
+## .NET dependencies
+
+| Package | Why |
+| --- | --- |
+| `MongoDB.Driver` | The official MongoDB client. |
+| `Volo.Abp.Ddd.Domain` | `IRepository<>`, `IUnitOfWorkEnabled`, audit/seed integration. |
+
+## `AbpMongoDbModule`
+
+```csharp Volo/Abp/MongoDB/AbpMongoDbModule.cs
+[DependsOn(typeof(AbpDddDomainModule))]
+public class AbpMongoDbModule : AbpModule
+{
+    static AbpMongoDbModule()
+    {
+        AbpBsonSerializer.RemoveSerializer<Guid>();
+        BsonSerializer.RegisterSerializer(new GuidSerializer(GuidRepresentation.Standard));
+        BsonTypeMapper.RegisterCustomTypeMapper(typeof(Guid), new AbpGuidCustomBsonTypeMapper());
+    }
+
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddConventionalRegistrar(new AbpMongoDbConventionalRegistrar());
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.TryAddTransient(typeof(IMongoDbContextProvider<>), typeof(UnitOfWorkMongoDbContextProvider<>));
+        context.Services.TryAddTransient(typeof(IMongoDbRepositoryFilterer<>), typeof(MongoDbRepositoryFilterer<>));
+        context.Services.TryAddTransient(typeof(IMongoDbRepositoryFilterer<,>), typeof(MongoDbRepositoryFilterer<,>));
+        context.Services.AddTransient(typeof(IMongoDbContextEventOutbox<>), typeof(MongoDbContextEventOutbox<>));
+        context.Services.AddTransient(typeof(IMongoDbContextEventInbox<>), typeof(MongoDbContextEventInbox<>));
+
+        Configure<AbpDistributedEntityEventOptions>(options =>
+        {
+            options.IgnoredEventSelectors.Add<OutgoingEventRecord>();
+            options.IgnoredEventSelectors.Add<IncomingEventRecord>();
+        });
+    }
+}
+```
+
+The static constructor swaps the default `Guid` serializer to `GuidRepresentation.Standard`. By default the driver maps `Guid` to `BsonBinaryData` subtype 3 (legacy C# representation, byte-swapped). ABP forces subtype 4 (RFC 4122), which is what modern MongoDB tooling expects.
+
+The conventional registrar (`AbpMongoDbConventionalRegistrar`) wires every `IRepository<TEntity>` to the matching `MongoDbRepository<TContext, TEntity>` once an `AbpMongoDbContext` registers entities.
+
+## `IAbpMongoDbContext`
+
+```csharp Volo/Abp/MongoDB/IAbpMongoDbContext.cs
+public interface IAbpMongoDbContext
+{
+    IMongoClient Client { get; }
+    IMongoDatabase Database { get; }
+    IMongoCollection<T> Collection<T>();
+    IClientSessionHandle? SessionHandle { get; }
+}
+```
+
+`AbpMongoDbContext` is the abstract base class:
+
+```csharp Volo/Abp/MongoDB/AbpMongoDbContext.cs
+public abstract class AbpMongoDbContext : IAbpMongoDbContext, ITransientDependency
+{
+    public IAbpLazyServiceProvider LazyServiceProvider { get; set; } = default!;
+    public IMongoModelSource ModelSource { get; set; } = default!;
+
+    public IMongoClient Client { get; private set; } = default!;
+    public IMongoDatabase Database { get; private set; } = default!;
+    public IClientSessionHandle? SessionHandle { get; private set; }
+
+    protected internal virtual void CreateModel(IMongoModelBuilder modelBuilder) { }
+
+    public virtual void InitializeDatabase(
+        IMongoDatabase database, IMongoClient client, IClientSessionHandle? sessionHandle)
+    {
+        Database = database; Client = client; SessionHandle = sessionHandle;
+    }
+
+    public virtual IMongoCollection<T> Collection<T>()
+        => Database.GetCollection<T>(GetCollectionName<T>());
+
+    protected virtual string GetCollectionName<T>() => GetEntityModel<T>().CollectionName;
+
+    protected virtual IMongoEntityModel GetEntityModel<TEntity>()
+    {
+        var model = ModelSource.GetModel(this).Entities.GetOrDefault(typeof(TEntity));
+        if (model == null)
+            throw new AbpException("Could not find a model for given entity type: "
+                + typeof(TEntity).AssemblyQualifiedName);
+        return model;
+    }
+}
+```
+
+A concrete `DbContext` declares its entities inside `CreateModel`:
+
+```csharp
+[ConnectionStringName("Default")]
+public class MyAppMongoDbContext : AbpMongoDbContext, IHasEventOutbox
+{
+    public IMongoCollection<Book> Books => Collection<Book>();
+    public IMongoCollection<OutgoingEventRecord> OutgoingEvents => Collection<OutgoingEventRecord>();
+
+    protected override void CreateModel(IMongoModelBuilder modelBuilder)
+    {
+        base.CreateModel(modelBuilder);
+        modelBuilder.ConfigureEventOutbox();
+        modelBuilder.Entity<Book>(b => b.CollectionName = "Books");
+    }
+}
+```
+
+### `IHasMongoIndexManagerAction`
+
+Entity models can register index builders that run when the collection is first accessed:
+
+```csharp Volo/Abp/MongoDB/IHasMongoIndexManagerAction.cs
+public interface IHasMongoIndexManagerAction
+{
+    Action<IMongoIndexManager<BsonDocument>>? IndexesAction { get; set; }
+}
+```
+
+```csharp
+modelBuilder.Entity<Book>(b =>
+{
+    b.CollectionName = "Books";
+    b.ConfigureIndexes(indexes =>
+    {
+        indexes.CreateOne(new CreateIndexModel<BsonDocument>(
+            Builders<BsonDocument>.IndexKeys.Ascending("Name"),
+            new CreateIndexOptions { Unique = true }));
+    });
+});
+```
+
+### `IHasBsonClassMap` and `IHasCreateCollectionOptions`
+
+```csharp Volo/Abp/MongoDB/IHasBsonClassMap.cs
+public interface IHasBsonClassMap { BsonClassMap GetMap(); }
+```
+
+```csharp Volo/Abp/MongoDB/IHasCreateCollectionOptions.cs
+public interface IHasCreateCollectionOptions
+{
+    CreateCollectionOptions<BsonDocument> CreateCollectionOptions { get; }
+}
+```
+
+Implement these on a model builder to provide an explicit `BsonClassMap<TEntity>` (instead of letting the driver auto-discover one) or to set capped/time-series options.
+
+### `MongoCollectionAttribute`
+
+```csharp Volo/Abp/MongoDB/MongoCollectionAttribute.cs
+public class MongoCollectionAttribute : Attribute
+{
+    public string? CollectionName { get; set; }
+    public MongoCollectionAttribute() { }
+    public MongoCollectionAttribute(string collectionName) { CollectionName = collectionName; }
+}
+```
+
+When an entity carries `[MongoCollection("Books")]` the conventional registrar uses that name unless overridden by the model builder.
+
+## Options
+
+### `AbpMongoDbContextOptions`
+
+```csharp Volo/Abp/MongoDB/AbpMongoDbContextOptions.cs
+public class AbpMongoDbContextOptions
+{
+    public Action<MongoClientSettings>? MongoClientSettingsConfigurer { get; set; }
+    internal Dictionary<MultiTenantDbContextType, Type> DbContextReplacements { get; }
+}
+```
+
+`MongoClientSettingsConfigurer` is the canonical extension point for cluster, retry, and TLS tweaks:
+
+```csharp
+Configure<AbpMongoDbContextOptions>(options =>
+{
+    options.MongoClientSettingsConfigurer = settings =>
+    {
+        settings.MaxConnectionPoolSize = 200;
+        settings.RetryReads = true;
+        settings.RetryWrites = true;
+    };
+});
+```
+
+`DbContextReplacements` is the multi-tenancy hook (`MultiTenancySides.Host`/`Tenant`) and is consumed by `IAbpMongoClientFactory`/`UnitOfWorkMongoDbContextProvider`.
+
+### `AbpMongoDbOptions`
+
+```csharp Volo/Abp/MongoDB/AbpMongoDbOptions.cs
+public class AbpMongoDbOptions
+{
+    public bool UseAbpClockHandleDateTime { get; set; } = true;
+}
+```
+
+When `UseAbpClockHandleDateTime = true` (the default), ABP registers `AbpMongoDbDateTimeSerializer` so that DateTimes are normalised through `IClock` on read and write — the MongoDB counterpart to `AbpDateTimeValueConverter`.
+
+### Collection prefix
+
+```csharp Volo/Abp/MongoDB/AbpMongoModelBuilderConfigurationOptions.cs
+public class AbpMongoModelBuilderConfigurationOptions
+{
+    public string CollectionPrefix { get; set; }
+    public AbpMongoModelBuilderConfigurationOptions(string collectionPrefix = "") { /* ... */ }
+}
+```
+
+The prefix is passed into your `DbContext` model builder so collection names become `{prefix}{name}` (e.g. `AbpBooks`, matching the EF Core `AbpCommonDbProperties.DbTablePrefix` convention).
+
+## `MongoDbRepository`
+
+```csharp Domain/Repositories/MongoDB/IMongoDbRepository.cs
+public interface IMongoDbRepository<TEntity> : IRepository<TEntity>
+    where TEntity : class, IEntity
+{
+    Task<IMongoDatabase> GetDatabaseAsync(CancellationToken cancellationToken = default);
+    Task<IMongoCollection<TEntity>> GetCollectionAsync(CancellationToken cancellationToken = default);
+    Task<IQueryable<TEntity>> GetQueryableAsync(
+        CancellationToken cancellationToken = default, AggregateOptions? options = null);
+    Task<IAggregateFluent<TEntity>> GetAggregateAsync(
+        CancellationToken cancellationToken = default, AggregateOptions? options = null);
+}
+```
+
+```csharp Domain/Repositories/MongoDB/MongoDbRepository.cs (excerpt)
+public class MongoDbRepository<TMongoDbContext, TEntity> : RepositoryBase<TEntity>, IMongoDbRepository<TEntity>
+    where TMongoDbContext : IAbpMongoDbContext
+    where TEntity : class, IEntity
+{
+    public virtual async Task<IMongoCollection<TEntity>> GetCollectionAsync(
+        CancellationToken cancellationToken = default)
+    {
+        return (await GetDbContextAsync(GetCancellationToken(cancellationToken))).Collection<TEntity>();
+    }
+
+    public virtual async Task<IMongoDatabase> GetDatabaseAsync(
+        CancellationToken cancellationToken = default)
+    {
+        return (await GetDbContextAsync(GetCancellationToken(cancellationToken))).Database;
+    }
+
+    protected async Task<IClientSessionHandle?> GetSessionHandleAsync(
+        CancellationToken cancellationToken = default)
+    {
+        return (await GetDbContextAsync(GetCancellationToken(cancellationToken))).SessionHandle;
+    }
+
+    protected Task<TMongoDbContext> GetDbContextAsync(CancellationToken cancellationToken = default)
+    {
+        if (!EntityHelper.IsMultiTenant<TEntity>())
+            using (CurrentTenant.Change(null))
+                return DbContextProvider.GetDbContextAsync(cancellationToken);
+
+        return DbContextProvider.GetDbContextAsync(cancellationToken);
+    }
+}
+```
+
+The repository:
+
+- Always resolves the `DbContext` through `IMongoDbContextProvider<TContext>` so the current UoW shares one client/session.
+- Forces a null tenant scope for non-multi-tenant entities.
+- Applies global filters via `IMongoDbRepositoryFilterer<TEntity>` on every read.
+- Publishes entity events through the current UoW, mirroring `AbpDbContext.PublishEntityEvents`.
+
+### Bulk operations
+
+```csharp Domain/Repositories/MongoDB/IMongoDbBulkOperationProvider.cs
+public interface IMongoDbBulkOperationProvider
+{
+    Task InsertManyAsync<TEntity>(IMongoDbRepository<TEntity> repository,
+        IEnumerable<TEntity> entities, bool autoSave, CancellationToken cancellationToken)
+        where TEntity : class, IEntity;
+    Task UpdateManyAsync<TEntity>(IMongoDbRepository<TEntity> repository,
+        IEnumerable<TEntity> entities, bool autoSave, CancellationToken cancellationToken)
+        where TEntity : class, IEntity;
+    Task DeleteManyAsync<TEntity>(IMongoDbRepository<TEntity> repository,
+        IEnumerable<TEntity> entities, bool autoSave, CancellationToken cancellationToken)
+        where TEntity : class, IEntity;
+}
+```
+
+If you need bulk write semantics beyond `InsertManyAsync(IEnumerable<T>)`, replace this service with one that uses MongoDB's `BulkWrite` API.
+
+## `MongoDbRepositoryFilterer`
+
+```csharp Domain/Repositories/MongoDB/MongoDbRepositoryFilterer.cs
+public class MongoDbRepositoryFilterer<TEntity> : IMongoDbRepositoryFilterer<TEntity>
+    where TEntity : class, IEntity
+{
+    public virtual Task AddGlobalFiltersAsync(List<FilterDefinition<TEntity>> filters)
+    {
+        if (typeof(ISoftDelete).IsAssignableFrom(typeof(TEntity)) && DataFilter.IsEnabled<ISoftDelete>())
+            filters.Add(Builders<TEntity>.Filter.Eq(e => ((ISoftDelete)e).IsDeleted, false));
+
+        if (typeof(IMultiTenant).IsAssignableFrom(typeof(TEntity)))
+        {
+            var tenantId = CurrentTenant.Id;
+            filters.Add(Builders<TEntity>.Filter.Eq(e => ((IMultiTenant)e).TenantId, tenantId));
+        }
+
+        return Task.CompletedTask;
+    }
+}
+```
+
+The filterer reads the **same** `IDataFilter` instance that the EF Core integration uses, so `_dataFilter.Disable<ISoftDelete>()` toggles both providers in lock-step. The keyed variant (`MongoDbRepositoryFilterer<TEntity, TKey>`) adds `CreateEntityFilterAsync(TKey)`, `CreateEntityFilterAsync(TEntity, withConcurrencyStamp)`, and `CreateEntitiesFilterAsync(IEnumerable<TKey>)` helpers used by the repository's CRUD path.
+
+## LINQ method support
+
+`MongoDbRepository.GetQueryableAsync()` returns an `IMongoQueryable<TEntity>`. The driver translates a subset of LINQ into the MongoDB aggregation framework.
+
+| Method | Translation |
+| --- | --- |
+| `Where`, `Select`, `OrderBy`, `ThenBy`, `Skip`, `Take` | Pipeline `$match`, `$project`, `$sort`, `$skip`, `$limit`. |
+| `GroupBy`, `Aggregate` | `$group` (single-key only). |
+| `Distinct` | `$group { _id: $expression }` then `$replaceRoot`. |
+| `Count`, `LongCount`, `Any`, `All` | Server-side aggregation. |
+| `Sum`, `Average`, `Min`, `Max` | Server-side `$sum`, `$avg`, `$min`, `$max`. |
+| `Join` | **Not** supported — use `$lookup` via `GetAggregateAsync`. |
+| `FirstOrDefault`, `SingleOrDefault` | Server-side pipeline + client-side projection. |
+| `ToListAsync`, `ToArrayAsync`, `ToDictionaryAsync` | Driver-provided async overloads (via `IAsyncCursorSource`). |
+| Async LINQ (`AnyAsync`, `CountAsync`, ...) | Implemented by ABP's `MongoDbAsyncQueryableProvider`. |
+
+For anything more complex use `GetAggregateAsync()` and write pipeline stages directly.
+
+## Distributed events: outbox / inbox
+
+```csharp DistributedEvents/IHasEventOutbox.cs
+public interface IHasEventOutbox : IAbpMongoDbContext
+{
+    IMongoCollection<OutgoingEventRecord> OutgoingEvents { get; }
+}
+```
+
+`MongoDbContextEventOutbox<TDbContext>` implements ABP's `IEventOutbox` against the collection. Configure your `DbContext` with `modelBuilder.ConfigureEventOutbox()` / `ConfigureEventInbox()`, then register the outbox in the distributed-event configuration:
+
+```csharp DistributedEvents/MongoDbOutboxConfigExtensions.cs
+public static void UseDbContext<TDbContext>(this OutboxConfig outboxConfig)
+    where TDbContext : IHasEventOutbox
+{
+    outboxConfig.ImplementationType = typeof(IMongoDbContextEventOutbox<TDbContext>);
+    outboxConfig.DatabaseName = ConnectionStringNameAttribute.GetConnStringName<TDbContext>();
+}
+```
+
+The pattern is symmetric with the EF Core outbox — the event row is written in the same UoW as the entity change, so commit is atomic at the collection level.
+
+## Connection-string probe
+
+```csharp Volo/Abp/MongoDB/ConnectionStrings/MongoDBConnectionStringChecker.cs
+[Dependency(ReplaceServices = true)]
+public class MongoDBConnectionStringChecker : IConnectionStringChecker, ITransientDependency
+{
+    public virtual Task<AbpConnectionStringCheckResult> CheckAsync(string connectionString)
+    {
+        try
+        {
+            var mongoUrl = MongoUrl.Create(connectionString);
+            var client = new MongoClient(mongoUrl);
+            client.GetDatabase(mongoUrl.DatabaseName);
+            return Task.FromResult(new AbpConnectionStringCheckResult
+            {
+                Connected = true, DatabaseExists = true
+            });
+        }
+        catch (Exception)
+        {
+            return Task.FromResult(new AbpConnectionStringCheckResult());
+        }
+    }
+}
+```
+
+MongoDB databases are auto-created on first write, so the probe reports `DatabaseExists = true` whenever the URL parses and the client constructs successfully.
+
+## Diagram
+
+```mermaid
+flowchart LR
+    Resolver[IConnectionStringResolver] -->|connection string| Factory[AbpMongoClientFactory]
+    Factory --> Client[IMongoClient]
+    Client --> Db[IMongoDatabase]
+    Provider[IMongoDbContextProvider] -->|join UoW| UoW[UnitOfWorkManager.Current]
+    Provider --> Ctx[AbpMongoDbContext]
+    Ctx --> Db
+    Repo[MongoDbRepository] --> Provider
+    Repo --> Filterer[MongoDbRepositoryFilterer]
+    Filterer -->|reads| DataFilter[(IDataFilter)]
+    Filterer -->|reads| Tenant[(ICurrentTenant)]
+    Ctx -->|writes| Outbox[(OutgoingEventRecord)]
+    Outbox --> EventOutbox[MongoDbContextEventOutbox]
+    Ctx -->|events| UoW
+    UoW -->|publish after commit| Bus[IUnitOfWorkEventPublisher]
+```
+
+## Related pages
+
+- [Data Module](/framework/data/data-module) — connection strings and `IDataFilter`.
+- [Unit of Work](/framework/data/unit-of-work) — how `IMongoDbContextProvider` reuses the same UoW database API.
+- [EF Core](/framework/data/entity-framework-core) — sibling provider with parallel concepts.

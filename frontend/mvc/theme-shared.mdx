@@ -1,0 +1,497 @@
+---
+title: "@abp/aspnetcore.mvc.ui.theme.shared — Theme Shared Pack"
+sidebarTitle: "Theme Shared Pack"
+description: "Reference for @abp/aspnetcore.mvc.ui.theme.shared: SweetAlert2 abp.message overrides, the AbpToastService, abp.ModalManager, datatable / daterange / widget-manager / jquery-form extensions, authentication-state listener, and UI extensions."
+---
+
+[`@abp/aspnetcore.mvc.ui.theme.shared`](https://github.com/abpframework/abp/tree/dev/npm/packs/aspnetcore.mvc.ui.theme.shared)
+is the home of every theme-agnostic Bootstrap-based client-side helper in the MVC stack. The
+npm pack itself is a thin meta-package — the **actual JavaScript** ships from the C# project
+[`Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared)
+under
+[`wwwroot/libs/abp/aspnetcore-mvc-ui-theme-shared/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared/wwwroot/libs/abp/aspnetcore-mvc-ui-theme-shared)
+and is delivered to the browser through MVC's bundling pipeline. The npm pack's only job is to
+declare the third-party dependencies that the C# theme expects to find under
+`node_modules` / `wwwroot/libs`.
+
+```json packs/aspnetcore.mvc.ui.theme.shared/package.json
+{
+  "version": "10.1.0",
+  "name": "@abp/aspnetcore.mvc.ui.theme.shared",
+  "dependencies": {
+    "@abp/aspnetcore.mvc.ui":                "~10.1.0",
+    "@abp/bootstrap":                        "~10.1.0",
+    "@abp/bootstrap-datepicker":             "~10.1.0",
+    "@abp/bootstrap-daterangepicker":        "~10.1.0",
+    "@abp/datatables.net-bs5":               "~10.1.0",
+    "@abp/font-awesome":                     "~10.1.0",
+    "@abp/jquery-form":                      "~10.1.0",
+    "@abp/jquery-validation-unobtrusive":    "~10.1.0",
+    "@abp/lodash":                           "~10.1.0",
+    "@abp/luxon":                            "~10.1.0",
+    "@abp/malihu-custom-scrollbar-plugin":   "~10.1.0",
+    "@abp/moment":                           "~10.1.0",
+    "@abp/select2":                          "~10.1.0",
+    "@abp/sweetalert2":                      "~10.1.0",
+    "@abp/timeago":                          "~10.1.0"
+  }
+}
+```
+
+Every line above is the npm-side mirror of a `<script src="/libs/...">` tag the Theme Shared
+contributor emits at runtime.
+
+## What ships from `wwwroot/libs/abp/aspnetcore-mvc-ui-theme-shared/`
+
+| Folder | File | Provides |
+| --- | --- | --- |
+| `authentication-state/` | `authentication-state-listener.js` | Cross-tab sign-in / sign-out sync using `localStorage`. |
+| `bootstrap/` | `dom-event-handlers.js` | Forms / scripts initializers, datepicker glue. |
+| `bootstrap/` | `modal-manager.js` | `abp.ModalManager` (modal-from-URL viewer with form integration). |
+| `datatables/` | `datatables-extensions.js` | `recordActions` and `rowActions` DataTables plugins, record-action dropdowns. |
+| `date-range-picker/` | `date-range-picker-extensions.js` | `abp.libs.bootstrapDateRangePicker` factory helpers. |
+| `jquery-form/` | `jquery-form-extensions.js` | `$.fn.abpAjaxForm` — validation + busy buttons + abp.ajax error handling. |
+| `jquery/` | `jquery-extensions.js` | `$.fn.buttonBusy`, `$.fn.findWithSelf`, `serializeFormToObject`, anti-forgery `$.ajaxSetup`. |
+| `jquery/` | `widget-manager.js` | `abp.WidgetManager` + the `abp.widgets.*` registry. |
+| `sweetalert2/` | `abp-sweetalert2.js` | Replaces `abp.message.*` stubs with SweetAlert2 dialogs. |
+| `toast/` | `abp-toast.js` | `AbpToastService` Toastr-compatible toast notification surface. |
+| (root) | `ui-extensions.js` | `abp.ui.extensions.entityActions` / `tableColumns` extension registries. |
+
+The rest of this page walks through the five most consequential files.
+
+## SweetAlert2 — replacing the `abp.message` stubs
+
+`@abp/core` ships `abp.message.info / success / warn / error / confirm / prompt` as no-op
+warnings. The Theme Shared pack replaces all of them with SweetAlert2 dialogs.
+
+```js sweetalert2/abp-sweetalert2.js
+var abp = abp || {};
+(function ($) {
+    if (!Swal || !$) { return; }
+
+    abp.libs = abp.libs || {};
+    abp.libs.sweetAlert = {
+        config: {
+            'default': {},
+            info:    { icon: 'info' },
+            success: { icon: 'success' },
+            warn:    { icon: 'warning' },
+            error:   { icon: 'error' },
+            confirm: { icon: 'warning',  title: 'Are you sure?',  showCancelButton: true, reverseButtons: true },
+            prompt:  { icon: 'question', input: 'text',           showCancelButton: true, reverseButtons: true }
+        }
+    };
+
+    abp.utils.htmlEscape = abp.utils.htmlEscape || function (str) { return str; };
+
+    var showMessage = function (type, message, title) {
+        var opts = $.extend(
+            {},
+            abp.libs.sweetAlert.config['default'],
+            abp.libs.sweetAlert.config[type],
+            { title: title, html: abp.utils.htmlEscape(message).replace(/\n/g, '<br>') }
+        );
+        return $.Deferred(function ($dfd) {
+            Swal.fire(opts).then(function () { $dfd.resolve(); });
+        });
+    };
+
+    abp.message.info    = function (m, t) { return showMessage('info',    m, t); };
+    abp.message.success = function (m, t) { return showMessage('success', m, t); };
+    abp.message.warn    = function (m, t) { return showMessage('warn',    m, t); };
+    abp.message.error   = function (m, t) { return showMessage('error',   m, t); };
+```
+
+Two things to note:
+
+1. `$.Deferred` is returned, *not* a native `Promise`. That is deliberate — calling code such as
+   `.done(...)` (jQuery style) and `.then(...)` (native style) both work because jQuery
+   Deferreds implement both surfaces.
+2. The user-supplied `message` is HTML-escaped through `abp.utils.htmlEscape` (defined in
+   `@abp/core`). Newlines become `<br>`.
+
+`abp.message.confirm` and `abp.message.prompt` follow the same pattern — they merge
+`config['default']`, `config.confirm` / `config.prompt` and any user options, then resolve the
+deferred with the SweetAlert result value.
+
+### Bootstrap-localising the SweetAlert labels
+
+At the bottom of the same file, default button labels are taken from the `AbpUi` localisation
+resource:
+
+```js sweetalert2/abp-sweetalert2.js (bottom)
+abp.event.on('abp.configurationInitialized', function () {
+    var l = abp.localization.getResource('AbpUi');
+
+    abp.libs.sweetAlert.config.default.confirmButtonText = l('Ok');
+    abp.libs.sweetAlert.config.default.denyButtonText    = l('No');
+    abp.libs.sweetAlert.config.default.cancelButtonText  = l('Cancel');
+    abp.libs.sweetAlert.config.default.buttonsStyling    = false;
+    abp.libs.sweetAlert.config.default.customClass       = { /* btn classes */ };
+
+    abp.libs.sweetAlert.config.confirm.title = l('AreYouSure');
+});
+```
+
+The whole block runs *after* `abp.event.trigger('abp.configurationInitialized')` so that
+`abp.localization` is already populated.
+
+## Toastr-style toasts — `AbpToastService`
+
+Sibling of SweetAlert, `abp-toast.js` defines an `AbpToastService` "constructor function" that
+manages its own toast container element and a list of live toasts.
+
+```js toast/abp-toast.js (top)
+function AbpToastService(globalOptions) {
+    if (!AbpToastService.defaultOptions) {
+        AbpToastService.defaultOptions = {
+            closable: true,
+            sticky:   false,
+            life:     5000,
+            tapToDismiss: false,
+            containerKey: undefined,
+            iconClass:    undefined,
+            position: { top: 'auto', right: '30px', bottom: '30px', left: 'auto' }
+        };
+    }
+
+    const containerId = globalOptions?.containerKey
+        ? `toast-container-${globalOptions.containerKey}`
+        : 'toast-container';
+
+    this.container = document.getElementById(containerId);
+    if (!this.container) {
+        this.container = document.createElement('div');
+        this.container.id        = containerId;
+        this.container.className = 'abp-toast-container';
+        document.body.appendChild(this.container);
+    }
+
+    this.toasts        = [];
+    this.lastId        = 0;
+    this.globalOptions = this.extend({}, AbpToastService.defaultOptions, globalOptions);
+    this.updateContainerPosition();
+}
+```
+
+`AbpToastService.prototype.getIconClass` maps a severity → Font Awesome icon:
+
+```js toast/abp-toast.js
+AbpToastService.prototype.getIconClass = function(severity, options) {
+    if (options.iconClass) { return options.iconClass; }
+
+    const icons = {
+        success: 'fa fa-check',
+        info:    'fa fa-info-circle',
+        warning: 'fa fa-exclamation-triangle',
+        error:   'fa fa-exclamation-circle'
+    };
+    return icons[severity] || 'fa fa-exclamation-triangle';
+};
+```
+
+The HTML for a toast — built with `createToastElement` — is hand-rolled (no Toastr dependency),
+so the pack stays standalone. The pattern is `abp.notify.success(message)` ⇒
+`AbpToastService.show('success', message)`.
+
+## Modal manager — `abp.ModalManager`
+
+`bootstrap/modal-manager.js` is the canonical "AJAX modal" implementation MVC pages use. Each
+manager opens one modal whose body is fetched from `viewUrl` and rendered in a freshly created
+`<div id="Abp_Modal_xxx">`.
+
+```js bootstrap/modal-manager.js
+$.validator.defaults.ignore = '';
+
+abp.ModalManager = (function () {
+    var CallbackList = function () {
+        var _callbacks = [];
+        return {
+            add:        function (cb) { _callbacks.push(cb); },
+            triggerAll: function (thisObj, args) {
+                for (var i = 0; i < _callbacks.length; i++) {
+                    _callbacks[i].apply(thisObj, args);
+                }
+            }
+        };
+    };
+
+    return function (options) {
+        if (typeof options === 'string') { options = { viewUrl: options }; }
+
+        var _options          = options;
+        var _$modalContainer  = null;
+        var _$modal           = null;
+        var _$form            = null;
+        var _modalId          = 'Abp_Modal_' + Math.floor(Math.random() * 1000000) + new Date().getTime();
+        var _onOpenCallbacks  = new CallbackList();
+        var _onCloseCallbacks = new CallbackList();
+        var _onResultCallbacks= new CallbackList();
+```
+
+Lifecycle of one modal:
+
+| Step | Code path | Notes |
+| --- | --- | --- |
+| Init | `_createContainer()` → prepend `<div id="Abp_Modal_xxx">` to `<body>`. | Container is per-instance, allowing nested modals. |
+| Fetch | `abp.ajax({url: viewUrl})` populates the container with HTML. | Server-rendered modal body. |
+| Wire form | `_$form.abpAjaxForm()`, `needConfirmationOnUnsavedClose()`. | If a `<form>` is found inside the modal. |
+| Show | `_$modal.modal({backdrop: 'static'})`. | Bootstrap-native open. |
+| `shown.bs.modal` | First text input focused; backdrop `z-index` adjusted; `onOpen` callbacks run. | Skips focus for date pickers. |
+| `abp-ajax-success` | `setResult(...)` → `onResult` callbacks run → modal closes. | Returned from `$.fn.abpAjaxForm`. |
+| `hidden.bs.modal` | Container removed; `onClose` callbacks run. | Cleanup. |
+
+Consumers usually instantiate one manager per modal partial:
+
+```js
+var createUserModal = new abp.ModalManager('/Users/CreateModal');
+createUserModal.onResult(function () { dataTable.ajax.reload(); });
+$('#btn-new-user').click(function () { createUserModal.open({ tenantId: '...' }); });
+```
+
+## DataTables extensions
+
+`datatables/datatables-extensions.js` adds two `dataTableExt` field types — `recordActions` and
+`rowActions` — that produce a Bootstrap dropdown of actions per row. The plugin lets MVC pages
+declare action columns with rich metadata:
+
+```js
+{
+    rowAction: {
+        items: [
+            { text: 'Edit',   visible: abp.auth.isGranted('MyApp.Books.Edit'), action: function (data) { editModal.open({id: data.record.id}); } },
+            { divider: true },
+            { text: 'Delete', confirmMessage: 'Are you sure?', action: deleteFn }
+        ]
+    }
+}
+```
+
+`visible` can be a literal or a function returning a literal, `divider: true` adds a separator,
+and the `action` is wired with a click handler that closes the dropdown before invoking. The
+implementation lives in
+[`datatables/datatables-extensions.js`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared/wwwroot/libs/abp/aspnetcore-mvc-ui-theme-shared/datatables/datatables-extensions.js).
+
+## Date-range picker
+
+`date-range-picker/date-range-picker-extensions.js` registers `abp.libs.bootstrapDateRangePicker`
+with three factory helpers — `createDatePicker(options)`, `createSinglePicker(options)`,
+`createDateRangePicker(options)`. Each builds a Bootstrap form-group around a
+`<abp-date-picker>` / `<abp-date-range-picker>` custom element, attaches the
+`bootstrap-daterangepicker` jQuery plug-in and propagates change events to the right input.
+`getOptions` / `getFormattedValue` are paired functions used by the form-validation hook to
+round-trip values to the server in the expected format. See
+[`date-range-picker-extensions.js`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared/wwwroot/libs/abp/aspnetcore-mvc-ui-theme-shared/date-range-picker/date-range-picker-extensions.js)
+for the full source.
+
+## Forms and busy buttons
+
+`jquery/jquery-extensions.js` defines the `$.fn.buttonBusy` plug-in — every form submit toggles
+button icons and `disabled` state:
+
+```js jquery/jquery-extensions.js
+$.fn.buttonBusy = function (isBusy) {
+    return $(this).each(function () {
+        var $button         = $(this);
+        var $icon           = $button.find('i');
+        var $buttonInnerSpan= $button.find('span');
+
+        if (isBusy === undefined) { isBusy = true; }
+
+        if (isBusy) {
+            if ($button.hasClass('button-busy')) { return; }
+
+            $button.attr('disabled', 'disabled');
+
+            if ($icon.length) {
+                $button.data('iconOriginalClasses', $icon.attr('class'));
+                $icon.removeClass();
+                $icon.addClass('fa fa-spin fa-spinner');
+            }
+
+            if ($buttonInnerSpan.length && $button.attr('data-busy-text')) {
+                $button.data('buttonOriginalText', $buttonInnerSpan.html());
+                if ($button.data('busy-text-is-html')) { $buttonInnerSpan.html($button.attr('data-busy-text')); }
+                else                                   { $buttonInnerSpan.text($button.attr('data-busy-text')); }
+            }
+            $button.addClass('button-busy');
+        } else { /* restore icon/text, remove disabled */ }
+    });
+};
+```
+
+The companion file `jquery-form/jquery-form-extensions.js` wires `buttonBusy` into the
+`$.fn.abpAjaxForm` lifecycle:
+
+```js jquery-form/jquery-form-extensions.js
+$.fn.abpAjaxForm = function (userOptions) {
+    var $form = $(this);
+    userOptions = $.extend({
+        formSubmitting: {
+            disableSubmitButtonBusy:  false,
+            disableOtherButtonsBusy:  false,
+            $excludedBusyButtons:     {}
+        }
+    }, userOptions || {});
+
+    var options = $.extend({}, $.fn.abpAjaxForm.defaults, userOptions);
+
+    options.beforeSubmit = function (arr, $form) {
+        if ((userOptions.beforeSubmit && userOptions.beforeSubmit.apply(this, arguments)) === false) { return false; }
+        if (!$form.valid()) { return false; }
+
+        if (!userOptions.formSubmitting.disableSubmitButtonBusy) {
+            var submitButtons = $form.find("button[type=submit]").not(userOptions.formSubmitting.$excludedBusyButtons);
+            if (submitButtons.length === 1)      { submitButtons.buttonBusy(true); }
+            else if (submitButtons.length > 1)   { $(document.activeElement).buttonBusy(true); }
+        }
+        return true;
+    };
+
+    options.error = function (jqXhr) {
+        if ((userOptions.error && userOptions.error.apply(this, arguments)) === false) { return; }
+
+        if (jqXhr.getResponseHeader('_AbpErrorFormat') === 'true') {
+            abp.ajax.logError(jqXhr.responseJSON.error);
+            var messagePromise = abp.ajax.showError(jqXhr.responseJSON.error);
+            if (jqXhr.status === 401) {
+                abp.ajax.handleUnAuthorizedRequest(messagePromise);
+            }
+        } else {
+            abp.ajax.handleErrorStatusCode(jqXhr.status);
+        }
+    };
+```
+
+The error path is the canonical ABP behaviour:
+
+| Server header | Behaviour |
+| --- | --- |
+| `_AbpErrorFormat: true` | The body is a structured `error` object — log + show SweetAlert. |
+| 401 | After dismissing the message, kick off `handleUnAuthorizedRequest` (reload, redirect to login). |
+| Anything else | `handleErrorStatusCode(status)` shows a generic localised message. |
+
+## Widget manager
+
+`jquery/widget-manager.js` powers the `<abp-widget>` tag helper. Each widget is a self-contained
+Razor component that registers itself in `abp.widgets.<WidgetName>`. The manager scans the
+wrapper for `.abp-widget-wrapper` elements and instantiates the matching constructor.
+
+```js jquery/widget-manager.js (init core)
+abp.widgets = abp.widgets || {};
+
+abp.WidgetManager = function (opts) {
+    var publicApi = { init: init, refresh: refresh };
+
+    function init($widgets) {
+        if (!$widgets) {
+            if (opts.wrapper.hasClass('abp-widget-wrapper')) { $widgets = opts.wrapper; }
+            else                                              { $widgets = opts.wrapper.find('.abp-widget-wrapper'); }
+        }
+        $widgets.each(function () {
+            var $widget        = $(this);
+            $widget.data('abp-widget-manager', publicApi);
+            var widgetName     = $widget.attr('data-widget-name');
+            var widgetApiClass = abp.widgets[widgetName];
+            if (widgetApiClass) {
+                var widgetApi = new widgetApiClass($widget);
+                $widget.data('abp-widget-api', widgetApi);
+                if (widgetApi.init) { widgetApi.init(getFilters($widget)); }
+            }
+        });
+    }
+    // ... refresh() re-fetches widget HTML and re-runs init
+};
+```
+
+Widgets use this convention:
+
+```js
+abp.widgets.CmsReactionSelection = function ($widget) {
+    var widgetManager = $widget.data('abp-widget-manager');
+    return { init: function () { /* ... */ }, getFilters: function () { /* ... */ } };
+};
+```
+
+The `widgetManager.refresh($widget)` call re-fetches the widget HTML server-side and re-runs
+`init` — the CMS Kit reaction picker is the canonical user.
+
+## Authentication-state listener
+
+A small but important piece — cross-tab sign-in / sign-out sync via `localStorage`:
+
+```js authentication-state/authentication-state-listener.js
+(function () {
+    const stateKey = 'authentication-state-id';
+
+    window.addEventListener('load', function () {
+        if (!abp || !abp.currentUser) { return; }
+
+        if (!abp.currentUser.isAuthenticated) {
+            localStorage.removeItem(stateKey);
+        } else {
+            localStorage.setItem(stateKey, abp.currentUser.id);
+        }
+
+        window.addEventListener('storage', function (event) {
+            if (event.key !== stateKey || event.oldValue === event.newValue) { return; }
+
+            if (event.oldValue || !event.newValue) {
+                window.location.reload();
+            } else {
+                location.assign('/');
+            }
+        });
+    });
+}());
+```
+
+On sign-in the listener writes the current user id. Other tabs receive a `storage` event and:
+
+| Transition | Behaviour |
+| --- | --- |
+| `oldValue` present, `newValue` empty | User signed out — `window.location.reload()`. |
+| `oldValue` empty, `newValue` present | User signed in — `location.assign('/')`. |
+| `oldValue` present, `newValue` present (different id) | User switched — reload. |
+
+## UI extensions
+
+`ui-extensions.js` is the framework's entity-actions / column extensions registry:
+
+```js ui-extensions.js (top)
+abp.ui.extensions = abp.ui.extensions || {};
+
+abp.ui.extensions.ActionList = function () { return new abp.utils.common.LinkedList(); };
+abp.ui.extensions.ColumnList = function () { return new abp.utils.common.LinkedList(); };
+
+abp.ui.extensions.entityActions = (function () {
+    var _callbackLists = {};
+
+    function _get(name) {
+        var callbackList = _callbackLists[name];
+        if (!callbackList) { callbackList = _callbackLists[name] = []; }
+
+        return {
+            addContributor: _addContributor,
+            get actions()  { return _getActions(); }
+        };
+
+        function _addContributor(contributeCallback, order) {
+            if (order === undefined || order >= callbackList.length) { callbackList.push(contributeCallback); }
+            else if (order === 0)                                    { callbackList.unshift(contributeCallback); }
+            else                                                     { callbackList.splice(order, 0, contributeCallback); }
+        }
+```
+
+Modules use this surface to inject extra rows / columns into other modules' DataTables — e.g.
+the Identity module appends a "Manage Permissions" action to the Tenant Management table by
+registering a contributor under the name `'tenants.tenant'`.
+
+## See also
+
+- [@abp/core](/frontend/mvc/core-pack) — the stubs this pack replaces.
+- [MVC UI Pack](/frontend/mvc/aspnetcore-mvc-ui) — the umbrella pack.
+- [Basic Theme Pack](/frontend/mvc/theme-basic) — the concrete theme that pulls Theme Shared
+  into a default MVC application.
+- [3rd Party Libs](/frontend/mvc/third-party-libraries) — the 15 vendored packs this pack
+  declares as deps.

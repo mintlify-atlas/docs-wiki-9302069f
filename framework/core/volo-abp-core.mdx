@@ -1,0 +1,455 @@
+---
+title: "Volo.Abp.Core — The Framework Root Package"
+sidebarTitle: "Volo.Abp.Core"
+description: "Tour of Volo.Abp.Core: the AbpApplicationBase startup pipeline, IAbpApplication contracts, host environment, and every subdirectory under Volo/Abp/."
+---
+
+## Purpose
+
+`Volo.Abp.Core` is the **single, irreducible root** of the ABP framework. Every other ABP
+package — persistence, MVC, multi-tenancy, identity — transitively depends on this assembly.
+It owns the application bootstrap pipeline (`AbpApplicationBase`), the module system
+(`AbpModule`, `IModuleLoader`), the dependency-injection abstractions (`ITransientDependency`,
+`ConventionalRegistrarBase`), the dynamic-proxy interception surface (`IAbpInterceptor`,
+`ProxyHelper`), the cross-cutting primitives (`Check`, `BusinessException`, `AsyncHelper`),
+and a handful of small helper namespaces (`IO`, `Content`, `Text`, `Bundling`, `Tracing`).
+
+Everything in this package lives under [`framework/src/Volo.Abp.Core/Volo/Abp/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.Core/Volo/Abp).
+This page enumerates the top-level files and subdirectories, then dives into the
+**application bootstrap types** that every ABP host instantiates exactly once.
+
+<Info>
+The companion package `Volo.Abp` is a thin meta-package that adds nothing of its own — it only
+`ProjectReference`s `Volo.Abp.Core`. See [Volo.Abp meta-package](./volo-abp-meta-package).
+</Info>
+
+## File and folder inventory
+
+### Top-level files (`Volo/Abp/*.cs`)
+
+These types sit directly in the `Volo.Abp` namespace and are the most commonly imported names.
+
+| File | Type | Role |
+| --- | --- | --- |
+| `AbpApplicationBase.cs` | `abstract class AbpApplicationBase : IAbpApplication` | Hosts the module pipeline; runs `LoadModules → ConfigureServices → InitializeModules → ShutdownModules`. |
+| `AbpApplicationFactory.cs` | `static class AbpApplicationFactory` | Factory methods — `Create<T>()`, `CreateAsync<T>(IServiceCollection)`, etc. |
+| `AbpApplicationWithInternalServiceProvider.cs` | `internal class` | App that builds its own `ServiceCollection` (CLI tools, tests). |
+| `AbpApplicationWithExternalServiceProvider.cs` | `internal class` | App driven by the .NET Generic Host's `IServiceCollection`. |
+| `AbpApplicationCreationOptions.cs` | `class` | Carries `Services`, `PlugInSources`, `Configuration`, `SkipConfigureServices`, `ApplicationName`, `Environment`. |
+| `IAbpApplication.cs` | `interface` | Public contract: `StartupModuleType`, `Services`, `ServiceProvider`, `ConfigureServicesAsync()`, `ShutdownAsync()`. |
+| `IAbpApplicationWithInternalServiceProvider.cs` | `interface` | Adds `Initialize()` / `InitializeAsync()` that build the SP internally. |
+| `IAbpApplicationWithExternalServiceProvider.cs` | `interface` | Adds `Initialize(IServiceProvider)` that accepts an external SP. |
+| `IAbpHostEnvironment.cs` / `AbpHostEnvironment.cs` | `interface` / `class` | Carries the `EnvironmentName` before `IHostEnvironment` is bound. |
+| `AbpHostEnvironmentExtensions.cs` | `static class` | `IsDevelopment()` / `IsStaging()` / `IsProduction()` helpers. |
+| `ApplicationInitializationContext.cs` | `class` | Passed to `OnApplicationInitialization`; carries the **scoped** `IServiceProvider`. |
+| `ApplicationShutdownContext.cs` | `class` | Passed to `OnApplicationShutdown`. |
+| `AbpException.cs` | `class : Exception` | Marker exception for framework-internal errors. |
+| `AbpInitializationException.cs` | `class : AbpException` | Wraps failures during `ConfigureServices` / module init. |
+| `AbpShutdownException.cs` | `class : AbpException` | Wraps failures during shutdown contributors. |
+| `BusinessException.cs` / `IBusinessException.cs` | exception | Domain-rule failures; carries `Code`, `Details`, `LogLevel`. |
+| `UserFriendlyException.cs` / `IUserFriendlyException.cs` | exception | Message intended for end-users. |
+| `Check.cs` | `static class` | Guard clauses: `NotNull`, `NotNullOrWhiteSpace`, `Range`, … |
+| `DisposeAction.cs` | `struct/class` | Lambda-based `IDisposable` wrapper. |
+| `AsyncDisposeFunc.cs` | `class` | Lambda-based `IAsyncDisposable`. |
+| `NullDisposable.cs` / `NullAsyncDisposable.cs` | `class` | No-op disposables (sentinel `.Instance`). |
+| `RandomHelper.cs` | `static class` | Thread-safe `GetRandom`, `GenerateRandomizedList`, etc. |
+| `NameValue.cs` / `NamedObject.cs` / `NamedAction.cs` | `class` | Generic "name + value/object/action" wrappers. |
+| `NamedTypeSelector.cs` | `class` | Pair of `Name` + `Func<Type,bool>` used by abstractions. |
+| `ISoftDelete.cs` | `interface` | Marker for entities with an `IsDeleted` flag. |
+| `IRemoteService.cs` | `interface` | Marker for application services exposed as remote endpoints. |
+| `RemoteServiceAttribute.cs` | `attribute` | Opt-out / opt-in `[RemoteService(false)]` on services. |
+| `IntegrationServiceAttribute.cs` | `attribute` | Marks a service as inter-microservice. |
+| `DisableAbpFeaturesAttribute.cs` | `attribute` | Bypasses cross-cutting concerns (UoW, audit, …) on a method. |
+| `IKeyedObject.cs` / `KeyedObjectHelper.cs` | `interface` / helper | Items that have an immutable string key. |
+| `ObjectHelper.cs` | `static class` | `TrySetProperty<T>`, deep-equality, etc. |
+
+### Subdirectories under `Volo/Abp/`
+
+| Folder | What lives there | Deep-dive page |
+| --- | --- | --- |
+| `Aspects/` | `AbpCrossCuttingConcerns`, `IAvoidDuplicateCrossCuttingConcerns` | [Aspects](./dynamic-proxy-and-aspects) |
+| `Bundling/` | `BundleContext`, `BundleDefinition`, `IBundleContributor` (UI bundle DSL) | — |
+| `Collections/` | `ITypeList<T>`, `TypeList<T>`, `NamedObjectList`, `NamedActionList` | [Reflection & Collections](./reflection-and-collections) |
+| `Content/` | `IRemoteStreamContent`, `RemoteStreamContent` | [IO & Content](./io-and-content) |
+| `DependencyInjection/` | `ITransientDependency`, `IScopedDependency`, `ISingletonDependency`, `ConventionalRegistrarBase`, `ExposeServicesAttribute`, `DependencyAttribute`, lazy/cached service providers | [DI](./dependency-injection) |
+| `DynamicProxy/` | `IAbpInterceptor`, `IAbpMethodInvocation`, `ProxyHelper`, `DynamicProxyIgnoreTypes` | [Aspects](./dynamic-proxy-and-aspects) |
+| `ExceptionHandling/` | `IHasErrorCode`, `IHasErrorDetails`, `IHasHttpStatusCode`, `IExceptionNotifier`, `ExceptionNotifier`, `IExceptionSubscriber`, `ILocalizeErrorMessage` | [Exceptions](./exception-handling) |
+| `Http/` | `MimeTypes`, `UrlHelpers` | — |
+| `IO/` | `FileHelper`, `DirectoryHelper` | [IO & Content](./io-and-content) |
+| `Internal/` | `InternalServiceCollectionExtensions` (the `AddCoreAbpServices` wiring), `Utf8Helper`, `Telemetry/` | — |
+| `Localization/` | `CultureHelper`, `LocalizationContext` | — |
+| `Logging/` | `IInitLogger`, `IInitLoggerFactory`, `AbpInitLogEntry`, `IHasLogLevel`, `IExceptionWithSelfLogging` | — |
+| `Modularity/` | `AbpModule`, `ModuleLoader`, `ModuleManager`, `DependsOnAttribute`, `AdditionalAssemblyAttribute`, `ServiceConfigurationContext`, `PlugIns/` | [Modularity](./modularity) |
+| `Options/` | `AbpOptionsFactory<T>`, `PreConfigureActionList<T>`, `AbpDynamicOptionsManager<T>`, `AbpUnnamedOptionsManager<T>` | [Options & Static Definitions](./options-and-static-definitions) |
+| `Reflection/` | `AssemblyHelper`, `AssemblyFinder`, `TypeFinder`, `TypeHelper`, `ReflectionHelper` | [Reflection](./reflection-and-collections) |
+| `SimpleStateChecking/` | `ISimpleStateChecker<T>`, `ISimpleStateCheckerManager<T>`, batch checkers and serializer | [Reflection](./reflection-and-collections) |
+| `StaticDefinitions/` | `IStaticDefinitionCache<TKey,TValue>`, `StaticDefinitionCache<,>` | [Options & Static Definitions](./options-and-static-definitions) |
+| `Studio/` | `AbpStudioAnalyzeHelper` (used by the ABP Studio static analyser) | — |
+| `Text/` | `StringHelper.ConvertFromBytesWithoutBom`, `Formatting/` | — |
+| `Threading/` | `AsyncHelper`, `OneTimeRunner`, `AsyncOneTimeRunner`, `KeyedLock`, `SemaphoreSlimExtensions`, `TaskCache` | [Threading & Async](./threading-and-async) |
+| `Tracing/` | `AbpCorrelationIdOptions`, `ICorrelationIdProvider`, `DefaultCorrelationIdProvider` | — |
+| `Validation/` | `DynamicMaxLengthAttribute`, `DynamicRangeAttribute`, `DynamicStringLengthAttribute` — validation attributes that read limits from a runtime constant table | — |
+
+There is **one more namespace** that belongs to this assembly but lives outside `Volo/`:
+`Microsoft/Extensions/DependencyInjection/Service​Collection*​Extensions.cs`. Twelve extension
+files there decorate `IServiceCollection` with `AddApplication<TModule>()`,
+`AddConventionalRegistrar`, `AddAssembly`, `AddObjectAccessor`, `PreConfigure<TOptions>`,
+`ReplaceConfiguration`, and the lifetime-event hooks.
+
+## The application bootstrap pipeline
+
+Every ABP host instantiates one of two factories:
+
+```csharp Volo/Abp/AbpApplicationFactory.cs
+public static IAbpApplicationWithInternalServiceProvider Create<TStartupModule>(
+    Action<AbpApplicationCreationOptions>? optionsAction = null)
+    where TStartupModule : IAbpModule
+{
+    return new AbpApplicationWithInternalServiceProvider(typeof(TStartupModule), optionsAction);
+}
+
+public static IAbpApplicationWithExternalServiceProvider Create<TStartupModule>(
+    [NotNull] IServiceCollection services,
+    Action<AbpApplicationCreationOptions>? optionsAction = null)
+    where TStartupModule : IAbpModule
+{
+    return new AbpApplicationWithExternalServiceProvider(typeof(TStartupModule), services, optionsAction);
+}
+```
+
+The **internal-SP** flavour is for console apps, unit tests, CLI tools — anywhere ABP also owns
+the `ServiceCollection`. The **external-SP** flavour is what `WebApplication.AddApplicationAsync<TModule>()`
+and `Host.UseAutofac()` plug into; the ASP.NET host owns the `IServiceCollection`.
+
+Both inherit from `AbpApplicationBase` whose constructor performs **eight discrete steps**
+([`AbpApplicationBase.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Core/Volo/Abp/AbpApplicationBase.cs#L38-L72)):
+
+```csharp Volo/Abp/AbpApplicationBase.cs
+internal AbpApplicationBase(
+    [NotNull] Type startupModuleType,
+    [NotNull] IServiceCollection services,
+    Action<AbpApplicationCreationOptions>? optionsAction)
+{
+    Check.NotNull(startupModuleType, nameof(startupModuleType));
+    Check.NotNull(services, nameof(services));
+
+    StartupModuleType = startupModuleType;
+    Services = services;
+
+    services.TryAddObjectAccessor<IServiceProvider>();                       // 1
+
+    var options = new AbpApplicationCreationOptions(services);
+    optionsAction?.Invoke(options);                                          // 2
+
+    ApplicationName = GetApplicationName(options);                           // 3
+
+    services.AddSingleton<IAbpApplication>(this);
+    services.AddSingleton<IApplicationInfoAccessor>(this);
+    services.AddSingleton<IModuleContainer>(this);                           // 4
+    services.AddSingleton<IAbpHostEnvironment>(new AbpHostEnvironment()
+    {
+        EnvironmentName = options.Environment
+    });
+
+    services.AddCoreServices();                                              // 5
+    services.AddCoreAbpServices(this, options);                              // 6
+
+    Modules = LoadModules(services, options);                                // 7
+
+    if (!options.SkipConfigureServices)
+    {
+        ConfigureServices();                                                 // 8
+    }
+}
+```
+
+| Step | Source line | What it does |
+| --- | --- | --- |
+| 1 | `services.TryAddObjectAccessor<IServiceProvider>()` | Registers a back-channel singleton that the bootstrap will fill once the SP is built (see `ObjectAccessor<T>`). |
+| 2 | `optionsAction?.Invoke(options)` | Caller mutates `PlugInSources`, `Configuration`, `Environment`, `ApplicationName`. |
+| 3 | `GetApplicationName(options)` | Falls back to `IConfiguration["ApplicationName"]`, then `Assembly.GetEntryAssembly().GetName().Name`. |
+| 4 | `AddSingleton<IAbpApplication>(this)` etc. | The app itself is registered against three contracts so modules can resolve it. |
+| 5 | `AddCoreServices()` | Adds `AddOptions`, `AddLogging`, `AddLocalization` to the SC. |
+| 6 | `AddCoreAbpServices(...)` | See [`InternalServiceCollectionExtensions`](#core-abp-service-wiring) below — installs `IModuleLoader`, `IAssemblyFinder`, `ITypeFinder`, `IInitLoggerFactory`, the four lifecycle contributors, the simple-state-checker and static-definition-cache generic open types. |
+| 7 | `LoadModules` | Delegates to `IModuleLoader.LoadModules`, returning a topologically sorted `IAbpModuleDescriptor[]`. |
+| 8 | `ConfigureServices()` | Pre → Configure → Post phases on every module. Skipped when `SkipConfigureServices = true` (the async factories do this so they can await `ConfigureServicesAsync()`). |
+
+### Core ABP service wiring
+
+[`InternalServiceCollectionExtensions.AddCoreAbpServices`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Core/Volo/Abp/Internal/InternalServiceCollectionExtensions.cs) is the
+canonical list of what "an ABP application has out of the box":
+
+```csharp Volo/Abp/Internal/InternalServiceCollectionExtensions.cs
+internal static void AddCoreAbpServices(this IServiceCollection services,
+    IAbpApplication abpApplication,
+    AbpApplicationCreationOptions applicationCreationOptions)
+{
+    var moduleLoader = new ModuleLoader();
+    var assemblyFinder = new AssemblyFinder(abpApplication);
+
+    if (!services.IsAdded<IConfiguration>())
+    {
+        services.ReplaceConfiguration(
+            ConfigurationHelper.BuildConfiguration(applicationCreationOptions.Configuration));
+    }
+
+    services.TryAddSingleton<IModuleLoader>(moduleLoader);
+    services.TryAddSingleton<IAssemblyFinder>(assemblyFinder);
+    services.TryAddSingleton<IInitLoggerFactory>(new DefaultInitLoggerFactory());
+    services.TryAddSingleton<ITypeFinder>(new TypeFinder(services.GetInitLogger<TypeFinder>(), assemblyFinder));
+
+    services.AddAssemblyOf<IAbpApplication>();
+
+    services.AddTransient(typeof(ISimpleStateCheckerManager<>), typeof(SimpleStateCheckerManager<>));
+    services.AddSingleton(typeof(IStaticDefinitionCache<,>), typeof(StaticDefinitionCache<,>));
+    services.Configure<AbpModuleLifecycleOptions>(options =>
+    {
+        options.Contributors.Add<OnPreApplicationInitializationModuleLifecycleContributor>();
+        options.Contributors.Add<OnApplicationInitializationModuleLifecycleContributor>();
+        options.Contributors.Add<OnPostApplicationInitializationModuleLifecycleContributor>();
+        options.Contributors.Add<OnApplicationShutdownModuleLifecycleContributor>();
+    });
+}
+```
+
+The four `Contributors.Add<...>()` calls are the *raison d'être* of the entire module
+lifecycle — each contributor probes module instances for the matching marker interface
+(`IOnPreApplicationInitialization`, `IOnApplicationInitialization`, …) and invokes it.
+
+## `IAbpApplication` — the public contract
+
+```csharp Volo/Abp/IAbpApplication.cs
+public interface IAbpApplication :
+    IModuleContainer,
+    IApplicationInfoAccessor,
+    IDisposable
+{
+    Type StartupModuleType { get; }
+    IServiceCollection Services { get; }
+    IServiceProvider ServiceProvider { get; }
+
+    Task ConfigureServicesAsync();
+    Task ShutdownAsync();
+    void Shutdown();
+}
+```
+
+Three properties + three lifecycle methods. The two specialised sub-interfaces add the
+**initialize** step that depends on who owns the `IServiceProvider`:
+
+| Interface | Adds | Used by |
+| --- | --- | --- |
+| `IAbpApplicationWithInternalServiceProvider` | `IServiceProvider CreateServiceProvider();` `void Initialize();` `Task InitializeAsync();` | Console / CLI hosts; `IServiceScope ServiceScope { get; }` is exposed for disposal. |
+| `IAbpApplicationWithExternalServiceProvider` | `void SetServiceProvider(IServiceProvider sp);` `void Initialize(IServiceProvider sp);` `Task InitializeAsync(IServiceProvider sp);` | ASP.NET Core hosts where Autofac/MSDI built the SP. |
+
+`AbpApplicationWithInternalServiceProvider` builds the provider through
+`Services.BuildServiceProviderFromFactory()`, which honours an `IServiceProviderFactory<>`
+registered by Autofac — that is the integration seam used by
+[`AbpAutofacServiceProviderFactory`](./dependency-injection#autofac-integration).
+
+## `AbpApplicationCreationOptions`
+
+```csharp Volo/Abp/AbpApplicationCreationOptions.cs
+public class AbpApplicationCreationOptions
+{
+    [NotNull] public IServiceCollection Services { get; }
+    [NotNull] public PlugInSourceList PlugInSources { get; }
+    [NotNull] public AbpConfigurationBuilderOptions Configuration { get; }
+    public bool SkipConfigureServices { get; set; }
+    public string? ApplicationName { get; set; }
+    public string? Environment { get; set; }
+}
+```
+
+| Property | Purpose |
+| --- | --- |
+| `Services` | The same `IServiceCollection` the bootstrap is mutating — exposed so callers can hand it to extension methods. |
+| `PlugInSources` | A list of `IPlugInSource` (e.g. `FolderPlugInSource`, `TypePlugInSource`) feeding extra modules to the loader; see [Modularity](./modularity#plugin-sources). |
+| `Configuration` | Used **only when no `IConfiguration` is already registered** — drives `ConfigurationHelper.BuildConfiguration(...)`. |
+| `SkipConfigureServices` | When `true`, the bootstrap skips the synchronous `ConfigureServices()` call so the caller can run `await ConfigureServicesAsync()` instead. The async `AbpApplicationFactory.CreateAsync<T>()` flips this on for you. |
+| `Environment` | Initial `EnvironmentName` for the registered `IAbpHostEnvironment`. Defaults to `Environments.Production` if blank by the end of `ConfigureServices()`. |
+| `ApplicationName` | Logical app name surfaced via `IApplicationInfoAccessor.ApplicationName`. |
+
+## The bootstrap sequence in pictures
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Host as Host (Program.cs)
+    participant Factory as AbpApplicationFactory
+    participant App as AbpApplicationBase
+    participant SC as IServiceCollection
+    participant Loader as IModuleLoader
+    participant Mgr as IModuleManager
+
+    Host->>Factory: Create<TStartupModule>(services, opts)
+    Factory->>App: ctor(startupModuleType, services, opts)
+    App->>SC: TryAddObjectAccessor<IServiceProvider>()
+    App->>App: GetApplicationName(opts)
+    App->>SC: AddSingleton IAbpApplication, IModuleContainer, IAbpHostEnvironment
+    App->>SC: AddCoreServices() + AddCoreAbpServices(this, opts)
+    App->>Loader: LoadModules(services, startupModuleType, opts.PlugInSources)
+    Loader-->>App: IAbpModuleDescriptor[]
+    App->>App: ConfigureServices()  (Pre → Configure → Post per module)
+    Host->>App: Initialize(serviceProvider)
+    App->>SC: ObjectAccessor<IServiceProvider>.Value = serviceProvider
+    App->>Mgr: InitializeModules(ApplicationInitializationContext)
+    Mgr-->>App: lifecycle contributors fire in order
+    Host->>App: ShutdownAsync()
+    App->>Mgr: ShutdownModules(ApplicationShutdownContext)
+```
+
+The numbered steps map 1‑to‑1 to the source. The detail of `LoadModules` (dependency discovery
+via `AbpModuleHelper.FindAllModuleTypes` and topological sort) is covered on the
+[Modularity](./modularity) page. The contributor loop in step 11 lives in `ModuleManager.InitializeModulesAsync`.
+
+## `ConfigureServices` — three phases per module
+
+`AbpApplicationBase.ConfigureServices()` and its async twin both run the same three loops over
+the **sorted** module list:
+
+```csharp Volo/Abp/AbpApplicationBase.cs
+//PreConfigureServices
+foreach (var module in Modules.Where(m => m.Instance is IPreConfigureServices)) { ... }
+
+//ConfigureServices
+foreach (var module in Modules)
+{
+    if (module.Instance is AbpModule abpModule)
+    {
+        if (!abpModule.SkipAutoServiceRegistration)
+        {
+            foreach (var assembly in module.AllAssemblies)
+            {
+                if (!assemblies.Contains(assembly))
+                {
+                    Services.AddAssembly(assembly);   // runs every IConventionalRegistrar
+                    assemblies.Add(assembly);
+                }
+            }
+        }
+        module.Instance.ConfigureServices(context);
+    }
+}
+
+//PostConfigureServices
+foreach (var module in Modules.Where(m => m.Instance is IPostConfigureServices)) { ... }
+```
+
+The middle pass does the conventional registration *before* the module's own
+`ConfigureServices`, so modules that opt out can do so via `SkipAutoServiceRegistration = true`.
+Each loop wraps exceptions in `AbpInitializationException` with the offending module's
+`AssemblyQualifiedName` — a strong hint when diagnosing module-load failures.
+
+## `ApplicationInitializationContext` and `ApplicationShutdownContext`
+
+These are tiny carrier objects passed through the lifecycle contributors:
+
+```csharp Volo/Abp/ApplicationInitializationContext.cs
+public class ApplicationInitializationContext : IServiceProviderAccessor
+{
+    public IServiceProvider ServiceProvider { get; set; }
+
+    public ApplicationInitializationContext([NotNull] IServiceProvider serviceProvider)
+    {
+        Check.NotNull(serviceProvider, nameof(serviceProvider));
+        ServiceProvider = serviceProvider;
+    }
+}
+```
+
+```csharp Volo/Abp/ApplicationShutdownContext.cs
+public class ApplicationShutdownContext
+{
+    public IServiceProvider ServiceProvider { get; }
+
+    public ApplicationShutdownContext([NotNull] IServiceProvider serviceProvider) { ... }
+}
+```
+
+The `IServiceProvider` they carry is a **scope** built by `AbpApplicationBase.InitializeModulesAsync`:
+
+```csharp
+using (var scope = ServiceProvider.CreateScope())
+{
+    await scope.ServiceProvider
+        .GetRequiredService<IModuleManager>()
+        .InitializeModulesAsync(new ApplicationInitializationContext(scope.ServiceProvider));
+}
+```
+
+That means inside `OnApplicationInitialization` you can resolve scoped services
+(like `IUnitOfWorkManager` or `ICurrentTenant`) safely; the scope is disposed when the loop
+ends. The same scoping rule applies to `OnApplicationShutdown`.
+
+## `IAbpHostEnvironment` — the pre-host environment
+
+The .NET Generic Host registers `IHostEnvironment` only after `ConfigureServices` returns, but
+ABP modules need to know "are we Development?" *during* their `ConfigureServices`. The framework
+solves this with a tiny mutable carrier:
+
+```csharp Volo/Abp/AbpHostEnvironment.cs
+public class AbpHostEnvironment : IAbpHostEnvironment
+{
+    public string? EnvironmentName { get; set; }
+}
+```
+
+It is set from `AbpApplicationCreationOptions.Environment`; if still blank at the end of
+`ConfigureServices`, `AbpApplicationBase.TryToSetEnvironment` forces it to `Environments.Production`.
+The extensions in `AbpHostEnvironmentExtensions.cs` then expose the familiar `IsDevelopment()`,
+`IsStaging()`, and `IsProduction()` predicates.
+
+```csharp Volo/Abp/AbpHostEnvironmentExtensions.cs
+public static bool IsDevelopment(this IAbpHostEnvironment env)
+    => string.Equals(env.EnvironmentName, Environments.Development, StringComparison.OrdinalIgnoreCase);
+```
+
+## Shutdown and telemetry
+
+`AbpApplicationBase` exposes both sync and async `Shutdown`. Both create a fresh root scope and
+delegate to `IModuleManager.ShutdownModules`:
+
+```csharp
+public virtual async Task ShutdownAsync()
+{
+    using (var scope = ServiceProvider.CreateScope())
+    {
+        await scope.ServiceProvider
+            .GetRequiredService<IModuleManager>()
+            .ShutdownModulesAsync(new ApplicationShutdownContext(scope.ServiceProvider));
+    }
+}
+```
+
+`ModuleManager.ShutdownModulesAsync` iterates **modules in reverse order** so dependents
+shut down before their dependencies (the implementation is `_moduleContainer.Modules.Reverse().ToList()`).
+
+There is also a built-in opt-out telemetry probe (`SetupTelemetryTracking` /
+`InitializeTelemetryTracking`). It posts a single `ApplicationRun` activity to
+`ITelemetryService` *only* when:
+
+- the host is one of Windows / Linux / OSX, **and**
+- `IAbpHostEnvironment.IsDevelopment()` is `true`, **and**
+- the configuration key `Abp:Telemetry:IsEnabled` is **not** explicitly `false`.
+
+All three conditions are gated inside `AbpApplicationBase.ShouldSendTelemetryData()`, and any
+exception thrown during probing is swallowed and logged at `Trace` level. Production deployments
+are therefore not affected.
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Modularity" icon="cubes" href="./modularity">
+    DependsOn graph, ModuleLoader, lifecycle contributors, PlugIns.
+  </Card>
+  <Card title="Dependency Injection" icon="syringe" href="./dependency-injection">
+    Conventional registrars, ExposeServices, ObjectAccessor, Autofac.
+  </Card>
+  <Card title="Aspects" icon="layer-group" href="./dynamic-proxy-and-aspects">
+    IAbpInterceptor, ProxyHelper, Castle Core integration.
+  </Card>
+  <Card title="Exceptions" icon="triangle-exclamation" href="./exception-handling">
+    BusinessException, UserFriendlyException, IExceptionNotifier.
+  </Card>
+</CardGroup>

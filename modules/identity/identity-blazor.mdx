@@ -1,0 +1,289 @@
+---
+title: "Identity Blazor UI"
+sidebarTitle: "Blazor UI"
+description: "Reference for Volo.Abp.Identity.Blazor — shared Blazor components (UserManagement.razor, RoleManagement.razor, RoleNameComponent), AbpIdentityBlazorModule, AbpIdentityWebMainMenuContributor and AbpRouterOptions wiring."
+---
+
+The **`Volo.Abp.Identity.Blazor`** package ships **shared Blazor components** that render the Identity administration UI. The same razor components are loaded by both the WebAssembly (`Volo.Abp.Identity.Blazor.WebAssembly`) and the Server-side (`Volo.Abp.Identity.Blazor.Server`) host modules — the only difference between the two is how the [`IIdentityUserAppService`](./identity-application-contracts.mdx) interface is resolved (HTTP proxy vs. in-proc service).
+
+```csharp
+[DependsOn(
+    typeof(AbpIdentityApplicationContractsModule),
+    typeof(AbpMapperlyModule),
+    typeof(AbpPermissionManagementBlazorModule),
+    typeof(AbpBlazoriseUIModule))]
+public class AbpIdentityBlazorModule : AbpModule { /* ... */ }
+```
+
+## Module wiring
+
+### Router injection
+
+The two pages (`UserManagement.razor`, `RoleManagement.razor`) need to be discovered by the central Blazor router — the module registers its assembly as an additional source:
+
+```csharp
+Configure<AbpRouterOptions>(options =>
+{
+    options.AdditionalAssemblies.Add(typeof(AbpIdentityBlazorModule).Assembly);
+});
+```
+
+This is what makes the routes `/identity/users` and `/identity/roles` resolve without the host having to know about the Identity Blazor assembly.
+
+### Mapperly registration
+
+`context.Services.AddMapperlyObjectMapper<AbpIdentityBlazorModule>();` registers an object-mapper context for the Blazor view models — they mirror the Razor Pages view models but live in this module's namespace so the same components can ship to other UIs without colliding.
+
+### Menu contribution
+
+`AbpIdentityWebMainMenuContributor` (note: same class name as the MVC module, but lives in `Volo.Abp.Identity.Blazor`) adds the same *Administration → Identity Management* group to the main menu, this time pointing at the Blazor routes:
+
+```csharp
+public class AbpIdentityWebMainMenuContributor : IMenuContributor
+{
+    public virtual Task ConfigureMenuAsync(MenuConfigurationContext context)
+    {
+        if (context.Menu.Name != StandardMenus.Main) return Task.CompletedTask;
+
+        var administrationMenu = context.Menu.GetAdministration();
+        var l = context.GetLocalizer<IdentityResource>();
+
+        var identityMenuItem = new ApplicationMenuItem(
+            IdentityMenuNames.GroupName,
+            l["Menu:IdentityManagement"],
+            icon: "far fa-id-card");
+
+        administrationMenu.AddItem(identityMenuItem);
+
+        identityMenuItem.AddItem(new ApplicationMenuItem(
+            IdentityMenuNames.Roles, l["Roles"],
+            url: "~/identity/roles").RequirePermissions(IdentityPermissions.Roles.Default));
+
+        identityMenuItem.AddItem(new ApplicationMenuItem(
+            IdentityMenuNames.Users, l["Users"],
+            url: "~/identity/users").RequirePermissions(IdentityPermissions.Users.Default));
+
+        return Task.CompletedTask;
+    }
+}
+```
+
+`IdentityMenuNames` mirrors the MVC version:
+
+```csharp
+public class IdentityMenuNames
+{
+    public const string GroupName = "AbpIdentity";
+    public const string Roles     = GroupName + ".Roles";
+    public const string Users     = GroupName + ".Users";
+}
+```
+
+### Localisation
+
+```csharp
+Configure<AbpLocalizationOptions>(options =>
+{
+    options.Resources
+        .Get<IdentityResource>()
+        .AddBaseTypes(typeof(AbpUiResource));
+});
+```
+
+`IdentityResource` is defined in `Volo.Abp.Identity.Domain.Shared` and reused — the Blazor module only adds `AbpUiResource` as a base type so client-side validation strings fall through.
+
+## Pages
+
+| Component | Route | Permission | Base class | Notes |
+| --- | --- | --- | --- | --- |
+| `UserManagement.razor` | `/identity/users` | `AbpIdentity.Users` | `AbpCrudPageBase<IIdentityUserAppService, IdentityUserDto, Guid, GetIdentityUsersInput, IdentityUserCreateDto, IdentityUserUpdateDto>` | Full CRUD + role assignment tab. |
+| `RoleManagement.razor` | `/identity/roles` | `AbpIdentity.Roles` | `AbpCrudPageBase<IIdentityRoleAppService, IdentityRoleDto, Guid, GetIdentityRolesInput, IdentityRoleCreateDto, IdentityRoleUpdateDto>` | Full CRUD + permissions modal. |
+| `RoleNameComponent.razor` | (component) | — | `ComponentBase` | Tiny renderer used as a cell template in the user table to display a role name with badge styling. |
+
+### `UserManagement.razor`
+
+```razor
+@page "/identity/users"
+@attribute [Authorize(IdentityPermissions.Users.Default)]
+@inject AbpBlazorMessageLocalizerHelper<IdentityResource> LH
+@inject IStringLocalizer<AbpUiNavigationResource> LUiNavigation
+
+@inherits AbpCrudPageBase<IIdentityUserAppService, IdentityUserDto, Guid,
+                          GetIdentityUsersInput, IdentityUserCreateDto, IdentityUserUpdateDto>
+
+<Card>
+    <CardHeader>
+        <PageHeader Title="@L["Users"]"
+                    BreadcrumbItems="@BreadcrumbItems"
+                    Toolbar="@Toolbar" />
+    </CardHeader>
+    ...
+</Card>
+```
+
+The code-behind initialises the permission policy names and grabs handles to the **Toolbar** and **TableColumns** extension points:
+
+```csharp
+public partial class UserManagement
+{
+    protected const string PermissionProviderName = "U";
+    protected const string DefaultSelectedTab     = "UserInformations";
+
+    protected PermissionManagementModal PermissionManagementModal;
+
+    protected IReadOnlyList<IdentityRoleDto> Roles;
+    protected AssignedRoleViewModel[]        NewUserRoles;
+    protected AssignedRoleViewModel[]        EditUserRoles;
+
+    protected string ManagePermissionsPolicyName;
+    protected bool   HasManagePermissionsPermission { get; set; }
+
+    protected string CreateModalSelectedTab = DefaultSelectedTab;
+    protected string EditModalSelectedTab   = DefaultSelectedTab;
+    protected bool   ShowPassword           { get; set; }
+
+    protected PageToolbar Toolbar { get; } = new();
+    private List<TableColumn> UserManagementTableColumns => TableColumns.Get<UserManagement>();
+    public  bool IsEditCurrentUser { get; set; }
+
+    [Inject] protected IPermissionChecker PermissionChecker { get; set; }
+
+    public UserManagement()
+    {
+        ObjectMapperContext  = typeof(AbpIdentityBlazorModule);
+        LocalizationResource = typeof(IdentityResource);
+
+        CreatePolicyName            = IdentityPermissions.Users.Create;
+        UpdatePolicyName            = IdentityPermissions.Users.Update;
+        DeletePolicyName            = IdentityPermissions.Users.Delete;
+        ManagePermissionsPolicyName = IdentityPermissions.Users.ManagePermissions;
+    }
+}
+```
+
+Inheriting from **`AbpCrudPageBase`** is the secret sauce — that base class supplies `OpenCreateModalAsync`, `OpenEditModalAsync`, `CreateEntityAsync`, `UpdateEntityAsync`, `DeleteEntityAsync`, `GetEntitiesAsync` (with paging + sorting), exception handling and the standard *Create / Edit / Delete* permission checks. The component only has to provide the **content** of the modals (`CreateModalContent`, `EditModalContent`) and any extra tabs (`UserInformations`, `Roles`).
+
+`AssignedRoleViewModel` is the per-row check-box VM used to render the *Roles* tab. `IsEditCurrentUser` flips off the *Delete* action button when the operator is editing themselves.
+
+### `RoleManagement.razor`
+
+```csharp
+public partial class RoleManagement
+{
+    protected const string PermissionProviderName = "R";
+
+    protected PermissionManagementModal PermissionManagementModal;
+    protected string ManagePermissionsPolicyName;
+    protected bool   HasManagePermissionsPermission { get; set; }
+
+    protected PageToolbar Toolbar { get; } = new();
+    protected List<TableColumn> RoleManagementTableColumns => TableColumns.Get<RoleManagement>();
+
+    public RoleManagement()
+    {
+        ObjectMapperContext  = typeof(AbpIdentityBlazorModule);
+        LocalizationResource = typeof(IdentityResource);
+
+        CreatePolicyName            = IdentityPermissions.Roles.Create;
+        UpdatePolicyName            = IdentityPermissions.Roles.Update;
+        DeletePolicyName            = IdentityPermissions.Roles.Delete;
+        ManagePermissionsPolicyName = IdentityPermissions.Roles.ManagePermissions;
+    }
+
+    protected override ValueTask SetBreadcrumbItemsAsync()
+    {
+        BreadcrumbItems.Add(new BreadcrumbItem(LUiNavigation["Menu:Administration"].Value));
+        BreadcrumbItems.Add(new BreadcrumbItem(L["Menu:IdentityManagement"].Value));
+        BreadcrumbItems.Add(new BreadcrumbItem(L["Roles"].Value));
+        return base.SetBreadcrumbItemsAsync();
+    }
+
+    protected override ValueTask SetEntityActionsAsync()
+    {
+        EntityActions.Get<RoleManagement>().AddRange(new EntityAction[]
+        {
+            new EntityAction
+            {
+                Text    = L["Edit"],
+                Visible = (data) => HasUpdatePermission,
+                Clicked = async (data) => await OpenEditModalAsync(data.As<IdentityRoleDto>())
+            },
+            // ... ManagePermissions, Delete ...
+        });
+        return base.SetEntityActionsAsync();
+    }
+}
+```
+
+The page exposes a **per-role *Permissions* action** which opens the `PermissionManagementModal` from `Volo.Abp.PermissionManagement.Blazor`. The `PermissionProviderName = "R"` constant ties the modal to the *role* provider (`RolePermissionValueProvider.ProviderName`) — `"U"` is used for the per-user equivalent.
+
+### `RoleNameComponent.razor`
+
+A trivial cell-template renderer used by the *User Management* table to display the user's role list with badge styling. It receives the row data as `object Data` so it can be used in any `TableColumn` template:
+
+```csharp
+public partial class RoleNameComponent : ComponentBase
+{
+    [Parameter] public object Data { get; set; }
+}
+```
+
+```razor
+@foreach (var role in (Data as IdentityUserDto)?.Roles ?? Array.Empty<IdentityRoleDto>())
+{
+    <Badge Color="Color.Primary">@role.Name</Badge>
+}
+```
+
+## Object-extension wiring
+
+`PostConfigureServices` registers the create/update DTOs themselves as the form types — the Blazor extensibility framework reads `[Display]`, `[Required]`, `[DynamicStringLength]` directly off the DTOs without needing a separate view-model layer:
+
+```csharp
+public override void PostConfigureServices(ServiceConfigurationContext context)
+{
+    OneTimeRunner.Run(() =>
+    {
+        ModuleExtensionConfigurationHelper.ApplyEntityConfigurationToUi(
+            IdentityModuleExtensionConsts.ModuleName,
+            IdentityModuleExtensionConsts.EntityNames.Role,
+            createFormTypes: new[] { typeof(IdentityRoleCreateDto) },
+            editFormTypes:   new[] { typeof(IdentityRoleUpdateDto) });
+
+        ModuleExtensionConfigurationHelper.ApplyEntityConfigurationToUi(
+            IdentityModuleExtensionConsts.ModuleName,
+            IdentityModuleExtensionConsts.EntityNames.User,
+            createFormTypes: new[] { typeof(IdentityUserCreateDto) },
+            editFormTypes:   new[] { typeof(IdentityUserUpdateDto) });
+    });
+}
+```
+
+So any `ObjectExtensionManager.Modules().ConfigureIdentity(...)` call you make in `Program.cs` shows up in **both** the MVC and Blazor UIs without further work.
+
+## `_Imports.razor`
+
+```razor
+@using Microsoft.AspNetCore.Components.Web
+@using Microsoft.AspNetCore.Components.Forms
+@using Volo.Abp.AspNetCore.Components.Web
+@using Volo.Abp.BlazoriseUI
+@using Volo.Abp.BlazoriseUI.Components
+@using Blazorise
+@using Blazorise.DataGrid
+```
+
+The shared imports pull in **Blazorise** and the ABP Blazorise UI helpers so the `Card`, `PageHeader`, `Modal`, `DataGrid` and `Badge` components used inside the pages do not need per-file `@using` directives.
+
+## Theming
+
+The two pages use only `Volo.Abp.BlazoriseUI` components (`<Card>`, `<CardHeader>`, `<PageHeader>`, `<Modal>`, `<Field>`, `<DataGrid>`, `<Tab>`) so they automatically pick up the active Blazorise theme (Bootstrap 5 + LeptonX by default). The colour palette and density can be overridden by replacing the page CSS or by configuring Blazorise globally.
+
+## Choosing the host
+
+| Module | Use it when |
+| --- | --- |
+| `Volo.Abp.Identity.Blazor.Server` | You host your Blazor app server-side; the application services are resolved in-proc. See [Blazor Server](./identity-blazor-server.mdx). |
+| `Volo.Abp.Identity.Blazor.WebAssembly` | You host as a Blazor WebAssembly SPA; the application services are resolved via the [HTTP API client proxy](./identity-http-api-client.mdx). |
+
+Both depend on this shared `Volo.Abp.Identity.Blazor` package and add only the host-specific glue (rendering pipeline, sign-in, HttpClient configuration). The razor components and code-behind on this page are the **same binaries** in either deployment.

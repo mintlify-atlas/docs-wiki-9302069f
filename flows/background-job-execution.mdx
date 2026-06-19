@@ -1,0 +1,585 @@
+---
+title: "Background Job Execution Pipeline in ABP Framework"
+sidebarTitle: "Job Execution"
+description: "Trace IBackgroundJobManager.EnqueueAsync through the IBackgroundJobStore, polling worker, executer, retry policy, and IBackgroundJob handlers."
+---
+
+`Volo.Abp.BackgroundJobs` ships a self-contained job system that any module can use without depending on Hangfire, Quartz, or a cloud queue. A producer calls `IBackgroundJobManager.EnqueueAsync`; a single distributed-lock-protected `BackgroundJobWorker` polls the store on a timer; `BackgroundJobExecuter` resolves the handler from the IoC container and runs it, with exponential back-off and abandonment baked in. This page walks the pipeline using the real classes in `framework/src/Volo.Abp.BackgroundJobs` and its abstractions package.
+
+## Sequence overview
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Caller
+    participant Manager as DefaultBackgroundJobManager
+    participant Serializer as JsonBackgroundJobSerializer
+    participant Store as IBackgroundJobStore
+    participant Worker as BackgroundJobWorker
+    participant Timer as AbpAsyncTimer
+    participant Lock as IAbpDistributedLock
+    participant Executer as BackgroundJobExecuter
+    participant Tenant as ICurrentTenant
+    participant Handler as IBackgroundJob<TArgs>
+
+    Caller->>Manager: EnqueueAsync<TArgs>(args, priority, delay)
+    Manager->>Serializer: Serialize(args)
+    Serializer-->>Manager: JSON string
+    Manager->>Store: InsertAsync(BackgroundJobInfo)
+    Note right of Worker: Asynchronous boundary
+
+    loop Every WorkerOptions.JobPollPeriod
+        Timer->>Worker: DoWorkAsync
+        Worker->>Lock: TryAcquireAsync(DistributedLockName)
+        Lock-->>Worker: handle | null
+        alt lock acquired
+            Worker->>Store: GetWaitingJobsAsync(app, max)
+            Store-->>Worker: List<BackgroundJobInfo>
+            loop each job
+                Worker->>Worker: jobInfo.TryCount++
+                Worker->>Executer: ExecuteAsync(JobExecutionContext)
+                Executer->>Tenant: Change(GetJobArgsTenantId)
+                Executer->>Handler: Execute / ExecuteAsync(jobArgs)
+                alt success
+                    Handler-->>Executer: completed
+                    Executer-->>Worker: void
+                    Worker->>Store: DeleteAsync(jobId)
+                else BackgroundJobExecutionException
+                    Executer-->>Worker: throws
+                    Worker->>Worker: CalculateNextTryTime
+                    Worker->>Store: UpdateAsync(jobInfo)
+                end
+            end
+        else lock busy
+            Worker->>Worker: Task.Delay(JobPollPeriod * 12)
+        end
+    end
+```
+
+The diagram telescopes two independent paths: the **enqueue path** (synchronous, called from the producer's request thread) and the **dispatch path** (asynchronous, driven by a periodic timer inside the host). They are decoupled by the `IBackgroundJobStore`, which means the enqueueing host and the executing host can be different processes when a persistent store (EF Core, MongoDB, Hangfire-backed) is configured.
+
+## Stages at a glance
+
+| Stage | File | Function | Purpose |
+| --- | --- | --- | --- |
+| 1. Enqueue | `DefaultBackgroundJobManager.cs` | `EnqueueAsync<TArgs>` | Build `BackgroundJobInfo`, persist via store |
+| 2. Serialisation | `JsonBackgroundJobSerializer.cs` | `Serialize` / `Deserialize` | JSON-encode/decode `JobArgs` |
+| 3. Storage | `IBackgroundJobStore.cs` / `InMemoryBackgroundJobStore.cs` | `InsertAsync`, `GetWaitingJobsAsync` | Persist and query waiting jobs |
+| 4. Polling | `BackgroundJobWorker.cs` | `DoWorkAsync` | Lock, fetch, dispatch, retry |
+| 5. Execution | `BackgroundJobExecuter.cs` (Abstractions) | `ExecuteAsync` | Resolve handler, run with tenant scope |
+| 6. Retry policy | `BackgroundJobWorker.cs` | `CalculateNextTryTime` | Exponential back-off with abandonment |
+| 7. Options | `AbpBackgroundJobOptions.cs` | `AddJob` / `GetJob` | Type ↔ name registration |
+
+## Stage 1 — Enqueueing through DefaultBackgroundJobManager
+
+The producer never instantiates a handler directly. It passes a strongly-typed `TArgs` to `IBackgroundJobManager.EnqueueAsync`; ABP looks up the matching handler via the `TArgs` type. The interface declared in [`IBackgroundJobManager.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.BackgroundJobs.Abstractions/Volo/Abp/BackgroundJobs/IBackgroundJobManager.cs):
+
+```csharp
+public interface IBackgroundJobManager
+{
+    Task<string> EnqueueAsync<TArgs>(
+        TArgs args,
+        BackgroundJobPriority priority = BackgroundJobPriority.Normal,
+        TimeSpan? delay = null
+    );
+}
+```
+
+[`DefaultBackgroundJobManager`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.BackgroundJobs/Volo/Abp/BackgroundJobs/DefaultBackgroundJobManager.cs) implements it by building a `BackgroundJobInfo` row:
+
+```csharp
+public virtual async Task<string> EnqueueAsync<TArgs>(TArgs args, BackgroundJobPriority priority = BackgroundJobPriority.Normal, TimeSpan? delay = null)
+{
+    var jobName = BackgroundJobOptions.Value.GetBackgroundJobName(typeof(TArgs));
+    var jobId = await EnqueueAsync(jobName, args!, priority, delay);
+    return jobId.ToString();
+}
+
+protected virtual async Task<Guid> EnqueueAsync(string jobName, object args, BackgroundJobPriority priority = BackgroundJobPriority.Normal, TimeSpan? delay = null)
+{
+    var jobInfo = new BackgroundJobInfo
+    {
+        Id = GuidGenerator.Create(),
+        ApplicationName = BackgroundJobWorkerOptions.Value.ApplicationName,
+        JobName = jobName,
+        JobArgs = Serializer.Serialize(args),
+        Priority = priority,
+        CreationTime = Clock.Now,
+        NextTryTime = Clock.Now
+    };
+
+    if (delay.HasValue)
+    {
+        jobInfo.NextTryTime = Clock.Now.Add(delay.Value);
+    }
+
+    await Store.InsertAsync(jobInfo);
+
+    return jobInfo.Id;
+}
+```
+
+Three nuances worth highlighting:
+
+<Steps>
+<Step title="Job name from argument type">
+The `jobName` is derived from `typeof(TArgs)` via `AbpBackgroundJobOptions.GetBackgroundJobName`, which defaults to `BackgroundJobNameAttribute.GetName`. That means a single args class corresponds to a single handler type registered in `AbpBackgroundJobOptions`.
+</Step>
+<Step title="ApplicationName partitioning">
+Every record carries the worker's `ApplicationName`. When multiple ABP applications share a database, each worker only pulls jobs targeted at its own application — the store's `GetWaitingJobsAsync` filters on this column.
+</Step>
+<Step title="NextTryTime drives scheduling">
+A `delay` argument simply pushes `NextTryTime` forward by that amount. The polling worker treats `NextTryTime <= Clock.Now` as "ready to run", so delayed jobs and freshly-failed jobs use the same column.
+</Step>
+</Steps>
+
+## Stage 2 — JSON serialisation
+
+`JobArgs` is stored as a string column. `JsonBackgroundJobSerializer` is the default implementation and delegates to ABP's `IJsonSerializer`:
+
+```csharp
+public class JsonBackgroundJobSerializer : IBackgroundJobSerializer, ITransientDependency
+{
+    private readonly IJsonSerializer _jsonSerializer;
+
+    public JsonBackgroundJobSerializer(IJsonSerializer jsonSerializer)
+    {
+        _jsonSerializer = jsonSerializer;
+    }
+
+    public string Serialize(object obj)         => _jsonSerializer.Serialize(obj);
+    public object Deserialize(string value, Type type) => _jsonSerializer.Deserialize(type, value);
+    public T Deserialize<T>(string value)       => _jsonSerializer.Deserialize<T>(value);
+}
+```
+
+Because the deserialise step uses the runtime `ArgsType` resolved through `BackgroundJobConfiguration`, the args class **must** be available in the executing process. Versioning the args class (additive only) is the safest path; rename a property and queued jobs will fail to deserialise.
+
+## Stage 3 — The job row: BackgroundJobInfo
+
+The persistent row carries everything needed for scheduling and retry. From [`BackgroundJobInfo.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.BackgroundJobs/Volo/Abp/BackgroundJobs/BackgroundJobInfo.cs):
+
+```csharp
+public class BackgroundJobInfo
+{
+    public Guid Id { get; set; }
+    public virtual string? ApplicationName { get; set; }
+    public virtual string JobName { get; set; } = default!;
+    public virtual string JobArgs { get; set; } = default!;
+    public virtual short TryCount { get; set; }
+    public virtual DateTime CreationTime { get; set; }
+    public virtual DateTime NextTryTime { get; set; }
+    public virtual DateTime? LastTryTime { get; set; }
+    public virtual bool IsAbandoned { get; set; }
+    public virtual BackgroundJobPriority Priority { get; set; }
+
+    public BackgroundJobInfo()
+    {
+        Priority = BackgroundJobPriority.Normal;
+    }
+}
+```
+
+| Field | Role |
+| --- | --- |
+| `TryCount` | Incremented before each execution attempt; drives back-off |
+| `NextTryTime` | "Run no earlier than"; updated on failure |
+| `LastTryTime` | Recorded so back-off windows can be anchored to the last attempt |
+| `IsAbandoned` | Set when retries exceed `DefaultTimeout`; persistent stores keep abandoned rows for forensic inspection |
+| `Priority` | Drives the `OrderByDescending` in `GetWaitingJobsAsync` |
+
+## Stage 4 — Store interface and in-memory implementation
+
+`IBackgroundJobStore` is intentionally narrow:
+
+```csharp
+public interface IBackgroundJobStore
+{
+    Task<BackgroundJobInfo> FindAsync(Guid jobId);
+    Task InsertAsync(BackgroundJobInfo jobInfo);
+
+    /// <summary>
+    /// Conditions: ApplicationName is applicationName And !IsAbandoned And NextTryTime <= Clock.Now.
+    /// Order by: Priority DESC, TryCount ASC, NextTryTime ASC.
+    /// </summary>
+    Task<List<BackgroundJobInfo>> GetWaitingJobsAsync(string? applicationName, int maxResultCount);
+
+    Task DeleteAsync(Guid jobId);
+    Task UpdateAsync(BackgroundJobInfo jobInfo);
+}
+```
+
+[`InMemoryBackgroundJobStore`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.BackgroundJobs/Volo/Abp/BackgroundJobs/InMemoryBackgroundJobStore.cs) is the default — useful for development but unfit for production because the queue lives in process memory:
+
+```csharp
+public class InMemoryBackgroundJobStore : IBackgroundJobStore, ISingletonDependency
+{
+    private readonly ConcurrentDictionary<Guid, BackgroundJobInfo> _jobs;
+
+    public virtual Task<List<BackgroundJobInfo>> GetWaitingJobsAsync(string? applicationName, int maxResultCount)
+    {
+        var waitingJobs = _jobs.Values
+            .Where(t => t.ApplicationName == applicationName)
+            .Where(t => !t.IsAbandoned && t.NextTryTime <= Clock.Now)
+            .OrderByDescending(t => t.Priority)
+            .ThenBy(t => t.TryCount)
+            .ThenBy(t => t.NextTryTime)
+            .Take(maxResultCount)
+            .ToList();
+
+        return Task.FromResult(waitingJobs);
+    }
+
+    public virtual Task UpdateAsync(BackgroundJobInfo jobInfo)
+    {
+        if (jobInfo.IsAbandoned)
+        {
+            return DeleteAsync(jobInfo.Id);
+        }
+
+        return Task.CompletedTask;
+    }
+}
+```
+
+<Note>
+The in-memory store deletes abandoned rows in `UpdateAsync` rather than retaining them — because there is no DB row to inspect, keeping abandoned `BackgroundJobInfo` instances would only leak memory. EF Core and MongoDB stores keep the row with `IsAbandoned = true` so operators can investigate.
+</Note>
+
+| Store implementation | Package | Behaviour |
+| --- | --- | --- |
+| `InMemoryBackgroundJobStore` | `Volo.Abp.BackgroundJobs` (default) | `ConcurrentDictionary<Guid, BackgroundJobInfo>`; queue is lost on restart |
+| `BackgroundJobStore` (EF Core) | `Volo.Abp.BackgroundJobs.EntityFrameworkCore` | Persists to `AbpBackgroundJobs` table, survives restarts, supports horizontal scale-out |
+| `BackgroundJobStore` (MongoDB) | `Volo.Abp.BackgroundJobs.MongoDB` | Same semantics, MongoDB collection |
+| `HangfireBackgroundJobManager` | `Volo.Abp.BackgroundJobs.Hangfire` | Replaces the manager entirely; jobs flow into Hangfire instead of this pipeline |
+
+## Stage 5 — BackgroundJobWorker polling loop
+
+`BackgroundJobWorker` derives from `AsyncPeriodicBackgroundWorkerBase` and is the only process that consumes jobs. The full loop ([`BackgroundJobWorker.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.BackgroundJobs/Volo/Abp/BackgroundJobs/BackgroundJobWorker.cs)):
+
+```csharp
+public class BackgroundJobWorker : AsyncPeriodicBackgroundWorkerBase, IBackgroundJobWorker
+{
+    public BackgroundJobWorker(
+        AbpAsyncTimer timer,
+        IOptions<AbpBackgroundJobOptions> jobOptions,
+        IOptions<AbpBackgroundJobWorkerOptions> workerOptions,
+        IServiceScopeFactory serviceScopeFactory,
+        IAbpDistributedLock distributedLock)
+        : base(timer, serviceScopeFactory)
+    {
+        DistributedLock = distributedLock;
+        WorkerOptions = workerOptions.Value;
+        JobOptions = jobOptions.Value;
+        Timer.Period = WorkerOptions.JobPollPeriod;
+    }
+
+    protected override async Task DoWorkAsync(PeriodicBackgroundWorkerContext workerContext)
+    {
+        await using (var handler = await DistributedLock.TryAcquireAsync(WorkerOptions.DistributedLockName, cancellationToken: StoppingToken))
+        {
+            if (handler != null)
+            {
+                var store = workerContext.ServiceProvider.GetRequiredService<IBackgroundJobStore>();
+
+                var waitingJobs = await store.GetWaitingJobsAsync(WorkerOptions.ApplicationName, WorkerOptions.MaxJobFetchCount);
+
+                if (!waitingJobs.Any()) return;
+
+                var jobExecuter = workerContext.ServiceProvider.GetRequiredService<IBackgroundJobExecuter>();
+                var clock = workerContext.ServiceProvider.GetRequiredService<IClock>();
+                var serializer = workerContext.ServiceProvider.GetRequiredService<IBackgroundJobSerializer>();
+
+                foreach (var jobInfo in waitingJobs)
+                {
+                    jobInfo.TryCount++;
+                    jobInfo.LastTryTime = clock.Now;
+
+                    try
+                    {
+                        var jobConfiguration = JobOptions.GetJob(jobInfo.JobName);
+                        var jobArgs = serializer.Deserialize(jobInfo.JobArgs, jobConfiguration.ArgsType);
+                        var context = new JobExecutionContext(
+                            workerContext.ServiceProvider,
+                            jobConfiguration.JobType,
+                            jobArgs,
+                            workerContext.CancellationToken);
+
+                        try
+                        {
+                            await jobExecuter.ExecuteAsync(context);
+                            await store.DeleteAsync(jobInfo.Id);
+                        }
+                        catch (BackgroundJobExecutionException)
+                        {
+                            var nextTryTime = CalculateNextTryTime(jobInfo, clock);
+
+                            if (nextTryTime.HasValue)
+                            {
+                                jobInfo.NextTryTime = nextTryTime.Value;
+                            }
+                            else
+                            {
+                                jobInfo.IsAbandoned = true;
+                            }
+
+                            await TryUpdateAsync(store, jobInfo);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.LogException(ex);
+                        jobInfo.IsAbandoned = true;
+                        await TryUpdateAsync(store, jobInfo);
+                    }
+                }
+            }
+            else
+            {
+                try
+                {
+                    await Task.Delay(WorkerOptions.JobPollPeriod * 12, StoppingToken);
+                }
+                catch (TaskCanceledException) { }
+            }
+        }
+    }
+}
+```
+
+Key observations:
+
+<CardGroup cols={2}>
+<Card title="AbpAsyncTimer driven" icon="clock">
+The base class `AsyncPeriodicBackgroundWorkerBase` owns an `AbpAsyncTimer` whose `Period` is set from `WorkerOptions.JobPollPeriod`. Every tick produces exactly one `DoWorkAsync` call; the worker is naturally single-threaded per process.
+</Card>
+<Card title="Distributed lock" icon="lock">
+Only the holder of `WorkerOptions.DistributedLockName` may pull jobs. Hosts that fail to acquire the lock back off for `JobPollPeriod * 12`, ensuring at most one consumer per logical "background job worker" identity across the cluster.
+</Card>
+<Card title="Scoped service provider" icon="diagram-project">
+`workerContext.ServiceProvider` is a per-tick scope created by `AsyncPeriodicBackgroundWorkerBase`. All resolution (`IBackgroundJobStore`, `IBackgroundJobExecuter`, `IClock`, the handler itself) happens within this scope, so disposables (DbContext, repositories) are released at the end of each tick.
+</Card>
+<Card title="Outer try/catch" icon="bug">
+A failure that is **not** a `BackgroundJobExecutionException` — most commonly a malformed `JobName` or unknown `ArgsType` — is treated as unrecoverable: the job is marked abandoned immediately so it does not poison the queue.
+</Card>
+</CardGroup>
+
+## Stage 6 — BackgroundJobExecuter resolving handlers
+
+When the worker has a deserialised args object and a target `JobType`, it hands off to [`BackgroundJobExecuter`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.BackgroundJobs.Abstractions/Volo/Abp/BackgroundJobs/BackgroundJobExecuter.cs):
+
+```csharp
+public virtual async Task ExecuteAsync(JobExecutionContext context)
+{
+    var job = context.ServiceProvider.GetService(context.JobType);
+    if (job == null)
+    {
+        throw new AbpException("The job type is not registered to DI: " + context.JobType);
+    }
+
+    var jobExecuteMethod = context.JobType.GetMethod(nameof(IBackgroundJob<object>.Execute)) ??
+                           context.JobType.GetMethod(nameof(IAsyncBackgroundJob<object>.ExecuteAsync));
+    if (jobExecuteMethod == null)
+    {
+        throw new AbpException($"Given job type does not implement {typeof(IBackgroundJob<>).Name} or {typeof(IAsyncBackgroundJob<>).Name}. " +
+                               "The job type was: " + context.JobType);
+    }
+
+    try
+    {
+        using(CurrentTenant.Change(GetJobArgsTenantId(context.JobArgs)))
+        {
+            var cancellationTokenProvider =
+                context.ServiceProvider.GetRequiredService<ICancellationTokenProvider>();
+
+            using (cancellationTokenProvider.Use(context.CancellationToken))
+            {
+                if (jobExecuteMethod.Name == nameof(IAsyncBackgroundJob<object>.ExecuteAsync))
+                {
+                    await ((Task)jobExecuteMethod.Invoke(job, new[] { context.JobArgs })!);
+                }
+                else
+                {
+                    jobExecuteMethod.Invoke(job, new[] { context.JobArgs });
+                }
+            }
+        }
+    }
+    catch (Exception ex)
+    {
+        Logger.LogException(ex);
+
+        await context.ServiceProvider
+            .GetRequiredService<IExceptionNotifier>()
+            .NotifyAsync(new ExceptionNotificationContext(ex));
+
+        throw new BackgroundJobExecutionException("A background job execution is failed. See inner exception for details.", ex)
+        {
+            JobType = context.JobType.AssemblyQualifiedName!,
+            JobArgs = context.JobArgs
+        };
+    }
+}
+```
+
+Three responsibilities are bundled here:
+
+<Steps>
+<Step title="Reflection-based dispatch">
+`Execute` (sync) and `ExecuteAsync` (async) coexist; the executer picks whichever the handler implements. The `IBackgroundJob<TArgs>` contract is:
+
+```csharp
+public interface IBackgroundJob<in TArgs>
+{
+    void Execute(TArgs args);
+}
+```
+
+with `IAsyncBackgroundJob<TArgs>` exposing `Task ExecuteAsync(TArgs args)`. Both are pure consumers — they receive deserialised args and return nothing.
+</Step>
+<Step title="Tenant scope">
+`GetJobArgsTenantId` picks up the tenant from `IMultiTenant.TenantId` on the args object, falling back to `CurrentTenant.Id`. The result is wrapped in a `CurrentTenant.Change` scope so repositories and event bus calls inside the handler see the right tenant — even though the job runs entirely outside any HTTP context.
+</Step>
+<Step title="Exception envelope">
+The catch block notifies `IExceptionNotifier` (so e.g. Sentry/Elastic exception reporters get a hook) and then re-throws as `BackgroundJobExecutionException` carrying the `JobType` and `JobArgs`. The worker uses this specific exception type to distinguish "handler failed" (retry) from "infrastructure failed" (abandon).
+</Step>
+</Steps>
+
+## Stage 7 — Retry policy with exponential back-off
+
+When the executer throws, the worker computes the next try time:
+
+```csharp
+protected virtual DateTime? CalculateNextTryTime(BackgroundJobInfo jobInfo, IClock clock)
+{
+    var nextWaitDuration = WorkerOptions.DefaultFirstWaitDuration *
+                           (Math.Pow(WorkerOptions.DefaultWaitFactor, jobInfo.TryCount - 1));
+    var nextTryDate = jobInfo.LastTryTime?.AddSeconds(nextWaitDuration) ??
+                      clock.Now.AddSeconds(nextWaitDuration);
+
+    if (nextTryDate.Subtract(jobInfo.CreationTime).TotalSeconds > WorkerOptions.DefaultTimeout)
+    {
+        return null;
+    }
+
+    return nextTryDate;
+}
+```
+
+With the defaults (`DefaultFirstWaitDuration = 60`, `DefaultWaitFactor = 2`, `DefaultTimeout` ≈ 2 days):
+
+| TryCount | Wait (seconds) | Total elapsed |
+| --- | --- | --- |
+| 1 | 60 | 1 min |
+| 2 | 120 | 3 min |
+| 3 | 240 | 7 min |
+| 4 | 480 | 15 min |
+| 5 | 960 | 31 min |
+| ... | doubling | |
+| ~12 | ≈ 122,880 | ≈ 34h |
+| 13+ | next try date past `CreationTime + DefaultTimeout` → returns `null` → `IsAbandoned = true` |
+
+Returning `null` is the abandonment signal. The worker flips `IsAbandoned = true` and writes the row; persistent stores keep the record so operators can replay the job manually after fixing the upstream bug.
+
+## Stage 8 — Job registration via AbpBackgroundJobOptions
+
+A handler must be registered before the worker can dispatch to it. The configuration lives in [`AbpBackgroundJobOptions`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.BackgroundJobs.Abstractions/Volo/Abp/BackgroundJobs/AbpBackgroundJobOptions.cs):
+
+```csharp
+public class AbpBackgroundJobOptions
+{
+    private readonly Dictionary<Type, BackgroundJobConfiguration> _jobConfigurationsByArgsType;
+    private readonly Dictionary<string, BackgroundJobConfiguration> _jobConfigurationsByName;
+
+    public bool IsJobExecutionEnabled { get; set; } = true;
+    public Func<Type, string> GetBackgroundJobName { get; set; }
+
+    public AbpBackgroundJobOptions()
+    {
+        _jobConfigurationsByArgsType = new Dictionary<Type, BackgroundJobConfiguration>();
+        _jobConfigurationsByName = new Dictionary<string, BackgroundJobConfiguration>();
+        GetBackgroundJobName = BackgroundJobNameAttribute.GetName;
+    }
+
+    public BackgroundJobConfiguration GetJob<TArgs>() => GetJob(typeof(TArgs));
+
+    public BackgroundJobConfiguration GetJob(Type argsType)
+    {
+        var jobConfiguration = _jobConfigurationsByArgsType.GetOrDefault(argsType);
+
+        if (jobConfiguration == null)
+        {
+            throw new AbpException("Undefined background job for the job args type: " + argsType.AssemblyQualifiedName);
+        }
+
+        return jobConfiguration;
+    }
+
+    public BackgroundJobConfiguration GetJob(string name) { /* analogous lookup by name */ }
+
+    public void AddJob<TJob>() => AddJob(typeof(TJob));
+
+    public void AddJob(Type jobType)
+    {
+        AddJob(new BackgroundJobConfiguration(jobType, GetBackgroundJobName(BackgroundJobArgsHelper.GetJobArgsType(jobType))));
+    }
+
+    public void AddJob(BackgroundJobConfiguration jobConfiguration)
+    {
+        _jobConfigurationsByArgsType[jobConfiguration.ArgsType] = jobConfiguration;
+        _jobConfigurationsByName[jobConfiguration.JobName] = jobConfiguration;
+    }
+}
+```
+
+There are two indexes — by args type (used at enqueue time and by deserialisation) and by name (used by the worker to translate the row's `JobName` back into a CLR type). `IsJobExecutionEnabled = false` lets hosts that only enqueue (e.g. an API gateway) avoid spinning up the worker entirely.
+
+<Tip>
+By convention, all jobs in an ABP module are registered in `ConfigureServices` via `Configure<AbpBackgroundJobOptions>(options => options.AddJob<MyJob>())`. `BackgroundJobArgsHelper.GetJobArgsType(jobType)` reflects on `IBackgroundJob<TArgs>`/`IAsyncBackgroundJob<TArgs>` to extract the args type, so you only declare the handler.
+</Tip>
+
+## Failure modes summarised
+
+| Symptom | Root cause | Where it surfaces |
+| --- | --- | --- |
+| Job stays in queue | `IsJobExecutionEnabled = false` or distributed lock held by another instance | `DefaultBackgroundJobManager` enqueues; no worker pulls |
+| `Undefined background job for the job args type` | Handler not registered via `AddJob` | Thrown inside `AbpBackgroundJobOptions.GetJob` during enqueue |
+| `The job type is not registered to DI` | Handler class missing `ITransientDependency` or not in module assembly | Thrown by `BackgroundJobExecuter.ExecuteAsync` |
+| Repeated failures, eventual abandonment | Handler keeps throwing | `CalculateNextTryTime` returns `null`, `IsAbandoned = true` |
+| Outer exception (not `BackgroundJobExecutionException`) | Deserialisation, missing job config | Worker immediately marks `IsAbandoned = true` |
+
+## End-to-end timeline
+
+For a producer that calls `await _jobManager.EnqueueAsync(new SendEmailArgs { To = "x@y.com" });` with the default in-memory store and a healthy worker:
+
+1. `DefaultBackgroundJobManager.EnqueueAsync<SendEmailArgs>` resolves `jobName = "MyApp.SendEmail"` (or whatever `BackgroundJobNameAttribute` says).
+2. `JsonBackgroundJobSerializer.Serialize` produces `{"To":"x@y.com"}`.
+3. A `BackgroundJobInfo` is inserted into `InMemoryBackgroundJobStore` with `NextTryTime = Clock.Now`.
+4. Within `WorkerOptions.JobPollPeriod` (default 5s) the worker timer fires.
+5. `IAbpDistributedLock.TryAcquireAsync` succeeds (single-process scenario).
+6. `GetWaitingJobsAsync` returns the row.
+7. `TryCount` becomes 1, `LastTryTime = Clock.Now`.
+8. `BackgroundJobExecuter` resolves `SendEmailJob` from DI, calls `ExecuteAsync(SendEmailArgs)`.
+9. Handler succeeds → `store.DeleteAsync(jobInfo.Id)` removes the row.
+10. The worker continues with the next ready job; if none, releases the lock and the next tick repeats.
+
+## Practical guidance
+
+<Warning>
+`InMemoryBackgroundJobStore` is unsafe for production — pending jobs are lost if the host restarts. Replace with `Volo.Abp.BackgroundJobs.EntityFrameworkCore` (or MongoDB / Hangfire) in any environment where a missed job has real cost.
+</Warning>
+
+<Note>
+The `IBackgroundJobManager` interface accepts a `delay` but does not support cron schedules. For recurring work, use `Volo.Abp.BackgroundWorkers` (which hosts `IBackgroundWorker` implementations on `AbpAsyncTimer`) or the `Volo.Abp.BackgroundJobs.Quartz` / `Hangfire` integrations.
+</Note>
+
+## Related flows
+
+<CardGroup cols={2}>
+<Card title="Distributed Event Publishing" icon="tower-broadcast" href="/flows/distributed-event-publishing">
+The outbox/inbox processors use the same `AbpAsyncTimer` + `IAbpDistributedLock` pattern as `BackgroundJobWorker`.
+</Card>
+<Card title="Unit of Work and Transactions" icon="diagram-project" href="/flows/unit-of-work-and-transactions">
+See how `[UnitOfWork]` on a handler's repository calls integrates with the per-tick scope created by `AsyncPeriodicBackgroundWorkerBase`.
+</Card>
+</CardGroup>

@@ -1,0 +1,385 @@
+---
+title: "GitHub Actions build pipelines"
+sidebarTitle: "Build CI"
+description: "End-to-end walkthrough of abpframework/abp's GitHub Actions workflows — build-and-test, angular, codeql-analysis, nuget-packages-version-change-detector, update-versions, publish-release."
+---
+
+CI for `abpframework/abp` is a thin shell over the PowerShell drivers in `build/`. The shell lives in `.github/workflows/`. There are nine workflows total; six are first-party build-and-quality gates, three are repo-maintenance bots.
+
+```text .github/workflows/
+.github/workflows/
+├── build-and-test.yml                          # .NET PR + push gate
+├── angular.yml                                 # Angular ng-packs PR gate
+├── codeql-analysis.yml                         # Security scan
+├── nuget-packages-version-change-detector.yml  # Auto-doc dep changes
+├── publish-release.yml                         # Manual: tag & create GH release
+├── update-versions.yml                         # On release: bump latest-versions.json
+├── auto-pr.yml                                 # Repo-maintenance bot
+├── auto-add-seo.yml                            # Repo-maintenance bot
+├── cancel-workflow.yml                         # Cancel duplicate runs
+├── image-compression.yml                       # Bot for docs PRs
+└── labeler.yml                                 # PR labels
+```
+
+## `build-and-test.yml` — the main gate
+
+Runs on every push to `dev` and every non-draft PR. Triggered by changes under `framework/`, `modules/`, `templates/`, `Directory.Build.props`, or `Directory.Packages.props`:
+
+```yaml .github/workflows/build-and-test.yml
+name: "build and test"
+on:
+  push:
+    branches: [dev]
+    paths:
+      - 'framework/**/*.cs'
+      - 'framework/**/*.cshtml'
+      - 'framework/**/*.csproj'
+      - 'framework/**/*.razor'
+      - 'modules/**/*.cs'
+      - 'modules/**/*.cshtml'
+      - 'modules/**/*.csproj'
+      - 'modules/**/*.razor'
+      - 'templates/**/*.cs'
+      - 'templates/**/*.cshtml'
+      - 'templates/**/*.csproj'
+      - 'templates/**/*.razor'
+      - 'Directory.Build.props'
+      - 'Directory.Packages.props'
+      - '.github/workflows/build-and-test.yml'
+
+  pull_request:
+    paths: [ # same as above ]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 50
+    if: ${{ !github.event.pull_request.draft }}
+    steps:
+    - uses: jlumbroso/free-disk-space@main
+    - uses: PSModule/install-powershell@v1
+      with:
+        Version: latest
+    - uses: actions/checkout@v2
+    - uses: actions/setup-dotnet@master
+      with:
+        dotnet-version: 10.0.x
+    - name: Build All
+      run: ./build-all.ps1
+      working-directory: ./build
+      shell: pwsh
+
+    - name: Test All
+      run: ./test-all.ps1
+      working-directory: ./build
+      shell: pwsh
+
+    - name: Codecov
+      uses: codecov/codecov-action@v2
+```
+
+What each step does:
+
+| Step | Why |
+| --- | --- |
+| `free-disk-space@main` | The ABP build downloads several GB of NuGet packages, restores 240+ projects, and emits XML doc files. The default GH runner disk fills up. |
+| `install-powershell` | The build scripts are `.ps1` and the runner is Ubuntu 22.04 — PowerShell Core has to be installed first. |
+| `actions/checkout@v2` | Plain checkout (no submodules in this repo). |
+| `actions/setup-dotnet@master` with `10.0.x` | Belt-and-braces SDK pin alongside `global.json` (`10.0.100`, `rollForward: latestFeature`). |
+| `./build-all.ps1` | Walks the 14-solution "dev set" defined in `build/common.ps1` and `dotnet build`s each. See [Sln Layout](/reference/build/solution-and-csproj-layout). |
+| `./test-all.ps1` | Runs `dotnet test --no-build --no-restore --collect:"XPlat Code Coverage"` per solution. |
+| `codecov/codecov-action@v2` | Uploads the coverage XML files emitted by `coverlet.collector`. |
+
+### `build-all.ps1` interior
+
+```powershell build/build-all.ps1
+$full = $args[0]
+. ".\common.ps1" $full
+
+foreach ($solutionPath in $solutionPaths) {
+    $solutionAbsPath = (Join-Path $rootFolder $solutionPath)
+    Set-Location $solutionAbsPath
+    dotnet build
+    if (-Not $?) {
+        Write-Host ("Build failed for the solution: " + $solutionPath)
+        Set-Location $rootFolder
+        exit $LASTEXITCODE
+    }
+}
+```
+
+`build-all.ps1` is called **without** `-f`, so `$solutionPaths` is the smaller "dev set" (framework + 14 modules). The templates and source-code copies are not iterated during CI — that happens only at release time, via `build-all-release.ps1`.
+
+### `test-all.ps1` interior
+
+```powershell build/test-all.ps1
+$full = $args[0]
+. ".\common.ps1" $full
+
+foreach ($solutionPath in $solutionPaths) {
+    $solutionAbsPath = (Join-Path $rootFolder $solutionPath)
+    Set-Location $solutionAbsPath
+    dotnet test --no-build --no-restore --collect:"XPlat Code Coverage"
+    if (-Not $?) {
+        Write-Host ("Test failed for the solution: " + $solutionPath)
+        Set-Location $rootFolder
+        exit $LASTEXITCODE
+    }
+}
+```
+
+Each `dotnet test` uses `coverlet.collector`, which is auto-added to every test project via `Directory.Build.props`:
+
+```xml Directory.Build.props
+<PackageReference Condition="'$(IsTestProject)' == 'true'" Include="coverlet.collector">
+  …
+  <PrivateAssets>all</PrivateAssets>
+  <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
+</PackageReference>
+```
+
+The XML reports emitted under `TestResults/*/coverage.cobertura.xml` are picked up by the Codecov action.
+
+```mermaid
+flowchart LR
+  A["PR opened / push to dev"] --> B["build-and-test.yml triggers"]
+  B --> C["setup-dotnet 10.0.x"]
+  C --> D["./build/build-all.ps1"]
+  D --> E["dotnet build × 14 solutions"]
+  E --> F["./build/test-all.ps1"]
+  F --> G["dotnet test --collect:XPlat Code Coverage"]
+  G --> H["codecov/codecov-action@v2"]
+```
+
+### Skip conditions
+
+The workflow skips when:
+
+- The PR is a draft (`if: !github.event.pull_request.draft`).
+- The diff doesn't touch the listed paths (`paths:` filter).
+- The PR comes from outside the repo and would need write tokens (not the case here — this workflow needs none).
+
+## `angular.yml` — front-end gate
+
+Triggered only when `npm/ng-packs/**` TS/HTML changes:
+
+```yaml .github/workflows/angular.yml
+on:
+  pull_request:
+    paths:
+      - 'npm/ng-packs/**/*.ts'
+      - 'npm/ng-packs/**/*.html'
+      - 'npm/ng-packs/*.json'
+      - '!npm/ng-packs/scripts/**'
+      - '!npm/ng-packs/packages/schematics/**'
+    branches: [rel-*, dev]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+jobs:
+  build-test-lint:
+    steps:
+      - uses: actions/checkout@v2
+        with: { fetch-depth: 0 }
+      - uses: actions/cache@v4
+        with:
+          path: 'npm/ng-packs/node_modules'
+          key: ${{ runner.os }}-${{ hashFiles('npm/ng-packs/yarn.lock') }}
+      - uses: actions/cache@v4
+        with:
+          path: 'templates/app/angular/node_modules'
+          key: ${{ runner.os }}-${{ hashFiles('templates/app/angular/yarn.lock') }}
+      - name: Install packages
+        run: yarn install
+        working-directory: npm/ng-packs
+      - name: Run lint
+        run: yarn affected:lint --base=remotes/origin/${{ github.base_ref }}
+        working-directory: npm/ng-packs
+      - name: Run build
+        run: yarn affected:build --base=remotes/origin/${{ github.base_ref }}
+        working-directory: npm/ng-packs
+      - name: Run test
+        run: yarn affected:test --base=remotes/origin/${{ github.base_ref }}
+        working-directory: npm/ng-packs
+```
+
+Two notable choices:
+
+- **`fetch-depth: 0`** is required because Nx's `affected:*` commands need full git history to diff against `origin/<base>`.
+- **`yarn affected:*`** only builds/tests/lints projects whose dependency graph changed since the merge-base — keeps PR cycles short.
+
+## `codeql-analysis.yml` — security scan
+
+CodeQL runs on `dev` and `rel-*` pushes plus PRs, for `csharp` and `javascript`:
+
+```yaml .github/workflows/codeql-analysis.yml
+strategy:
+  fail-fast: false
+  matrix:
+    language: ["csharp", "javascript"]
+```
+
+The standard `github/codeql-action/{init,autobuild,analyze}` triplet runs against the repo's path-filtered changes. No custom queries.
+
+## `nuget-packages-version-change-detector.yml` — dependency change docs
+
+When a PR edits `Directory.Packages.props`:
+
+```yaml .github/workflows/nuget-packages-version-change-detector.yml
+on:
+  pull_request:
+    paths: ['Directory.Packages.props']
+    types: [opened, synchronize, reopened, ready_for_review]
+
+jobs:
+  label:
+    if: ${{ !github.event.pull_request.draft
+            && !startsWith(github.head_ref, 'auto-merge/')
+            && github.event.pull_request.head.repo.full_name == github.repository
+            && !contains(github.event.head_commit.message, '[skip ci]') }}
+    permissions: { contents: write, pull-requests: write }
+    runs-on: ubuntu-latest
+    env:
+      DOC_PATH: docs/en/package-version-changes.md
+    steps:
+      - run: gh pr edit "$PR_NUMBER" --add-label "dependency-change"
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ secrets.BOT_SECRET }}
+          GH_REPO: ${{ github.repository }}
+      # …subsequent steps compute the diff and commit it to docs/en/package-version-changes.md
+```
+
+What it does (full file is more verbose):
+
+1. Tags the PR with `dependency-change`.
+2. Computes a structured diff: which `PackageVersion` lines were added/removed/updated.
+3. Appends a section to `docs/en/package-version-changes.md`.
+4. Pushes a commit back to the PR branch with `[skip ci]` to avoid recursion.
+
+This is how ABP keeps a per-release ledger of dependency bumps without manual changelogs. **Only runs for in-repo PRs** (`head.repo.full_name == github.repository`) — forks lack write tokens.
+
+## `publish-release.yml` — manual release bootstrap
+
+Triggered by `workflow_dispatch` from a maintainer:
+
+```yaml .github/workflows/publish-release.yml
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:    { required: true }
+      prerelease:  { required: true }
+      branchName:  { required: true }
+
+jobs:
+  build:
+    steps:
+      - uses: actions/checkout@v2
+        with: { ref: ${{ github.event.inputs.branchName }} }
+
+      - name: Create Release
+        uses: actions/create-release@v1
+        env: { GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }} }
+        with:
+          tag_name:     ${{ github.event.inputs.tag_name }}
+          release_name: ${{ github.event.inputs.tag_name }}
+          draft: false
+          prerelease: ${{ github.event.inputs.prerelease }}
+      …
+```
+
+This workflow only creates the GitHub Release object. The **actual artefact upload** to NuGet/NPM happens from a maintainer machine running `deploy/_run_all.ps1` — see [Deploy CI](/reference/build/deploy-pipeline).
+
+## `update-versions.yml` — post-release sync
+
+Listens for `release.published`:
+
+```yaml .github/workflows/update-versions.yml
+on:
+  release:
+    types: [published]
+
+permissions: { contents: write, pull-requests: write }
+
+jobs:
+  update-versions:
+    steps:
+      - uses: actions/checkout@v2
+      - uses: actions/setup-python@v2
+        with: { python-version: 3.x }
+      - run: |
+          python -m pip install --upgrade pip
+          pip install PyGithub
+      - name: Update latest-versions.json and create PR
+        env: { GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }} }
+        run: python .github/scripts/update_versions.py
+```
+
+`update_versions.py` writes the new release tag into `latest-versions.json` at the repo root and opens a PR. Consumers (e.g. the ABP CLI's "is there a newer version?" check) read that file.
+
+## Repo-maintenance bots
+
+| Workflow | Trigger | What it does |
+| --- | --- | --- |
+| `auto-pr.yml` | Schedule | Opens recurring PRs (e.g. `dev → rel-*`). |
+| `auto-add-seo.yml` | PR opened against `docs/` | Auto-adds Hugo front-matter to new doc pages. |
+| `cancel-workflow.yml` | New push to a PR | Cancels the previous workflow run on the same PR. |
+| `image-compression.yml` | PR with images under `docs/` | Optimises PNG/JPG. |
+| `labeler.yml` | PR opened | Applies labels based on changed paths. |
+
+These don't gate merges; they only modify the PR.
+
+## Local equivalence
+
+A contributor can reproduce the gate by running the same scripts:
+
+```bash from repo root
+cd build
+pwsh ./build-all.ps1
+pwsh ./test-all.ps1
+```
+
+Or, for one solution at a time:
+
+```bash
+cd framework
+dotnet build
+dotnet test --collect:"XPlat Code Coverage"
+```
+
+```mermaid
+flowchart TB
+  subgraph CI[GitHub Actions]
+    A1[build-and-test.yml] --> A2[build-all.ps1 → 14 solutions]
+    A2 --> A3[test-all.ps1 → 14 solutions]
+    A3 --> A4[Codecov upload]
+    B1[angular.yml] --> B2[yarn affected:lint/build/test]
+    C1[codeql-analysis.yml] --> C2[CodeQL csharp + javascript]
+    D1[nuget-pkg detector] --> D2[edit docs/en/package-version-changes.md]
+    E1[publish-release.yml] --> E2[create GH Release]
+    F1[update-versions.yml] --> F2[update latest-versions.json]
+  end
+  subgraph LocalDev
+    G1[Dev clones repo] --> G2[./build/build-all.ps1]
+    G2 --> G3[./build/test-all.ps1]
+  end
+```
+
+## Practical notes for downstream repos
+
+1. **Don't replicate `build-all.ps1`** unless you have multiple solutions. A single `dotnet test --collect:"XPlat Code Coverage"` is enough for a typical ABP app.
+2. **Path filters matter** at ABP scale (`framework/**/*.cs`, etc.). For a single-solution app, you can drop them.
+3. **Codecov is optional** — coverlet output stays valid for any consumer.
+4. **`setup-dotnet@master`** is intentionally floating; pin it in your own repo (`@v4` is the stable tag) for reproducibility.
+5. **The "dev set" vs "full set"** split is a pattern worth copying: PRs build the things you change often; release-time builds everything including templates.
+
+## Related references
+
+- [SDK Pinning](/reference/config/global-json-and-sdk) — what `setup-dotnet` lines up with `global.json`.
+- [Sln Layout](/reference/build/solution-and-csproj-layout) — the 14 solutions iterated by `build-all.ps1`.
+- [Test strategy](/reference/build/testing-strategy) — how the tests themselves are structured.
+- [Deploy CI](/reference/build/deploy-pipeline) — what happens after a maintainer triggers `publish-release.yml`.
+- [Publish](/reference/build/nuget-and-npm-publishing) — the NuGet/NPM publishing end of the pipeline.

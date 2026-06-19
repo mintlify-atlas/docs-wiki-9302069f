@@ -1,0 +1,302 @@
+---
+title: "Layered application template: architecture and project map"
+sidebarTitle: "Layered App"
+description: "Architecture of templates/app/: the 22-project DDD solution under aspnet-core/ plus the Angular SPA. Project list, dependency graph and rationale."
+---
+
+The `templates/app/` folder is the canonical ABP solution template. It is what `abp new Acme.BookStore` produces when no `-t` flag is passed and corresponds to `AppTemplate` inside `Volo.Abp.Cli.ProjectBuilding`. The folder has two subfolders:
+
+| Subfolder | Contents | Tracked in |
+| --- | --- | --- |
+| `templates/app/aspnet-core/` | The .NET solution: 22 projects + 7 test projects + one `slnx` file. | [Layered ASP.NET Core](/templates/app-aspnet-core) |
+| `templates/app/angular/` | Angular 21 CLI project that consumes the same backend. | [Layered Angular](/templates/app-angular) |
+
+The two halves are independent — the ASP.NET Core side is functional on its own (MVC or Blazor), and the Angular project is optional, picked when you pass `-u angular` to `abp new`.
+
+## Layered architecture in one paragraph
+
+ABP layers a solution along Domain-Driven Design lines: a `Domain.Shared` for value objects and enums, a `Domain` for aggregates/repositories, an `Application.Contracts` for DTOs and remote-service interfaces, an `Application` for implementations, an `EntityFrameworkCore` (or `MongoDB`) persistence adapter, an `HttpApi` for ASP.NET controllers, a `HttpApi.Client` for typed clients, plus one or more host projects (`Web`, `HttpApi.Host`, `AuthServer`, the various Blazor flavours). Each layer references only the ones beneath it; you can replace `EntityFrameworkCore` with `MongoDB`, swap `Web` for `Blazor.Server`, or strip out the `AuthServer` for a single-host deployment — without touching the layers below.
+
+This split is why ABP can reuse the same `Application` from MVC, Blazor and Angular, and why it can deliver the same module to both EF Core and MongoDB consumers.
+
+## Project list
+
+Every row below maps to a folder under `templates/app/aspnet-core/src/`. The references column is what the `csproj` actually declares (cross-template `framework/` references are abbreviated).
+
+| Project | Layer | Purpose | References (selected) |
+| --- | --- | --- | --- |
+| `MyCompanyName.MyProjectName.Domain.Shared` | Shared kernel | Constants, enums, localization keys shared by every layer | `Volo.Abp.Ddd.Domain.Shared`, `Volo.Abp.Validation` |
+| `MyCompanyName.MyProjectName.Domain` | Domain | Aggregates, domain services, repositories interfaces | `Domain.Shared`, identity Domain, openiddict Domain, audit-logging Domain |
+| `MyCompanyName.MyProjectName.Application.Contracts` | Application boundary | DTOs and `IXxxAppService` interfaces | `Domain.Shared`, identity Contracts |
+| `MyCompanyName.MyProjectName.Application` | Application | App service implementations + AutoMapper profiles | `Domain`, `Application.Contracts`, identity Application |
+| `MyCompanyName.MyProjectName.EntityFrameworkCore` | Persistence | `DbContext`, migrations, EF repository impls | `Domain`, EF Core SqlServer, identity EF Core |
+| `MyCompanyName.MyProjectName.MongoDB` | Persistence (alt) | Mongo repository impls + collection mappings | `Domain`, `Volo.Abp.MongoDB` |
+| `MyCompanyName.MyProjectName.HttpApi` | API | ABP MVC controllers that expose app services | `Application.Contracts` |
+| `MyCompanyName.MyProjectName.HttpApi.Client` | API client | `IHttpClientProxy` registration helpers | `Application.Contracts` |
+| `MyCompanyName.MyProjectName.HttpApi.Host` | Host | Stand-alone REST host (when not tiered) | `Application`, `EntityFrameworkCore`, `HttpApi` |
+| `MyCompanyName.MyProjectName.HttpApi.HostWithIds` | Host | API host bundled with IdentityServer / OpenIddict | adds `AuthServer` modules |
+| `MyCompanyName.MyProjectName.Web` | UI host | MVC + Razor Pages host using LeptonX Lite | `Application`, `EntityFrameworkCore`, `HttpApi` |
+| `MyCompanyName.MyProjectName.Web.Host` | UI host (tiered) | MVC host that consumes a remote API | `HttpApi.Client` |
+| `MyCompanyName.MyProjectName.AuthServer` | Host | Stand-alone OpenIddict authorisation server | `Application`, `EntityFrameworkCore`, identity Web, account Web |
+| `MyCompanyName.MyProjectName.Blazor` | UI WASM (legacy) | Standalone Blazor WebAssembly host | `HttpApi.Client` |
+| `MyCompanyName.MyProjectName.Blazor.Server` | UI host (Blazor Server) | Blazor Server host (legacy non-tiered) | `Application`, `EntityFrameworkCore` |
+| `MyCompanyName.MyProjectName.Blazor.Server.Tiered` | UI host | Blazor Server consuming a remote API | `HttpApi.Client` |
+| `MyCompanyName.MyProjectName.Blazor.Client` | UI components | Shared `.razor` components used by both server and WASM | identity Blazor, tenant-management Blazor |
+| `MyCompanyName.MyProjectName.Blazor.WebApp` | UI host | Blazor "Unified" WebApp host (.NET 8+) | `Application`, `EntityFrameworkCore` |
+| `MyCompanyName.MyProjectName.Blazor.WebApp.Client` | UI WASM | Client component project for `WebApp` | identity Blazor WebAssembly |
+| `MyCompanyName.MyProjectName.Blazor.WebApp.Tiered` | UI host | Blazor WebApp consuming a remote API | `HttpApi.Client` |
+| `MyCompanyName.MyProjectName.Blazor.WebApp.Tiered.Client` | UI WASM | Client side of the tiered WebApp | identity Blazor WebAssembly |
+| `MyCompanyName.MyProjectName.DbMigrator` | Tool | Console host that applies migrations and seeds initial data | `EntityFrameworkCore`, `Application.Contracts` |
+
+Test projects (under `templates/app/aspnet-core/test/`):
+
+| Test project | Tests |
+| --- | --- |
+| `Domain.Tests` | Aggregates and domain services |
+| `Application.Tests` | App services with the in-memory test base |
+| `EntityFrameworkCore.Tests` | Repositories against SQLite in-memory |
+| `MongoDB.Tests` | Repositories against an in-memory Mongo |
+| `Web.Tests` | MVC integration tests |
+| `HttpApi.Client.ConsoleTestApp` | A console app that proves the typed HTTP client works |
+| `TestBase` | Shared XUnit base + test data builder |
+
+## Sample dependency graph
+
+The diagram below corresponds to the default `-u mvc -d ef --tiered false` selection (the most-used permutation). The remaining UI hosts plug into the same shape: Blazor variants replace the `Web` node, the `Tiered` variants point at `HttpApi.Client` instead of `Application`, and `HttpApi.Host` is only present when `--tiered` is on.
+
+```mermaid
+flowchart TB
+    DomainShared[Domain.Shared]
+    Domain[Domain]
+    Contracts[Application.Contracts]
+    App[Application]
+    EFCore[EntityFrameworkCore]
+    Mongo[MongoDB]
+    HttpApi[HttpApi]
+    HttpApiClient[HttpApi.Client]
+    Web[Web]
+    AuthServer[AuthServer]
+    BlazorServer[Blazor.Server]
+    BlazorWebApp[Blazor.WebApp]
+    BlazorWebAppClient[Blazor.WebApp.Client]
+    DbMig[DbMigrator]
+
+    Domain --> DomainShared
+    Contracts --> DomainShared
+    App --> Domain
+    App --> Contracts
+    EFCore --> Domain
+    Mongo --> Domain
+    HttpApi --> Contracts
+
+    Web --> App
+    Web --> HttpApi
+    Web --> EFCore
+    BlazorServer --> App
+    BlazorServer --> EFCore
+    BlazorWebApp --> App
+    BlazorWebApp --> EFCore
+    BlazorWebApp --> BlazorWebAppClient
+    BlazorWebAppClient --> Contracts
+
+    AuthServer --> App
+    AuthServer --> EFCore
+
+    HttpApiClient --> Contracts
+    DbMig --> EFCore
+    DbMig --> Contracts
+```
+
+A few rules to read from the graph:
+
+- **Domain.Shared sits at the bottom** and has no project references back into the solution; it is the only layer all the others may depend on.
+- **Application never references EF Core or Mongo**, only `Domain` and `Application.Contracts`. Persistence comes in through the host.
+- **Hosts compose modules.** A host project (Web, Blazor, AuthServer, HttpApi.Host) pulls in every layer it needs plus the `Volo.Abp.*` framework / module packages.
+- **HttpApi.Client never references the domain.** It only depends on `Application.Contracts` — that is how a client app can call the API without compiling EF Core.
+
+## The role of each layer in one paragraph each
+
+**Domain.Shared.** A classlib that contains constants (`MyProjectNameConsts.cs`), enums, localisation resource definitions and validation attributes. Has zero runtime dependencies on other layers. The Domain.Shared assembly is also referenced by HttpApi.Client so that an external API consumer doesn't pull in the heavy domain layer just to know what `enum BookType { … }` looks like.
+
+**Domain.** The DDD heart of the application: aggregate roots, value objects, repository interfaces, domain services, settings and seed contributors. The layer depends on Domain.Shared plus every ABP module's `*.Domain` (Identity, OpenIddict, AuditLogging, …). It must not reference EntityFrameworkCore, Application or any host project.
+
+**Application.Contracts.** DTOs (input/output records), `IXxxAppService` interfaces and permission definitions. Hosts both `MyCompanyName.MyProjectName.Permissions.cs` (the permission tree) and `MyCompanyName.MyProjectName.Localization` resources. It depends only on Domain.Shared because clients consuming the API don't need the domain.
+
+**Application.** Implements the app service interfaces declared in Application.Contracts, calls repositories from Domain, performs authorization checks against `IAuthorizationService`, and contains AutoMapper / Mapperly profiles that translate between DTOs and aggregates.
+
+**EntityFrameworkCore.** The persistence adapter for SQL Server / PostgreSQL / MySQL / SQLite / Oracle. Contains `MyProjectNameDbContext`, `EfCoreRepository<TEntity>` implementations, model extensions (`builder.ConfigureIdentity()`, `builder.ConfigureOpenIddict()`, …) and the `Migrations/` folder generated by `dotnet ef migrations`.
+
+**MongoDB.** The same role as the EF Core project but talks to MongoDB instead. The two are mutually exclusive at runtime — `abp new -d ef` removes MongoDB, `-d mongodb` removes EntityFrameworkCore.
+
+**HttpApi.** Hosts ASP.NET Core controllers that expose the application services. ABP can generate these controllers automatically (via the `[RemoteService]` attribute on the app service interface), but the project also accepts hand-written ones. References only Application.Contracts.
+
+**HttpApi.Client.** Provides `AddXxxHttpApiClient(...)` extension methods that register a typed `IXxxAppService` implementation backed by an HTTP call. This is what Blazor WebAssembly, MAUI, WPF or the `*.Tiered` hosts use to talk to a remote API as if it were a local service.
+
+**Web (or Blazor.\*).** The UI host. Combines every layer it needs (`Application` + `HttpApi` + `EntityFrameworkCore` for non-tiered; `HttpApi.Client` for tiered), the LeptonX Lite theme NuGet, the `Volo.Abp.Identity.Web` UI module, and Razor / Blazor pages. The host is also where you wire OpenIddict if you didn't split off an AuthServer.
+
+**AuthServer.** A separate ASP.NET Core host dedicated to OpenIddict — the Razor login / consent screens come from `Volo.Abp.Account.Web.OpenIddict`. Used in tiered solutions, optional in non-tiered.
+
+**DbMigrator.** A Generic Host console that depends on EntityFrameworkCore and Application.Contracts. Runs `Database.MigrateAsync()`, executes every `IDataSeedContributor` (including the OpenIddict apps seed), and prints progress. It is what you run after `dotnet publish` to bring a new environment online.
+
+## Choosing a UI host
+
+`abp new ... -u <ui>` picks which of the host projects is the primary entry point. The other host projects stay in the solution so you can switch later without re-scaffolding:
+
+| `-u` value | Primary host | Notes |
+| --- | --- | --- |
+| `mvc` (default) | `Web` | Razor Pages + LeptonX Lite theme. |
+| `blazor` | `Blazor` (WASM) | Standalone WebAssembly app, consumes API via `HttpApi.Client`. |
+| `blazor-server` | `Blazor.Server` | Server-rendered Blazor with circuits. |
+| `blazor-webapp` | `Blazor.WebApp` + `Blazor.WebApp.Client` | The Blazor United model. |
+| `angular` | none (Web removed) | Backend uses `HttpApi.Host`; UI lives in `templates/app/angular/`. |
+| `no-ui` | `HttpApi.Host` only | Pure API; useful for headless deployments. |
+
+## Choosing a database provider
+
+`-d ef` (default) keeps `EntityFrameworkCore` and removes `MongoDB`; `-d mongodb` does the opposite. The `DbMigrator` references the same persistence project.
+
+## Choosing tiered vs. non-tiered
+
+`--tiered` (default false) controls whether the UI hosts read data directly from `Application` / `EntityFrameworkCore` (non-tiered) or call the API via `HttpApi.Client` (tiered). In the tiered shape the host references switch from `App` and `EFCore` to `HttpApiClient`, and the `AuthServer` is split off so the API host and the UI host both authenticate against the same issuer.
+
+## Test project graph
+
+The seven test projects form their own subgraph rooted at `TestBase`:
+
+```mermaid
+flowchart TB
+    TB[TestBase]
+    DT[Domain.Tests]
+    AT[Application.Tests]
+    EFT[EntityFrameworkCore.Tests]
+    MT[MongoDB.Tests]
+    WT[Web.Tests]
+    HC[HttpApi.Client.ConsoleTestApp]
+
+    TB --> Dom[Domain]
+    TB --> EFC[EntityFrameworkCore]
+    DT --> TB
+    AT --> TB
+    AT --> App[Application]
+    EFT --> TB
+    EFT --> EFC
+    MT --> TB
+    MT --> Mongo[MongoDB]
+    WT --> TB
+    WT --> Web[Web]
+    HC --> HttpApiClient[HttpApi.Client]
+```
+
+`TestBase` is what supplies the SQLite-in-memory `DbContext` and the xUnit fixtures every other test reuses. `HttpApi.Client.ConsoleTestApp` is the only "test" project that doesn't link to `TestBase` — it's an integration probe that actually issues HTTP calls against a running host.
+
+## Mapping back to source
+
+| Concept | Where to look |
+| --- | --- |
+| Solution file | `templates/app/aspnet-core/MyCompanyName.MyProjectName.slnx` |
+| Shared MSBuild props | `templates/app/aspnet-core/common.props` |
+| NuGet feeds (dev) | `templates/app/aspnet-core/NuGet.Config` |
+| README | `templates/app/aspnet-core/README.md` |
+| Angular project | `templates/app/angular/` |
+
+## Anatomy of an `abp new` invocation against this template
+
+The flags you pass shape the unpacked solution by **pruning** projects rather than synthesising new ones. Every host you might pick exists in the template — `TemplateProjectBuilder` deletes the ones you didn't choose:
+
+| Flag | Default | Effect on `templates/app/aspnet-core/src/` |
+| --- | --- | --- |
+| `-u mvc` | yes | Keeps `Web`, removes `Blazor*` and `HttpApi.Host`. |
+| `-u blazor` | — | Keeps `Blazor` (WASM), removes `Web`. |
+| `-u blazor-server` | — | Keeps `Blazor.Server` (or `.Tiered`), removes `Web` and the WebApp variants. |
+| `-u blazor-webapp` | — | Keeps `Blazor.WebApp` + `Blazor.WebApp.Client`, removes the legacy `Blazor.Server`. |
+| `-u angular` | — | Removes `Web`, keeps `HttpApi.Host` and copies the [Angular project](/templates/app-angular). |
+| `-u no-ui` | — | Removes every UI host, leaves `HttpApi.Host`. |
+| `-d ef` | yes | Keeps `EntityFrameworkCore`, removes `MongoDB` and `MongoDB.Tests`. |
+| `-d mongodb` | — | Keeps `MongoDB`, removes `EntityFrameworkCore` (and migrations). |
+| `--tiered` | false | When false, drops the `*.Tiered` Blazor projects; when true, drops the non-tiered ones and keeps `AuthServer` + `HttpApi.Host`. |
+| `--mobile maui` | none | Adds the MAUI client alongside (uses the `templates/maui/` template). |
+| `--mobile react-native` | none | Adds a React Native client (not from this folder). |
+
+Everything else — the `Domain.Shared` / `Domain` / `Application.Contracts` / `Application` / `EntityFrameworkCore` / `HttpApi` / `HttpApi.Client` / `DbMigrator` core — is kept on every run; those projects are what define "layered". Pruning only ever affects hosts and persistence adapters.
+
+## What happens after the prune
+
+`TemplateProjectBuilder` then runs the post-creation pipeline:
+
+```mermaid
+flowchart LR
+    Unzip[Unzip template] --> Replace[Replace MyCompanyName.MyProjectName tokens]
+    Replace --> Prune[Prune unselected projects]
+    Prune --> Restore[dotnet restore]
+    Restore --> Libs[abp install-libs]
+    Libs --> Bundle[abp bundle]
+    Bundle --> Ef{Database = ef ?}
+    Ef -- yes --> Migrate[dotnet ef migrations add Initial]
+    Ef -- no --> Done
+    Migrate --> Done([solution ready])
+```
+
+The migration step runs against `EntityFrameworkCore`, then `DbMigrator` is what you'll run later to apply those migrations against a real database and seed the OpenIddict apps / admin user.
+
+## Cross-references between layers — the rules
+
+The reference graph isn't arbitrary; the layered template enforces a small set of rules through its csproj files. These are the invariants:
+
+| Rule | Why it matters |
+| --- | --- |
+| `Domain.Shared` references **nothing** in the solution | It is the bottom; everything else can use it. |
+| `Domain` references `Domain.Shared` only | The domain layer stays pure — no app services, no DTOs, no EF Core. |
+| `Application.Contracts` references `Domain.Shared` only | DTOs and service interfaces don't drag the domain into the client. |
+| `Application` references `Domain` and `Application.Contracts` | App services orchestrate the domain. |
+| `EntityFrameworkCore` / `MongoDB` reference `Domain` | Persistence adapters know aggregates but not app services. |
+| `HttpApi` references `Application.Contracts` only | Controllers expose interfaces, not implementations. |
+| `HttpApi.Client` references `Application.Contracts` only | A client can call the API without compiling the domain or EF Core. |
+| Hosts (`Web`, `HttpApi.Host`, `AuthServer`, Blazor*, `DbMigrator`) compose | Only host projects mix layers. |
+
+These rules are what make tiered deployments and pluggable modules possible. They also explain why every csproj in this template ends up looking almost the same — the dependency set is rigorously constrained.
+
+## Notable cross-cutting files
+
+| File | Where | Purpose |
+| --- | --- | --- |
+| `appsettings.json` | every host | Connection string, OAuth issuer, Redis URL, Swagger config. |
+| `appsettings.Development.json` | every host | Local dev overrides — `Logging:LogLevel:Default`, the dev Redis instance. |
+| `openiddict.pfx` | `Web`, `AuthServer`, `Blazor.WebApp*`, `HttpApi.HostWithIds` | Optional production signing cert; if present, gets embedded as `EmbeddedResource`. |
+| `abp.resourcemapping.js` | every MVC / Blazor host | JSON map consumed by `abp install-libs` to copy `node_modules/*` into `wwwroot/libs/`. |
+| `package.json` | every MVC / Blazor host | The npm dependencies that `abp install-libs` restores. |
+| `Properties/launchSettings.json` | every host | The port matrix — `:44305` (HttpApi.Host), `:44322` (AuthServer), `:44311` (Web), `:44307` (Blazor variants). |
+
+## Why every UI variant ships at once
+
+The template includes both `Blazor.Server` and `Blazor.Server.Tiered`, both `Blazor.WebApp` and `Blazor.WebApp.Tiered`, the legacy `Blazor` (WASM) and the `Web.Host` (tiered MVC) even though `abp new` will only keep one of them. There are two reasons:
+
+1. The framework tests the templates by **compiling all variants** from the same source. Keeping every variant in the tree is what lets the CI prove `Blazor.WebApp.Tiered.Client` still builds after a framework change.
+2. After the prune, the unselected variants are not in the user's solution, but their existence inside `templates/app/aspnet-core/src/` is what makes it easy to switch UI host later: copy the project back into the solution by hand, add it to the `slnx`, and tweak `appsettings.json`.
+
+## Common questions
+
+**Why do `Web` and `HttpApi.Host` both reference `EntityFrameworkCore`?**
+In a non-tiered solution, the UI host talks to the database directly through the Application layer; the EF Core reference is what lets it open a `DbContext`. In a tiered solution `Web` is replaced with `Web.Host`, which references `HttpApi.Client` instead and never sees EF Core.
+
+**Why is there an `HttpApi.HostWithIds` next to `HttpApi.Host`?**
+`HttpApi.HostWithIds` is the legacy "single-host" variant where the API and the OpenIddict server live in the same process. It is kept for backward compatibility; the modern templates split them by default (`HttpApi.Host` + `AuthServer`).
+
+**Why do both `Blazor.Server` and `Blazor.Server.Tiered` exist?**
+Same pattern as Web: `Blazor.Server` references `Application` + `EntityFrameworkCore` (non-tiered), while `Blazor.Server.Tiered` references `HttpApi.Client` and points at a remote API.
+
+**How are the test projects different from the `templates/tests/` folder?**
+Different scope. `templates/tests/` (under the repo root) holds tests of the **template build itself** — they verify that `abp new` produces a solution that compiles. The `templates/app/aspnet-core/test/` projects, by contrast, are test scaffolding that gets shipped to the user as part of their solution.
+
+**Is `Blazor` (the WASM standalone host) deprecated?**
+It is not deprecated, but the newer `Blazor.WebApp` model — which combines server-side prerender with WASM hand-off — is the recommended choice. The standalone `Blazor` host stays in the template for projects that want a pure WASM single-page app served from any static-file host.
+
+## See also
+
+- [Layered ASP.NET Core](/templates/app-aspnet-core) — Program.cs, host modules, csproj excerpts.
+- [Layered Angular](/templates/app-angular) — Angular CLI project layout.
+- [Single-Layer overview](/templates/app-nolayers-overview) — when to drop these layers.
+- [Repository layout](/overview/repository-layout) — where `templates/` sits in the wider repo.
+- [Layered solution explanation](/overview/layered-solution) — per-project narrative version of the same data.
+- [`abp new`](/tooling/cli/new-command) — flags that produce subsets of this solution.
+- [`abp install-libs`](/tooling/cli/install-libs) — the post-creation step that populates `wwwroot/libs`.
+- [`abp bundle`](/tooling/cli/build-and-bundle) — the LeptonX bundling step.

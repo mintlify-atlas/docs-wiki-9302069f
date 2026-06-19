@@ -1,0 +1,237 @@
+---
+title: "AI rules, copilot instructions and MCP wiring"
+sidebarTitle: "AI Rules"
+description: "How abpframework/abp ships AI rules under ai-rules/, schematics to drop Cursor/Copilot/Claude/Gemini/Junie/Windsurf configs into generated solutions, and where the MCP-relevant code paths live."
+---
+
+ABP curates a set of **AI rules** that downstream agents and IDE assistants can load to gain ABP-specific context. The framework ships them in three layers:
+
+1. **Source rules** in `ai-rules/` at the repo root — Cursor-flavoured `.mdc` files, community-maintained.
+2. **Per-template AI-config schematics** under `npm/ng-packs/packages/schematics/src/commands/ai-config/files/` — they drop the relevant rule file into a newly created solution for Cursor, Copilot, Claude, Gemini, Junie, or Windsurf.
+3. **The ABP CLI command surface** — `SuiteCommand` and the `abp ai-config` schematic make installation idempotent.
+
+There is **no** repo-root `AGENTS.md`, `.cursor/`, or `mcp.json` in `abpframework/abp` itself. The repo authoring contract is "rules in `ai-rules/`; solution scaffolding ships them out".
+
+## `ai-rules/` layout
+
+```text ai-rules/
+ai-rules/
+├── README.md
+├── common/                       # always-on rules
+│   ├── abp-core.mdc              # alwaysApply: true
+│   ├── ddd-patterns.mdc
+│   ├── application-layer.mdc
+│   ├── authorization.mdc
+│   ├── multi-tenancy.mdc
+│   ├── infrastructure.mdc
+│   ├── dependency-rules.mdc
+│   ├── development-flow.mdc
+│   └── cli-commands.mdc
+├── ui/                           # picked by file globs
+│   ├── blazor.mdc
+│   ├── angular.mdc
+│   └── mvc.mdc
+├── data/
+│   ├── ef-core.mdc
+│   └── mongodb.mdc
+├── testing/
+│   └── patterns.mdc
+└── template-specific/
+    ├── app-nolayers.mdc
+    ├── module.mdc
+    └── microservice.mdc
+```
+
+The `.mdc` extension is **Cursor's rule format**. Every file starts with YAML frontmatter recognised by Cursor and translated by the schematics into other IDEs' formats:
+
+```markdown ai-rules/common/abp-core.mdc (excerpt)
+---
+description: "Core ABP Framework conventions - module system, dependency injection, and base classes"
+alwaysApply: true
+---
+
+# ABP Core Conventions
+
+> **Documentation**: https://abp.io/docs/latest
+> **API Reference**: https://abp.io/docs/api/
+
+## Module System
+Every ABP application/module has a module class that configures services:
+
+```csharp
+[DependsOn(
+    typeof(AbpDddDomainModule),
+    typeof(AbpEntityFrameworkCoreModule)
+)]
+public class MyAppModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        // …
+    }
+}
+```
+```
+
+| Frontmatter key | Meaning |
+| --- | --- |
+| `description` | Human-readable line, used by IDEs and routers to decide whether to surface the rule. |
+| `globs` | File-glob pattern (e.g. `**/*.cs`, `*.Domain/**/*`). Cursor activates the rule only when the open file matches. |
+| `alwaysApply` | `true` ⇒ included in every completion regardless of file context (used for `abp-core.mdc`). `false` ⇒ AI decides based on relevance. |
+
+### What's in each rule
+
+| File | What it covers |
+| --- | --- |
+| `common/abp-core.mdc` | Modularity, DI conventions, base classes (`AbpServiceBase`, `IRepository<>`, `ApplicationService`), naming. |
+| `common/ddd-patterns.mdc` | `Entity`, `AggregateRoot<>`, `Repository<>` patterns and which methods to expose. |
+| `common/application-layer.mdc` | Application service contracts, DTOs, FluentValidation, ObjectMapper. |
+| `common/authorization.mdc` | `[Authorize]`, `IPermissionChecker`, declaring permissions, policies. |
+| `common/multi-tenancy.mdc` | `IMultiTenant` entities, `ICurrentTenant`, data filters, tenant resolution. |
+| `common/infrastructure.mdc` | Settings, Features, Caching, Events, Background jobs. |
+| `common/dependency-rules.mdc` | Which layer may reference which (Application can see Domain, never EF Core, etc.). |
+| `common/development-flow.mdc` | Add entity → repository → service → DTO → controller → migration. |
+| `common/cli-commands.mdc` | `abp new`, `abp install-libs`, `abp add-module`, `abp suite`. |
+| `ui/angular.mdc` | NgModule, lazy modules, `abpPermission` directive, theming. |
+| `ui/blazor.mdc` | Razor components, `AbpComponentBase`, theming. |
+| `ui/mvc.mdc` | Razor Pages, TagHelpers, layout hooks. |
+| `data/ef-core.mdc` | `AbpDbContext`, `Configure*ByConvention`, repositories, migrations. |
+| `data/mongodb.mdc` | `AbpMongoDbContext`, repository conventions. |
+| `testing/patterns.mdc` | xUnit, Shouldly, `AbpIntegratedTest`, in-memory module fixtures. |
+| `template-specific/*.mdc` | Template-aware overrides for nolayers app, module template, microservice template. |
+
+## How schematics ship rules into a new solution
+
+The Angular CLI schematics package (`@abp/ng.schematics`) carries a per-IDE template tree:
+
+```text npm/ng-packs/packages/schematics/src/commands/ai-config/files/
+├── claude/.claude/CLAUDE.md
+├── copilot/.github/copilot-instructions.md
+├── cursor/.cursor/rules/cursor.mdc
+├── gemini/.gemini/GEMINI.md
+├── junie/.junie/guidelines.md
+└── windsurf/.windsurf/rules/guidelines.md
+```
+
+When a developer runs `ng generate @abp/ng.schematics:ai-config --tool copilot` (or the equivalent inside a Suite-generated workspace), the schematic copies the matching subtree into the project. Each file is a **flat-translated** version of `ai-rules/common/*.mdc` so the IDE-native loader picks it up without further configuration.
+
+Example: the Copilot output file is a single `.github/copilot-instructions.md` that GitHub Copilot reads automatically:
+
+```markdown npm/.../copilot/.github/copilot-instructions.md (excerpt)
+# 💻 ABP Full-Stack Development Rules
+_Expert Guidelines for .NET Backend (ABP) and Angular Frontend Development_
+
+You are a **senior full-stack developer** specializing in **ABP Framework (.NET)** and **Angular (TypeScript)**.
+…
+## ⚙️ 2. ABP / .NET Development Rules
+### Code Style and Structure
+- Follow ABP's standard folder structure:
+  - `*.Application`, `*.Domain`, `*.EntityFrameworkCore`, `*.HttpApi`
+…
+```
+
+The same content is reshaped for each tool's convention:
+
+| Tool | File the schematic writes |
+| --- | --- |
+| Cursor | `.cursor/rules/cursor.mdc` (Markdown with frontmatter) |
+| GitHub Copilot | `.github/copilot-instructions.md` |
+| Claude (Claude Code) | `.claude/CLAUDE.md` |
+| Google Gemini Code Assist | `.gemini/GEMINI.md` |
+| JetBrains Junie | `.junie/guidelines.md` |
+| Windsurf | `.windsurf/rules/guidelines.md` |
+
+Adding a new tool means dropping a new subtree under `npm/.../ai-config/files/<tool>/` mirroring that tool's expected location.
+
+## CLI integration
+
+There is no first-party `abp ai-config` C# command yet — the schematic above is the official path. The CLI does, however, manage the related **Suite** tool, which itself uses an MCP-style integration on the backend:
+
+```csharp framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/Commands/SuiteCommand.cs (excerpt)
+public class SuiteCommand : IConsoleCommand, ITransientDependency
+{
+    public const string Name = "suite";
+    private const string SuitePackageName = "Volo.Abp.Suite";
+    private int _abpSuitePort = 3000;
+
+    public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+    {
+#if !DEBUG
+        var loginInfo = await _authService.GetLoginInfoAsync();
+        if (string.IsNullOrEmpty(loginInfo?.Organization))
+            throw new CliUsageException("Please login with your account.");
+#endif
+        var operationType = NamespaceHelper.NormalizeNamespace(commandLineArgs.Target);
+        var preview       = commandLineArgs.Options.ContainsKey(Options.Preview.Short)
+                         || commandLineArgs.Options.ContainsKey(Options.Preview.Long);
+        var version       = commandLineArgs.Options.GetOrNull(Options.Version.Short, Options.Version.Long);
+        var currentSuiteVersionAsString = GetCurrentSuiteVersion();
+
+        switch (operationType)
+        {
+            case "":
+            case null:
+                await InstallSuiteIfNotInstalledAsync(currentSuiteVersionAsString);
+                // … then launch on _abpSuitePort
+                break;
+            // install / update / remove / docs / login subcommands
+        }
+    }
+}
+```
+
+So `abp suite` installs and runs the Suite tool which (commercially) wires an LLM-aware code generator. That's the closest analogue to "MCP server" the open-source repo references today — see [Studio/Suite](/reference/integrations/abp-studio-and-suite).
+
+## Why `globs` matter
+
+Rules under `ui/`, `data/`, and `template-specific/` declare `globs` in their frontmatter so the IDE only loads them in relevant files:
+
+```markdown ai-rules/data/ef-core.mdc (typical frontmatter)
+---
+description: "EF Core patterns for ABP data layer"
+globs: "**/EntityFrameworkCore/**/*.cs,**/*EntityFrameworkCore*.cs,**/*Repository.cs,**/*DbContext.cs"
+alwaysApply: false
+---
+```
+
+The IDE matches the open file path against the globs and includes the rule's contents only when it is relevant. This keeps the prompt budget under control: a typical edit in `*.Domain` won't pay for the EF Core or Angular rules.
+
+## How a downstream solution adopts the rules
+
+```mermaid
+flowchart LR
+  A["abp new MyApp"] --> B["Schematic copies<br/>ai-rules to .cursor/.github/.claude/<br/>(based on --ai-tool)"]
+  B --> C["IDE reads the dropped files"]
+  C --> D["AI completions in the new solution<br/>respect ABP conventions"]
+  E["abpframework/abp/ai-rules/*.mdc"] -.source.-> B
+```
+
+For a hand-rolled solution, the canonical setup is:
+
+1. Copy `ai-rules/` into your repo (e.g. as `.ai-rules/`).
+2. Symlink or generate the per-IDE counterpart files using the schematic templates.
+3. Commit both — keep the source-of-truth `.mdc` files and the IDE-native files.
+
+## What the rules guarantee
+
+ABP rules are deliberately **opinionated and scoped**. The `ai-core.mdc` rule's opening lines:
+
+> **Note**: Middleware configuration (`OnApplicationInitialization`) should only be done in the final host application, not in reusable modules.
+
+This is exactly the kind of context an LLM needs because, while it knows ASP.NET Core middleware mechanics, it doesn't know ABP's modular host/module split until you tell it.
+
+## Status / non-goals
+
+| Surface | Today | Likely soon |
+| --- | --- | --- |
+| `.mdc` rules in `ai-rules/` | ✅ in repo, community-maintained | New rules for `Volo.Abp.AI.*`. |
+| Schematic for IDE installation | ✅ for Cursor, Copilot, Claude, Gemini, Junie, Windsurf | More IDEs. |
+| Built-in MCP server | ❌ in OSS repo (commercial Suite uses an internal one) | `ModelContextProtocol` is already pinned in `Directory.Packages.props` at `0.5.0-preview.1`, paving the way. |
+| `abp ai-config` C# command | ❌ — Angular schematic is the path | Possible CLI shortcut. |
+| `AGENTS.md` at repo root | ❌ | The same content lives in `ai-rules/README.md`. |
+
+## Related references
+
+- [Module Options](/reference/config/abp-module-options) — `AbpAIOptions` and `AbpAIWorkspaceOptions` for the AI subsystem.
+- [Studio/Suite](/reference/integrations/abp-studio-and-suite) — Suite installation path the CLI uses; Studio analyser hooks.
+- [Central Pkgs](/reference/config/directory-packages-and-versions) — `ModelContextProtocol` and `Microsoft.SemanticKernel` versions.

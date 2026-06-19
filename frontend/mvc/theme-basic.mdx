@@ -1,0 +1,263 @@
+---
+title: "@abp/aspnetcore.mvc.ui.theme.basic — Basic Theme Pack"
+sidebarTitle: "Basic Theme Pack"
+description: "Reference for the @abp/aspnetcore.mvc.ui.theme.basic npm package — the Bootstrap 5 Basic theme assets: layout.css, layout.js and Google Fonts CSS shipped via the Volo.Abp.AspNetCore.Mvc.UI.Theme.Basic NuGet."
+---
+
+[`@abp/aspnetcore.mvc.ui.theme.basic`](https://github.com/abpframework/abp/tree/dev/npm/packs/aspnetcore.mvc.ui.theme.basic)
+is the leaf of the MVC theming chain. It is the default theme an `abp new` MVC application
+gets, and the reference implementation every commercial theme (Lepton, LeptonX) is forked from.
+
+The npm pack is a meta-package — its sole purpose is to declare a dependency on Theme Shared
+so the bundling pipeline pulls in every transitive third-party library. The CSS and JS
+themselves ship from the C# project
+[`Volo.Abp.AspNetCore.Mvc.UI.Theme.Basic`](https://github.com/abpframework/abp/tree/dev/modules/basic-theme/src/Volo.Abp.AspNetCore.Mvc.UI.Theme.Basic)
+under `wwwroot/themes/basic/`.
+
+```json packs/aspnetcore.mvc.ui.theme.basic/package.json
+{
+  "version": "10.1.0",
+  "name": "@abp/aspnetcore.mvc.ui.theme.basic",
+  "dependencies": {
+    "@abp/aspnetcore.mvc.ui.theme.shared": "~10.1.0"
+  }
+}
+```
+
+The lone dependency is the chain to Theme Shared:
+
+```text
+@abp/aspnetcore.mvc.ui.theme.basic
+└── @abp/aspnetcore.mvc.ui.theme.shared
+    └── @abp/aspnetcore.mvc.ui + 14 vendored libs
+```
+
+## What ships from `wwwroot/themes/basic/`
+
+| File | Purpose |
+| --- | --- |
+| `layout.css` | The Basic theme's bespoke navbar / dropdown / submenu styling on top of Bootstrap 5. |
+| `layout.js` | A jQuery one-liner that wires nested-dropdown click behaviour. |
+| `googlefonts.css` | Imports the **Lexend** and **Poppins** font families from Google Fonts. |
+| `favicon.svg` | The default ABP "thumbprint" favicon. |
+| `logo.svg` | The default in-app brand mark. |
+
+```text
+modules/basic-theme/src/Volo.Abp.AspNetCore.Mvc.UI.Theme.Basic/wwwroot/themes/basic/
+├── favicon.svg
+├── googlefonts.css
+├── layout.css
+├── layout.js
+└── logo.svg
+```
+
+## `layout.js`
+
+The Basic theme's runtime JS surface is **16 lines** — Bootstrap 5 already gives us most of
+what we need; the only behaviour we add is the multi-level dropdown.
+
+```js modules/basic-theme/.../wwwroot/themes/basic/layout.js
+$(function () {
+    $('.dropdown-menu a.dropdown-toggle').on('click', function (e) {
+        $(this).next().toggleClass('show');
+
+        if (!$(this).next().hasClass('show')) {
+            $(this).parents('.dropdown-menu').first().find('.show').removeClass("show");
+        }
+
+        var $subMenu = $(this).next(".dropdown-menu");
+        $subMenu.toggleClass('show');
+
+        $(this).parents('li.nav-item.dropdown.show').on('hidden.bs.dropdown', function (e) {
+            $('.dropdown-submenu .show').removeClass("show");
+        });
+
+        return false;
+    });
+});
+```
+
+What it does, line by line:
+
+| Block | Behaviour |
+| --- | --- |
+| `$('.dropdown-menu a.dropdown-toggle').on('click', ...)` | Hijack the click on any nested `.dropdown-toggle` inside a dropdown. |
+| `$(this).next().toggleClass('show')` | Open / close the submenu that immediately follows the toggle anchor. |
+| `if (!show) { /* clear siblings */ }` | When the submenu closes, also close any *other* open submenu in the same parent dropdown. |
+| `$(this).parents('li.nav-item.dropdown.show').on('hidden.bs.dropdown', ...)` | When the parent top-level dropdown closes, hide all `.dropdown-submenu .show` so re-opening starts fresh. |
+| `return false;` | Stops Bootstrap's default `data-bs-toggle="dropdown"` handler from firing — otherwise the parent menu would close. |
+
+It's small, but without it the Basic theme's nested admin menus would collapse the parent on
+every click. Anything beyond a one-level dropdown depends on it.
+
+## `layout.css`
+
+The bespoke Bootstrap overrides are also intentionally small (134 lines). The salient blocks:
+
+```css modules/basic-theme/.../wwwroot/themes/basic/layout.css (excerpt)
+#main-navbar-tools a.dropdown-toggle {
+    text-decoration: none;
+    color: #fff;
+}
+
+.navbar .dropdown-submenu {
+    position: relative;
+}
+
+.navbar .dropdown-menu {
+    margin: 0;
+    padding: 0;
+}
+
+.navbar .dropdown-menu a {
+    font-size: .9em;
+    padding: 10px 15px;
+    display: block;
+    min-width: 210px;
+    text-align: left;
+    border-radius: 0.25rem;
+    min-height: 44px;
+}
+
+.navbar .dropdown-submenu a::after {
+    transform: rotate(-90deg);
+    position: absolute;
+    right: 16px;
+    top: 18px;
+}
+```
+
+Three families of overrides:
+
+| Group | Purpose |
+| --- | --- |
+| `#main-navbar-tools` selectors | White link colour and no underline on the right-aligned tool icons (notifications, user menu). |
+| `.navbar .dropdown-menu*` | Item padding, font sizing, minimum 44 px click target (accessibility) and corner radius. |
+| `.dropdown-submenu` chevrons | A `::after` arrow that rotates so submenus point right. |
+
+Everything else (typography, colour palette, button shape) comes straight from Bootstrap 5 +
+the vendored `@abp/bootstrap` pack.
+
+## Fonts
+
+```css modules/basic-theme/.../wwwroot/themes/basic/googlefonts.css
+@import url('https://fonts.googleapis.com/css2?family=Lexend:wght@100..900&family=Poppins:ital,wght@0,100..900;1,100..900&display=swap');
+```
+
+The Basic theme assumes **Lexend** for body copy and **Poppins** for headings and buttons.
+This is the only file that pulls a remote resource — every other Basic asset is local. Themes
+that need to ship fully offline (corporate intranets) typically remove this `<link>` from the
+layout and replace with self-hosted `@font-face` declarations.
+
+## How the Basic theme is referenced server-side
+
+The npm pack does **not** declare an `abp.resourcemapping.js` — its files live under
+`Volo.Abp.AspNetCore.Mvc.UI.Theme.Basic/wwwroot/themes/basic/`, are part of the C# package's
+embedded resources and are exposed via the standard ASP.NET Core static files middleware (no
+copy step needed).
+
+The C# `BasicThemeBundles.Styles.Global` contributor adds the CSS bundle:
+
+```csharp BasicThemeBundles.cs (conceptual)
+context.Files.Add("/libs/bootstrap/css/bootstrap.css");
+// ... vendored libs from Theme Shared ...
+context.Files.AddIfNotContains("/themes/basic/layout.css");
+context.Files.AddIfNotContains("/themes/basic/googlefonts.css");
+```
+
+and the corresponding `Scripts.Global` contributor adds:
+
+```csharp BasicThemeBundles.cs (conceptual)
+context.Files.Add("/libs/jquery/jquery.js");
+context.Files.Add("/libs/abp/core/abp.js");
+// ... vendored libs ...
+context.Files.AddIfNotContains("/themes/basic/layout.js");
+```
+
+So the *npm pack* is the contract — installing `@abp/aspnetcore.mvc.ui.theme.basic` guarantees
+every vendored library the C# theme references is materialised under `node_modules/@abp/*`
+and copied to `wwwroot/libs/*` by `abp install-libs`. The Basic theme's own CSS / JS skip the
+copy step because they live in the C# project.
+
+## Customising the Basic theme
+
+Three customisation entry points, in increasing depth of change:
+
+| Want to change | Touch this |
+| --- | --- |
+| The brand colour | Bootstrap variables — override in your own `Pages/_ViewImports.cshtml` SCSS bundle. |
+| The navbar items | The `MenuContributor` C# code, not this pack. |
+| The submenu HTML / chevron | Fork `layout.css` / `layout.js` and add them after the Basic bundle in your bundle contributor. |
+
+A fully replaced theme should depend on `@abp/aspnetcore.mvc.ui.theme.shared` directly and
+skip `@abp/aspnetcore.mvc.ui.theme.basic` — it inherits the same vendored libs without picking
+up the Basic-specific CSS/JS.
+
+## Dependency snapshot
+
+The full transitive graph pulled in when you `npm install @abp/aspnetcore.mvc.ui.theme.basic`
+(after Lerna's `~` resolution):
+
+| Direct dep | Pulls in |
+| --- | --- |
+| `@abp/aspnetcore.mvc.ui.theme.shared` | Everything below |
+| ├ `@abp/aspnetcore.mvc.ui` | `ansi-colors` |
+| ├ `@abp/bootstrap` | `bootstrap ^5.3.8` |
+| ├ `@abp/bootstrap-datepicker` | `bootstrap-datepicker` |
+| ├ `@abp/bootstrap-daterangepicker` | `bootstrap-daterangepicker`, `moment` |
+| ├ `@abp/datatables.net-bs5` | `datatables.net`, `datatables.net-bs5` |
+| ├ `@abp/font-awesome` | `@fortawesome/fontawesome-free` |
+| ├ `@abp/jquery-form` | `jquery-form` |
+| ├ `@abp/jquery-validation-unobtrusive` | `jquery-validation`, `jquery-validation-unobtrusive` |
+| ├ `@abp/lodash` | `lodash` |
+| ├ `@abp/luxon` | `luxon` |
+| ├ `@abp/malihu-custom-scrollbar-plugin` | `malihu-custom-scrollbar-plugin` |
+| ├ `@abp/moment` | `moment` |
+| ├ `@abp/select2` | `select2` |
+| ├ `@abp/sweetalert2` | `sweetalert2` |
+| └ `@abp/timeago` | `timeago.js` |
+
+See [3rd Party Libs](/frontend/mvc/third-party-libraries) for the deep dive on each vendored
+package.
+
+## Render-time integration with `LayoutHook`
+
+The `Volo.Abp.AspNetCore.Mvc.UI` framework exposes a `LayoutHook` extensibility API that lets
+modules inject HTML at well-known positions in the rendered page (after `<head>`, before
+`</body>`, before / after the main content, etc.). The Basic theme registers the canonical
+hook positions; any module's `ConfigureServices` can append to them:
+
+```csharp Module configuration (illustrative)
+Configure<AbpLayoutHookOptions>(options =>
+{
+    options.Add(LayoutHooks.Body.Last,
+        typeof(MyCustomScriptViewComponent));
+});
+```
+
+The `Body.Last` hook is what allows the CMS Kit reactions widget script, the docs reader's
+`index.js` and the blogging post detail to be appended *after* the theme's own `layout.js`
+without each module having to know the bundle ordering. The npm pack does not participate in
+this — it only ensures the third-party libraries those view components reference are present
+under `wwwroot/libs/`.
+
+## Versioning gotcha
+
+Because the Basic theme transitively brings 15 vendored libs, mismatched versions are the
+single most common cause of "my MVC app won't bundle" issues. The checklist is:
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `Cannot find module '@abp/bootstrap'` after upgrade | `~10.1.0` resolved to a 10.1.x that doesn't yet exist on npm | `npm install @abp/aspnetcore.mvc.ui.theme.basic@10.1.0 --save-exact`, let Lerna rewrite. |
+| Bootstrap classes look off | Two Bootstrap majors loaded (5 + 4 from `datatables.net-bs4`) | Make sure only `@abp/datatables.net-bs5` is referenced; drop the bs4 pack. |
+| `Swal is not defined` from a custom dialog | Theme Shared not loaded — check that you didn't accidentally swap to a custom theme that omits `@abp/sweetalert2` | Add Theme Shared back. |
+
+The Lerna release process makes these mismatches rare in practice — every `@abp/*` pack is
+locked to the same `10.1.0`. But hand-edited `package.json` files in downstream apps can drift.
+
+## See also
+
+- [Theme Shared Pack](/frontend/mvc/theme-shared) — where the runtime JS shipped with the
+  Basic theme actually comes from.
+- [@abp/core](/frontend/mvc/core-pack) — the `abp` global the layout depends on.
+- [MVC Pack Overview](/frontend/mvc/overview) — the catalogue of every `@abp/*` pack.

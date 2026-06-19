@@ -1,0 +1,269 @@
+---
+title: "Identity HTTP API"
+sidebarTitle: "HTTP API"
+description: "Reference for Volo.Abp.Identity.HttpApi — IdentityUserController, IdentityRoleController, IdentityUserLookupController and IdentityUserIntegrationController endpoints exposed by the Identity module."
+---
+
+The **`Volo.Abp.Identity.HttpApi`** package wraps every Identity application service in a **thin ASP.NET Core controller**. The controllers do nothing except forward to the corresponding `IIdentity…AppService` — *that* is where the authorisation, validation and business logic live. Splitting these layers means the same app service can be hosted by an MVC controller (this package) or directly invoked through the dynamic client proxy (in [`Volo.Abp.Identity.HttpApi.Client`](./identity-http-api-client.mdx)) without code duplication.
+
+```csharp
+[DependsOn(typeof(AbpIdentityApplicationContractsModule), typeof(AbpAspNetCoreMvcModule))]
+public class AbpIdentityHttpApiModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<IMvcBuilder>(mvcBuilder =>
+        {
+            mvcBuilder.AddApplicationPartIfNotExists(typeof(AbpIdentityHttpApiModule).Assembly);
+        });
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Resources
+                .Get<IdentityResource>()
+                .AddBaseTypes(typeof(AbpUiResource));
+        });
+    }
+}
+```
+
+The `AddApplicationPartIfNotExists` call is what lets the controllers in this assembly be discovered by MVC without any extra configuration on the host side.
+
+## Common controller attributes
+
+Every Identity controller carries the same routing decorations:
+
+| Attribute | Value | Effect |
+| --- | --- | --- |
+| `[RemoteService(Name = IdentityRemoteServiceConsts.RemoteServiceName)]` | `"AbpIdentity"` | Registers under the `RemoteServices:AbpIdentity` configuration key so the client proxies know where to send requests. |
+| `[Area(IdentityRemoteServiceConsts.ModuleName)]` | `"identity"` | Groups the endpoints in Swagger and prefixes the conventional route. |
+| `[ControllerName("...")]` | `"User"` / `"Role"` / ... | Used for dynamic-client-proxy name resolution (instead of the suffix-stripped `IdentityUser` → `IdentityUser`). |
+| `[Route("api/identity/...")]` | absolute | All routes are absolute — there is no per-controller convention here. |
+
+## Controllers
+
+| Controller | Implements | Route prefix | Notes |
+| --- | --- | --- | --- |
+| `IdentityUserController` | `IIdentityUserAppService` | `/api/identity/users` | Full CRUD + role management. |
+| `IdentityRoleController` | `IIdentityRoleAppService` | `/api/identity/roles` | Full CRUD over roles. |
+| `IdentityUserLookupController` | `IIdentityUserLookupAppService` (obsolete) | `/api/identity/users/lookup` | Backwards-compatible lookup. |
+| `IdentityUserIntegrationController` | `IIdentityUserIntegrationService` | `/integration-api/identity/users` | Microservice-only integration endpoints. |
+
+> The user **profile** endpoints (`GET/PUT /api/account/my-profile`, `POST /api/account/my-profile/change-password`) live in the [Account module](https://docs.abp.io/en/abp/latest/Modules/Account), not here.
+
+## `IdentityUserController`
+
+```csharp
+[RemoteService(Name = IdentityRemoteServiceConsts.RemoteServiceName)]
+[Area(IdentityRemoteServiceConsts.ModuleName)]
+[ControllerName("User")]
+[Route("api/identity/users")]
+public class IdentityUserController : AbpControllerBase, IIdentityUserAppService
+{
+    protected IIdentityUserAppService UserAppService { get; }
+
+    public IdentityUserController(IIdentityUserAppService userAppService)
+    {
+        UserAppService = userAppService;
+    }
+
+    [HttpGet, Route("{id}")]
+    public virtual Task<IdentityUserDto> GetAsync(Guid id)
+        => UserAppService.GetAsync(id);
+
+    [HttpGet]
+    public virtual Task<PagedResultDto<IdentityUserDto>> GetListAsync(GetIdentityUsersInput input)
+        => UserAppService.GetListAsync(input);
+
+    [HttpPost]
+    public virtual Task<IdentityUserDto> CreateAsync(IdentityUserCreateDto input)
+        => UserAppService.CreateAsync(input);
+
+    [HttpPut, Route("{id}")]
+    public virtual Task<IdentityUserDto> UpdateAsync(Guid id, IdentityUserUpdateDto input)
+        => UserAppService.UpdateAsync(id, input);
+
+    [HttpDelete, Route("{id}")]
+    public virtual Task DeleteAsync(Guid id) => UserAppService.DeleteAsync(id);
+
+    [HttpGet, Route("{id}/roles")]
+    public virtual Task<ListResultDto<IdentityRoleDto>> GetRolesAsync(Guid id)
+        => UserAppService.GetRolesAsync(id);
+
+    [HttpGet, Route("assignable-roles")]
+    public Task<ListResultDto<IdentityRoleDto>> GetAssignableRolesAsync()
+        => UserAppService.GetAssignableRolesAsync();
+
+    [HttpPut, Route("{id}/roles")]
+    public virtual Task UpdateRolesAsync(Guid id, IdentityUserUpdateRolesDto input)
+        => UserAppService.UpdateRolesAsync(id, input);
+
+    [HttpGet, Route("by-username/{userName}")]
+    public virtual Task<IdentityUserDto> FindByUsernameAsync(string userName)
+        => UserAppService.FindByUsernameAsync(userName);
+
+    [HttpGet, Route("by-email/{email}")]
+    public virtual Task<IdentityUserDto> FindByEmailAsync(string email)
+        => UserAppService.FindByEmailAsync(email);
+}
+```
+
+### Endpoint map
+
+| Method | Route | Permission (enforced by app service) |
+| --- | --- | --- |
+| `GET` | `/api/identity/users` | `AbpIdentity.Users` |
+| `GET` | `/api/identity/users/{id}` | `AbpIdentity.Users` |
+| `POST` | `/api/identity/users` | `AbpIdentity.Users.Create` |
+| `PUT` | `/api/identity/users/{id}` | `AbpIdentity.Users.Update` |
+| `DELETE` | `/api/identity/users/{id}` | `AbpIdentity.Users.Delete` |
+| `GET` | `/api/identity/users/{id}/roles` | `AbpIdentity.Users` |
+| `GET` | `/api/identity/users/assignable-roles` | `AbpIdentity.Users` |
+| `PUT` | `/api/identity/users/{id}/roles` | `AbpIdentity.Users.Update` (+`ManageRoles`) |
+| `GET` | `/api/identity/users/by-username/{userName}` | `AbpIdentity.Users` |
+| `GET` | `/api/identity/users/by-email/{email}` | `AbpIdentity.Users` |
+
+Notice that `UpdateRolesAsync` is `PUT`, not `PATCH` — the entire role set is replaced.
+
+## `IdentityRoleController`
+
+```csharp
+[RemoteService(Name = IdentityRemoteServiceConsts.RemoteServiceName)]
+[Area(IdentityRemoteServiceConsts.ModuleName)]
+[ControllerName("Role")]
+[Route("api/identity/roles")]
+public class IdentityRoleController : AbpControllerBase, IIdentityRoleAppService
+{
+    protected IIdentityRoleAppService RoleAppService { get; }
+
+    public IdentityRoleController(IIdentityRoleAppService roleAppService)
+        => RoleAppService = roleAppService;
+
+    [HttpGet, Route("all")]
+    public virtual Task<ListResultDto<IdentityRoleDto>> GetAllListAsync()
+        => RoleAppService.GetAllListAsync();
+
+    [HttpGet]
+    public virtual Task<PagedResultDto<IdentityRoleDto>> GetListAsync(GetIdentityRolesInput input)
+        => RoleAppService.GetListAsync(input);
+
+    [HttpGet, Route("{id}")]
+    public virtual Task<IdentityRoleDto> GetAsync(Guid id) => RoleAppService.GetAsync(id);
+
+    [HttpPost]
+    public virtual Task<IdentityRoleDto> CreateAsync(IdentityRoleCreateDto input)
+        => RoleAppService.CreateAsync(input);
+
+    [HttpPut, Route("{id}")]
+    public virtual Task<IdentityRoleDto> UpdateAsync(Guid id, IdentityRoleUpdateDto input)
+        => RoleAppService.UpdateAsync(id, input);
+
+    [HttpDelete, Route("{id}")]
+    public virtual Task DeleteAsync(Guid id) => RoleAppService.DeleteAsync(id);
+}
+```
+
+### Endpoint map
+
+| Method | Route | Permission |
+| --- | --- | --- |
+| `GET` | `/api/identity/roles` | `AbpIdentity.Roles` |
+| `GET` | `/api/identity/roles/all` | `AbpIdentity.Roles` |
+| `GET` | `/api/identity/roles/{id}` | `AbpIdentity.Roles` |
+| `POST` | `/api/identity/roles` | `AbpIdentity.Roles.Create` |
+| `PUT` | `/api/identity/roles/{id}` | `AbpIdentity.Roles.Update` |
+| `DELETE` | `/api/identity/roles/{id}` | `AbpIdentity.Roles.Delete` |
+
+## `IdentityUserLookupController` (obsolete)
+
+Backwards-compatible endpoint set that still works for older callers. The controller simply forwards to `IIdentityUserLookupAppService` which itself delegates to the integration service — so behaviour is identical to the new `/integration-api/identity/users/*` routes.
+
+| Method | Route |
+| --- | --- |
+| `GET` | `/api/identity/users/lookup/{id}` |
+| `GET` | `/api/identity/users/lookup/by-username/{userName}` |
+| `GET` | `/api/identity/users/lookup/search` |
+| `GET` | `/api/identity/users/lookup/count` |
+
+All four endpoints require `AbpIdentity.UserLookup` (a client-scoped permission).
+
+## `IdentityUserIntegrationController`
+
+The integration controller is mounted on a **separate route base** — `/integration-api/...` — which is the convention ABP uses to mark **service-to-service** endpoints. They are designed to be called by other microservices using a client-credentials token, never by an end user.
+
+```csharp
+[RemoteService(Name = IdentityRemoteServiceConsts.RemoteServiceName)]
+[Area(IdentityRemoteServiceConsts.ModuleName)]
+[ControllerName("UserIntegration")]
+[Route("integration-api/identity/users")]
+public class IdentityUserIntegrationController
+    : AbpControllerBase, IIdentityUserIntegrationService
+{
+    [HttpGet, Route("{id}/role-names")]
+    public virtual Task<string[]> GetRoleNamesAsync(Guid id);
+
+    [HttpGet, Route("{id}")]
+    public Task<UserData> FindByIdAsync(Guid id);
+
+    [HttpGet, Route("by-username/{userName}")]
+    public Task<UserData> FindByUserNameAsync(string userName);
+
+    [HttpGet, Route("search")]
+    public Task<ListResultDto<UserData>> SearchAsync(UserLookupSearchInputDto input);
+
+    [HttpGet, Route("search/by-ids")]
+    public virtual Task<ListResultDto<UserData>> SearchByIdsAsync(Guid[] ids);
+
+    [HttpGet, Route("count")]
+    public Task<long> GetCountAsync(UserLookupCountInputDto input);
+
+    [HttpGet, Route("search/roles")]
+    public virtual Task<ListResultDto<RoleData>> SearchRoleAsync(RoleLookupSearchInputDto input);
+
+    [HttpGet, Route("search/roles/by-names")]
+    public virtual Task<ListResultDto<RoleData>> SearchRoleByNamesAsync(string[] names);
+
+    [HttpGet, Route("count/roles")]
+    public virtual Task<long> GetRoleCountAsync(RoleLookupCountInputDto input);
+}
+```
+
+### Endpoint map
+
+| Method | Route |
+| --- | --- |
+| `GET` | `/integration-api/identity/users/{id}` |
+| `GET` | `/integration-api/identity/users/{id}/role-names` |
+| `GET` | `/integration-api/identity/users/by-username/{userName}` |
+| `GET` | `/integration-api/identity/users/search` |
+| `GET` | `/integration-api/identity/users/search/by-ids` |
+| `GET` | `/integration-api/identity/users/count` |
+| `GET` | `/integration-api/identity/users/search/roles` |
+| `GET` | `/integration-api/identity/users/search/roles/by-names` |
+| `GET` | `/integration-api/identity/users/count/roles` |
+
+The controller has **no `[Authorize]` attribute** because authorisation is performed by the app service it forwards to, which in turn relies on the `ClientPermissionValueProvider` setup for `AbpIdentity.UserLookup`.
+
+## Swagger / OpenAPI grouping
+
+Because every controller is decorated with `[Area("identity")]`, all endpoints show up under the **identity** group in Swashbuckle. The dynamic-API description is enabled by default — see `IdentityRemoteServiceConsts.RemoteServiceName` (`"AbpIdentity"`) to wire `RemoteServices:AbpIdentity:BaseUrl` for cross-service calls.
+
+## Consuming the API
+
+In a tiered solution the API client side resolves these same interfaces through the [client proxies](./identity-http-api-client.mdx). On the server side they are MVC controllers; on the client side they are HTTP forwarders — but the consuming code uses the same `IIdentityUserAppService` interface either way:
+
+```csharp
+public class MyService : ApplicationService
+{
+    private readonly IIdentityUserAppService _users;
+    public MyService(IIdentityUserAppService users) => _users = users;
+
+    public async Task<IdentityUserDto> FindAdminAsync()
+        => await _users.FindByUsernameAsync("admin");
+}
+```
+
+Continue to [HTTP API Client](./identity-http-api-client.mdx) to see how the controllers are mirrored on the client side.

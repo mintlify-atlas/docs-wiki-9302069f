@@ -1,20 +1,202 @@
 ---
-title: "Introduction"
-description: "Welcome to your project"
+title: "ABP Framework: opinionated modular ASP.NET Core platform"
+sidebarTitle: "Home"
+description: "Internal engineering wiki for the ABP framework monorepo — kernel, modules, ASP.NET Core, Blazor, CLI, templates and frontend packs, grounded in source."
 ---
 
-Write a short description of your product here. What it does, who it's for, and what they can accomplish with it.
+ABP is an opinionated, modular application framework for ASP.NET Core. This wiki is an internal reference to the `abpframework/abp` monorepo: 169 framework packages under `framework/src`, 19 pre-built application modules under `modules/`, Angular and MVC frontend packs under `npm/`, the `abp` CLI under `framework/src/Volo.Abp.Cli*`, solution templates under `templates/`, and supporting test, build and deploy assets.
+
+Every page in this wiki points at concrete files under `/home/daytona/repos/abpframework/abp/`. Treat the wiki as a path index — when in doubt, open the file referenced from the page header table.
+
+## Architecture overview
+
+```mermaid
+flowchart TB
+    subgraph Kernel["Volo.Abp.Core kernel"]
+        AppBase["AbpApplicationBase"]
+        Mod["IAbpModule"]
+        DI["DI / Aspects / Options"]
+    end
+    subgraph DDD["DDD layers"]
+        DS["Domain.Shared"]
+        Dom["Domain"]
+        AC["Application.Contracts"]
+        App["Application"]
+    end
+    subgraph Data["Data access"]
+        UoW["Uow / Data"]
+        EF["EntityFrameworkCore"]
+        Mongo["MongoDB"]
+        Dapper["Dapper / MemoryDb"]
+    end
+    subgraph Cross["Cross-cutting"]
+        Auth["Authorization"]
+        Audit["Auditing"]
+        Cache["Caching"]
+        Val["Validation"]
+        Tenant["MultiTenancy"]
+        Feat["Features"]
+        Set["Settings"]
+        Loc["Localization"]
+    end
+    subgraph Infra["Infrastructure"]
+        Bus["EventBus (Local + Distributed)"]
+        Jobs["BackgroundJobs + Workers"]
+        Blob["BlobStoring"]
+        Mail["Emailing / Sms"]
+        Img["Imaging"]
+    end
+    subgraph Web["ASP.NET Core / Blazor"]
+        Mvc["AspNetCore.Mvc"]
+        Sig["SignalR"]
+        Bnd["Bundling"]
+        Comp["Components (Server/WASM/MAUI)"]
+    end
+    subgraph Mods["Application modules"]
+        Id["Identity"]
+        Acc["Account"]
+        OI["OpenIddict / IdentityServer"]
+        TM["TenantManagement"]
+        AL["AuditLogging"]
+        PM["PermissionManagement"]
+        SM["SettingManagement"]
+        FM["FeatureManagement"]
+        CMS["CmsKit / Blogging / Docs"]
+        Theme["BasicTheme"]
+    end
+    Tools["CLI / Studio / Suite / Templates"]
+    Front["npm ng-packs + MVC packs"]
+
+    AppBase --> Mod
+    Mod --> DDD
+    DDD --> Data
+    DDD --> Cross
+    Cross --> Infra
+    DDD --> Web
+    Web --> Mods
+    Mods --> Front
+    Tools --> AppBase
+```
+
+## Repository map
+
+| Path | Contents | Wiki entry |
+| --- | --- | --- |
+| `framework/src/Volo.Abp.Core/` | Kernel: `AbpApplicationBase`, modularity, DI primitives | [Volo.Abp.Core](/framework/core/volo-abp-core) |
+| `framework/src/Volo.Abp/` | Meta-package referencing the standard module set | [Meta package](/framework/core/volo-abp-meta-package) |
+| `framework/src/Volo.Abp.Ddd.*` | DDD layers (Domain.Shared/Domain/Application.Contracts/Application) | [DDD building blocks](/framework/ddd/domain-layer) |
+| `framework/src/Volo.Abp.Data/` | Connection strings, data seed, data filter | [Data module](/framework/data/data-module) |
+| `framework/src/Volo.Abp.Uow/` | Unit of Work manager, ambient context, transaction APIs | [Unit of Work](/framework/data/unit-of-work) |
+| `framework/src/Volo.Abp.EntityFrameworkCore*` | EF Core integration + per-provider packages | [EF Core](/framework/data/entity-framework-core) |
+| `framework/src/Volo.Abp.MongoDB/` | MongoDB integration | [MongoDB](/framework/data/mongodb) |
+| `framework/src/Volo.Abp.Auditing*` / `Authorization*` / `Caching*` | Cross-cutting concerns | [Cross-cutting](/framework/cross/auditing) |
+| `framework/src/Volo.Abp.MultiTenancy*` | Tenant resolution and current tenant accessor | [Multi-tenancy](/framework/multitenancy/multitenancy-core) |
+| `framework/src/Volo.Abp.EventBus*` | Local + distributed event bus with provider packages | [Event bus](/framework/eventbus/local-eventbus) |
+| `framework/src/Volo.Abp.BackgroundJobs*` / `BackgroundWorkers*` | Job/worker abstractions and providers | [Jobs](/framework/jobs/background-jobs-core) |
+| `framework/src/Volo.Abp.BlobStoring*` | BLOB abstractions + provider packages | [BLOB storage](/framework/blobs/blob-storing-core) |
+| `framework/src/Volo.Abp.Http*` | HTTP module + dynamic client proxies | [HTTP](/framework/http/http-module) |
+| `framework/src/Volo.Abp.AspNetCore*` | ASP.NET Core, MVC, Bundling, Theming, SignalR | [ASP.NET Core](/aspnetcore/core/aspnetcore-module) |
+| `framework/src/Volo.Abp.AspNetCore.Components*` | Blazor Web/Server/WASM/MAUI components | [Blazor](/aspnetcore/components/components-core) |
+| `framework/src/Volo.Abp.Cli*` | `abp` CLI (`Program.cs`, command classes) | [CLI](/tooling/cli/cli-overview) |
+| `framework/test/` | xUnit test suites for every framework package | [Test infra](/tooling/tests/testbase) |
+| `modules/` | Pre-built application modules (Identity, Account, CmsKit, …) | [Modules](/modules/identity/overview) |
+| `npm/ng-packs/packages/` | Angular UI packs (Nx workspace) | [Angular packs](/frontend/angular/overview) |
+| `npm/packs/` | MVC/jQuery client packs published to npm | [MVC packs](/frontend/mvc/overview) |
+| `templates/` | `dotnet new` solution templates (`app`, `app-nolayers`, `module`, `console`, `maui`, `wpf`) | [Templates](/templates/overview) |
+| `studio/source-codes/` | Pro module source-code projects shipped via ABP Studio | [Studio integration](/framework/ai/studio-integration) |
+| `source-code/` | Mirror of module source-code projects | [Studio integration](/framework/ai/studio-integration) |
+| `build/`, `deploy/`, `tools/` | PowerShell build/deploy, github changelog, key sync | [Build scripts](/tooling/build/build-scripts) |
+| `apiSpec/` | Endpoint option reference docs | [Repository layout](/overview/repository-layout) |
+| `ai-rules/` | Rules consumed by ABP Studio AI features | [AI rules](/reference/config/ai-rules) |
+
+## Subsystem map
+
+<CardGroup cols={2}>
+  <Card title="Architecture" icon="diagram-project" href="/overview/architecture">
+    High-level layering, dependency direction, request lifecycle.
+  </Card>
+  <Card title="Repository layout" icon="folder-tree" href="/overview/repository-layout">
+    Annotated tour of the top-level directories.
+  </Card>
+  <Card title="Modularity model" icon="cubes" href="/overview/modularity-model">
+    `AbpModule`, `DependsOn`, `ConfigureServices`, `OnApplicationInitialization`.
+  </Card>
+  <Card title="Domain-Driven Design" icon="layer-group" href="/overview/domain-driven-design">
+    Layers, aggregates, repositories, application services.
+  </Card>
+  <Card title="Kernel & Bootstrap" icon="microchip" href="/framework/core/volo-abp-core">
+    Application factory, modularity, DI, options, aspects.
+  </Card>
+  <Card title="Data Access" icon="database" href="/framework/data/data-module">
+    EF Core + MongoDB + Dapper providers and Unit of Work.
+  </Card>
+  <Card title="Cross-Cutting Concerns" icon="shield" href="/framework/cross/auditing">
+    Auditing, authorization, caching, validation, security.
+  </Card>
+  <Card title="Multi-Tenancy" icon="building" href="/framework/multitenancy/multitenancy-core">
+    Tenant resolver, current tenant, connection string store.
+  </Card>
+  <Card title="Event Bus" icon="bullhorn" href="/framework/eventbus/local-eventbus">
+    Local + distributed events; RabbitMQ/Kafka/ASB/Dapr/Rebus.
+  </Card>
+  <Card title="Background Jobs" icon="clock-rotate-left" href="/framework/jobs/background-jobs-core">
+    In-memory, Hangfire, Quartz, TickerQ, RabbitMQ providers.
+  </Card>
+  <Card title="BLOB Storage" icon="hard-drive" href="/framework/blobs/blob-storing-core">
+    FileSystem, Azure, AWS, Google, Aliyun, MinIO, Bunny, Memory.
+  </Card>
+  <Card title="HTTP & Remote Services" icon="globe" href="/framework/http/http-module">
+    Dynamic + static client proxies, IdentityModel auth.
+  </Card>
+  <Card title="ASP.NET Core" icon="server" href="/aspnetcore/core/aspnetcore-module">
+    Module, MVC, controllers, conventions, content formatters.
+  </Card>
+  <Card title="Blazor Components" icon="bolt" href="/aspnetcore/components/components-core">
+    Web/Server/WebAssembly/MAUI Blazor with theming variants.
+  </Card>
+  <Card title="ABP CLI" icon="terminal" href="/tooling/cli/cli-overview">
+    `abp new`, `bundle`, `install-libs`, `generate-proxy`, …
+  </Card>
+  <Card title="Identity & Account" icon="user" href="/modules/identity/overview">
+    Users, roles, organization units, sessions, login flows.
+  </Card>
+  <Card title="OpenIddict / IdentityServer" icon="key" href="/modules/openiddict/overview">
+    OAuth2/OIDC server modules with EF Core + MongoDB stores.
+  </Card>
+  <Card title="Tenant & Audit" icon="list-check" href="/modules/tenant-management/overview">
+    Tenant management module and DB-backed audit logging.
+  </Card>
+  <Card title="Permission / Setting / Feature Management" icon="sliders" href="/modules/permission-management/overview">
+    Definition + value store modules with HTTP APIs and UIs.
+  </Card>
+  <Card title="CMS Kit" icon="newspaper" href="/modules/cms-kit/overview">
+    Pages, blogs, menus, comments, ratings, reactions, tags.
+  </Card>
+  <Card title="Angular packs" icon="angular" href="/frontend/angular/overview">
+    `@abp/ng.*` Nx workspace under `npm/ng-packs`.
+  </Card>
+  <Card title="MVC npm packs" icon="square-js" href="/frontend/mvc/overview">
+    jQuery + Bootstrap client packs under `npm/packs`.
+  </Card>
+  <Card title="Solution Templates" icon="folder-open" href="/templates/overview">
+    `app`, `app-nolayers`, `module`, `console`, `maui`, `wpf`.
+  </Card>
+  <Card title="Reference" icon="book" href="/reference/models/entities-and-aggregates">
+    Models, endpoints, config keys, build/deploy, integrations.
+  </Card>
+</CardGroup>
+
+## Where to start
 
 <Tip>
-  Ready to make this your own? Start by editing this page. Update your `docs.json` file to customize your site. Then fill out the [Quickstart](/quickstart) page.
+New to the codebase? Read [Architecture](/overview/architecture), then [Modularity model](/overview/modularity-model), then [Application startup](/flows/application-startup). Those three pages walk you from `Program.cs` through `AbpApplicationBase.InitializeAsync` to module initialization.
 </Tip>
 
-<Card title="Quickstart" icon="rocket" href="/quickstart">
-  This card links to the quickstart page in your project.
-</Card>
-<Card title="Components" icon="puzzle-piece" href="https://mintlify.com/docs/components">
-  Add cards, callouts, steps, tabs, and more to design and structure your pages.
-</Card>
-<Card title="Settings" icon="gear" href="https://mintlify.com/docs/organize/settings">
-  Set your site name, branding, and navigation in the `docs.json` file.
-</Card>
+Key entry points:
+
+- Kernel: `framework/src/Volo.Abp.Core/Volo/Abp/AbpApplicationBase.cs`, `AbpApplicationFactory.cs`.
+- Module definitions: every `*Module.cs` (e.g. `framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/AbpAspNetCoreMvcModule.cs`).
+- MVC pipeline: `framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/AbpController.cs`.
+- DDD bases: `framework/src/Volo.Abp.Ddd.Application/Volo/Abp/Application/Services/ApplicationService.cs`, `CrudAppService.cs`.
+- Data: `framework/src/Volo.Abp.EntityFrameworkCore/Volo/Abp/EntityFrameworkCore/AbpDbContext.cs`, `framework/src/Volo.Abp.Uow/Volo/Abp/Uow/IUnitOfWork.cs`.
+- CLI: `framework/src/Volo.Abp.Cli/Volo/Abp/Cli/Program.cs`.

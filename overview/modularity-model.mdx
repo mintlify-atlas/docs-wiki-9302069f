@@ -1,0 +1,596 @@
+---
+title: "ABP Modularity Model: AbpModule, DependsOn, Lifecycle"
+sidebarTitle: "Modularity"
+description: "Walkthrough of AbpModule, IAbpModule, ModuleLoader, ModuleManager and the four lifecycle contributors registered by Volo.Abp.Core."
+---
+
+ABP turns a .NET application into a graph of "modules". Every package — kernel, DDD, EF Core, MVC, Identity, Tenant Management, your `MyProjectNameApplicationModule` — is implemented as a class deriving from `Volo.Abp.Modularity.AbpModule`. The startup module is the leaf of a `[DependsOn]` tree; `ModuleLoader` discovers the tree, topologically sorts it, and `ModuleManager` walks the sorted list to invoke each lifecycle phase. This page traces the source of every type involved.
+
+<Note>
+  Source roots used on this page:
+  `framework/src/Volo.Abp.Core/Volo/Abp/Modularity/` (25 files) and the application-base files
+  `framework/src/Volo.Abp.Core/Volo/Abp/AbpApplicationBase.cs` (425 lines) /
+  `AbpApplicationFactory.cs` (94 lines) / `ApplicationInitializationContext.cs` / `ApplicationShutdownContext.cs`.
+</Note>
+
+## The `IAbpModule` contract
+
+`framework/src/Volo.Abp.Core/Volo/Abp/Modularity/IAbpModule.cs` is just ten lines:
+
+```csharp
+namespace Volo.Abp.Modularity;
+
+public interface IAbpModule
+{
+    Task ConfigureServicesAsync(ServiceConfigurationContext context);
+
+    void ConfigureServices(ServiceConfigurationContext context);
+}
+```
+
+This is the minimal contract a type must satisfy to be recognised as an ABP module. The implementation contract is enforced by `AbpModule.IsAbpModule` (`AbpModule.cs` lines 104–112):
+
+```csharp
+public static bool IsAbpModule(Type type)
+{
+    var typeInfo = type.GetTypeInfo();
+
+    return
+        typeInfo.IsClass &&
+        !typeInfo.IsAbstract &&
+        !typeInfo.IsGenericType &&
+        typeof(IAbpModule).GetTypeInfo().IsAssignableFrom(type);
+}
+```
+
+Concrete, non-abstract, non-generic, and assignable to `IAbpModule`. `AbpModule.CheckAbpModuleType` (lines 114–122) throws `ArgumentException` if any of those fail.
+
+## The `AbpModule` base class
+
+`framework/src/Volo.Abp.Core/Volo/Abp/Modularity/AbpModule.cs` (177 lines) declares the union of every lifecycle interface:
+
+```csharp
+public abstract class AbpModule :
+    IAbpModule,
+    IOnPreApplicationInitialization,
+    IOnApplicationInitialization,
+    IOnPostApplicationInitialization,
+    IOnApplicationShutdown,
+    IPreConfigureServices,
+    IPostConfigureServices
+{
+    protected internal bool SkipAutoServiceRegistration { get; protected set; }
+
+    protected internal ServiceConfigurationContext ServiceConfigurationContext { ... }
+    ...
+}
+```
+
+Every hook is a no-op virtual pair (sync + async). Subclasses override only what they need.
+
+### Hooks on `AbpModule`
+
+| Hook                                         | Interface                                                                                              | File                                                                                       |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| `PreConfigureServices(Async)`                | `IPreConfigureServices` — `framework/src/Volo.Abp.Core/Volo/Abp/Modularity/IPreConfigureServices.cs`   | `AbpModule.cs` lines 34–43                                                                  |
+| `ConfigureServices(Async)`                   | `IAbpModule` — `Volo/Abp/Modularity/IAbpModule.cs`                                                     | `AbpModule.cs` lines 45–54                                                                  |
+| `PostConfigureServices(Async)`               | `IPostConfigureServices` — `Volo/Abp/Modularity/IPostConfigureServices.cs`                              | `AbpModule.cs` lines 56–65                                                                  |
+| `OnPreApplicationInitialization(Async)`      | `IOnPreApplicationInitialization` — `Volo/Abp/Modularity/IOnPreApplicationInitialization.cs`            | `AbpModule.cs` lines 67–76                                                                  |
+| `OnApplicationInitialization(Async)`         | `IOnApplicationInitialization` — `Volo/Abp/IOnApplicationInitialization.cs`                              | `AbpModule.cs` lines 78–87                                                                  |
+| `OnPostApplicationInitialization(Async)`     | `IOnPostApplicationInitialization` — `Volo/Abp/Modularity/IOnPostApplicationInitialization.cs`          | `AbpModule.cs` lines 89–98                                                                  |
+| `OnApplicationShutdown(Async)`               | `IOnApplicationShutdown` — `Volo/Abp/IOnApplicationShutdown.cs`                                          | `AbpModule.cs` lines 100–109                                                                |
+
+<Tip>
+  `IOnApplicationInitialization` and `IOnApplicationShutdown` live in the `Volo.Abp` namespace (not `Volo.Abp.Modularity`) because they are also implemented by non-module middleware components.
+</Tip>
+
+### Configure / PreConfigure / PostConfigure helpers
+
+The base class wraps `Microsoft.Extensions.Options` extensions so module code stays terse (`AbpModule.cs` lines 124–177):
+
+| Helper                                                                            | Implementation                                                                         |
+| --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `Configure<TOptions>(Action<TOptions>)`                                           | `ServiceConfigurationContext.Services.Configure(configureOptions);`                    |
+| `Configure<TOptions>(string name, Action<TOptions>)`                              | `Services.Configure(name, configureOptions);`                                          |
+| `Configure<TOptions>(IConfiguration)`                                             | `Services.Configure<TOptions>(configuration);`                                         |
+| `Configure<TOptions>(IConfiguration, Action<BinderOptions>)`                      | `Services.Configure<TOptions>(configuration, configureBinder);`                        |
+| `Configure<TOptions>(string name, IConfiguration)`                                | `Services.Configure<TOptions>(name, configuration);`                                   |
+| `PreConfigure<TOptions>(Action<TOptions>)`                                        | `Services.PreConfigure(configureOptions);`                                             |
+| `PostConfigure<TOptions>(Action<TOptions>)`                                       | `Services.PostConfigure(configureOptions);`                                            |
+| `PostConfigureAll<TOptions>(Action<TOptions>)`                                    | `Services.PostConfigureAll(configureOptions);`                                         |
+
+The protected `ServiceConfigurationContext` getter (lines 20–30) throws an `AbpException` if accessed outside one of the three configure phases:
+
+```csharp
+protected internal ServiceConfigurationContext ServiceConfigurationContext {
+    get {
+        if (_serviceConfigurationContext == null)
+        {
+            throw new AbpException(
+              $"{nameof(ServiceConfigurationContext)} is only available in the " +
+              "ConfigureServices, PreConfigureServices and PostConfigureServices methods.");
+        }
+        return _serviceConfigurationContext;
+    }
+    internal set => _serviceConfigurationContext = value;
+}
+```
+
+`AbpApplicationBase.ConfigureServices` sets and then nulls the context around the phase loop (see `AbpApplicationBase.cs` lines 211–229 and 270–278).
+
+## `[DependsOn]` and dependency discovery
+
+`framework/src/Volo.Abp.Core/Volo/Abp/Modularity/DependsOnAttribute.cs`:
+
+```csharp
+[AttributeUsage(AttributeTargets.Class, AllowMultiple = true)]
+public class DependsOnAttribute : Attribute, IDependedTypesProvider
+{
+    public Type[] DependedTypes { get; }
+
+    public DependsOnAttribute(params Type[]? dependedTypes)
+    {
+        DependedTypes = dependedTypes ?? Type.EmptyTypes;
+    }
+
+    public virtual Type[] GetDependedTypes()
+    {
+        return DependedTypes;
+    }
+}
+```
+
+It can be applied multiple times on the same class and yields its dependencies through the `IDependedTypesProvider` interface (`IDependedTypesProvider.cs`).
+
+`AbpModuleHelper.FindDependedModuleTypes` (`AbpModuleHelper.cs` lines 14–32) collects them:
+
+```csharp
+public static List<Type> FindDependedModuleTypes(Type moduleType)
+{
+    AbpModule.CheckAbpModuleType(moduleType);
+
+    var dependencies = new List<Type>();
+
+    var dependencyDescriptors = moduleType
+        .GetCustomAttributes()
+        .OfType<IDependedTypesProvider>();
+
+    foreach (var descriptor in dependencyDescriptors)
+    {
+        foreach (var dependedModuleType in descriptor.GetDependedTypes())
+        {
+            dependencies.AddIfNotContains(dependedModuleType);
+        }
+    }
+
+    return dependencies;
+}
+```
+
+Note this scans *all* attributes implementing `IDependedTypesProvider`, not just `DependsOnAttribute` — a custom attribute can synthesise dependencies dynamically.
+
+### Recursive discovery
+
+`AbpModuleHelper.FindAllModuleTypes` (lines 8–14) walks the graph breadth-first from the startup module, logging tree depth (lines 58–77):
+
+```csharp
+public static List<Type> FindAllModuleTypes(Type startupModuleType, ILogger? logger)
+{
+    var moduleTypes = new List<Type>();
+    logger?.Log(LogLevel.Debug, "Loaded ABP modules:");
+    AddModuleAndDependenciesRecursively(moduleTypes, startupModuleType, logger);
+    return moduleTypes;
+}
+
+private static void AddModuleAndDependenciesRecursively(
+    List<Type> moduleTypes, Type moduleType, ILogger? logger, int depth = 0)
+{
+    AbpModule.CheckAbpModuleType(moduleType);
+
+    if (moduleTypes.Contains(moduleType)) { return; }
+
+    moduleTypes.Add(moduleType);
+    logger?.Log(LogLevel.Debug, $"{new string(' ', depth * 2)}- {moduleType.FullName}");
+
+    foreach (var dependedModuleType in FindDependedModuleTypes(moduleType))
+    {
+        AddModuleAndDependenciesRecursively(moduleTypes, dependedModuleType, logger, depth + 1);
+    }
+}
+```
+
+Duplicates are skipped, so a diamond dependency is loaded once. The recursion produces a *flat unsorted* list; the topological sort happens next in `ModuleLoader`.
+
+### Assembly resolution
+
+`AbpModuleHelper.GetAllAssemblies` (lines 36–53) augments the module's own assembly with anything contributed by an `IAdditionalModuleAssemblyProvider` (typically `[AdditionalAssembly(typeof(...))]`, defined in `Volo/Abp/Modularity/AdditionalAssemblyAttribute.cs`):
+
+```csharp
+public static Assembly[] GetAllAssemblies(Type moduleType)
+{
+    var assemblies = new List<Assembly>();
+
+    var additionalAssemblyDescriptors = moduleType
+        .GetCustomAttributes()
+        .OfType<IAdditionalModuleAssemblyProvider>();
+
+    foreach (var descriptor in additionalAssemblyDescriptors)
+    {
+        foreach (var assembly in descriptor.GetAssemblies())
+        {
+            assemblies.AddIfNotContains(assembly);
+        }
+    }
+
+    assemblies.Add(moduleType.Assembly);
+
+    return assemblies.ToArray();
+}
+```
+
+`AbpModuleDescriptor.AllAssemblies` (`AbpModuleDescriptor.cs` line 15) is populated from this method and later iterated by `AbpApplicationBase.ConfigureServices` to register conventional services per assembly.
+
+## `ModuleLoader` — discovery + topological sort
+
+`framework/src/Volo.Abp.Core/Volo/Abp/Modularity/ModuleLoader.cs` (106 lines) implements `IModuleLoader`. Public entry point:
+
+```csharp
+public IAbpModuleDescriptor[] LoadModules(
+    IServiceCollection services,
+    Type startupModuleType,
+    PlugInSourceList plugInSources)
+{
+    Check.NotNull(services, nameof(services));
+    Check.NotNull(startupModuleType, nameof(startupModuleType));
+    Check.NotNull(plugInSources, nameof(plugInSources));
+
+    var modules = GetDescriptors(services, startupModuleType, plugInSources);
+
+    modules = SortByDependency(modules, startupModuleType);
+
+    return modules.ToArray();
+}
+```
+
+`GetDescriptors` (lines 22–32):
+
+1. `FillModules` (lines 35–58) walks `AbpModuleHelper.FindAllModuleTypes`, instantiates each module via `Activator.CreateInstance`, registers it as a singleton, and then merges in any plugin sources via `plugInSources.GetAllModules(logger)` skipping duplicates.
+2. `SetDependencies` (lines 60–66) loops modules and, for each, calls `AbpModuleHelper.FindDependedModuleTypes` again to populate the `AbpModuleDescriptor.Dependencies` list. If a depended module is missing it throws `AbpException`:
+
+```csharp
+throw new AbpException(
+    "Could not find a depended module " + dependedModuleType.AssemblyQualifiedName +
+    " for " + module.Type.AssemblyQualifiedName);
+```
+
+3. `SortByDependency` (lines 68–73) calls the collection extension `SortByDependencies` (defined under `Volo.Abp.Collections`) and then moves the startup module to the end:
+
+```csharp
+protected virtual List<IAbpModuleDescriptor> SortByDependency(
+    List<IAbpModuleDescriptor> modules, Type startupModuleType)
+{
+    var sortedModules = modules.SortByDependencies(m => m.Dependencies);
+    sortedModules.MoveItem(m => m.Type == startupModuleType, modules.Count - 1);
+    return sortedModules;
+}
+```
+
+After sorting, dependencies are guaranteed to precede their dependents and the **startup module is last**, so it can override decisions made by any depended module during `ConfigureServices` and `OnApplicationInitialization`.
+
+### `AbpModuleDescriptor`
+
+`AbpModuleDescriptor.cs` (56 lines) is a value object describing one loaded module:
+
+| Property                | Notes                                                                          |
+| ----------------------- | ------------------------------------------------------------------------------ |
+| `Type Type`             | The module class.                                                              |
+| `Assembly Assembly`     | `Type.Assembly`.                                                               |
+| `Assembly[] AllAssemblies` | `AbpModuleHelper.GetAllAssemblies(type)`.                                  |
+| `IAbpModule Instance`   | Singleton instance, also registered in DI.                                     |
+| `bool IsLoadedAsPlugIn` | Set true by `ModuleLoader.FillModules` for plugin-discovered modules.          |
+| `IReadOnlyList<IAbpModuleDescriptor> Dependencies` | Populated by `ModuleLoader.SetDependencies`.        |
+
+`AddDependency(IAbpModuleDescriptor)` uses `AddIfNotContains` so the list is duplicate-free.
+
+```mermaid
+flowchart LR
+    Startup["StartupModule<br/>(e.g., MyProjectNameWebModule)"]
+    DepsOn["[DependsOn(typeof(X))]"]
+    Helper["AbpModuleHelper.FindAllModuleTypes<br/>recursive BFS"]
+    Loader["ModuleLoader.GetDescriptors<br/>+ PlugInSourceList"]
+    Sort["SortByDependencies(m =&gt; m.Dependencies)<br/>+ MoveItem(startup, last)"]
+    Descriptors["IAbpModuleDescriptor[]<br/>(deps first, startup last)"]
+
+    Startup --> DepsOn --> Helper --> Loader --> Sort --> Descriptors
+```
+
+## Plugin sources
+
+`AbpApplicationCreationOptions.PlugInSources` is a `PlugInSourceList` (under `Volo/Abp/Modularity/PlugIns/`). It can carry `FolderPlugInSource`, `TypePlugInSource`, etc. The loader treats plugins as siblings of regular modules but stamps `IsLoadedAsPlugIn = true` so they can be inspected or excluded at runtime.
+
+## Lifecycle contributors
+
+`framework/src/Volo.Abp.Core/Volo/Abp/Modularity/IModuleLifecycleContributor.cs`:
+
+```csharp
+public interface IModuleLifecycleContributor : ITransientDependency
+{
+    Task InitializeAsync(ApplicationInitializationContext context, IAbpModule module);
+    void Initialize(ApplicationInitializationContext context, IAbpModule module);
+    Task ShutdownAsync(ApplicationShutdownContext context, IAbpModule module);
+    void Shutdown(ApplicationShutdownContext context, IAbpModule module);
+}
+```
+
+`ModuleLifecycleContributorBase` (`ModuleLifecycleContributorBase.cs`) provides no-op default impls. There are four concrete contributors, all in `DefaultModuleLifecycleContributor.cs`:
+
+| Contributor                                                       | Matches which module-side interface             |
+| ----------------------------------------------------------------- | ----------------------------------------------- |
+| `OnPreApplicationInitializationModuleLifecycleContributor`        | `IOnPreApplicationInitialization`               |
+| `OnApplicationInitializationModuleLifecycleContributor`           | `IOnApplicationInitialization`                  |
+| `OnPostApplicationInitializationModuleLifecycleContributor`       | `IOnPostApplicationInitialization`              |
+| `OnApplicationShutdownModuleLifecycleContributor`                 | `IOnApplicationShutdown`                        |
+
+Each contributor's `InitializeAsync` checks `module is IOnXxxInitialization` and forwards the call. Example for the "On" phase:
+
+```csharp
+public async override Task InitializeAsync(ApplicationInitializationContext context, IAbpModule module)
+{
+    if (module is IOnApplicationInitialization onApplicationInitialization)
+    {
+        await onApplicationInitialization.OnApplicationInitializationAsync(context);
+    }
+}
+```
+
+### Registration order
+
+Contributors are registered in `framework/src/Volo.Abp.Core/Volo/Abp/Internal/InternalServiceCollectionExtensions.cs` (lines 47–53):
+
+```csharp
+services.Configure<AbpModuleLifecycleOptions>(options =>
+{
+    options.Contributors.Add<OnPreApplicationInitializationModuleLifecycleContributor>();
+    options.Contributors.Add<OnApplicationInitializationModuleLifecycleContributor>();
+    options.Contributors.Add<OnPostApplicationInitializationModuleLifecycleContributor>();
+    options.Contributors.Add<OnApplicationShutdownModuleLifecycleContributor>();
+});
+```
+
+`AbpModuleLifecycleOptions.Contributors` is an `ITypeList<IModuleLifecycleContributor>` (`AbpModuleLifecycleOptions.cs`). The order in this list is the order they run.
+
+<Warning>
+  Because shutdown is also part of the same list, the simple "iterate contributors in order" loop in `ModuleManager.ShutdownModulesAsync` would call shutdown for every contributor, including the three initialization ones. They are safe no-ops because `ModuleLifecycleContributorBase.ShutdownAsync` returns `Task.CompletedTask` — only `OnApplicationShutdownModuleLifecycleContributor` overrides it.
+</Warning>
+
+## `ModuleManager` — running the phases
+
+`ModuleManager` (`ModuleManager.cs`, 113 lines) is registered as `ISingletonDependency`. It receives the lifecycle contributors at construction time and iterates `_moduleContainer.Modules` for each contributor:
+
+```csharp
+public virtual async Task InitializeModulesAsync(ApplicationInitializationContext context)
+{
+    foreach (var contributor in _lifecycleContributors)
+    {
+        foreach (var module in _moduleContainer.Modules)
+        {
+            try
+            {
+                await contributor.InitializeAsync(context, module.Instance);
+            }
+            catch (Exception ex)
+            {
+                throw new AbpInitializationException(
+                    $"An error occurred during the initialize {contributor.GetType().FullName} phase " +
+                    $"of the module {module.Type.AssemblyQualifiedName}: {ex.Message}. See the inner exception for details.",
+                    ex);
+            }
+        }
+    }
+
+    _logger.LogInformation("Initialized all ABP modules.");
+}
+```
+
+`ShutdownModulesAsync` performs the same loop but on `_moduleContainer.Modules.Reverse()`, so modules are torn down in reverse dependency order (the startup module first, kernel modules last).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant App as AbpApplicationBase.<br/>InitializeModulesAsync
+    participant Scope as IServiceProvider.CreateScope()
+    participant Mgr as ModuleManager
+    participant C1 as OnPreApplicationInitializationContributor
+    participant C2 as OnApplicationInitializationContributor
+    participant C3 as OnPostApplicationInitializationContributor
+    participant M as Module instance (IOnXxxInitialization)
+
+    App->>Scope: scope
+    App->>Mgr: InitializeModulesAsync(new ApplicationInitializationContext(scope))
+    loop for each contributor in AbpModuleLifecycleOptions.Contributors
+        loop for each module in IModuleContainer.Modules (dep order)
+            Mgr->>C1: InitializeAsync(ctx, module)
+            C1->>M: OnPreApplicationInitializationAsync(ctx)
+        end
+    end
+    Mgr->>C2: same loop, OnApplicationInitializationAsync
+    Mgr->>C3: same loop, OnPostApplicationInitializationAsync
+    Mgr-->>App: "Initialized all ABP modules."
+```
+
+## End-to-end orchestration in `AbpApplicationBase`
+
+The story above is glued together by `framework/src/Volo.Abp.Core/Volo/Abp/AbpApplicationBase.cs`. The relevant signatures:
+
+| Step | Method                                                                                                | File / Line                                            |
+| ---- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| 1    | `services.AddSingleton<IModuleContainer>(this)`                                                       | `AbpApplicationBase.cs` line 57                        |
+| 2    | `services.AddCoreServices()` / `AddCoreAbpServices(this, options)`                                    | Lines 63–64 — registers `IModuleLoader`, `IModuleManager`, lifecycle contributors. |
+| 3    | `Modules = LoadModules(services, options)`                                                            | Line 66 → `LoadModules` (143–151) → `IModuleLoader.LoadModules`. |
+| 4    | `ConfigureServices()` — runs phases in `Pre`/`Configure`/`Post` order                                  | Lines 281–353 (sync) / 200–263 (async).                |
+| 5    | `SetServiceProvider(IServiceProvider)` is called by the variant (`Internal`/`External`)               | Lines 95–99.                                           |
+| 6    | `InitializeModules(Async)` — opens scope, calls `IModuleManager.InitializeModules(Async)`              | Lines 101–122.                                         |
+| 7    | `ShutdownAsync` / `Shutdown` — opens scope, calls `IModuleManager.ShutdownModules(Async)`              | Lines 73–92.                                           |
+
+`AbpApplicationFactory.CreateAsync` flips `SkipConfigureServices = true` and awaits `ConfigureServicesAsync` so the async path is the canonical entry point for modern hosts (see `AbpApplicationFactory.cs` lines 11–22 / 24–34 / 36–48).
+
+### `ConfigureServices` phase loop (sync variant)
+
+```csharp
+public virtual void ConfigureServices()
+{
+    CheckMultipleConfigureServices();
+
+    var context = new ServiceConfigurationContext(Services);
+    Services.AddSingleton(context);
+
+    foreach (var module in Modules)
+    {
+        if (module.Instance is AbpModule abpModule)
+            abpModule.ServiceConfigurationContext = context;
+    }
+
+    // PreConfigureServices
+    foreach (var module in Modules.Where(m => m.Instance is IPreConfigureServices))
+        ((IPreConfigureServices)module.Instance).PreConfigureServices(context);
+
+    var assemblies = new HashSet<Assembly>();
+
+    // ConfigureServices
+    foreach (var module in Modules)
+    {
+        if (module.Instance is AbpModule abpModule && !abpModule.SkipAutoServiceRegistration)
+        {
+            foreach (var assembly in module.AllAssemblies)
+                if (!assemblies.Contains(assembly))
+                {
+                    Services.AddAssembly(assembly);
+                    assemblies.Add(assembly);
+                }
+        }
+
+        module.Instance.ConfigureServices(context);
+    }
+
+    // PostConfigureServices
+    foreach (var module in Modules.Where(m => m.Instance is IPostConfigureServices))
+        ((IPostConfigureServices)module.Instance).PostConfigureServices(context);
+
+    foreach (var module in Modules)
+        if (module.Instance is AbpModule abpModule)
+            abpModule.ServiceConfigurationContext = null!;
+
+    _configuredServices = true;
+    TryToSetEnvironment(Services);
+}
+```
+
+Each phase loop is wrapped in `try/catch` and re-throws as `AbpInitializationException` with the failing module's `AssemblyQualifiedName` (see lines 235–245, 256–266, etc.). This is why diagnosing module load issues always points to the exact assembly.
+
+<Note>
+  `Services.AddAssembly(assembly)` is the conventional registrar — it scans the assembly for `ITransientDependency`, `ISingletonDependency`, `IScopedDependency`, `[Dependency]` and `[ExposeServices]` and registers everything in one pass. The `assemblies` `HashSet` guarantees each assembly is scanned only once even if multiple modules share it.
+</Note>
+
+### `SkipAutoServiceRegistration`
+
+Some modules disable conventional registration to avoid double-binding (commonly modules that wrap a third-party container). `AbpModule.SkipAutoServiceRegistration` is settable from the module's constructor:
+
+```csharp
+public class MyModule : AbpModule
+{
+    public MyModule() { SkipAutoServiceRegistration = true; }
+}
+```
+
+The `Configure` phase loop honours that flag (line 304 / 222).
+
+## A real `[DependsOn]` graph: `AbpMultiTenancyModule`
+
+`framework/src/Volo.Abp.MultiTenancy/Volo/Abp/MultiTenancy/AbpMultiTenancyModule.cs`:
+
+```csharp
+[DependsOn(
+    typeof(AbpDataModule),
+    typeof(AbpSecurityModule),
+    typeof(AbpSettingsModule),
+    typeof(AbpEventBusAbstractionsModule),
+    typeof(AbpMultiTenancyAbstractionsModule)
+)]
+public class AbpMultiTenancyModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddSingleton<ICurrentTenantAccessor>(AsyncLocalCurrentTenantAccessor.Instance);
+
+        var configuration = context.Services.GetConfiguration();
+        Configure<AbpDefaultTenantStoreOptions>(configuration);
+
+        Configure<AbpSettingOptions>(options =>
+        {
+            options.ValueProviders.InsertAfter(t => t == typeof(GlobalSettingValueProvider), typeof(TenantSettingValueProvider));
+        });
+
+        Configure<AbpTenantResolveOptions>(options =>
+        {
+            options.TenantResolvers.Insert(0, new CurrentUserTenantResolveContributor());
+        });
+    }
+}
+```
+
+Five dependencies, two `Configure<TOptions>` calls and one singleton registration — a typical module body.
+
+## Module loading rules — concise checklist
+
+<Steps>
+  <Step title="Define a module class">
+    Inherit from `AbpModule` (or any class implementing `IAbpModule`). Must be `public`, non-abstract, non-generic.
+  </Step>
+  <Step title="Declare dependencies">
+    Add one or more `[DependsOn(typeof(X), typeof(Y))]`. Use multiple attributes if helpful. Custom attributes can implement `IDependedTypesProvider` for computed deps.
+  </Step>
+  <Step title="Override exactly the hooks you need">
+    `PreConfigureServices`, `ConfigureServices`, `PostConfigureServices`, `OnPreApplicationInitialization`, `OnApplicationInitialization`, `OnPostApplicationInitialization`, `OnApplicationShutdown`. Each has an async variant.
+  </Step>
+  <Step title="Bootstrap the application">
+    Call `AbpApplicationFactory.CreateAsync<MyStartupModule>(services, options =&gt; { ... })` from the host. ASP.NET hosts use `WebApplicationBuilder.AddApplicationAsync<MyStartupModule>()` (see `Volo.Abp.AspNetCore` host integration).
+  </Step>
+  <Step title="Initialize">
+    After `app.Services` is built, call `await app.InitializeApplicationAsync(serviceProvider)` (Internal SP variant calls it for you). This invokes `IModuleManager.InitializeModulesAsync` which runs all four contributors over the sorted module list.
+  </Step>
+  <Step title="Shut down">
+    On host stopping, call `await app.ShutdownAsync()` which reverses the module list and calls every contributor's `ShutdownAsync` — only `OnApplicationShutdownModuleLifecycleContributor` does real work.
+  </Step>
+</Steps>
+
+## Error-handling guarantees
+
+| Failure                                                          | Thrown as                                | Source                                                                |
+| ---------------------------------------------------------------- | ---------------------------------------- | --------------------------------------------------------------------- |
+| Type not a class / abstract / generic / not `IAbpModule`         | `ArgumentException`                      | `AbpModule.CheckAbpModuleType` (AbpModule.cs line 114)                 |
+| Depended module not found in graph                                | `AbpException`                           | `ModuleLoader.SetDependencies` (ModuleLoader.cs line 91)               |
+| Exception in `PreConfigureServices(Async)`                        | `AbpInitializationException`             | `AbpApplicationBase.ConfigureServices(Async)` (lines 232–243 / 295–306) |
+| Exception in `ConfigureServices(Async)`                           | `AbpInitializationException`             | Same method, lines 253–263 / 318–328                                   |
+| Exception in `PostConfigureServices(Async)`                       | `AbpInitializationException`             | Same method, lines 274–284 / 339–349                                   |
+| Exception in any initialization contributor                       | `AbpInitializationException`             | `ModuleManager.InitializeModulesAsync` (ModuleManager.cs lines 43–47) |
+| Exception in any shutdown contributor                             | `AbpShutdownException`                   | `ModuleManager.ShutdownModulesAsync` (lines 86–90)                    |
+| Calling `ConfigureServices(Async)` twice                          | `AbpInitializationException`             | `CheckMultipleConfigureServices` (line 270)                            |
+
+`AbpInitializationException` (`AbpInitializationException.cs`) and `AbpShutdownException` (`AbpShutdownException.cs`) both wrap the inner exception, so the stack trace and original failure remain inspectable.
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Architecture" icon="layer-group" href="/overview/architecture">
+    Where modularity sits relative to DDD, data, ASP.NET Core.
+  </Card>
+  <Card title="Solution layout" icon="diagram-project" href="/overview/layered-solution">
+    The exact module classes used by the standard template (`MyProjectNameDomainModule`, etc.).
+  </Card>
+  <Card title="Multi-tenancy" icon="building" href="/overview/multi-tenancy">
+    `AbpMultiTenancyModule` as a fully worked example.
+  </Card>
+  <Card title="Repo layout" icon="folder-tree" href="/overview/repository-layout">
+    Inventory of every package whose root module derives from `AbpModule`.
+  </Card>
+</CardGroup>

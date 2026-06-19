@@ -1,0 +1,420 @@
+---
+title: "Volo.Abp.UI"
+sidebarTitle: "UI Module"
+description: "The Volo.Abp.UI module — AbpUiModule, the IBrandingProvider abstraction, AbpLayoutHookOptions, and the shared UI primitives consumed by MVC, Blazor, and Angular client packages."
+---
+
+## What `Volo.Abp.UI` is for
+
+`Volo.Abp.UI` is the **UI-agnostic foundation** used by every ABP UI stack — MVC/Razor Pages,
+Blazor Server, Blazor WebAssembly, MAUI Blazor, and the host components consumed by the Angular
+SPA. It is a tiny module: it does not pull in `Microsoft.AspNetCore.Mvc`, `Microsoft.AspNetCore.Components`,
+or any frontend framework. Instead it ships three categories of primitives:
+
+| Category | Type | Role |
+| --- | --- | --- |
+| Bootstrapping | `AbpUiModule` | Registers the embedded virtual file set and the `AbpUiResource` localization resource. |
+| Branding | `IBrandingProvider`, `DefaultBrandingProvider` | Returns the application name and logo URLs to any layout / shell. |
+| Layout extensibility | `AbpLayoutHookOptions`, `LayoutHookInfo`, `LayoutHookViewModel`, `LayoutHooks` | Lets modules inject UI components into well-known slots of any layout. |
+
+Higher-level packages (`Volo.Abp.AspNetCore.Mvc.UI`, `Volo.Abp.AspNetCore.Components.Web`,
+`Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared`, etc.) all `DependsOn(typeof(AbpUiModule))` so that
+these primitives are present regardless of which rendering technology you choose.
+
+<Info>
+The Razor / MVC, Blazor, and Angular host code each provide their own *renderers* for these
+primitives. For example, Blazor's `AbpLayoutHook` Razor component reads `AbpLayoutHookOptions`
+and instantiates the matching `LayoutHookInfo.ComponentType` at runtime. Source for those
+renderers lives in `Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared` and
+`Volo.Abp.AspNetCore.Components.Web` — this page focuses on the abstractions.
+</Info>
+
+## `AbpUiModule`
+
+The module is intentionally minimal. It only:
+
+1. Registers an embedded file set for `Volo.Abp.UI`'s shipped assets (the `Localization/Resources`
+   folder).
+2. Registers the `AbpUiResource` localization resource and inherits from `AbpExceptionHandlingResource`.
+
+```csharp Volo/Abp/Ui/AbpUiModule.cs
+[DependsOn(
+    typeof(AbpExceptionHandlingModule)
+)]
+public class AbpUiModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.AddEmbedded<AbpUiModule>();
+        });
+
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Resources
+                .Add<AbpUiResource>("en")
+                .AddBaseTypes(typeof(AbpExceptionHandlingResource))
+                .AddVirtualJson("/Localization/Resources/AbpUi");
+        });
+    }
+}
+```
+
+### Module dependency chain
+
+| Depends on | Why |
+| --- | --- |
+| `AbpExceptionHandlingModule` | `AbpUiResource` extends `AbpExceptionHandlingResource` so UI surfaces share error-message keys. |
+
+Because every ABP UI host transitively depends on `AbpUiModule`, you almost never reference it
+directly — instead, build on top of it by adding your own `IBrandingProvider`, layout hooks, or
+client-side renderers.
+
+### `AbpUiResource`
+
+`AbpUiResource` is the **shared localization resource** for cross-cutting UI strings
+(button labels, generic dialog text, validation messages). Modules and client packages typically
+add it as a base type so their own resource can resolve shared keys:
+
+```csharp
+Configure<AbpLocalizationOptions>(options =>
+{
+    options.Resources
+        .Add<MyAppResource>("en")
+        .AddBaseTypes(typeof(AbpUiResource))   // inherit shared UI strings
+        .AddVirtualJson("/Localization/MyApp");
+});
+```
+
+The JSON files live in `Volo.Abp.UI/Localization/Resources/AbpUi` and are embedded into the
+assembly through the virtual file system registration above.
+
+## Branding: `IBrandingProvider`
+
+`IBrandingProvider` is the single seam every layout, login screen, email template, or chat-style
+widget uses to ask "what is my app called and what's the logo?".
+
+```csharp Volo/Abp/Ui/Branding/IBrandingProvider.cs
+public interface IBrandingProvider
+{
+    string AppName { get; }
+
+    /// <summary>
+    /// Logo on white background
+    /// </summary>
+    string? LogoUrl { get; }
+
+    /// <summary>
+    /// Logo on dark background
+    /// </summary>
+    string? LogoReverseUrl { get; }
+}
+```
+
+| Property | Purpose | Typical value |
+| --- | --- | --- |
+| `AppName` | Display name rendered in title bars, navbars, mail subjects, `<title>` tags. | `"Acme.BookStore"` |
+| `LogoUrl` | URL used on **light** backgrounds (default theme nav, login pages). | `/images/logo/logo-light.png` |
+| `LogoReverseUrl` | URL used on **dark** backgrounds (sidebar in Lepton/Dark theme, splash screens). | `/images/logo/logo-dark.png` |
+
+### The default implementation
+
+`DefaultBrandingProvider` is registered as `ITransientDependency` and just returns
+`"MyApplication"` plus nulls for both logos — making it obvious in screenshots that you forgot to
+configure branding:
+
+```csharp Volo/Abp/Ui/Branding/DefaultBrandingProvider.cs
+public class DefaultBrandingProvider : IBrandingProvider, ITransientDependency
+{
+    public virtual string AppName => "MyApplication";
+
+    public virtual string? LogoUrl => null;
+
+    public virtual string? LogoReverseUrl => null;
+}
+```
+
+All members are `virtual`, so the recommended customization path is to derive from it. ABP's
+DI replacement rules pick up your `IBrandingProvider` because of the `ITransientDependency`
+marker and the convention that the *last registered* implementation wins.
+
+### Overriding the branding provider
+
+```csharp
+public class BookStoreBrandingProvider : DefaultBrandingProvider
+{
+    public override string AppName => "Acme BookStore";
+
+    public override string? LogoUrl => "/images/logo-light.png";
+
+    public override string? LogoReverseUrl => "/images/logo-dark.png";
+}
+```
+
+You can also pull values from `IConfiguration` or `IOptionsMonitor<T>` via constructor injection —
+because the provider is transient, it sees fresh option values on every resolution.
+
+<Tip>
+For multi-tenant SaaS scenarios, inject `ICurrentTenant` and return *per-tenant* branding. The
+provider is transient and resolved on every UI render path that asks for it, so per-request
+branding lookups work without extra caching infrastructure.
+</Tip>
+
+<Warning>
+Do **not** make the implementation a `Scoped` service if you intend to use it from server-side
+prerendering and a static `IHtmlHelper` extension at the same time. Stick to `Transient` (the
+default) unless you have measured a real lookup cost worth caching.
+</Warning>
+
+## Layout hooks
+
+The layout-hook system is the **UI-side equivalent of an event bus**: any module can publish
+"render this component at this slot of any layout" without editing the theme or layout file.
+
+### `LayoutHooks` — the well-known slot names
+
+```csharp Volo/Abp/Ui/LayoutHooks/LayoutHooks.cs
+public static class LayoutHooks
+{
+    public static class Head
+    {
+        public const string First = "Header.First";
+        public const string Last = "Header.Last";
+    }
+
+    public static class Body
+    {
+        public const string First = "Body.First";
+        public const string Last = "Body.Last";
+    }
+
+    public static class PageContent
+    {
+        public const string First = "PageContent.First";
+        public const string Last = "PageContent.Last";
+    }
+}
+```
+
+| Slot constant | Renders into |
+| --- | --- |
+| `LayoutHooks.Head.First` | Top of the `<head>` — useful for preconnect, early CSS, analytics anchors. |
+| `LayoutHooks.Head.Last` | Bottom of `<head>` — late CSS overrides, third-party trackers that need to win the cascade. |
+| `LayoutHooks.Body.First` | Immediately after `<body>` — Google Tag Manager `<noscript>` iframes, splash screens. |
+| `LayoutHooks.Body.Last` | Immediately before `</body>` — scripts that should not block first paint. |
+| `LayoutHooks.PageContent.First` | Before the page's main content — sticky banners, impersonation badges, tenant switcher. |
+| `LayoutHooks.PageContent.Last` | After the page's main content — cookie consent dialogs, support widgets, sticky footers. |
+
+These string constants are referenced verbatim by the Razor / Blazor renderers. Modules pass
+them to `AbpLayoutHookOptions.Add(...)`.
+
+### `LayoutHookInfo`
+
+Each registered hook is described by an immutable `LayoutHookInfo`:
+
+```csharp Volo/Abp/Ui/LayoutHooks/LayoutHookInfo.cs
+public class LayoutHookInfo
+{
+    /// <summary>
+    /// Component type.
+    /// </summary>
+    public Type ComponentType { get; }
+
+    /// <summary>
+    /// Specifies the layout name to apply this hook.
+    /// null indicates that this hook will be applied to all layouts.
+    /// </summary>
+    public string? Layout { get; }
+
+    public LayoutHookInfo(Type componentType, string? layout = null)
+    {
+        ComponentType = componentType;
+        Layout = layout;
+    }
+}
+```
+
+| Property | Type | Meaning |
+| --- | --- | --- |
+| `ComponentType` | `Type` | The view component, Razor component, or Blazor component to instantiate at the hook position. |
+| `Layout` | `string?` | When non-null, the hook only fires for that specific layout (for example `"Application"` vs `"Account"`). `null` ⇒ all layouts. |
+
+### `AbpLayoutHookOptions`
+
+Modules push entries into this options object during `ConfigureServices`:
+
+```csharp Volo/Abp/Ui/LayoutHooks/AbpLayoutHookOptions.cs
+public class AbpLayoutHookOptions
+{
+    public IDictionary<string, List<LayoutHookInfo>> Hooks { get; }
+
+    public AbpLayoutHookOptions()
+    {
+        Hooks = new Dictionary<string, List<LayoutHookInfo>>();
+    }
+
+    public AbpLayoutHookOptions Add(string name, Type componentType, string? layout = null)
+    {
+        Hooks
+            .GetOrAdd(name, () => new List<LayoutHookInfo>())
+            .Add(new LayoutHookInfo(componentType, layout));
+
+        return this;
+    }
+}
+```
+
+The `Add` overload is the public API. It is fluent so you can chain calls.
+
+### Registering hooks from a module
+
+```csharp
+public class MyAnalyticsModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpLayoutHookOptions>(options =>
+        {
+            // Inject a <script> tag near the top of <head> on every layout
+            options.Add(
+                LayoutHooks.Head.First,
+                typeof(GoogleTagManagerHeadViewComponent)
+            );
+
+            // Show an impersonation banner only on the Application layout
+            options.Add(
+                LayoutHooks.PageContent.First,
+                typeof(ImpersonationBannerViewComponent),
+                layout: "Application"
+            );
+        });
+    }
+}
+```
+
+The renderer in your UI stack walks `AbpLayoutHookOptions.Hooks[name]` for the slot it's
+rendering, filters by `Layout`, and emits the components in registration order.
+
+### `LayoutHookViewModel`
+
+`LayoutHookViewModel` is the DTO passed to the host view component / Razor component that
+materializes hooks for a slot. It is consumed by the MVC theme's `LayoutHook` view component and
+by Blazor's `AbpLayoutHook` component:
+
+```csharp Volo/Abp/Ui/LayoutHooks/LayoutHookViewModel.cs
+public class LayoutHookViewModel
+{
+    public LayoutHookInfo[] Hooks { get; }
+
+    public string? Layout { get; }
+
+    public LayoutHookViewModel(LayoutHookInfo[] hooks, string? layout)
+    {
+        Hooks = hooks;
+        Layout = layout;
+    }
+}
+```
+
+| Property | Description |
+| --- | --- |
+| `Hooks` | All `LayoutHookInfo` entries for the slot being rendered, *after* filtering by `Layout`. |
+| `Layout` | Layout name currently being rendered (so partial views can do extra filtering if needed). |
+
+The renderer is responsible for instantiating each `ComponentType` and writing it to the output
+stream. That logic lives in the rendering packages (MVC, Blazor) — this assembly only defines the
+data contract.
+
+## How clients consume the primitives
+
+These three primitives are the *only* contract you need to know to extend an ABP UI:
+
+```mermaid
+flowchart LR
+    A[Your module] -->|registers| B(AbpLayoutHookOptions)
+    A -->|replaces| C(IBrandingProvider)
+    A -->|adds JSON| D(AbpUiResource)
+    B --> E[MVC LayoutHook ViewComponent]
+    B --> F[Blazor AbpLayoutHook]
+    C --> G[Theme partials and shell]
+    D --> H[All localized labels]
+```
+
+| Stack | Layout-hook renderer | Branding consumer |
+| --- | --- | --- |
+| MVC / Razor Pages | `LayoutHookViewComponent` in `Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared` | `_Brand.cshtml`, theme partials, account-page layouts. |
+| Blazor (Server + WASM) | `AbpLayoutHook.razor` in `Volo.Abp.AspNetCore.Components.Web` | `BrandingDisplay.razor`, side-menu component. |
+| MAUI Blazor | Same Blazor components | Same `IBrandingProvider`. |
+| Angular | Server-side hooks fired by the MVC host pages when the app shell is rendered | `IBrandingProvider` projected onto the SPA via the application configuration endpoint. |
+
+Because the hook contract is just a string + type + optional layout filter, the *same* hook
+registration works for every renderer that ABP ships.
+
+## Replacing the branding provider — full example
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class BookStoreBrandingProvider : DefaultBrandingProvider
+{
+    public override string AppName => "Acme BookStore";
+    public override string? LogoUrl => "/images/logo-light.png";
+    public override string? LogoReverseUrl => "/images/logo-dark.png";
+}
+```
+
+Using `[Dependency(ReplaceServices = true)]` is the explicit, idiomatic way to tell ABP's DI
+conventions to replace the default registration instead of merely appending. With this attribute
+on your class, any component that resolves `IBrandingProvider` always receives your version.
+
+## Putting it together
+
+A typical "white-label this app" module looks like:
+
+```csharp
+[DependsOn(
+    typeof(AbpUiModule),
+    typeof(AbpAspNetCoreMvcUiThemeSharedModule)
+)]
+public class WhiteLabelModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        // 1) Branding
+        context.Services.Replace(ServiceDescriptor.Transient<IBrandingProvider, WhiteLabelBrandingProvider>());
+
+        // 2) Layout hooks
+        Configure<AbpLayoutHookOptions>(options =>
+        {
+            options.Add(LayoutHooks.Head.Last, typeof(CustomThemeCssViewComponent));
+            options.Add(LayoutHooks.PageContent.First, typeof(MaintenanceBannerViewComponent));
+        });
+
+        // 3) Resource inheritance for shared UI strings
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Resources
+                .Get<WhiteLabelResource>()
+                .AddBaseTypes(typeof(AbpUiResource));
+        });
+    }
+}
+```
+
+After deployment:
+
+- Every layout reads `AppName`/`LogoUrl` from `WhiteLabelBrandingProvider`.
+- Every page emits `<CustomThemeCssViewComponent>` just before `</head>` and an optional
+  maintenance banner above the main content.
+- Localized strings fall through to `AbpUiResource` when your resource does not provide an
+  override.
+
+That's the whole contract — `Volo.Abp.UI` does not impose any rendering technology, but every
+ABP UI stack on .NET reads from these three primitives.
+
+## See also
+
+- [UI Navigation](/aspnetcore/ui/ui-navigation) — `IMenuManager`, `ApplicationMenu`, and menu
+  contributors built on top of `AbpUiModule`.
+- `Volo.Abp.AspNetCore.Mvc.UI` and `Volo.Abp.AspNetCore.Components.Web` for the concrete
+  renderers that consume `IBrandingProvider` and `AbpLayoutHookOptions`.

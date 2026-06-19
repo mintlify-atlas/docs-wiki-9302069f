@@ -1,0 +1,218 @@
+---
+title: "Blob storing (database provider) entities"
+sidebarTitle: "Blob storing entities"
+description: "Reference for Volo.Abp.BlobStoring.Database.Domain — DatabaseBlobContainer and DatabaseBlob aggregate roots that back the database-backed blob provider for IBlobContainer."
+icon: "file-binary"
+keywords:
+  - "DatabaseBlobContainer"
+  - "DatabaseBlob"
+  - "DatabaseBlobProvider"
+  - "IBlobContainer"
+  - "AbpBlobs table"
+  - "AbpBlobContainers table"
+  - "IDatabaseBlobRepository"
+---
+
+`Volo.Abp.BlobStoring.Database` is one of several drop-in providers for ABP's `IBlobContainer` / `IBlobContainerFactory` abstractions. It persists blob bytes in a relational table (`AbpBlobs`) keyed by a parent container row. This page documents the two aggregate roots that back the provider; the runtime side is implemented in `DatabaseBlobProvider` and the EF Core / MongoDB repositories.
+
+Source: [`modules/blob-storing-database/src/Volo.Abp.BlobStoring.Database.Domain/Volo/Abp/BlobStoring/Database/`](https://github.com/abpframework/abp/tree/dev/modules/blob-storing-database/src/Volo.Abp.BlobStoring.Database.Domain/Volo/Abp/BlobStoring/Database).
+
+<Info>
+**When to choose the database provider.** It is the right default when you need transactional consistency between blob and metadata writes, when your hosting platform makes object-storage credentials awkward (air-gapped deployments, on-premises trial installs), or when you are running tests. For high-volume binary workloads pick the file-system, Azure Blob, AWS S3 or MinIO providers.
+</Info>
+
+## Aggregate map
+
+```mermaid
+flowchart LR
+    C[DatabaseBlobContainer] -- 1..* --> B[DatabaseBlob]
+```
+
+Each `IBlobContainer` name (e.g. `"profile-pictures"`) maps to one `DatabaseBlobContainer` row; every blob stored inside it is a `DatabaseBlob` row referencing the parent container by `ContainerId`.
+
+## `DatabaseBlobContainer`
+
+[`DatabaseBlobContainer.cs`](https://github.com/abpframework/abp/blob/dev/modules/blob-storing-database/src/Volo.Abp.BlobStoring.Database.Domain/Volo/Abp/BlobStoring/Database/DatabaseBlobContainer.cs):
+
+```csharp
+public class DatabaseBlobContainer : AggregateRoot<Guid>, IMultiTenant
+{
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual string Name { get; protected set; }
+
+    protected DatabaseBlobContainer() { }
+
+    public DatabaseBlobContainer(Guid id, [NotNull] string name, Guid? tenantId = null)
+        : base(id)
+    {
+        Name = Check.NotNullOrWhiteSpace(name, nameof(name), DatabaseContainerConsts.MaxNameLength);
+        TenantId = tenantId;
+    }
+}
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `Id` | `Guid` | Inherited. |
+| `TenantId` | `Guid?` | `null` for host-level containers. Always populated for tenant blobs. |
+| `Name` | `string` | Logical container name registered via `BlobStoringOptionsExtensions.Configure<TContainer>` or `Configure(name, …)`. Max length 128. |
+
+Inherited from `AggregateRoot<Guid>`: `ExtraProperties`, `ConcurrencyStamp` — though the container row is rarely updated, the columns exist for uniformity with other aggregates.
+
+## `DatabaseBlob`
+
+[`DatabaseBlob.cs`](https://github.com/abpframework/abp/blob/dev/modules/blob-storing-database/src/Volo.Abp.BlobStoring.Database.Domain/Volo/Abp/BlobStoring/Database/DatabaseBlob.cs):
+
+```csharp
+public class DatabaseBlob : AggregateRoot<Guid>, IMultiTenant
+{
+    public virtual Guid ContainerId { get; protected set; }
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual string Name { get; protected set; }
+
+    [DisableAuditing]
+    public virtual byte[] Content { get; protected set; }
+
+    public DatabaseBlob(Guid id, Guid containerId, [NotNull] string name, [NotNull] byte[] content, Guid? tenantId = null)
+        : base(id)
+    {
+        Name = Check.NotNullOrWhiteSpace(name, nameof(name), DatabaseBlobConsts.MaxNameLength);
+        ContainerId = containerId;
+        Content = CheckContentLength(content);
+        TenantId = tenantId;
+    }
+
+    public virtual void SetContent(byte[] content) => Content = CheckContentLength(content);
+
+    protected virtual byte[] CheckContentLength(byte[] content)
+    {
+        Check.NotNull(content, nameof(content));
+        if (content.Length >= DatabaseBlobConsts.MaxContentLength)
+        {
+            throw new AbpException(
+                $"Blob content size cannot be more than {DatabaseBlobConsts.MaxContentLength} Bytes.");
+        }
+        return content;
+    }
+}
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `Id` | `Guid` | Inherited. |
+| `ContainerId` | `Guid` | FK to `DatabaseBlobContainer.Id`. |
+| `TenantId` | `Guid?` | Mirrors the container's tenant — repeated for query-plan friendliness. |
+| `Name` | `string` | Blob name (max length defined by `DatabaseBlobConsts.MaxNameLength`). Unique within the container. |
+| `Content` | `byte[]` | Raw bytes. `[DisableAuditing]` — never written to `EntityPropertyChange`. Size capped by `DatabaseBlobConsts.MaxContentLength` (defaults to 64 MB). |
+
+### Constants
+
+[`DatabaseBlobConsts`](https://github.com/abpframework/abp/blob/dev/modules/blob-storing-database/src/Volo.Abp.BlobStoring.Database.Domain.Shared/Volo/Abp/BlobStoring/Database/DatabaseBlobConsts.cs):
+
+```csharp
+public static class DatabaseBlobConsts
+{
+    public static int MaxNameLength { get; set; } = 512;
+    public static long MaxContentLength { get; set; } = int.MaxValue;
+}
+```
+
+[`DatabaseContainerConsts`](https://github.com/abpframework/abp/blob/dev/modules/blob-storing-database/src/Volo.Abp.BlobStoring.Database.Domain.Shared/Volo/Abp/BlobStoring/Database/DatabaseContainerConsts.cs):
+
+```csharp
+public static class DatabaseContainerConsts
+{
+    public static int MaxNameLength { get; set; } = 128;
+}
+```
+
+Both classes expose **mutable** `MaxXxxLength` values so operators can lower the cap without forking the module — useful for tightening EF Core column lengths to match a specific RDBMS.
+
+## Repositories
+
+| Interface | Purpose |
+| --- | --- |
+| [`IDatabaseBlobContainerRepository`](https://github.com/abpframework/abp/blob/dev/modules/blob-storing-database/src/Volo.Abp.BlobStoring.Database.Domain/Volo/Abp/BlobStoring/Database/IDatabaseBlobContainerRepository.cs) | `Task<DatabaseBlobContainer> FindAsync(string name, …)` |
+| [`IDatabaseBlobRepository`](https://github.com/abpframework/abp/blob/dev/modules/blob-storing-database/src/Volo.Abp.BlobStoring.Database.Domain/Volo/Abp/BlobStoring/Database/IDatabaseBlobRepository.cs) | `FindAsync(Guid containerId, string name, …)`, `DeleteAsync(...)`. |
+
+EF Core / MongoDB implementations live in the `Volo.Abp.BlobStoring.Database.EntityFrameworkCore` and `Volo.Abp.BlobStoring.Database.MongoDB` packages.
+
+## `DatabaseBlobProvider`
+
+[`DatabaseBlobProvider.cs`](https://github.com/abpframework/abp/blob/dev/modules/blob-storing-database/src/Volo.Abp.BlobStoring.Database.Domain/Volo/Abp/BlobStoring/Database/DatabaseBlobProvider.cs) implements `IBlobProvider`:
+
+```csharp
+public class DatabaseBlobProvider : BlobProviderBase, ITransientDependency
+{
+    public override async Task SaveAsync(BlobProviderSaveArgs args);
+    public override async Task<bool> DeleteAsync(BlobProviderDeleteArgs args);
+    public override async Task<bool> ExistsAsync(BlobProviderExistsArgs args);
+    public override async Task<Stream> GetOrNullAsync(BlobProviderGetArgs args);
+}
+```
+
+Notable behaviour:
+
+| Hook | What it does |
+| --- | --- |
+| `SaveAsync` | Looks up (or creates) the container row, reads the bytes from the source `Stream`, calls `SetContent` if a row exists, or `InsertAsync` if not. |
+| `DeleteAsync` | Removes the `DatabaseBlob` row. Container row is not removed automatically. |
+| `ExistsAsync` | Cheap `EXISTS` over `(ContainerId, Name)`. |
+| `GetOrNullAsync` | Returns a `MemoryStream` over `Content`. |
+
+The provider is registered automatically by `BlobStoringDatabaseDomainModule`. To opt a container into the provider:
+
+```csharp
+[BlobContainerName("profile-pictures")]
+public class ProfilePictureContainer { }
+
+Configure<AbpBlobStoringOptions>(options =>
+{
+    options.Containers.Configure<ProfilePictureContainer>(container =>
+    {
+        container.UseDatabase();
+    });
+});
+```
+
+`UseDatabase` is an extension method defined in [`DatabaseBlobContainerConfigurationExtensions`](https://github.com/abpframework/abp/blob/dev/modules/blob-storing-database/src/Volo.Abp.BlobStoring.Database.Domain/Volo/Abp/BlobStoring/Database/DatabaseBlobContainerConfigurationExtensions.cs).
+
+## EF Core mapping
+
+| Class | SQL table | PK | Indexes |
+| --- | --- | --- | --- |
+| `DatabaseBlobContainer` | `AbpBlobContainers` | `Id` | Unique on `(TenantId, Name)`. |
+| `DatabaseBlob` | `AbpBlobs` | `Id` | Unique on `(ContainerId, Name)`; FK on `ContainerId`. |
+
+Connection-string prefix is set in [`AbpBlobStoringDatabaseDbProperties`](https://github.com/abpframework/abp/blob/dev/modules/blob-storing-database/src/Volo.Abp.BlobStoring.Database.Domain/Volo/Abp/BlobStoring/Database/AbpBlobStoringDatabaseDbProperties.cs).
+
+## MongoDB mapping
+
+The MongoDB provider stores the bytes inline in the `DatabaseBlob` document. **There is no GridFS sharding** — the same `MaxContentLength` ceiling applies. If you need GridFS use a custom `IBlobProvider`.
+
+## Tenant filtering
+
+Both aggregates implement `IMultiTenant` so the standard data filter applies. A `ICurrentTenant.Change(...)` block lets host code inspect tenant blobs explicitly:
+
+```csharp
+using (CurrentTenant.Change(tenantId))
+{
+    var blob = await DatabaseBlobRepository.FindAsync(containerId, name);
+}
+```
+
+## Constraints and tuning tips
+
+| Concern | Recommendation |
+| --- | --- |
+| Large binary content blowing up EF change-tracking | Use `IBlobContainer.SaveAsync(stream, overrideExisting: true)` rather than fetching+saving the entity — the provider only loads `Content` when the consumer reads the stream. |
+| Multi-GB blobs | Lower `MaxContentLength` and store oversized payloads on a file-system / object-store provider instead. |
+| Multi-tenant isolation | Keep tenant blobs in the *tenant database* — set the `Volo.Abp.BlobStoring.Database` connection name to `Tenant` and rely on `ITenantConnectionStringResolver` to swap the DB per request. |
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Entities & aggregates" icon="cube" href="./entities-and-aggregates" />
+  <Card title="Tenant entities" icon="building" href="./tenant-entities" />
+  <Card title="Background job entities" icon="list-check" href="./background-job-entities" />
+</CardGroup>

@@ -1,0 +1,197 @@
+---
+title: "EF Core MySQL provider (Pomelo)"
+sidebarTitle: "EF Core – MySQL (Pomelo)"
+description: "Volo.Abp.EntityFrameworkCore.MySQL.Pomelo wires Pomelo.EntityFrameworkCore.MySql and MySqlConnector into AbpDbContext with auto-detected ServerVersion and DB-function global filters."
+---
+
+`Volo.Abp.EntityFrameworkCore.MySQL.Pomelo` is the Pomelo connector variant of the MySQL integration. Pick this package if you want a fully-async ADO.NET stack (`MySqlConnector`) and first-class MariaDB support; pick the [official Oracle package](/framework/data/efcore-mysql) if you need parity with Oracle's tooling.
+
+## Package contents
+
+| File | Purpose |
+| --- | --- |
+| `Volo/Abp/EntityFrameworkCore/MySQL/AbpEntityFrameworkCoreMySQLPomeloModule.cs` | Module registration; sets sequential-GUID strategy, enables DB-function filters. |
+| `Volo/Abp/EntityFrameworkCore/AbpDbContextConfigurationContextMySQLExtensions.cs` | `context.UseMySQL(...)` — internally calls `UseMySql(...)` with auto-detected `ServerVersion`. |
+| `Volo/Abp/EntityFrameworkCore/AbpDbContextOptionsMySQLExtensions.cs` | `options.UseMySQL(...)` / `options.UseMySQL<TDbContext>(...)`. |
+| `Microsoft/EntityFrameworkCore/AbpPomeloMySQLModelBuilderExtensions.cs` | `modelBuilder.UseMySQL()` — marks the model with `EfCoreDatabaseProvider.MySql`. |
+| `Volo/Abp/EntityFrameworkCore/ConnectionStrings/PomeloMySQLConnectionStringChecker.cs` | `MySqlConnector`-based `IConnectionStringChecker`. |
+
+## .NET dependencies
+
+| Package | Why |
+| --- | --- |
+| `Pomelo.EntityFrameworkCore.MySql` | The EF Core provider. |
+| `MySqlConnector` | Used directly by `PomeloMySQLConnectionStringChecker` and Pomelo's runtime. |
+| `Volo.Abp.EntityFrameworkCore` | Provides `AbpDbContext<>`, options, modeling extensions. |
+
+<Note>The namespace `Microsoft.EntityFrameworkCore.Infrastructure.MySqlDbContextOptionsBuilder` is Pomelo's. The official Oracle namespace `MySql.EntityFrameworkCore.Infrastructure.MySQLDbContextOptionsBuilder` is *not* referenced — installing both packages causes a runtime ambiguity.</Note>
+
+## `AbpEntityFrameworkCoreMySQLPomeloModule`
+
+```csharp Volo/Abp/EntityFrameworkCore/MySQL/AbpEntityFrameworkCoreMySQLPomeloModule.cs
+[DependsOn(typeof(AbpEntityFrameworkCoreModule))]
+public class AbpEntityFrameworkCoreMySQLPomeloModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpSequentialGuidGeneratorOptions>(options =>
+        {
+            if (options.DefaultSequentialGuidType == null)
+                options.DefaultSequentialGuidType = SequentialGuidType.SequentialAsString;
+        });
+
+        Configure<AbpEfCoreGlobalFilterOptions>(options =>
+        {
+            options.UseDbFunction = true;
+        });
+    }
+}
+```
+
+## `context.UseMySQL(...)` — auto `ServerVersion`
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpDbContextConfigurationContextMySQLExtensions.cs
+public static class AbpDbContextConfigurationContextMySQLExtensions
+{
+    public static DbContextOptionsBuilder UseMySQL(
+        this AbpDbContextConfigurationContext context,
+        Action<Microsoft.EntityFrameworkCore.Infrastructure.MySqlDbContextOptionsBuilder>? mySQLOptionsAction = null)
+    {
+        if (context.ExistingConnection != null)
+        {
+            return context.DbContextOptions.UseMySql(
+                context.ExistingConnection,
+                ServerVersion.AutoDetect(context.ConnectionString),
+                optionsBuilder =>
+                {
+                    optionsBuilder.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+                    mySQLOptionsAction?.Invoke(optionsBuilder);
+                });
+        }
+        else
+        {
+            return context.DbContextOptions.UseMySql(
+                context.ConnectionString,
+                ServerVersion.AutoDetect(context.ConnectionString),
+                optionsBuilder =>
+                {
+                    optionsBuilder.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+                    mySQLOptionsAction?.Invoke(optionsBuilder);
+                });
+        }
+    }
+}
+```
+
+Two important Pomelo-specific behaviours:
+
+- **`ServerVersion.AutoDetect(...)`** — Pomelo dispatches a probe query on first use to learn whether the target is MySQL 5.7, MySQL 8, MariaDB 10.x, etc. The detected version then drives translation rules (window functions, `JSON_TABLE`, `RETURNING`, etc.). For production hosts, you can short-circuit the probe by passing a fixed `ServerVersion.Parse("8.0.34-mysql")` from inside `mySQLOptionsAction`.
+- **`QuerySplittingBehavior.SplitQuery`** is enabled. ABP module entities frequently include collection navigations (audit logs, permission grants); split queries avoid the cartesian product.
+
+## `options.UseMySQL(...)`
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpDbContextOptionsMySQLExtensions.cs
+public static class AbpDbContextOptionsMySQLExtensions
+{
+    public static void UseMySQL(
+        this AbpDbContextOptions options,
+        Action<MySqlDbContextOptionsBuilder>? mySQLOptionsAction = null)
+        => options.Configure(context => context.UseMySQL(mySQLOptionsAction));
+
+    public static void UseMySQL<TDbContext>(
+        this AbpDbContextOptions options,
+        Action<MySqlDbContextOptionsBuilder>? mySQLOptionsAction = null)
+        where TDbContext : AbpDbContext<TDbContext>
+        => options.Configure<TDbContext>(context => context.UseMySQL(mySQLOptionsAction));
+}
+```
+
+## `modelBuilder.UseMySQL()`
+
+```csharp Microsoft/EntityFrameworkCore/AbpPomeloMySQLModelBuilderExtensions.cs
+public static class AbpMySqlModelBuilderExtensions
+{
+    public static void UseMySQL(this ModelBuilder modelBuilder)
+    {
+        modelBuilder.SetDatabaseProvider(EfCoreDatabaseProvider.MySql);
+    }
+}
+```
+
+## Connection-string probe
+
+```csharp Volo/Abp/EntityFrameworkCore/ConnectionStrings/PomeloMySQLConnectionStringChecker.cs
+[Dependency(ReplaceServices = true)]
+public class PomeloMySQLConnectionStringChecker : IConnectionStringChecker, ITransientDependency
+{
+    public virtual async Task<AbpConnectionStringCheckResult> CheckAsync(string connectionString)
+    {
+        var result = new AbpConnectionStringCheckResult();
+        try
+        {
+            var connString = new MySqlConnectionStringBuilder(connectionString)
+            {
+                ConnectionLifeTime = 1
+            };
+
+            var oldDatabaseName = connString.Database;
+            connString.Database = "mysql";
+
+            await using var conn = new MySqlConnection(connString.ConnectionString);
+            await conn.OpenAsync();
+            result.Connected = true;
+            await conn.ChangeDatabaseAsync(oldDatabaseName);
+            result.DatabaseExists = true;
+
+            await conn.CloseAsync();
+            return result;
+        }
+        catch (Exception)
+        {
+            return result;
+        }
+    }
+}
+```
+
+The probe uses `MySqlConnector`-backed `MySqlConnection` (note: same type name as Oracle's, but a different assembly). The `mysql` system schema is always present, so `OpenAsync()` succeeds for any reachable instance regardless of whether the requested database exists.
+
+## Provider quirks
+
+- **MariaDB** — auto-detected and mapped to its closest MySQL version. `JSON` mapping in MariaDB ≤ 10.5 differs (it is `LONGTEXT` with a constraint); confirm column types after the first migration.
+- **`ServerVersion.AutoDetect` cost** — one extra round-trip per `DbContext` factory call. Cache the result by passing a fixed `ServerVersion` for hot paths.
+- **GUID storage** — Pomelo defaults to `char(36)`. Combine with `b.MinBatchSize(1).MaxBatchSize(100)` if you intend to batch inserts.
+- **`UseDbFunction = true`** — soft-delete / multi-tenant filters compile to scalar UDFs that Pomelo inlines into the SQL.
+- **`MySqlConnector` async** — the connector is fully async. ABP repository methods always call the `*Async` overloads, so no thread is blocked on I/O.
+- **Bulk operations** — Pomelo supports EF Core 7's `ExecuteUpdateAsync`/`ExecuteDeleteAsync`; the `EfCoreRepository.DeleteDirectAsync` path takes advantage of it.
+
+## Typical wiring
+
+```csharp
+[DependsOn(typeof(AbpEntityFrameworkCoreMySQLPomeloModule))]
+public class MyAppEntityFrameworkCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<MyAppDbContext>(options =>
+        {
+            options.AddDefaultRepositories(includeAllEntities: true);
+        });
+
+        Configure<AbpDbContextOptions>(options =>
+        {
+            options.UseMySQL(b =>
+            {
+                b.MigrationsAssembly("MyApp.Migrations");
+                b.EnableRetryOnFailure();
+            });
+        });
+    }
+}
+```
+
+## Related pages
+
+- [EF Core](/framework/data/entity-framework-core) — base `AbpDbContext` behaviour.
+- [MySQL (official Oracle)](/framework/data/efcore-mysql) — alternative connector.
+- [Data Module](/framework/data/data-module) — connection-string lookup.

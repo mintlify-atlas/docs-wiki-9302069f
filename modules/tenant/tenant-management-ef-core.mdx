@@ -1,0 +1,389 @@
+---
+title: "Volo.Abp.TenantManagement.EntityFrameworkCore"
+sidebarTitle: "Tenant EF Core"
+description: "TenantManagementDbContext, the AbpTenantManagement schema, EfCoreTenantRepository implementation, and how the model integrates with object extensions and the tenant-only-database mode."
+keywords: ["TenantManagementDbContext", "EfCoreTenantRepository", "ABP tenant EF Core", "ConfigureTenantManagement", "AbpTenants table", "tenant connection strings"]
+---
+
+## What this package provides
+
+`Volo.Abp.TenantManagement.EntityFrameworkCore` is the EF Core persistence provider for the
+Tenant Management module. It contributes:
+
+- **`TenantManagementDbContext`** — a standalone `AbpDbContext` that owns the `AbpTenants` and
+  `AbpTenantConnectionStrings` tables.
+- **`ITenantManagementDbContext`** — the interface that the repository binds to, so the
+  module can be hosted inside an integrated host database (sharing tables with Identity,
+  Audit Logging, etc.) without exposing the concrete context to the rest of the code.
+- **`AbpTenantManagementDbContextModelCreatingExtensions.ConfigureTenantManagement`** — the
+  `ModelBuilder` extension that any integrated host `DbContext` calls from its
+  `OnModelCreating` to attach the tenant tables.
+- **`EfCoreTenantRepository`** — the EF Core implementation of `ITenantRepository`, which uses
+  `System.Linq.Dynamic.Core` for sortable list queries and an `IncludeDetails` extension to
+  eagerly load child collections.
+- **`AbpTenantManagementEntityFrameworkCoreModule`** — the bootstrap module that registers the
+  context with the ABP UoW infrastructure and adds default repositories for every entity
+  defined on `ITenantManagementDbContext`.
+
+The module is plug-and-play with the rest of the EF Core integration:
+
+```csharp Volo/Abp/TenantManagement/EntityFrameworkCore/AbpTenantManagementEntityFrameworkCoreModule.cs
+[DependsOn(typeof(AbpTenantManagementDomainModule))]
+[DependsOn(typeof(AbpEntityFrameworkCoreModule))]
+public class AbpTenantManagementEntityFrameworkCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<TenantManagementDbContext>(options =>
+        {
+            options.AddDefaultRepositories<ITenantManagementDbContext>();
+        });
+    }
+}
+```
+
+`AddDefaultRepositories<ITenantManagementDbContext>()` walks every `DbSet<>` declared on the
+interface and registers a default `EfCoreRepository<TEntity>` for it. The custom
+`EfCoreTenantRepository` replaces the auto-generated repository for `Tenant` because the
+queries need composite filtering and `Include` semantics that the default cannot express.
+
+<Tip>
+Need MongoDB instead of EF Core? Swap this package out for `Volo.Abp.TenantManagement.MongoDB`.
+The application and HTTP layers do not change — they bind to `ITenantRepository`, not to the
+provider implementation.
+</Tip>
+
+## `TenantManagementDbContext`
+
+The dedicated context is decorated with two attributes that are easy to miss but important:
+
+```csharp Volo/Abp/TenantManagement/EntityFrameworkCore/TenantManagementDbContext.cs
+[IgnoreMultiTenancy]
+[ConnectionStringName(AbpTenantManagementDbProperties.ConnectionStringName)]
+public class TenantManagementDbContext : AbpDbContext<TenantManagementDbContext>, ITenantManagementDbContext
+{
+    public DbSet<Tenant> Tenants { get; set; }
+
+    public DbSet<TenantConnectionString> TenantConnectionStrings { get; set; }
+
+    public TenantManagementDbContext(DbContextOptions<TenantManagementDbContext> options)
+        : base(options)
+    {
+    }
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+
+        builder.ConfigureTenantManagement();
+    }
+}
+```
+
+| Attribute | Behaviour |
+| --- | --- |
+| `[IgnoreMultiTenancy]` | The data-filter infrastructure does **not** apply `ICurrentTenant.Id` predicates to entities on this context. Tenants are host-side data, so a tenant cannot accidentally query its own row through normal CRUD. |
+| `[ConnectionStringName("AbpTenantManagement")]` | The connection-string-resolver service uses this name to look up the connection string for this context. Host appsettings can override `ConnectionStrings:AbpTenantManagement` to put the tenant table on a separate database. |
+
+The interface mirror keeps repositories portable across the integrated-host vs. separate-db
+deployment modes:
+
+```csharp Volo/Abp/TenantManagement/EntityFrameworkCore/ITenantManagementDbContext.cs
+[IgnoreMultiTenancy]
+[ConnectionStringName(AbpTenantManagementDbProperties.ConnectionStringName)]
+public interface ITenantManagementDbContext : IEfCoreDbContext
+{
+    DbSet<Tenant> Tenants { get; }
+
+    DbSet<TenantConnectionString> TenantConnectionStrings { get; }
+}
+```
+
+## `AbpTenantManagementDbProperties`
+
+All schema and table prefixes are routed through static properties so a host module can rename
+the tables before model creation runs:
+
+```csharp Volo/Abp/TenantManagement/AbpTenantManagementDbProperties.cs
+public static class AbpTenantManagementDbProperties
+{
+    public static string DbTablePrefix { get; set; } = AbpCommonDbProperties.DbTablePrefix;
+
+    public static string DbSchema { get; set; } = AbpCommonDbProperties.DbSchema;
+
+    public const string ConnectionStringName = "AbpTenantManagement";
+}
+```
+
+| Property | Default | Effect |
+| --- | --- | --- |
+| `DbTablePrefix` | `"Abp"` (inherits from `AbpCommonDbProperties`) | Prefixes every table name; setting it to `""` produces `Tenants` instead of `AbpTenants`. |
+| `DbSchema` | `null` | When non-null, every `ToTable(...)` call passes this as the schema name. |
+| `ConnectionStringName` | `"AbpTenantManagement"` | Constant — change the appsettings entry, not the constant. |
+
+## Model creating
+
+`ConfigureTenantManagement` is what the integrated host context (or `TenantManagementDbContext`
+itself) calls inside `OnModelCreating`. It opt-outs early when the host is running in
+**tenant-only-database mode**, because tenant rows do not live in tenant databases:
+
+```csharp Volo/Abp/TenantManagement/EntityFrameworkCore/AbpTenantManagementDbContextModelCreatingExtensions.cs
+public static void ConfigureTenantManagement(this ModelBuilder builder)
+{
+    Check.NotNull(builder, nameof(builder));
+
+    if (builder.IsTenantOnlyDatabase())
+    {
+        return;
+    }
+
+    builder.Entity<Tenant>(b =>
+    {
+        b.ToTable(AbpTenantManagementDbProperties.DbTablePrefix + "Tenants", AbpTenantManagementDbProperties.DbSchema);
+
+        b.ConfigureByConvention();
+
+        b.Property(t => t.Name).IsRequired().HasMaxLength(TenantConsts.MaxNameLength);
+        b.Property(t => t.NormalizedName).IsRequired().HasMaxLength(TenantConsts.MaxNameLength);
+
+        b.HasMany(u => u.ConnectionStrings).WithOne().HasForeignKey(uc => uc.TenantId).IsRequired();
+
+        b.HasIndex(u => u.Name);
+        b.HasIndex(u => u.NormalizedName);
+
+        b.ApplyObjectExtensionMappings();
+    });
+
+    builder.Entity<TenantConnectionString>(b =>
+    {
+        b.ToTable(AbpTenantManagementDbProperties.DbTablePrefix + "TenantConnectionStrings", AbpTenantManagementDbProperties.DbSchema);
+
+        b.ConfigureByConvention();
+
+        b.HasKey(x => new { x.TenantId, x.Name });
+
+        b.Property(cs => cs.Name).IsRequired().HasMaxLength(TenantConnectionStringConsts.MaxNameLength);
+        b.Property(cs => cs.Value).IsRequired().HasMaxLength(TenantConnectionStringConsts.MaxValueLength);
+
+        b.ApplyObjectExtensionMappings();
+    });
+
+    builder.TryConfigureObjectExtensions<TenantManagementDbContext>();
+}
+```
+
+### Tables and indexes
+
+| Table | Columns | Indexes |
+| --- | --- | --- |
+| `AbpTenants` | `Id (Guid, PK)`, `Name (nvarchar(64))`, `NormalizedName (nvarchar(64))`, `EntityVersion (int)`, `ExtraProperties`, `ConcurrencyStamp`, full-audited columns | `IX_AbpTenants_Name`, `IX_AbpTenants_NormalizedName` |
+| `AbpTenantConnectionStrings` | `TenantId (Guid)`, `Name (nvarchar(64))`, `Value (nvarchar(1024))`, `ExtraProperties` | Primary key `(TenantId, Name)`, foreign key to `AbpTenants.Id` |
+
+### Behind the conventions
+
+`b.ConfigureByConvention()` is the workhorse that:
+
+- Maps `IHasExtraProperties.ExtraProperties` as a JSON column (`nvarchar(max)` on SQL Server).
+- Sets soft-delete / creation / modification audit columns on the entity.
+- Configures `IHasConcurrencyStamp.ConcurrencyStamp` as a fixed-length `nvarchar(40)`.
+- Applies `IMultiTenant.TenantId` as a row filter — although `[IgnoreMultiTenancy]` on the
+  context skips this for the tenants table itself.
+
+`b.ApplyObjectExtensionMappings()` reads the `ObjectExtensionManager` registry and adds any
+runtime-declared properties to the EF model so module extension developers can add columns
+without forking the source. `TryConfigureObjectExtensions<TenantManagementDbContext>()` is the
+opt-in that activates extension-mapping conventions globally for this context.
+
+### Tenant-only-database guard
+
+`IsTenantOnlyDatabase()` checks the well-known model-builder hint
+`AbpTenantOnlyDbContextMetadataKey` set by the `[TenantOnly]` attribute. When a tenant database
+is being built the call returns immediately so EF never tries to create `AbpTenants` inside a
+tenant DB — that table belongs exclusively to the **host** schema.
+
+## `IncludeDetails` extension
+
+A small queryable extension keeps the `Include` shape in one place so both the repository and
+the `TenantStore` cache fill-path can opt-in to the child collection:
+
+```csharp Volo/Abp/TenantManagement/EntityFrameworkCore/TenantManagementEfCoreQueryableExtensions.cs
+public static class TenantManagementEfCoreQueryableExtensions
+{
+    public static IQueryable<Tenant> IncludeDetails(this IQueryable<Tenant> queryable, bool include = true)
+    {
+        if (!include)
+        {
+            return queryable;
+        }
+
+        return queryable.Include(x => x.ConnectionStrings);
+    }
+}
+```
+
+Pass `false` for read paths where the caller only needs `Name`/`Id` (such as a grid listing) —
+EF then runs a flat query without the connection-string join.
+
+## `EfCoreTenantRepository`
+
+The repository extends `EfCoreRepository<TDbContext, TEntity, TKey>` and binds against the
+**interface** `ITenantManagementDbContext` rather than the concrete class, so a host that
+collapses the tenant tables into a shared context can wire its own `ITenantManagementDbContext`
+implementation without rewriting the repository:
+
+```csharp Volo/Abp/TenantManagement/EntityFrameworkCore/EfCoreTenantRepository.cs
+public class EfCoreTenantRepository
+    : EfCoreRepository<ITenantManagementDbContext, Tenant, Guid>, ITenantRepository
+{
+    public EfCoreTenantRepository(IDbContextProvider<ITenantManagementDbContext> dbContextProvider)
+        : base(dbContextProvider)
+    {
+    }
+
+    public virtual async Task<Tenant> FindByNameAsync(
+        string normalizedName,
+        bool includeDetails = true,
+        CancellationToken cancellationToken = default)
+    {
+        return await (await GetDbSetAsync())
+            .IncludeDetails(includeDetails)
+            .OrderBy(t => t.Id)
+            .FirstOrDefaultAsync(t => t.NormalizedName == normalizedName, GetCancellationToken(cancellationToken));
+    }
+}
+```
+
+### Listing and counting
+
+`GetListAsync` and `GetCountAsync` share the same `WhereIf` for the optional `filter`, and the
+list method falls back to ordering by `Tenant.Name` when the caller did not specify any
+sorting:
+
+```csharp Volo/Abp/TenantManagement/EntityFrameworkCore/EfCoreTenantRepository.cs
+public virtual async Task<List<Tenant>> GetListAsync(
+    string sorting = null,
+    int maxResultCount = int.MaxValue,
+    int skipCount = 0,
+    string filter = null,
+    bool includeDetails = false,
+    CancellationToken cancellationToken = default)
+{
+    return await (await GetDbSetAsync())
+        .IncludeDetails(includeDetails)
+        .WhereIf(
+            !filter.IsNullOrWhiteSpace(),
+            u => u.Name.Contains(filter)
+        )
+        .OrderBy(sorting.IsNullOrEmpty() ? nameof(Tenant.Name) : sorting)
+        .PageBy(skipCount, maxResultCount)
+        .ToListAsync(GetCancellationToken(cancellationToken));
+}
+
+public virtual async Task<long> GetCountAsync(string filter = null, CancellationToken cancellationToken = default)
+{
+    return await (await GetQueryableAsync())
+        .WhereIf(
+            !filter.IsNullOrWhiteSpace(),
+            u => u.Name.Contains(filter)
+        )
+        .CountAsync(cancellationToken: GetCancellationToken(cancellationToken));
+}
+```
+
+The `.OrderBy(sorting...)` call here is **the dynamic LINQ overload**
+(`System.Linq.Dynamic.Core`) — that's why `"name desc"` works without a `switch` statement.
+`PageBy(skipCount, maxResultCount)` is an ABP extension that emits `Skip` and `Take` only when
+the values are above zero.
+
+### `WithDetailsAsync`
+
+Overriding `WithDetailsAsync` lets `IBasicRepository<Tenant>.FindAsync(predicate, includeDetails: true)`
+calls flow through the same `Include`:
+
+```csharp Volo/Abp/TenantManagement/EntityFrameworkCore/EfCoreTenantRepository.cs
+public override async Task<IQueryable<Tenant>> WithDetailsAsync()
+{
+    return (await GetQueryableAsync()).IncludeDetails();
+}
+```
+
+| Method | SQL behaviour |
+| --- | --- |
+| `FindByNameAsync` | `SELECT TOP 1 ... ORDER BY Id` with optional left join to `AbpTenantConnectionStrings`. |
+| `GetListAsync` | `WHERE Name LIKE '%' + @filter + '%'` (when supplied) + dynamic ORDER BY + `OFFSET/FETCH`. |
+| `GetCountAsync` | `SELECT COUNT_BIG(*)` over the same `WhereIf` predicate. |
+| `WithDetailsAsync` | Returns the queryable with the connection-string `Include`. Used by the soft-delete and aggregate-graph load paths. |
+
+## Migrations
+
+The shipped templates use a dedicated `TenantManagementDbContext` for design-time but include
+the same `ConfigureTenantManagement` call inside the integrated host context. As a result the
+EF migrations folder for a fresh ABP solution typically contains one entry per tenant-related
+schema change — for example `*_Initial_AbpTenants_Tables` and follow-up renames when
+`AbpTenantManagementDbProperties.DbTablePrefix` changes.
+
+<Warning>
+If you rename `AbpTenantManagementDbProperties.DbTablePrefix` or `DbSchema`, do it **before**
+EF builds the model the first time (e.g. in `PreConfigureServices`). Renaming after migrations
+already exist requires generating an explicit `RenameTable` migration.
+</Warning>
+
+## Host-side integration patterns
+
+Most solutions follow one of three shapes:
+
+<Tabs>
+  <Tab title="Integrated host DB">
+    Tenants and the rest of the host (identity, settings, audit logs) live in a single
+    database. The host's `DbContext` implements `ITenantManagementDbContext`:
+
+    ```csharp
+    public class MyHostDbContext :
+        AbpDbContext<MyHostDbContext>,
+        ITenantManagementDbContext,
+        IIdentityDbContext,
+        ISettingManagementDbContext
+    {
+        public DbSet<Tenant> Tenants { get; set; }
+        public DbSet<TenantConnectionString> TenantConnectionStrings { get; set; }
+        // identity / setting DbSets ...
+
+        protected override void OnModelCreating(ModelBuilder builder)
+        {
+            base.OnModelCreating(builder);
+            builder.ConfigureTenantManagement();
+            // builder.ConfigureIdentity(); ...
+        }
+    }
+    ```
+  </Tab>
+  <Tab title="Separate tenant-management DB">
+    The host points `ConnectionStrings:AbpTenantManagement` at a different database (or even
+    a different server). The shipped `TenantManagementDbContext` is used as-is; no
+    integration code is required.
+  </Tab>
+  <Tab title="Per-tenant DB with shared host">
+    The host stores tenant rows centrally, but each tenant's payload lives in a database
+    indicated by `Tenant.ConnectionStrings`. ABP's connection-string resolver consults
+    `ITenantStore` (cached `TenantStore`) which in turn reads from this module — at runtime
+    the tenant-specific connection string is picked up automatically by every
+    `[ConnectionStringName("...")]`-tagged context.
+  </Tab>
+</Tabs>
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Domain" icon="cube" href="/modules/tenant/tenant-management-domain">
+    `Tenant`, `TenantManager`, validators and the caching `TenantStore`.
+  </Card>
+  <Card title="Application Layer" icon="layer-group" href="/modules/tenant/tenant-management-application">
+    `TenantAppService`, DTOs and permissions.
+  </Card>
+  <Card title="HTTP API" icon="server" href="/modules/tenant/tenant-management-http-api">
+    `TenantController` and the public REST surface.
+  </Card>
+  <Card title="ABP EF Core integration" icon="database" href="/framework/data/abp-entity-framework-core">
+    `AbpDbContext`, `IDbContextProvider`, repositories and conventions.
+  </Card>
+</CardGroup>

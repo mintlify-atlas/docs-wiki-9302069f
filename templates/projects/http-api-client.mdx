@@ -1,0 +1,227 @@
+---
+title: "HttpApi.Client Project"
+description: "The HttpApi.Client project provides strongly‑typed HTTP client proxies generated from the application service interfaces — consumed by Blazor WebAssembly, MAUI, console, and other remote .NET clients."
+seoTitle: "ABP HttpApi.Client — Dynamic C# Client Proxies, AddHttpClientProxies"
+seoDescription: "Walkthrough of MyCompanyName.MyProjectName.HttpApi.Client: csproj, MyProjectNameHttpApiClientModule, RemoteServiceName, AddHttpClientProxies, generate-proxy.json embedding, and consuming application service interfaces remotely."
+---
+
+## Purpose
+
+`MyCompanyName.MyProjectName.HttpApi.Client` produces a **strongly typed C# client** for the server's HTTP API. There is **no hand‑written client code** — at startup ABP dynamically generates a proxy for every `IRemoteService`/`IApplicationService` interface found in the `Application.Contracts` assembly, backed by `HttpClient`.
+
+The result: any .NET project that references `HttpApi.Client` can inject `IBookAppService` and call `await _bookAppService.GetListAsync(...)` exactly as if it were running in‑process — except the call is serialized to JSON, posted to the remote server, deserialized, and returned.
+
+Consumers:
+
+- **Blazor WebAssembly** (`MyProjectName.Blazor.Client`) — `HttpApi.Client` is the bridge to the server.
+- **MAUI / WinUI / WPF / Console apps** — same story.
+- **Other microservices** that need to call this one.
+
+<Info>
+Because this project only depends on `Application.Contracts`, the proxy is generated at runtime — there is no codegen step and no manually maintained client file.
+</Info>
+
+## Project file layout
+
+| Path                                                   | Purpose                                                              |
+| ------------------------------------------------------ | -------------------------------------------------------------------- |
+| `MyProjectNameHttpApiClientModule.cs`                  | ABP module — depends on every `*.HttpApi.Client` module + proxy reg. |
+| `MyCompanyName.MyProjectName.HttpApi.Client.csproj`    | Project file + embedded `generate-proxy.json` rule.                  |
+
+There are no `Controllers/` or `Services/` folders — proxies are runtime artifacts.
+
+## csproj — package references
+
+```xml MyCompanyName.MyProjectName.HttpApi.Client.csproj
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Application.Contracts\MyCompanyName.MyProjectName.Application.Contracts.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Volo.Abp.Account.HttpApi.Client" />
+    <PackageReference Include="Volo.Abp.Identity.HttpApi.Client" />
+    <PackageReference Include="Volo.Abp.PermissionManagement.HttpApi.Client" />
+    <PackageReference Include="Volo.Abp.TenantManagement.HttpApi.Client" />
+    <PackageReference Include="Volo.Abp.FeatureManagement.HttpApi.Client" />
+    <PackageReference Include="Volo.Abp.SettingManagement.HttpApi.Client" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="**\*generate-proxy.json" />
+    <Content Remove="**\*generate-proxy.json" />
+  </ItemGroup>
+
+</Project>
+```
+
+| Reference                                       | What it brings                                                          |
+| ----------------------------------------------- | ----------------------------------------------------------------------- |
+| `MyProjectName.Application.Contracts`           | The interfaces to be proxied; DTOs to (de)serialize.                    |
+| `Volo.Abp.Account.HttpApi.Client`               | Pre‑built proxy registration for the Account module.                   |
+| `Volo.Abp.Identity.HttpApi.Client`              | Pre‑built proxy registration for the Identity module.                  |
+| `Volo.Abp.PermissionManagement.HttpApi.Client`  | Pre‑built proxy registration for permission‑management endpoints.      |
+| `Volo.Abp.TenantManagement.HttpApi.Client`      | Pre‑built proxy registration for tenant‑management endpoints.          |
+| `Volo.Abp.FeatureManagement.HttpApi.Client`     | Pre‑built proxy registration for feature‑management endpoints.         |
+| `Volo.Abp.SettingManagement.HttpApi.Client`     | Pre‑built proxy registration for setting‑management endpoints.         |
+
+### Embedded `generate-proxy.json`
+
+```xml
+<ItemGroup>
+  <EmbeddedResource Include="**\*generate-proxy.json" />
+  <Content Remove="**\*generate-proxy.json" />
+</ItemGroup>
+```
+
+When you run `abp generate-proxy` (the ABP CLI command that produces TypeScript / C# client code from a running API), the tool emits a `generate-proxy.json` file in this project. Embedding it into the assembly lets the dynamic proxy infrastructure read the **route map** at runtime — so even if a server endpoint route doesn't match the default convention, the client knows the correct URL template. The `Content Remove` keeps the JSON out of the output folder since it is already embedded.
+
+## The `MyProjectNameHttpApiClientModule`
+
+```csharp MyProjectNameHttpApiClientModule.cs
+[DependsOn(
+    typeof(MyProjectNameApplicationContractsModule),
+    typeof(AbpAccountHttpApiClientModule),
+    typeof(AbpIdentityHttpApiClientModule),
+    typeof(AbpPermissionManagementHttpApiClientModule),
+    typeof(AbpTenantManagementHttpApiClientModule),
+    typeof(AbpFeatureManagementHttpApiClientModule),
+    typeof(AbpSettingManagementHttpApiClientModule)
+)]
+public class MyProjectNameHttpApiClientModule : AbpModule
+{
+    public const string RemoteServiceName = "Default";
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddHttpClientProxies(
+            typeof(MyProjectNameApplicationContractsModule).Assembly,
+            RemoteServiceName
+        );
+
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.AddEmbedded<MyProjectNameHttpApiClientModule>();
+        });
+    }
+}
+```
+
+The two configurations:
+
+### `AddHttpClientProxies(assembly, remoteServiceName)`
+
+This is the **core of the project**. The call:
+
+1. Scans the supplied assembly (`MyProjectName.Application.Contracts`) for every interface that derives from `IRemoteService` (which `IApplicationService` does).
+2. For each one, registers a dynamically generated implementation that uses `HttpClient` to call the remote endpoint defined by the conventional controller route.
+3. Wires the generated proxy as the implementation of that interface in DI — so `IBookAppService` resolves to the HTTP proxy.
+
+The `RemoteServiceName` (`"Default"`) is a **logical name** that lets a client app point different proxies at different base URLs. Consumers configure it in `appsettings.json`:
+
+```json
+"RemoteServices": {
+  "Default": {
+    "BaseUrl": "https://localhost:44309/"
+  }
+}
+```
+
+When you generate proxies for multiple back‑ends, each gets its own remote name (e.g. `"Default"`, `"Notifications"`, `"Catalog"`) and you call `AddHttpClientProxies` once per assembly per remote.
+
+### `AbpVirtualFileSystemOptions.FileSets.AddEmbedded`
+
+Registers the assembly's embedded resources (the `generate-proxy.json`) under ABP's virtual file system. The proxy infrastructure resolves URL templates from there.
+
+## How consumption looks from a Blazor WebAssembly app
+
+```csharp Blazor.Client/MyProjectNameBlazorClientModule.cs (excerpt)
+[DependsOn(
+    typeof(MyProjectNameHttpApiClientModule),
+    typeof(AbpAutofacWebAssemblyModule),
+    typeof(AbpAspNetCoreComponentsWebAssemblyBasicThemeModule)
+)]
+public class MyProjectNameBlazorClientModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var builder = context.Services.GetSingletonInstance<WebAssemblyHostBuilder>();
+        var environment = context.Services.GetSingletonInstance<IWebAssemblyHostEnvironment>();
+
+        context.Services.AddTransient(sp =>
+            new HttpClient { BaseAddress = new Uri(builder.Configuration["RemoteServices:Default:BaseUrl"]!) });
+    }
+}
+```
+
+A Razor component then just injects the interface:
+
+```razor
+@inject IBookAppService BookAppService
+
+@code {
+    private IReadOnlyList<BookDto> _books = Array.Empty<BookDto>();
+
+    protected override async Task OnInitializedAsync()
+    {
+        var page = await BookAppService.GetListAsync(new PagedAndSortedResultRequestDto());
+        _books = page.Items;
+    }
+}
+```
+
+The HTTP request, JSON (de)serialization, error mapping, and authentication header propagation are all handled by the generated proxy.
+
+## Authentication
+
+Proxies use `IRemoteServiceHttpClientAuthenticator` to attach a bearer token to outgoing requests. Concrete implementations are provided by `Volo.Abp.AspNetCore.Authentication.OpenIdConnect` (server‑side) and `Volo.Abp.Account.HttpApi.Client` (client‑side WebAssembly / native).
+
+In a Blazor WebAssembly app you typically add the OIDC client and ABP wires the token automatically; in a console app you call `LoginAsync` on `IProfileAppService` once and the auth state propagates through `IAccessTokenProvider`.
+
+## Generating updated proxies
+
+When you change server routes through `[Route]` attributes or `RemoteService` customizations, regenerate the embedded JSON:
+
+```bash
+# From the HttpApi.Client folder
+abp generate-proxy -t csharp -u https://localhost:44309/
+```
+
+The CLI writes a new `generate-proxy.json` and refreshed types; rebuild and the dynamic proxies pick them up.
+
+If you stick to the conventional routes (`/api/app/...`), you don't need to regenerate — the proxy figures the URL out from the interface name and method signature.
+
+## Conventions
+
+<CardGroup cols={2}>
+  <Card title="Reference only `Application.Contracts`" icon="link">
+    Don't reference `HttpApi` or `Application` — the proxy needs the interfaces, not the implementations.
+  </Card>
+  <Card title="Remote service names" icon="server">
+    Use distinct names per back‑end (`"Default"`, `"Notifications"`) so configuration can target each independently.
+  </Card>
+  <Card title="No business logic" icon="ban">
+    Never put domain code here — it ships to every client (potentially WebAssembly) and adds attack surface.
+  </Card>
+  <Card title="Re‑generate after route changes" icon="rotate">
+    Run `abp generate-proxy` after non‑conventional route changes; the embedded JSON keeps the proxy in sync.
+  </Card>
+</CardGroup>
+
+## Tiered vs. integrated deployment
+
+The same `HttpApi.Client` works whether the app is tiered or integrated:
+
+- **Integrated** — UI host references `HttpApi` directly and resolves `IBookAppService` as the concrete application‑service implementation; the proxy isn't used (no HTTP hop).
+- **Tiered** — UI host references `HttpApi.Client` and resolves `IBookAppService` as the dynamic proxy, calling a separate `HttpApi.Host` process.
+
+This switch is configured at the module level — your component code never changes.

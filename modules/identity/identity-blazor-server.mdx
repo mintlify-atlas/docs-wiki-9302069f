@@ -1,0 +1,95 @@
+---
+title: "Identity Blazor Server Adapter"
+sidebarTitle: "Blazor Server"
+description: "Reference for Volo.Abp.Identity.Blazor.Server — the server-side Blazor host adapter that bundles AbpIdentityBlazorModule with AbpPermissionManagementBlazorServerModule."
+---
+
+The **`Volo.Abp.Identity.Blazor.Server`** package is the *thinnest* module in the entire Identity stack — it contains a single class. Its job is to **bundle the shared Blazor UI** ([`Volo.Abp.Identity.Blazor`](./identity-blazor.mdx)) with the server-side flavor of the Permission Management Blazor UI so a Blazor-Server host only needs to add one `DependsOn` entry.
+
+```csharp
+[DependsOn(
+    typeof(AbpIdentityBlazorModule),
+    typeof(AbpPermissionManagementBlazorServerModule))]
+public class AbpIdentityBlazorServerModule : AbpModule
+{
+}
+```
+
+That is the **entire** source file. The module has no `ConfigureServices` override, no `OnApplicationInitialization`, and no extra classes — every behaviour comes from the two dependencies.
+
+## What you get by depending on this module
+
+| Layer | Contributed by |
+| --- | --- |
+| Razor components (`UserManagement.razor`, `RoleManagement.razor`, `RoleNameComponent.razor`) | `AbpIdentityBlazorModule` |
+| Application service interfaces (`IIdentityUserAppService`, `IIdentityRoleAppService`) | Pulled in transitively via `AbpIdentityApplicationContractsModule`. |
+| Local in-proc application service implementations | **You** add `AbpIdentityApplicationModule` separately if you want the in-proc app service implementation. |
+| Router options additions (so `/identity/users` and `/identity/roles` resolve) | `AbpIdentityBlazorModule` |
+| Menu contributor | `AbpIdentityBlazorModule` |
+| Permission management modal | `AbpPermissionManagementBlazorServerModule` |
+| Permission persistence (in-proc EF or Mongo repo) | You add the persistence module for permission management. |
+| Sign-in, cookie handling | You add the Account module (`AbpAccountWebModule`). |
+
+The split is intentional: this module makes **no assumption** about how the database is reached. In a single-process Blazor-Server host that talks directly to the DB, just add this and the `Application` / `EntityFrameworkCore` modules. In a Blazor-Server-as-BFF host that forwards calls to a remote Identity microservice, add this plus `Volo.Abp.Identity.HttpApi.Client` instead of the Application module.
+
+## How the host wires it
+
+A typical Blazor-Server `HostModule.cs` for an ABP solution looks roughly like this:
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreComponentsServerThemingModule),
+    typeof(AbpAspNetCoreMvcUiLeptonXThemeModule),
+
+    // Identity
+    typeof(AbpIdentityBlazorServerModule),   // <-- this module
+    typeof(AbpIdentityApplicationModule),    //     in-proc app services
+    typeof(AbpIdentityEntityFrameworkCoreModule),
+
+    // Other modules ...
+    typeof(AbpAccountWebModule),
+    typeof(AbpAccountApplicationModule)
+)]
+public class MyHostModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        ConfigureAuthentication(context);
+        ConfigureAutoApiControllers();   // exposes IIdentityUserAppService over HTTP for non-Blazor callers
+        ConfigureSwagger(context.Services);
+    }
+}
+```
+
+The chosen dependencies determine the resolution of `IIdentityUserAppService`:
+
+- With `AbpIdentityApplicationModule` → in-proc `IdentityUserAppService` (direct DB call).
+- With `AbpIdentityHttpApiClientModule` instead → `IdentityUserClientProxy` (HTTP call to remote Identity service).
+
+The Blazor components themselves do not care which way that interface is wired — the `@inherits AbpCrudPageBase<IIdentityUserAppService, …>` declaration simply receives whatever is in the container.
+
+## Why a separate package?
+
+ABP UIs come in three host flavors: MVC (`Volo.Abp.Identity.Web`), Blazor Server (`Volo.Abp.Identity.Blazor.Server`), and Blazor WebAssembly (`Volo.Abp.Identity.Blazor.WebAssembly`). The shared **razor / code-behind / mappers / menu** layer lives in `Volo.Abp.Identity.Blazor`, and the two host packages each pull in their respective Permission Management server-side or WebAssembly-side counterparts. This keeps deployment slim — a WebAssembly host doesn't need to ship Permission Management's server bits, and vice versa.
+
+The matching WebAssembly module is structured identically:
+
+```csharp
+// Volo.Abp.Identity.Blazor.WebAssembly
+[DependsOn(
+    typeof(AbpIdentityBlazorModule),
+    typeof(AbpPermissionManagementBlazorWebAssemblyModule))]
+public class AbpIdentityBlazorWebAssemblyModule : AbpModule { }
+```
+
+## Practical guidance
+
+- **Monolithic Blazor Server app:** depend on `AbpIdentityBlazorServerModule` + `AbpIdentityApplicationModule` + `AbpIdentityEntityFrameworkCoreModule` (or `AbpIdentityMongoDbModule`).
+- **Blazor Server BFF in a microservice setup:** depend on `AbpIdentityBlazorServerModule` + `AbpIdentityHttpApiClientModule`. Configure `RemoteServices:AbpIdentity:BaseUrl` to point at the Identity microservice.
+- **Hybrid (Server-rendered admin + WebAssembly tenant area):** add `AbpIdentityBlazorServerModule` to the server host and `AbpIdentityBlazorWebAssemblyModule` to the WebAssembly host. The components themselves are identical — only the registration differs.
+
+## See also
+
+- [Blazor UI](./identity-blazor.mdx) — the shared razor components and code-behind that this module hosts.
+- [HTTP API Client](./identity-http-api-client.mdx) — what to add if you want this Blazor Server host to talk to a remote Identity microservice instead of the local database.
+- [Application](./identity-application.mdx) — the in-proc app services this host calls when running monolithically.

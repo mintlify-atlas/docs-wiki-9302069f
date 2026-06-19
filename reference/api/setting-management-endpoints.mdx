@@ -1,0 +1,179 @@
+---
+title: "Setting management HTTP endpoints"
+sidebarTitle: "Setting management endpoints"
+description: "Reference for Volo.Abp.SettingManagement.HttpApi — the EmailSettingsController and TimeZoneSettingsController endpoints, plus the general SettingManager API contract."
+icon: "gear"
+keywords:
+  - "EmailSettingsController"
+  - "TimeZoneSettingsController"
+  - "/api/setting-management/emailing"
+  - "/api/setting-management/timezone"
+  - "ISettingManager"
+  - "ApplicationSettingConfigurationDto"
+  - "SendTestEmailInput"
+---
+
+`Volo.Abp.SettingManagement.HttpApi` is intentionally **small**: it only exposes the *two* curated settings UIs that every ABP solution needs — email settings and timezone settings. Everything else (general per-tenant / per-user settings) is consumed at runtime through `ISettingProvider` and surfaced in the [`/abp/application-configuration`](./abp-application-configuration-endpoint.mdx) endpoint.
+
+Source: [`modules/setting-management/src/Volo.Abp.SettingManagement.HttpApi/Volo/Abp/SettingManagement/`](https://github.com/abpframework/abp/tree/dev/modules/setting-management/src/Volo.Abp.SettingManagement.HttpApi/Volo/Abp/SettingManagement).
+
+Both controllers share:
+
+```csharp
+[RemoteService(Name = SettingManagementRemoteServiceConsts.RemoteServiceName)]
+[Area(SettingManagementRemoteServiceConsts.ModuleName)]
+```
+
+`RemoteServiceName = "AbpSettingManagement"`, `ModuleName = "setting-management"`.
+
+## `/api/setting-management/emailing` (EmailSettingsController)
+
+[`EmailSettingsController.cs`](https://github.com/abpframework/abp/blob/dev/modules/setting-management/src/Volo.Abp.SettingManagement.HttpApi/Volo/Abp/SettingManagement/EmailSettingsController.cs):
+
+```csharp
+[Route("api/setting-management/emailing")]
+public class EmailSettingsController : AbpControllerBase, IEmailSettingsAppService
+```
+
+| Verb | Path | Method | Returns | Permission |
+| --- | --- | --- | --- | --- |
+| `GET` | `/api/setting-management/emailing` | `GetAsync()` | `EmailSettingsDto` | `AbpSettingManagement.Emailing` |
+| `POST` | `/api/setting-management/emailing` | `UpdateAsync(UpdateEmailSettingsDto input)` | `204` | `AbpSettingManagement.Emailing` |
+| `POST` | `/api/setting-management/emailing/send-test-email` | `SendTestEmailAsync(SendTestEmailInput input)` | `204` | `AbpSettingManagement.Emailing.Test` |
+
+### `EmailSettingsDto`
+
+```csharp
+public class EmailSettingsDto
+{
+    public string SmtpHost { get; set; }
+    public int SmtpPort { get; set; }
+    public string SmtpUserName { get; set; }
+    public string SmtpPassword { get; set; }   // never sent back to clients — server returns ***
+    public string SmtpDomain { get; set; }
+    public bool SmtpEnableSsl { get; set; }
+    public bool SmtpUseDefaultCredentials { get; set; }
+    public string DefaultFromAddress { get; set; }
+    public string DefaultFromDisplayName { get; set; }
+}
+```
+
+Server-side these map to:
+
+| DTO field | Setting name |
+| --- | --- |
+| `SmtpHost` | `Abp.Mailing.Smtp.Host` |
+| `SmtpPort` | `Abp.Mailing.Smtp.Port` |
+| `SmtpUserName` | `Abp.Mailing.Smtp.UserName` |
+| `SmtpPassword` | `Abp.Mailing.Smtp.Password` (encrypted; `IsEncrypted = true`) |
+| `SmtpDomain` | `Abp.Mailing.Smtp.Domain` |
+| `SmtpEnableSsl` | `Abp.Mailing.Smtp.EnableSsl` |
+| `SmtpUseDefaultCredentials` | `Abp.Mailing.Smtp.UseDefaultCredentials` |
+| `DefaultFromAddress` | `Abp.Mailing.DefaultFromAddress` |
+| `DefaultFromDisplayName` | `Abp.Mailing.DefaultFromDisplayName` |
+
+### `UpdateEmailSettingsDto`
+
+Same shape as `EmailSettingsDto`. The application service treats `SmtpPassword == null` as "leave unchanged" — sending `""` clears the stored secret.
+
+### `SendTestEmailInput`
+
+```csharp
+public class SendTestEmailInput
+{
+    public string SenderEmailAddress { get; set; }
+    public string TargetEmailAddress { get; set; }
+    public string Subject { get; set; }
+    public string Body { get; set; }
+}
+```
+
+The endpoint dispatches the email through `IEmailSender` using the **current persisted SMTP settings**, not the request body. This is intentional — it validates the persisted configuration end-to-end. The body fields override the default subject/body of the smoke-test email.
+
+## `/api/setting-management/timezone` (TimeZoneSettingsController)
+
+[`TimeZoneSettingsController.cs`](https://github.com/abpframework/abp/blob/dev/modules/setting-management/src/Volo.Abp.SettingManagement.HttpApi/Volo/Abp/SettingManagement/TimeZoneSettingsController.cs):
+
+```csharp
+[Route("api/setting-management/timezone")]
+public class TimeZoneSettingsController : AbpControllerBase, ITimeZoneSettingsAppService
+```
+
+| Verb | Path | Method | Returns | Permission |
+| --- | --- | --- | --- | --- |
+| `GET` | `/api/setting-management/timezone` | `GetAsync()` | `string` | `AbpSettingManagement.TimeZone` |
+| `GET` | `/api/setting-management/timezone/timezones` | `GetTimezonesAsync()` | `List<NameValue>` | `AbpSettingManagement.TimeZone` |
+| `POST` | `/api/setting-management/timezone?timezone=...` | `UpdateAsync(string timezone)` | `204` | `AbpSettingManagement.TimeZone` |
+
+| DTO | Setting name |
+| --- | --- |
+| `GET /timezone` | `Abp.Timing.TimeZone` (current scope) |
+| `GET /timezone/timezones` | List from `ITimezoneProvider` (Windows + IANA depending on the implementation `Volo.Abp.Timing.TimeZoneInfoOptions.Timezone`). |
+| `POST /timezone` | Writes via `ISettingManager.SetForCurrentTenantAsync(...)`. |
+
+`NameValue` is `Volo.Abp.NameValue`: `{ Name: string, Value: string }`.
+
+## Settings — full general flow
+
+For settings *outside* email + timezone, ABP does not expose generic CRUD endpoints. Reads happen via [`/abp/application-configuration`](./abp-application-configuration-endpoint.mdx) (which projects `IsVisibleToClients = true` settings into the client bundle). Writes are typically done from your own controller using `ISettingManager`:
+
+```csharp
+[HttpPut("api/app/my-settings")]
+public Task SaveAsync(MySettingsDto input)
+{
+    return SettingManager.SetGlobalAsync("MyApp.Setting.Foo", input.Foo);
+}
+```
+
+Provider helpers shipped in the Domain layer:
+
+```csharp
+public static class SettingManagerExtensions
+{
+    Task SetGlobalAsync(this ISettingManager m, string name, string value);
+    Task SetForTenantAsync(this ISettingManager m, Guid? tenantId, string name, string value, bool fallback = true);
+    Task SetForCurrentTenantAsync(this ISettingManager m, string name, string value, bool fallback = true);
+    Task SetForUserAsync(this ISettingManager m, IdentityUser user, string name, string value);
+    Task SetForCurrentUserAsync(this ISettingManager m, string name, string value);
+}
+```
+
+Each helper writes a [`Setting`](../models/permission-setting-feature-entities.mdx#setting) row with the appropriate `ProviderName` / `ProviderKey`.
+
+## Permissions
+
+```csharp
+public static class SettingManagementPermissions
+{
+    public const string GroupName = "AbpSettingManagement";
+
+    public static class Emailing
+    {
+        public const string Default = GroupName + ".Emailing";
+        public const string Test    = Default + ".Test";
+    }
+
+    public const string TimeZone = GroupName + ".TimeZone";
+}
+```
+
+## How values are resolved at runtime
+
+`ISettingProvider.GetOrNullAsync(name)` walks an ordered chain of `ISettingValueProvider`s — default: User → Tenant → Global → Configuration → Default. The first non-null value wins. The chain is configured through `SettingManagementOptions.Providers` (`U`, `T`, `G`, `C`, `D` short names). When `SettingDefinitionRecord.IsInherited = false`, missing values do **not** fall back to higher providers.
+
+## Error responses
+
+| Status | Code | Cause |
+| --- | --- | --- |
+| `400` | `Volo.Abp:Validation` | Invalid SMTP port, empty timezone, etc. |
+| `403` | `Volo.Abp.Authorization:010001` | Missing required permission. |
+| `500` | `Volo.Abp.Settings:SmtpAuthenticationError` (for test email) | SMTP server rejected the credentials. |
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Permission/Setting/Feature entities" icon="sliders" href="../models/permission-setting-feature-entities" />
+  <Card title="ABP application configuration" icon="cog" href="./abp-application-configuration-endpoint" />
+  <Card title="Feature management endpoints" icon="toggle-on" href="./feature-management-endpoints" />
+  <Card title="Permission management endpoints" icon="lock" href="./permission-management-endpoints" />
+</CardGroup>

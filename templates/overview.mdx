@@ -1,0 +1,300 @@
+---
+title: "Solution templates shipped with the ABP framework repository"
+sidebarTitle: "Templates"
+description: "Catalogue of every startup template under templates/ — app (layered), app-nolayers (single-project), module, console, maui and wpf — and how 'abp new -t <name>' resolves a name to one of them."
+---
+
+The `templates/` folder at the root of the [`abpframework/abp`](https://github.com/abpframework/abp) repository is where every official solution template lives. When you run `abp new Acme.BookStore` the CLI does not generate code dynamically — it downloads a NuGet content package whose contents are a zipped, parameterised copy of one of these folders, unpacks it, and runs a placeholder replacement step. Each subfolder you see here is therefore the *exact* file tree you get after `abp new`, minus the name substitution.
+
+This page enumerates the families. The other pages in this section dive into the layout, csproj graph and `Program.cs` for each one.
+
+## Template families at a glance
+
+| Folder | Purpose | UI surface | Hosting model | Best for |
+| --- | --- | --- | --- | --- |
+| `templates/app/aspnet-core/` | Layered DDD app with full identity stack | MVC, Blazor Server, Blazor WebAssembly, Blazor WebApp | Modular monolith with optional tiered split | Production-grade business applications, teams that follow DDD |
+| `templates/app/angular/` | SPA that consumes the layered backend over OAuth | Angular 21 + LeptonX | Front-end only | Teams that pair the layered backend with an Angular UI |
+| `templates/app-nolayers/aspnet-core/` | Single project that fuses Domain, Application, Web | MVC, Blazor Server, Blazor WebAssembly | Single-process, optional Mongo variants | Small/medium apps that don't need DDD layering |
+| `templates/app-nolayers/angular/` | SPA matching the single-project backend | Angular 21 + LeptonX | Front-end only | Pairs with `app-nolayers` ASP.NET Core host |
+| `templates/module/aspnet-core/` | Re-usable ABP module solution | Razor pages + Blazor + WebAssembly samples | Module package + dev hosts | Building distributable application modules |
+| `templates/module/angular/` | NPM workspace producing an Angular library | Angular library + dev host | npm package | Front-end half of a distributable module |
+| `templates/console/` | Minimal Generic Host console app wired into ABP | none (CLI / hosted services) | Console executable | CLI tools, batch jobs, demos |
+| `templates/maui/` | Cross-platform mobile / desktop client | .NET MAUI | App package | Mobile or desktop clients that consume an ABP backend |
+| `templates/wpf/` | Windows desktop client | WPF / XAML | Windows executable | Legacy Windows clients on top of ABP |
+
+Two extra files live next to those folders and apply to every template build:
+
+| File | Role |
+| --- | --- |
+| `templates/Directory.Packages.props` | Pins central NuGet versions during the source-tree build of the templates. |
+| `templates/NuGet.Config` | Adds the MyGet / GitHub feeds used by the framework while developing the templates. |
+| `templates/zip-templates.ps1` | PowerShell script the publishing pipeline runs to produce the `*.zip` NuGet content packages. |
+
+Pro counterparts (`app-pro`, `app-nolayers-pro`, `module-pro`, `microservice-pro`, `app-noweb-pro`) are not in this repository — they live in [`abp-commercial`](https://abp.io/) and are downloaded from the [Pro feed](/tooling/cli/source-and-cache). The CLI, however, resolves the open-source and Pro names the same way.
+
+## How `abp new` resolves a template name
+
+The mapping from the `-t / --template` flag to one of these folders happens in
+`Volo.Abp.Cli.ProjectBuilding.TemplateInfoProvider`. The provider is a singleton DI service registered by the CLI module and exposes two methods:
+
+```csharp
+// framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/ProjectBuilding/TemplateInfoProvider.cs
+public interface ITemplateInfoProvider
+{
+    Task<TemplateInfo> GetDefaultAsync();
+    TemplateInfo Get(string name);
+}
+```
+
+`Get(name)` is a switch over every supported template — the relevant rows for this repository are:
+
+| `-t` value | `TemplateInfo` subclass | Folder under `templates/` |
+| --- | --- | --- |
+| `app` (default) | `AppTemplate` | `templates/app/` |
+| `app-nolayers` | `AppNoLayersTemplate` | `templates/app-nolayers/` |
+| `module` | `ModuleTemplate` | `templates/module/` |
+| `console` | `ConsoleTemplate` | `templates/console/` |
+| `maui` | `MauiTemplate` | `templates/maui/` |
+| `wpf` | `WpfTemplate` | `templates/wpf/` |
+
+When the user doesn't pass `-t`, `GetDefaultAsync()` returns `AppTemplate` — that is why running `abp new Acme.BookStore` alone produces the layered solution.
+
+```csharp
+// Conceptual flow inside Volo.Abp.Cli.Commands.NewCommand
+var template = commandLineArgs.Options.GetOrNull(Options.Template.Short, Options.Template.Long);
+if (template.IsNullOrEmpty())
+{
+    template = (await TemplateInfoProvider.GetDefaultAsync()).Name; // "app"
+}
+
+var templateInfo = TemplateInfoProvider.Get(template);
+// templateInfo.Name -> "app" | "app-nolayers" | "module" | "console" | "maui" | "wpf"
+
+var args = new ProjectBuildArgs(/* solution name, UI, mobile, database, ... */);
+var result = await TemplateProjectBuilder.BuildAsync(args);
+```
+
+Once the `TemplateInfo` is chosen, the CLI hands off to `TemplateProjectBuilder`, which downloads the NuGet content package whose ID is derived from the template name (`Volo.Abp.App` / `Volo.Abp.App.NoLayers` / `Volo.Abp.Module` / `Volo.Abp.Console` / `Volo.Abp.Maui` / `Volo.Abp.Wpf`), extracts the embedded zip, and rewrites tokens like `MyCompanyName.MyProjectName` and `MyProjectName` with the solution name. The exact pipeline — including post-creation steps like `install-libs`, `bundle` and EF Core migrations — is documented in [`abp new`](/tooling/cli/new-command).
+
+```mermaid
+flowchart LR
+    A["abp new Acme.BookStore -t app -u mvc -d ef --mobile none"]
+    A --> B[NewCommand.ExecuteAsync]
+    B --> C{Template flag?}
+    C -- "-t app (default)" --> D[TemplateInfoProvider.GetDefaultAsync]
+    C -- "-t module" --> E[TemplateInfoProvider.Get module]
+    C -- "-t console" --> F[TemplateInfoProvider.Get console]
+    D --> G[AppTemplate]
+    E --> H[ModuleTemplate]
+    F --> I[ConsoleTemplate]
+    G --> J[TemplateProjectBuilder.BuildAsync]
+    H --> J
+    I --> J
+    J --> K[Download Volo.Abp.* content package]
+    K --> L[Unzip into output folder]
+    L --> M[Replace MyCompanyName.MyProjectName tokens]
+    M --> N[Post-creation: install-libs, bundle, ef migrate]
+```
+
+## Where each template lives in the repository
+
+To navigate quickly:
+
+| Folder | Page |
+| --- | --- |
+| `templates/app/aspnet-core/` | [Layered AspNet](/templates/app-aspnet-core) |
+| `templates/app/angular/` | [Layered NG](/templates/app-angular) |
+| `templates/app-nolayers/aspnet-core/` | [NoLayer AspNet](/templates/app-nolayers-aspnet-core) |
+| `templates/app-nolayers/angular/` | [NoLayer NG](/templates/app-nolayers-angular) |
+| `templates/module/aspnet-core/` + `module/angular/` | [Module Tmpl](/templates/module-template) |
+| `templates/console/` | [Console Tmpl](/templates/console-template) |
+| `templates/maui/` | [MAUI Tmpl](/templates/maui-template) |
+| `templates/wpf/` | [WPF Tmpl](/templates/wpf-template) |
+
+The CLI never invents a template — every `-t` value resolves to one of these folders, and the unpacked output is always a token-rewritten copy of what you see in `templates/<name>/`.
+
+## Anatomy shared by every template
+
+Every folder under `templates/` follows the same conventions; understanding them once saves time when reading the individual layout pages.
+
+### `common.props`
+
+Each template has its own `common.props` next to the solution file (`templates/app/aspnet-core/common.props`, `templates/console/common.props`, etc.). It is `<Import>`-ed by every `csproj` and sets `LangVersion`, `Version` and an `AbpProjectType` MSBuild property that flag the build as a template:
+
+```xml
+<!-- templates/app/aspnet-core/common.props -->
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Version>1.0.0</Version>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <AbpProjectType>app</AbpProjectType>
+  </PropertyGroup>
+
+  <Target Name="NoWarnOnRazorViewImportedTypeConflicts" BeforeTargets="RazorCoreCompile">
+    <PropertyGroup>
+      <NoWarn>$(NoWarn);0436</NoWarn>
+    </PropertyGroup>
+  </Target>
+
+  <ItemGroup>
+    <Content Remove="$(UserProfile)\.nuget\packages\*\*\contentFiles\any\*\*.abppkg*" />
+  </ItemGroup>
+</Project>
+```
+
+`AbpProjectType` is read back later by the CLI to decide which `install-libs` script to run.
+
+### Token convention
+
+All identifiers inside the templates use a two-segment placeholder:
+
+| Placeholder | Replaced with |
+| --- | --- |
+| `MyCompanyName.MyProjectName` | The full solution name passed to `abp new`. |
+| `MyProjectName` | Last segment only (used for class names, namespaces in sub-projects). |
+| `MyCompanyName` | First segment only (used in MAUI `ApplicationId` and a few branding strings). |
+| `my-company-name` / `my-project-name` | Kebab-case forms used in Angular npm packages. |
+
+### Shared `package.json` shape
+
+Every UI host inside the layered, no-layers and module templates ships a `package.json` that lists the client-side libraries used by LeptonX Lite. The file is read by `abp install-libs`, which copies the matching `node_modules/` entries into `wwwroot/libs/` according to `abp.resourcemapping.js`:
+
+| File | Role |
+| --- | --- |
+| `package.json` | Lists `@abp/aspnetcore.mvc.ui.theme.leptonxlite`, `jquery`, `bootstrap`, etc. |
+| `abp.resourcemapping.js` | Maps `node_modules/<pkg>/<glob>` → `wwwroot/libs/<dest>` |
+| `wwwroot/libs/` | The committed output of `abp install-libs` |
+
+The same pattern is used by the no-layers MVC / Blazor variants — the Angular and Console / MAUI / WPF templates don't need it.
+
+### `<TEMPLATE-REMOVE>` markers
+
+Several `csproj` files contain comments like:
+
+```xml
+<!-- <TEMPLATE-REMOVE> -->
+<ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.AspNetCore.Mvc.UI.MultiTenancy\..." />
+<!-- </TEMPLATE-REMOVE> -->
+```
+
+Those blocks make the templates compile from inside the framework solution (using project references). When `zip-templates.ps1` packs a template, it strips those blocks and the equivalent NuGet `PackageReference`s outside the markers stay. Conditional variants use `<!-- <TEMPLATE-REMOVE IF-NOT='TIERED'> -->` etc.
+
+### `*.slnx` solution files
+
+All templates ship as the newer XML-based `slnx` format rather than legacy `.sln`. The CLI still converts the placeholder name on extraction and Visual Studio 17.13+ opens `slnx` natively.
+
+### Conditional removal markers
+
+Beyond the unconditional `<TEMPLATE-REMOVE>` block, the templates use a richer conditional form:
+
+```xml
+<!-- <TEMPLATE-REMOVE IF-NOT='TIERED'>  -->
+<ProjectReference Include="...Volo.Abp.Caching.StackExchangeRedis..." />
+<!-- </TEMPLATE-REMOVE> -->
+```
+
+`zip-templates.ps1` evaluates the `IF`, `IF-NOT`, `IF-EQUAL`, `IF-NOT-EQUAL` predicates and either keeps or removes the enclosed block when the user runs `abp new` with the matching flag. Predicates seen in the templates include:
+
+| Predicate | Drives |
+| --- | --- |
+| `TIERED` | Whether to keep Redis + distributed-lock references in `DbMigrator` and tiered hosts. |
+| `dbms:PostgreSQL` | `AppContext.SetSwitch("Npgsql.EnableLegacyTimestampBehavior", true)` in `Program.cs`. |
+| `dbms:MySQL` | MySQL-specific Pomelo provider references. |
+| `MULTITENANCY` | Tenant-aware EF migration scripts. |
+
+## What you'll find in the rest of this section
+
+| Page | Covers |
+| --- | --- |
+| [Layered App overview](/templates/app-layered-overview) | The architecture and project list behind `templates/app/`. |
+| [Layered ASP.NET Core](/templates/app-aspnet-core) | Every project in `templates/app/aspnet-core/src/`, host modules, `Program.cs`. |
+| [Layered Angular](/templates/app-angular) | `angular.json`, route definitions and environment files for the SPA. |
+| [Single-Layer overview](/templates/app-nolayers-overview) | Why and when to drop the DDD layers. |
+| [NoLayer ASP.NET Core](/templates/app-nolayers-aspnet-core) | The `Mvc`, `Blazor.Server`, `Blazor.WebAssembly` and `Host` single-projects. |
+| [NoLayer Angular](/templates/app-nolayers-angular) | SPA variant matched to the single-project backend. |
+| [Module Template](/templates/module-template) | The pluggable module template (`templates/module/`). |
+| [Console Template](/templates/console-template) | Minimal ABP-aware Generic Host console app. |
+| [MAUI Template](/templates/maui-template) | Cross-platform client at `templates/maui/`. |
+| [WPF Template](/templates/wpf-template) | Windows desktop client at `templates/wpf/`. |
+
+## What `abp new` does after the template is unpacked
+
+Resolving the template name is only half of the story. Once `TemplateProjectBuilder` has unzipped the chosen folder, it runs a **post-creation pipeline** whose steps depend on which template was picked:
+
+| Step | Templates it runs for | What it does |
+| --- | --- | --- |
+| Token replacement | every template | Rewrites `MyCompanyName.MyProjectName`, `MyProjectName`, `MyCompanyName`, `my-company-name`, `my-project-name`. |
+| Database provider pruning | `app`, `app-nolayers` | Removes the `MongoDB` or `EntityFrameworkCore` project that wasn't selected by `-d`. |
+| UI host pruning | `app`, `app-nolayers` | Removes the Blazor / MVC / Angular variants that weren't selected by `-u`. |
+| `abp install-libs` | `app`, `app-nolayers`, `module` (UI parts) | Restores client-side `node_modules` via the JSON map in `abp.resourcemapping.js`. |
+| `abp bundle` | `app`, `app-nolayers`, `module` Web parts | Bundles JS/CSS for the LeptonX Lite theme. |
+| EF Core migrations | `app`, `app-nolayers` with `-d ef` | Runs `dotnet ef migrations add Initial` and an initial seed. |
+| Angular `npm install` | `-u angular` | Installs the workspace `package.json`. |
+
+The exact sequence — and how each step is short-circuited by flags like `--no-random-port`, `--skip-installing-libs` and `--skip-bundling` — is documented in [`abp new`](/tooling/cli/new-command).
+
+## Choosing the right template
+
+Use this decision flowchart to match a project to the right template family:
+
+```mermaid
+flowchart TD
+    Start([New project])
+    Start --> Q1{Server or client?}
+
+    Q1 -- server --> Q2{Single deployment unit or distributable module?}
+    Q1 -- client --> Q3{Target platform?}
+
+    Q2 -- application --> Q4{DDD layering needed?}
+    Q2 -- module --> M[module template]
+
+    Q4 -- yes --> AL[app template - layered]
+    Q4 -- no --> ANL[app-nolayers template]
+
+    Q3 -- "Windows desktop" --> WPF[wpf template]
+    Q3 -- "cross-platform mobile/desktop" --> MAUI[maui template]
+    Q3 -- "CLI/batch job" --> Console[console template]
+    Q3 -- "SPA in a browser" --> NG["Angular project<br/>(under app/ or app-nolayers/)"]
+```
+
+The flow encodes the same advice the ABP documentation has been giving for years:
+
+- **Start with `app` (layered) unless you have a reason not to.** It scales up, supports every UI host and produces a solution structure that lines up with the official ABP guides.
+- **Pick `app-nolayers` for small / standalone apps** where the layer ceremony isn't paying its way.
+- **Pick `module` only if you're going to publish a NuGet module** that other ABP apps install via `abp add-module`. The dev hosts under `host/` are not for production.
+- **`console`, `maui`, `wpf` are clients** — they need a backend somewhere.
+
+## Per-template build outputs
+
+What you actually deploy from each template family:
+
+| Template | Output you ship | Hosting target |
+| --- | --- | --- |
+| `app` (layered) | `Web` (or `Blazor.*`), `HttpApi.Host`, `AuthServer`, `DbMigrator` | Multiple processes (tiered) or one process per host |
+| `app-nolayers` | `Mvc` / `Mvc.Mongo` / `Blazor.Server*` / `Blazor.WebAssembly/Server` / `Host` | Single process |
+| `module` | NuGet packages from `src/*` (consumer adds them with `abp add-module`) | n/a — runs inside a consumer's host |
+| `console` | The single `.dll`/`.exe` produced by `MyCompanyName.MyProjectName` | Generic Host (Linux/macOS/Windows) |
+| `maui` | Per-platform packages (`.apk`, `.ipa`, MSIX, app bundle) | Phones / tablets / desktops |
+| `wpf` | The single `.exe` in `bin/Release/net10.0-windows/` | Windows desktop |
+
+## Versioning and the dev branch
+
+The templates are versioned in lockstep with the rest of the repository. When you build them from the `dev` branch they reference the framework source (`framework/src/*.csproj`) and the modules (`modules/<name>/src/*.csproj`) directly. When `zip-templates.ps1` packages them:
+
+1. It walks every `.csproj` and strips the `<!-- <TEMPLATE-REMOVE> -->` blocks.
+2. It replaces the cross-template `ProjectReference` paths with `<PackageReference Include="Volo.Abp.X" Version="N.N.N" />`.
+3. It zips the result and embeds the zip as content inside the `Volo.Abp.<TemplateName>` NuGet content package.
+
+That is why the same folder serves both roles — it builds inside the framework solution **and** turns into a self-contained startup template after packaging.
+
+## See also
+
+- [`abp new` command](/tooling/cli/new-command) — the CLI entry point that resolves a template name and runs the post-creation pipeline.
+- [`abp list-templates`](/tooling/cli/list-templates-and-modules) — prints the same names without invoking the builder.
+- [`abp add-module`](/tooling/cli/add-module-and-package) — installs a module template's NuGet packages into an existing app.
+- [`abp install-libs`](/tooling/cli/install-libs) — the client-side asset restore step.
+- [`abp bundle`](/tooling/cli/build-and-bundle) — the LeptonX bundling step.
+- [Layered solution layout](/overview/layered-solution) — per-project explanation of the layered template projects.
+- [Repository layout](/overview/repository-layout) — where `templates/` sits in the broader monorepo.
+- [`zip-templates.ps1`](https://github.com/abpframework/abp/blob/dev/templates/zip-templates.ps1) — the publishing script that converts each folder into a NuGet content package.

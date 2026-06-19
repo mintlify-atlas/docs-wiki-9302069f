@@ -1,0 +1,214 @@
+---
+title: "Blogging entities"
+sidebarTitle: "Blogging entities"
+description: "Reference for the Blog and BlogPost aggregate roots living in Volo.CmsKit.Domain — the successor to the deprecated standalone Volo.Blogging module."
+icon: "signs-post"
+keywords:
+  - "Blog entity"
+  - "BlogPost entity"
+  - "BlogFeature"
+  - "BlogPostStatus"
+  - "BlogPostManager"
+  - "BlogManager"
+  - "Volo.Blogging deprecated"
+---
+
+<Note>
+The standalone **`Volo.Blogging`** module is no longer the recommended choice — its replacement lives inside **CMS Kit** under [`Volo.CmsKit.Blogs`](https://github.com/abpframework/abp/tree/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/Blogs). This page documents the **CMS Kit** Blog/BlogPost aggregates. Existing solutions on `Volo.Blogging` continue to work for backwards compatibility but new projects should adopt CMS Kit.
+</Note>
+
+The two aggregate roots — `Blog` and `BlogPost` — plug into the rest of the [CMS Kit polymorphic features](./cmskit-entities.mdx): comments, tags, ratings, reactions, marked items and media descriptors all work for `BlogPost` once you register the standard `EntityTypeDefinition` for it.
+
+Sources: [`modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/Blogs/`](https://github.com/abpframework/abp/tree/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/Blogs).
+
+## Aggregate map
+
+```mermaid
+flowchart LR
+    B[Blog] -- 1..* --> BP[BlogPost]
+    BP -- 1..1 --> A[CmsUser]
+    BP -- 0..* --> ET[EntityTag]
+    BP -- 0..* --> C[Comment]
+    BP -- 0..* --> UR[UserReaction]
+    BP -- 0..* --> R[Rating]
+    BP -- 0..1 --> MD[MediaDescriptor]
+    BF[BlogFeature]
+```
+
+## `Blog`
+
+[`Blog.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/Blogs/Blog.cs):
+
+```csharp
+public class Blog : FullAuditedAggregateRoot<Guid>, IMultiTenant
+{
+    public virtual string Name { get; protected set; }
+    public virtual string Slug { get; protected set; }
+    public virtual Guid? TenantId { get; protected set; }
+
+    public virtual void SetName(string name);
+    public virtual void SetSlug(string slug);
+}
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `Name` | `string` | Display name. Validated against `BlogConsts.MaxNameLength`. |
+| `Slug` | `string` | URL segment, e.g. `engineering`. Unique per tenant — `BlogSlugAlreadyExistException` otherwise. Normalised by `SlugNormalizer`. |
+| `TenantId` | `Guid?` | |
+
+Inherited from `FullAuditedAggregateRoot<Guid>`: soft delete, creation/modification audit, `ExtraProperties`, `ConcurrencyStamp`.
+
+`BlogManager` (`Volo.CmsKit.Blogs.BlogManager`) coordinates create/update and runs slug validation against `IBlogRepository.SlugExistsAsync`.
+
+## `BlogPost`
+
+[`BlogPost.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/Blogs/BlogPost.cs):
+
+```csharp
+public class BlogPost : FullAuditedAggregateRoot<Guid>, IMultiTenant, IHasEntityVersion
+{
+    public virtual Guid BlogId { get; protected set; }
+    [NotNull] public virtual string Title { get; protected set; }
+    [NotNull] public virtual string Slug { get; protected set; }
+    [NotNull] public virtual string ShortDescription { get; protected set; }
+    public virtual string Content { get; protected set; }
+    public Guid? CoverImageMediaId { get; set; }
+    public virtual Guid? TenantId { get; protected set; }
+    public Guid AuthorId { get; set; }
+    public virtual CmsUser Author { get; set; }
+    public virtual BlogPostStatus Status { get; set; }
+    public virtual int EntityVersion { get; protected set; }
+}
+```
+
+### Properties
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `BlogId` | `Guid` | FK to the parent `Blog`. |
+| `Title` | `string` | Required. Max length `BlogPostConsts.MaxTitleLength`. |
+| `Slug` | `string` | Required, normalised by `SlugNormalizer.Normalize`, length constrained by `BlogPostConsts.MinSlugLength`/`MaxSlugLength`. Unique per blog (`BlogPostSlugAlreadyExistException`). |
+| `ShortDescription` | `string` | Excerpt shown on listing pages. Max length `BlogPostConsts.MaxShortDescriptionLength`. |
+| `Content` | `string` | Full body (Markdown/HTML). Capped at `BlogPostConsts.MaxContentLength`. |
+| `CoverImageMediaId` | `Guid?` | FK to a `MediaDescriptor`. |
+| `TenantId` | `Guid?` | |
+| `AuthorId` / `Author` | `Guid` / `CmsUser` | The post's author. The navigation is materialised lazily from the join with `CmsUsers`. |
+| `Status` | `BlogPostStatus` (`Draft`, `WaitingForReview`, `Published`) | |
+| `EntityVersion` | `int` | Optimistic concurrency for dashboards. |
+
+### Behavioural methods
+
+```csharp
+public virtual void SetTitle(string title);
+public virtual void SetBlogId(Guid blogId);
+internal  void SetSlug(string slug); // private via BlogPostManager
+public virtual void SetShortDescription(string shortDescription);
+public virtual void SetContent(string content);
+public virtual void SetDraft();
+public virtual void SetPublished();
+public virtual void SetWaitingForReview();
+```
+
+The constructor is `internal` — application code must go through [`BlogPostManager`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/Blogs/BlogPostManager.cs) which:
+
+1. Validates slug uniqueness within the blog.
+2. Calls `SlugNormalizer.Normalize`.
+3. Sets the `Status` from the caller / defaults to `BlogPostStatus.Draft`.
+
+### `BlogPostStatus`
+
+```csharp
+public enum BlogPostStatus : byte
+{
+    Draft = 0,
+    WaitingForReview = 1,
+    Published = 2
+}
+```
+
+## `BlogFeature`
+
+[`BlogFeature.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/Blogs/BlogFeature.cs) is a small lookup aggregate that records which "polymorphic" CMS Kit features are enabled for a given blog:
+
+| Field | Purpose |
+| --- | --- |
+| `BlogId` | FK to `Blog`. |
+| `FeatureName` | Registered via `DefaultBlogFeatureProvider` (`Comments`, `Tags`, `Ratings`, `Reactions`, …). |
+| `IsEnabled` | `bool` switch. |
+
+`BlogFeatureManager` and the EF Core / MongoDB repositories let the admin UI toggle blog-level overrides for the global CMS-Kit feature flags.
+
+## `BlogWithBlogPostCount`
+
+[`BlogWithBlogPostCount.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/Blogs/BlogWithBlogPostCount.cs) is a *read-only* projection returned by `IBlogRepository.GetListWithBlogPostCountAsync(...)`. Not persisted.
+
+## Domain managers
+
+| Manager | Responsibility |
+| --- | --- |
+| `BlogManager` | Create/update with slug normalisation and uniqueness checks. |
+| `BlogPostManager` | Same for `BlogPost`, plus author resolution against the `CmsUser` aggregate. |
+| `BlogFeatureManager` | Toggle per-blog CMS Kit feature flags; consults `IDefaultBlogFeatureProvider` for defaults. |
+
+## EF Core mapping
+
+| Class | SQL table | Indexes |
+| --- | --- | --- |
+| `Blog` | `CmsBlogs` | Unique on `(TenantId, Slug)`. |
+| `BlogPost` | `CmsBlogPosts` | Unique on `(BlogId, Slug)`; indexed by `(BlogId, Status)`. |
+| `BlogFeature` | `CmsBlogFeatures` | Unique on `(BlogId, FeatureName)`. |
+
+Table prefixes from `AbpCmsKitDbProperties.DbTablePrefix` (default `Cms`).
+
+## Repository contracts
+
+```csharp
+public interface IBlogRepository : IRepository<Blog, Guid>
+{
+    Task<Blog> FindBySlugAsync(string slug, CancellationToken cancellationToken = default);
+    Task<bool> SlugExistsAsync(string slug, CancellationToken cancellationToken = default);
+    Task<List<BlogWithBlogPostCount>> GetListWithBlogPostCountAsync(/* paging + filter args */);
+}
+
+public interface IBlogPostRepository : IRepository<BlogPost, Guid>
+{
+    Task<BlogPost> GetBySlugAsync(Guid blogId, string slug, CancellationToken cancellationToken = default);
+    Task<bool> SlugExistsAsync(Guid blogId, string slug, CancellationToken cancellationToken = default);
+    Task<List<BlogPost>> GetListAsync(/* paging + filter args */);
+}
+```
+
+## Migrating from `Volo.Blogging` to CMS Kit blogs
+
+The legacy `Volo.Blogging.Posts.Post` aggregate was a stand-alone soft-deleted root with comparable fields to `BlogPost`. A migration is straightforward:
+
+1. Add the CMS Kit packages (`Volo.CmsKit.Domain`, …, EF Core / MongoDB providers).
+2. Apply the CMS Kit migration (`AbpCmsKit_*` tables get created).
+3. Write a data seeder that reads `BlggBlogs`/`BlggPosts` and rewrites them as `Blog`/`BlogPost` through `BlogManager.CreateAsync` and `BlogPostManager.CreateAsync`.
+4. Migrate comments by registering a `CommentEntityTypeDefinition("BlogPost")` and copying old comment rows.
+5. Drop the `Volo.Blogging.*` packages and their migrations.
+
+The legacy module remains in `modules/blogging/` so the migration can run side-by-side until the cut-over.
+
+## Integration with CMS Kit features
+
+To enable comments, ratings, tags, reactions, etc. on `BlogPost`, register the entity type during module configuration:
+
+```csharp
+Configure<CmsKitCommentOptions>(options =>
+{
+    options.EntityTypes.Add(new CommentEntityTypeDefinition(
+        "BlogPost", LocalizableString.Create<CmsKitResource>("Comment")));
+});
+```
+
+After registration the [CMS Kit endpoints](../api/cms-kit-endpoints.mdx) (`/api/cms-kit-public/comments/BlogPost/{id}` and friends) immediately become available for the blog post.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="CMS Kit entities" icon="newspaper" href="./cmskit-entities" />
+  <Card title="CMS Kit endpoints" icon="plug" href="../api/cms-kit-endpoints" />
+  <Card title="Entities & aggregates" icon="cube" href="./entities-and-aggregates" />
+</CardGroup>

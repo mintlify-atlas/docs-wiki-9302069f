@@ -1,0 +1,106 @@
+---
+title: "Google Cloud Storage BLOB provider"
+sidebarTitle: "Google Cloud"
+description: "Volo.Abp.BlobStoring.Google stores blobs in Google Cloud Storage buckets using Google.Cloud.Storage.V1 with service‑account or Application Default Credentials."
+---
+
+`Volo.Abp.BlobStoring.Google` is the ABP integration for Google Cloud Storage. It wraps `Google.Cloud.Storage.V1.StorageClient` and supports two authentication modes — explicit service‑account key material (`ClientEmail` + `PrivateKey`) and Application Default Credentials (ADC).
+
+## Public surface
+
+| Type | Role |
+| --- | --- |
+| `AbpBlobStoringGoogleModule` | `[DependsOn(typeof(AbpBlobStoringModule))]` — empty module; provider registered by convention. |
+| `GoogleBlobProvider` | `BlobProviderBase, ITransientDependency` implementation talking to `StorageClient`. |
+| `GoogleBlobContainerConfigurationExtensions` | `UseGoogle(...)` / `GetGoogleConfiguration()`. |
+| `GoogleBlobProviderConfiguration` | Typed view: `ProjectId`, `ClientEmail`, `PrivateKey`, `Scopes`, `UseApplicationDefaultCredentials`, `ContainerName`, `CreateContainerIfNotExists`. |
+| `GoogleBlobProviderConfigurationNames` | Constants (`"Google.ProjectId"`, `"Google.ClientEmail"`, …). |
+| `GoogleBlobNamingNormalizer` | Enforces GCS bucket naming rules. |
+| `IGoogleBlobNameCalculator` / `DefaultGoogleBlobNameCalculator` | Builds the per‑tenant object name. |
+
+## NuGet dependencies
+
+| Package | Purpose |
+| --- | --- |
+| `Volo.Abp.BlobStoring` | Core abstractions. |
+| `Google.Cloud.Storage.V1` | GCS client SDK. |
+| `Google.Apis.Auth` | Service account / OAuth credential plumbing. |
+
+## Configuration
+
+```csharp
+public static BlobContainerConfiguration UseGoogle(
+    this BlobContainerConfiguration containerConfiguration,
+    Action<GoogleBlobProviderConfiguration> googleConfigureAction)
+{
+    containerConfiguration.ProviderType = typeof(GoogleBlobProvider);
+    containerConfiguration.NamingNormalizers.TryAdd<GoogleBlobNamingNormalizer>();
+    googleConfigureAction(new GoogleBlobProviderConfiguration(containerConfiguration));
+    return containerConfiguration;
+}
+```
+
+| Option | Type | Default | Config key | Notes |
+| --- | --- | --- | --- | --- |
+| `ProjectId` | `string?` | `null` | `Google.ProjectId` | GCP project that owns the bucket. Required when `CreateContainerIfNotExists` is used. |
+| `ClientEmail` | `string?` | `null` | `Google.ClientEmail` | Service‑account email; ignored when `UseApplicationDefaultCredentials = true`. |
+| `PrivateKey` | `string?` | `null` | `Google.PrivateKey` | PEM private key starting with `-----BEGIN PRIVATE KEY-----`. |
+| `Scopes` | `List<string>?` | empty list | `Google.Scopes` | OAuth 2.0 scopes attached to the credential. |
+| `UseApplicationDefaultCredentials` | `bool` | `false` | `Google.ApplicationDefaultCredentials` | When `true`, `StorageClient.CreateAsync()` is called with no credential argument — picks up `GOOGLE_APPLICATION_CREDENTIALS`, GCE metadata server, or Workload Identity. |
+| `ContainerName` | `string?` | `null` | `Google.ContainerName` | Override the GCS bucket name. Must be globally unique, lowercase, 3–63 chars (222 with dots), and may not start with `goog`. |
+| `CreateContainerIfNotExists` | `bool` | `false` | `Google.CreateContainerIfNotExists` | When `true`, `SaveAsync` creates the bucket under `ProjectId` if it does not exist. |
+
+```csharp
+Configure<AbpBlobStoringOptions>(options =>
+{
+    options.Containers.ConfigureDefault(container =>
+    {
+        container.UseGoogle(google =>
+        {
+            google.ProjectId = "my-project";
+            google.ContainerName = "my-app-default";
+            google.UseApplicationDefaultCredentials = true; // recommended on GKE / Cloud Run
+            google.CreateContainerIfNotExists = true;
+        });
+    });
+});
+```
+
+## Client construction
+
+```csharp
+protected virtual async Task<StorageClient> GetStorageClientClientAsync(BlobProviderArgs args)
+{
+    var configuration = args.Configuration.GetGoogleConfiguration();
+    if (configuration.UseApplicationDefaultCredentials)
+        return await StorageClient.CreateAsync();
+
+    var googleCredential = GoogleCredential.FromServiceAccountCredential(
+        new ServiceAccountCredential(
+            new ServiceAccountCredential.Initializer(configuration.ClientEmail)
+            {
+                ProjectId = configuration.ProjectId,
+                Scopes = configuration.Scopes
+            }
+            .FromPrivateKey(configuration.PrivateKey)
+        ));
+
+    return await StorageClient.CreateAsync(googleCredential);
+}
+```
+
+A fresh `StorageClient` is built per `IBlobProvider` call. The underlying HTTP client is pooled by `Google.Apis.Http.HttpClientFactory`, so this is cheaper than it looks, but you can override the provider if you want to memoise per‑configuration clients.
+
+## Save / read semantics
+
+* `SaveAsync` calls `storageClient.UploadObjectAsync(containerName, blobName, contentType: "application/octet-stream", args.BlobStream)`. The content type is fixed — override the provider to inspect the stream if you need MIME detection.
+* `BlobExistsAsync` performs a `GetObjectAsync` and treats `GoogleApiException` with `HttpStatusCode.NotFound` as "missing".
+* `DeleteAsync` swallows `NotFound` and always returns `true`.
+* `GetOrNullAsync` downloads into a fresh `MemoryStream`. For very large blobs prefer streaming downloads via a custom provider.
+
+`DefaultGoogleBlobNameCalculator` partitions blobs by tenant the same way the Azure and AWS providers do (`host/{name}` or `tenants/{tenantId}/{name}`).
+
+## When to use
+
+* You run on GCP — use ADC + Workload Identity and avoid managing service‑account keys.
+* You want global, multi‑region object storage with fine‑grained IAM, retention policies, and uniform bucket‑level access — all configured server‑side, untouched by ABP.

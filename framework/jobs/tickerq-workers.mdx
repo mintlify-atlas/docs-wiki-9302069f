@@ -1,0 +1,356 @@
+---
+title: "TickerQ Workers — Periodic Workers as TickerQ CronTickers"
+sidebarTitle: "TickerQ Workers"
+description: "Reference for Volo.Abp.BackgroundWorkers.TickerQ: AbpTickerQBackgroundWorkerManager, AbpTickerQBackgroundWorkersProvider, AbpTickerQCronBackgroundWorker, AbpTickerQPeriodicBackgroundWorkerInvoker, AbpBackgroundWorkersTickerQOptions, AbpBackgroundWorkersTickerQModule."
+---
+
+## Purpose
+
+`Volo.Abp.BackgroundWorkers.TickerQ` swaps the in-process `BackgroundWorkerManager` for one that registers each `AsyncPeriodicBackgroundWorkerBase` / `PeriodicBackgroundWorkerBase` as a TickerQ **`CronTicker`** (TickerQ's persisted recurring schedule). Worker classes stay unchanged — only the host module changes. TickerQ owns scheduling, persistence (when an EF provider is wired up), and concurrency budgets; ABP owns the worker class and its `DoWork(Async)` body.
+
+The package also reuses the `AbpTickerQFunctionProvider` introduced in [TickerQ Jobs](./tickerq-jobs) — the same bridge from "function name → delegate" — but populates it with **periodic** function delegates that call `DoWorkAsync` / `DoWork`.
+
+Source:
+[`framework/src/Volo.Abp.BackgroundWorkers.TickerQ/Volo/Abp/BackgroundWorkers/TickerQ/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.BackgroundWorkers.TickerQ/Volo/Abp/BackgroundWorkers/TickerQ).
+
+## Key types
+
+| Type | File | Role |
+| --- | --- | --- |
+| `AbpTickerQBackgroundWorkerManager` | `AbpTickerQBackgroundWorkerManager.cs` | Replacement `IBackgroundWorkerManager`; registers a TickerQ function + cron worker per periodic worker. |
+| `AbpTickerQBackgroundWorkersProvider` | `AbpTickerQBackgroundWorkersProvider.cs` | Singleton: `Dictionary<string, AbpTickerQCronBackgroundWorker> BackgroundWorkers`. |
+| `AbpTickerQCronBackgroundWorker` | `AbpTickerQCronBackgroundWorker.cs` | DTO carrying `Function`, `CronExpression`, `WorkerType`. |
+| `AbpTickerQPeriodicBackgroundWorkerInvoker` | `AbpTickerQPeriodicBackgroundWorkerInvoker.cs` | Compiled-delegate invoker that bridges TickerQ function calls to the worker's `DoWork(Async)`. |
+| `AbpBackgroundWorkersTickerQOptions` | `AbpBackgroundWorkersTickerQOptions.cs` | Per-worker overrides: retries, retry intervals, priority. |
+| `AbpBackgroundWorkersCronTickerConfiguration` | `AbpBackgroundWorkersCronTickerConfiguration.cs` | The override record. |
+| `AbpBackgroundWorkersTickerQModule` | `AbpBackgroundWorkersTickerQModule.cs` | Registers `CronTicker`s with TickerQ at post-initialization. |
+
+## `AbpTickerQBackgroundWorkerManager`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class AbpTickerQBackgroundWorkerManager : BackgroundWorkerManager, ISingletonDependency
+{
+    public override async Task AddAsync(IBackgroundWorker worker, CancellationToken cancellationToken = default)
+    {
+        if (worker is AsyncPeriodicBackgroundWorkerBase or PeriodicBackgroundWorkerBase)
+        {
+            int? period = null;
+            string? cronExpression = null;
+
+            if (worker is AsyncPeriodicBackgroundWorkerBase async)
+                { period = async.Period; cronExpression = async.CronExpression; }
+            else if (worker is PeriodicBackgroundWorkerBase sync)
+                { period = sync.Period;  cronExpression = sync.CronExpression; }
+
+            if (period == null && cronExpression.IsNullOrWhiteSpace())
+                throw new AbpException(
+                    $"Both 'Period' and 'CronExpression' are not set for {worker.GetType().FullName}. You must set at least one of them.");
+
+            cronExpression = cronExpression ?? GetCron(period!.Value);
+            var name = BackgroundWorkerNameAttribute.GetNameOrNull(worker.GetType()) ?? worker.GetType().FullName;
+
+            var config = Options.GetConfigurationOrNull(ProxyHelper.GetUnProxiedType(worker));
+            AbpTickerQFunctionProvider.Functions.TryAdd(name!,
+                (string.Empty,
+                 config?.Priority ?? TickerTaskPriority.LongRunning,
+                 async (tickerCancellationToken, serviceProvider, tickerFunctionContext) =>
+                 {
+                     var workerInvoker = new AbpTickerQPeriodicBackgroundWorkerInvoker(worker, serviceProvider);
+                     await workerInvoker.DoWorkAsync(tickerFunctionContext, tickerCancellationToken);
+                 }));
+
+            AbpTickerQBackgroundWorkersProvider.BackgroundWorkers.Add(name!, new AbpTickerQCronBackgroundWorker
+            {
+                Function       = name!,
+                CronExpression = cronExpression,
+                WorkerType     = ProxyHelper.GetUnProxiedType(worker)
+            });
+        }
+
+        await base.AddAsync(worker, cancellationToken);
+    }
+}
+```
+
+Behaviours worth calling out:
+
+* The manager still calls `base.AddAsync` so the worker remains *attached* to the in-process list — meaning `StartAsync` / `StopAsync` are still invoked on it. The actual periodic firing, however, is done by TickerQ; ABP's `AbpAsyncTimer` is no longer involved.
+* The default priority for workers is `TickerTaskPriority.LongRunning`, not `Normal` (which is what *jobs* use). Override in `AbpBackgroundWorkersTickerQOptions`.
+* `ProxyHelper.GetUnProxiedType(worker)` is used both for the options lookup and for the recorded `WorkerType`, so interception proxies do not break configuration matching.
+
+### `GetCron` — `Period` → 5-field cron
+
+```csharp
+protected virtual string GetCron(int period)
+{
+    var time = TimeSpan.FromMilliseconds(period);
+    if (time.TotalMinutes < 1)    return "* * * * *";
+    if (time.TotalMinutes < 60)   { var m = (int)Math.Round(time.TotalMinutes); return $"*/{m} * * * *"; }
+    if (time.TotalHours   < 24)   { var h = (int)Math.Round(time.TotalHours);   return $"0 */{h} * * *"; }
+    if (time.TotalDays    <= 31)  { var d = (int)Math.Round(time.TotalDays);    return $"0 0 */{d} * *"; }
+    throw new AbpException($"Cannot convert period: {period} to cron expression.");
+}
+```
+
+The mapping uses standard **5-field** cron (no seconds), which matches TickerQ's expression model. If your worker period is below one minute the manager rounds it up to "every minute" — for sub-minute granularity, prefer the in-process `AbpAsyncTimer` host.
+
+## `AbpTickerQPeriodicBackgroundWorkerInvoker`
+
+```csharp
+public class AbpTickerQPeriodicBackgroundWorkerInvoker
+{
+    private readonly Func<AsyncPeriodicBackgroundWorkerBase, PeriodicBackgroundWorkerContext, Task>? _doWorkAsyncDelegate;
+    private readonly Action<PeriodicBackgroundWorkerBase, PeriodicBackgroundWorkerContext>?        _doWorkDelegate;
+
+    public AbpTickerQPeriodicBackgroundWorkerInvoker(IBackgroundWorker worker, IServiceProvider serviceProvider)
+    {
+        Worker          = worker;
+        ServiceProvider = serviceProvider;
+
+        switch (worker)
+        {
+            case AsyncPeriodicBackgroundWorkerBase:
+            {
+                var workerType = worker.GetType();
+                var method = workerType.GetMethod("DoWorkAsync", BindingFlags.Instance | BindingFlags.NonPublic)
+                    ?? throw new AbpException($"Could not find 'DoWorkAsync' method on type '{workerType.FullName}'.");
+
+                var instanceParam = Expression.Parameter(typeof(AsyncPeriodicBackgroundWorkerBase), "worker");
+                var contextParam  = Expression.Parameter(typeof(PeriodicBackgroundWorkerContext), "context");
+                var call = Expression.Call(Expression.Convert(instanceParam, workerType), method, contextParam);
+                _doWorkAsyncDelegate =
+                    Expression.Lambda<Func<AsyncPeriodicBackgroundWorkerBase, PeriodicBackgroundWorkerContext, Task>>(call,
+                        instanceParam, contextParam).Compile();
+                break;
+            }
+            case PeriodicBackgroundWorkerBase:
+            {
+                var workerType = worker.GetType();
+                var method = workerType.GetMethod("DoWork", BindingFlags.Instance | BindingFlags.NonPublic)
+                    ?? throw new AbpException($"Could not find 'DoWork' method on type '{workerType.FullName}'.");
+
+                var instanceParam = Expression.Parameter(typeof(PeriodicBackgroundWorkerBase), "worker");
+                var contextParam  = Expression.Parameter(typeof(PeriodicBackgroundWorkerContext), "context");
+                var call = Expression.Call(Expression.Convert(instanceParam, workerType), method, contextParam);
+                _doWorkDelegate =
+                    Expression.Lambda<Action<PeriodicBackgroundWorkerBase, PeriodicBackgroundWorkerContext>>(call,
+                        instanceParam, contextParam).Compile();
+                break;
+            }
+        }
+    }
+
+    public virtual async Task DoWorkAsync(TickerFunctionContext context, CancellationToken cancellationToken = default)
+    {
+        var workerContext = new PeriodicBackgroundWorkerContext(ServiceProvider);
+        switch (Worker)
+        {
+            case AsyncPeriodicBackgroundWorkerBase a: await _doWorkAsyncDelegate!(a, workerContext); break;
+            case PeriodicBackgroundWorkerBase     s: _doWorkDelegate!(s, workerContext);             break;
+        }
+    }
+}
+```
+
+Highlights:
+
+* Reflection is done **once per worker** at registration time; subsequent calls use the compiled lambda — so the invoker has negligible overhead beyond a single virtual call.
+* `PeriodicBackgroundWorkerContext` is built with TickerQ's per-tick `IServiceProvider`. That provider is a *scoped* one (TickerQ creates the scope before invoking the function), so the worker's DI graph behaves like a request.
+* The TickerQ `cancellationToken` is **accepted** but the current invoker does not propagate it through `PeriodicBackgroundWorkerContext` — workers that need cancellation should read `StoppingToken` from `BackgroundWorkerBase` or capture the token via a constructor injection of `IHostApplicationLifetime`.
+
+## `AbpTickerQBackgroundWorkersProvider` and `AbpTickerQCronBackgroundWorker`
+
+```csharp
+public class AbpTickerQBackgroundWorkersProvider : ISingletonDependency
+{
+    public Dictionary<string, AbpTickerQCronBackgroundWorker> BackgroundWorkers { get; } = new();
+}
+
+public class AbpTickerQCronBackgroundWorker
+{
+    public string Function       { get; set; } = null!;
+    public string CronExpression { get; set; } = null!;
+    public Type   WorkerType     { get; set; } = null!;
+}
+```
+
+The provider is the *staging* dictionary the manager fills as workers are added. `AbpBackgroundWorkersTickerQModule.OnPostApplicationInitializationAsync` reads from it and forwards the entries to TickerQ's `ICronTickerManager<CronTicker>`.
+
+## `AbpBackgroundWorkersTickerQOptions`
+
+```csharp
+public class AbpBackgroundWorkersTickerQOptions
+{
+    public void AddConfiguration<TWorker>(AbpBackgroundWorkersCronTickerConfiguration configuration);
+    public void AddConfiguration(Type workerType, AbpBackgroundWorkersCronTickerConfiguration configuration);
+
+    public AbpBackgroundWorkersCronTickerConfiguration? GetConfigurationOrNull<TJob>();
+    public AbpBackgroundWorkersCronTickerConfiguration? GetConfigurationOrNull(Type workerType);
+}
+
+public class AbpBackgroundWorkersCronTickerConfiguration
+{
+    public int?       Retries        { get; set; }
+    public int[]?     RetryIntervals { get; set; }
+    public TickerTaskPriority? Priority { get; set; }
+}
+```
+
+| Field | Effect |
+| --- | --- |
+| `Retries` | Mapped onto `CronTicker.Retries` at module post-initialization. |
+| `RetryIntervals` | Mapped onto `CronTicker.RetryIntervals`. |
+| `Priority` | Applied to the *function registration* in `AbpTickerQFunctionProvider`. Default is `TickerTaskPriority.LongRunning`. |
+
+```csharp
+Configure<AbpBackgroundWorkersTickerQOptions>(o =>
+{
+    o.AddConfiguration<StockReconcilerWorker>(new AbpBackgroundWorkersCronTickerConfiguration
+    {
+        Retries        = 3,
+        RetryIntervals = new[] { 30, 60, 300 },   // seconds
+        Priority       = TickerTaskPriority.Normal
+    });
+});
+```
+
+## `AbpBackgroundWorkersTickerQModule`
+
+```csharp
+[DependsOn(typeof(AbpBackgroundWorkersModule), typeof(AbpTickerQModule))]
+public class AbpBackgroundWorkersTickerQModule : AbpModule
+{
+    public override async Task OnPostApplicationInitializationAsync(ApplicationInitializationContext context)
+    {
+        var provider           = context.ServiceProvider.GetRequiredService<AbpTickerQBackgroundWorkersProvider>();
+        var cronTickerManager  = context.ServiceProvider.GetRequiredService<ICronTickerManager<CronTicker>>();
+        var workerOptions      = context.ServiceProvider.GetRequiredService<IOptions<AbpBackgroundWorkersTickerQOptions>>().Value;
+
+        foreach (var backgroundWorker in provider.BackgroundWorkers)
+        {
+            var cronTicker = new CronTicker
+            {
+                Function   = backgroundWorker.Value.Function,
+                Expression = backgroundWorker.Value.CronExpression
+            };
+
+            var config = workerOptions.GetConfigurationOrNull(backgroundWorker.Value.WorkerType);
+            if (config != null)
+            {
+                cronTicker.Retries        = config.Retries        ?? cronTicker.Retries;
+                cronTicker.RetryIntervals = config.RetryIntervals ?? cronTicker.RetryIntervals;
+            }
+
+            await cronTickerManager.AddAsync(cronTicker);
+        }
+    }
+}
+```
+
+`OnPostApplicationInitializationAsync` runs after every other module has had a chance to call `AddBackgroundWorkerAsync<...>`. By that point `AbpTickerQBackgroundWorkersProvider.BackgroundWorkers` is fully populated, so the module can write the corresponding `CronTicker`s to the TickerQ store in one shot.
+
+## Worker registrations table
+
+| Worker shape | Detected branch | Registered as |
+| --- | --- | --- |
+| `AsyncPeriodicBackgroundWorkerBase` with `CronExpression` | TickerQ branch | `CronTicker { Function = name, Expression = CronExpression }` + function in `Functions` table |
+| `AsyncPeriodicBackgroundWorkerBase` with `Period` only | TickerQ branch | `CronTicker { Function = name, Expression = GetCron(Period) }` |
+| `PeriodicBackgroundWorkerBase` | TickerQ branch | Same as above; invoker calls `DoWork` |
+| `AsyncPeriodicBackgroundWorkerBase` with both null | Throws `AbpException("Both 'Period' and 'CronExpression' are not set...")` | nothing |
+| Anything else | `base.AddAsync` | In-process worker (no TickerQ entry) |
+
+The `name` column is `BackgroundWorkerNameAttribute.GetNameOrNull(workerType) ?? workerType.FullName`. Stable names matter here because the `CronTicker` is keyed by `Function`, so a host restart with the same name updates rather than duplicates the schedule.
+
+## End-to-end example
+
+```csharp
+[DependsOn(
+    typeof(AbpBackgroundWorkersTickerQModule),
+    typeof(AbpBackgroundJobsTickerQModule),   // optional, if you want jobs through TickerQ too
+    typeof(AbpAspNetCoreModule))]
+public class MyWebModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpBackgroundWorkersTickerQOptions>(o =>
+        {
+            o.AddConfiguration<StockReconcilerWorker>(new AbpBackgroundWorkersCronTickerConfiguration
+            {
+                Retries        = 3,
+                RetryIntervals = new[] { 30, 60, 300 },
+                Priority       = TickerTaskPriority.Normal
+            });
+        });
+    }
+
+    public override async Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+    {
+        await context.AddBackgroundWorkerAsync<StockReconcilerWorker>();
+
+        context.GetApplicationBuilder().UseAbpTickerQ();
+    }
+}
+```
+
+```csharp
+[BackgroundWorkerName("Inventory/StockReconciler")]
+public class StockReconcilerWorker : AsyncPeriodicBackgroundWorkerBase
+{
+    public StockReconcilerWorker(AbpAsyncTimer timer, IServiceScopeFactory ssf) : base(timer, ssf)
+    {
+        Timer.Period   = 600_000;         // fallback only
+        CronExpression = "0 */10 * * *";  // every 10 minutes
+    }
+
+    protected override Task DoWorkAsync(PeriodicBackgroundWorkerContext workerContext)
+        => workerContext.ServiceProvider.GetRequiredService<IInventoryAppService>().ReconcileAsync();
+}
+```
+
+After startup, TickerQ shows one persisted `CronTicker { Function = "Inventory/StockReconciler", Expression = "0 */10 * * *", Retries = 3, ... }`.
+
+## Cookbook
+
+<AccordionGroup>
+<Accordion title="Disable workers on a single host">
+
+```csharp
+Configure<AbpBackgroundWorkerOptions>(o => o.IsEnabled = false);
+```
+
+The `AbpBackgroundWorkersModule.OnApplicationInitializationAsync` does not start the manager, so `AddAsync` is never called and TickerQ never receives this host's worker registrations. Make sure another host *does* run with `IsEnabled = true` so the `CronTicker`s exist in TickerQ.
+
+</Accordion>
+<Accordion title="Sub-minute schedules">
+
+TickerQ's 5-field cron has no seconds field; the manager rounds anything below one minute up to `* * * * *`. For genuinely sub-minute work, keep that worker in-process (remove `Volo.Abp.BackgroundWorkers.TickerQ` from that host) or split it into a longer-running batch.
+
+</Accordion>
+<Accordion title="Use BackgroundWorkerNameAttribute">
+
+Always set `[BackgroundWorkerName("...")]`. The attribute keeps the `CronTicker.Function` name stable across class renames so TickerQ doesn't accumulate orphan tickers.
+
+</Accordion>
+<Accordion title="Configure TickerQ storage">
+
+TickerQ persistence is configured at the TickerQ DI layer, not in this module. Add the TickerQ EF integration in `PreConfigureServices`:
+
+```csharp
+context.Services.AddTickerQ(b =>
+{
+    b.AddOperationalStore<MyTickerQDbContext>();
+});
+```
+
+(Replace with the storage extension your TickerQ version exposes.)
+
+</Accordion>
+</AccordionGroup>
+
+## Related pages
+
+* [Background Workers](./background-workers) — the abstractions TickerQ wraps.
+* [TickerQ Jobs](./tickerq-jobs) — TickerQ as a job manager (`TimeTicker`s).
+* [Hangfire Workers](./hangfire-workers) — alternative scheduler.
+* [Quartz Workers](./quartz-workers) — alternative scheduler with clustering.

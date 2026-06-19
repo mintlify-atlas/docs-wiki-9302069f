@@ -1,0 +1,279 @@
+---
+title: "Permission, Setting and Feature management entities"
+sidebarTitle: "Permission/Setting/Feature entities"
+description: "Reference for the persistence-side entities of the three definition/value modules — PermissionDefinitionRecord, PermissionGrant, SettingDefinitionRecord, Setting, FeatureDefinitionRecord and FeatureValue."
+icon: "sliders"
+keywords:
+  - "PermissionDefinitionRecord"
+  - "PermissionGroupDefinitionRecord"
+  - "PermissionGrant"
+  - "SettingDefinitionRecord"
+  - "Setting entity"
+  - "FeatureDefinitionRecord"
+  - "FeatureGroupDefinitionRecord"
+  - "FeatureValue"
+  - "Dynamic permission store"
+  - "Dynamic feature store"
+---
+
+ABP ships three administrative modules that share the same persistence pattern: each has a *definition* aggregate (the catalogue) and a *grant/value* aggregate (the per-scope assignment). The three modules — **Permission Management**, **Setting Management** and **Feature Management** — keep their static definitions in code (the C# `*DefinitionProvider`s) and *mirror* them to the database via the `*Definition*Record` entities documented here. Granted values live in `PermissionGrant`, `Setting` and `FeatureValue`.
+
+| Module | Definition record | Group record | Grant / value | Manager |
+| --- | --- | --- | --- | --- |
+| Permission Management | `PermissionDefinitionRecord` | `PermissionGroupDefinitionRecord` | `PermissionGrant` | `PermissionManager` |
+| Setting Management | `SettingDefinitionRecord` | — | `Setting` | `SettingManager` |
+| Feature Management | `FeatureDefinitionRecord` | `FeatureGroupDefinitionRecord` | `FeatureValue` | `FeatureManager` |
+
+This page documents the entity layout for all three. Sources:
+
+- [`modules/permission-management/src/Volo.Abp.PermissionManagement.Domain/Volo/Abp/PermissionManagement/`](https://github.com/abpframework/abp/tree/dev/modules/permission-management/src/Volo.Abp.PermissionManagement.Domain/Volo/Abp/PermissionManagement)
+- [`modules/setting-management/src/Volo.Abp.SettingManagement.Domain/Volo/Abp/SettingManagement/`](https://github.com/abpframework/abp/tree/dev/modules/setting-management/src/Volo.Abp.SettingManagement.Domain/Volo/Abp/SettingManagement)
+- [`modules/feature-management/src/Volo.Abp.FeatureManagement.Domain/Volo/Abp/FeatureManagement/`](https://github.com/abpframework/abp/tree/dev/modules/feature-management/src/Volo.Abp.FeatureManagement.Domain/Volo/Abp/FeatureManagement)
+
+## Permission Management
+
+### `PermissionDefinitionRecord`
+
+```csharp
+public class PermissionDefinitionRecord : BasicAggregateRoot<Guid>, IHasExtraProperties
+{
+    public string GroupName { get; set; }
+    public string Name { get; set; }
+    public string ResourceName { get; set; }
+    public string ManagementPermissionName { get; set; }
+    public string ParentName { get; set; }
+    public string DisplayName { get; set; }
+    public bool IsEnabled { get; set; }
+    public MultiTenancySides MultiTenancySide { get; set; }
+    public string Providers { get; set; }     // CSV
+    public string StateCheckers { get; set; } // JSON
+    public ExtraPropertyDictionary ExtraProperties { get; protected set; }
+}
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `GroupName` | `string` | Foreign key (by name) to `PermissionGroupDefinitionRecord.Name`. |
+| `Name` | `string` | Unique permission name (e.g. `"AbpIdentity.Users.Create"`). |
+| `ResourceName` | `string?` | Set for resource-scoped permissions (used by [`Volo.Abp.PermissionManagement.Resource`](https://github.com/abpframework/abp/tree/dev/modules/permission-management/src/Volo.Abp.PermissionManagement.Domain/Volo/Abp/PermissionManagement)). |
+| `ManagementPermissionName` | `string?` | The permission that grants the right to manage *this* permission. |
+| `ParentName` | `string?` | Parent permission name — building the tree displayed in the dashboard. |
+| `DisplayName` | `string` | Localised label. |
+| `IsEnabled` | `bool` | `false` removes the permission from the cache. |
+| `MultiTenancySide` | `MultiTenancySides` | `Host`, `Tenant`, or `Both`. |
+| `Providers` | `string` | Comma-separated list of `IPermissionManagementProvider` names allowed to grant this. Empty = all. |
+| `StateCheckers` | `string` | JSON-serialised list of `IPermissionStateChecker` types. |
+
+`HasSameData(otherRecord)` and `Patch(otherRecord)` are how the [`StaticPermissionSaver`](https://github.com/abpframework/abp/blob/dev/modules/permission-management/src/Volo.Abp.PermissionManagement.Domain/Volo/Abp/PermissionManagement/StaticPermissionSaver.cs) reconciles in-code `PermissionDefinitionProvider` instances with the DB rows.
+
+### `PermissionGroupDefinitionRecord`
+
+```csharp
+public class PermissionGroupDefinitionRecord : BasicAggregateRoot<Guid>, IHasExtraProperties
+{
+    public string Name { get; set; }
+    public string DisplayName { get; set; }
+    public ExtraPropertyDictionary ExtraProperties { get; protected set; }
+}
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `Name` | `string` | Unique group key (e.g. `"AbpIdentity"`). |
+| `DisplayName` | `string` | Localised group label. |
+
+### `PermissionGrant`
+
+```csharp
+public class PermissionGrant : Entity<Guid>, IMultiTenant
+{
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual string Name { get; protected set; }
+    public virtual string ProviderName { get; protected set; }
+    public virtual string ProviderKey { get; protected internal set; }
+}
+```
+
+A single grant row asserts "permission `Name` is granted for provider `ProviderName` (= `Role`, `User`, `Client`, `OrganizationUnit`, …) keyed by `ProviderKey`."
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `TenantId` | `Guid?` | Host grants when `null`. |
+| `Name` | `string` | Permission name. |
+| `ProviderName` | `string` | Provider id — `R` for `RolePermissionManagementProvider`, `U` for `UserPermissionManagementProvider`, etc. The default providers register short string keys, defined in `PermissionManagementOptions`. |
+| `ProviderKey` | `string` | Identifier of the subject (RoleId GUID, UserId GUID, OU code, …). |
+
+`ResourcePermissionGrant` adds a resource-scoped variant for fine-grained ACLs.
+
+## Setting Management
+
+### `SettingDefinitionRecord`
+
+```csharp
+public class SettingDefinitionRecord : BasicAggregateRoot<Guid>, IHasExtraProperties
+{
+    public string Name { get; set; }
+    public string DisplayName { get; set; }
+    public string Description { get; set; }
+    public string DefaultValue { get; set; }
+    public bool IsVisibleToClients { get; set; }
+    public string Providers { get; set; }   // CSV
+    public bool IsInherited { get; set; }
+    public bool IsEncrypted { get; set; }
+    public ExtraPropertyDictionary ExtraProperties { get; protected set; }
+}
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `Name` | `string` | Unique key (`"Abp.Localization.DefaultLanguage"`). |
+| `DisplayName` | `string` | Localised label. |
+| `Description` | `string?` | Optional. |
+| `DefaultValue` | `string?` | Returned by `ISettingProvider.GetOrNullAsync` when no value is set anywhere. |
+| `IsVisibleToClients` | `bool` | Exposed by [/abp/application-configuration](../api/abp-application-configuration-endpoint.mdx). |
+| `Providers` | `string` | CSV of allowed provider names — `G` (Global), `T` (Tenant), `U` (User), `C` (Configuration), etc. Empty = all. |
+| `IsInherited` | `bool` | When `true`, lower-scope misses fall back to higher scopes (default). |
+| `IsEncrypted` | `bool` | When `true`, the corresponding `Setting.Value` is encrypted by [`ISettingEncryptionService`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Settings/Volo/Abp/Settings/ISettingEncryptionService.cs). |
+
+### `Setting`
+
+```csharp
+public class Setting : Entity<Guid>, IAggregateRoot<Guid>
+{
+    public virtual string Name { get; protected set; }
+    public virtual string Value { get; internal set; }
+    public virtual string ProviderName { get; protected set; }
+    public virtual string ProviderKey { get; protected set; }
+}
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `Name` | `string` | Matches `SettingDefinitionRecord.Name`. |
+| `Value` | `string` | Raw stored value (may be encrypted). |
+| `ProviderName` | `string` | Scope provider — `G`, `T`, `U`, `OU`, … |
+| `ProviderKey` | `string` | Scope id (`TenantId` GUID, `UserId` GUID, …). |
+
+`Setting.Value` has an `internal` setter — only `SettingManagementStore` can mutate it, which keeps callers funnelled through `SettingManager` (audit & cache invalidation).
+
+`SettingCacheItem` and `SettingCacheItemInvalidator` cache the `(Name, ProviderName, ProviderKey)` triplet in `IDistributedCache`.
+
+## Feature Management
+
+### `FeatureDefinitionRecord`
+
+```csharp
+public class FeatureDefinitionRecord : BasicAggregateRoot<Guid>, IHasExtraProperties
+{
+    public virtual string GroupName { get; set; }
+    public virtual string Name  { get; set; }
+    public virtual string ParentName { get; set; }
+    public virtual string DisplayName  { get; set; }
+    public virtual string Description { get; set; }
+    public virtual string DefaultValue { get; set; }
+    public virtual bool IsVisibleToClients { get; set; }
+    public virtual bool IsAvailableToHost { get; set; }
+    public virtual string AllowedProviders { get; set; }
+    public virtual string ValueType { get; set; } // serialized IValueType
+}
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `GroupName` | `string` | FK by name to `FeatureGroupDefinitionRecord.Name`. |
+| `Name` | `string` | Unique feature name (e.g. `"MyApp.PdfExport"`). |
+| `ParentName` | `string?` | Parent feature — child auto-disables when parent does. |
+| `DisplayName` | `string` | Localised label. |
+| `Description` | `string?` | |
+| `DefaultValue` | `string?` | Returned when no scoped value is set. |
+| `IsVisibleToClients` | `bool` | Exposed by [/abp/application-configuration](../api/abp-application-configuration-endpoint.mdx). |
+| `IsAvailableToHost` | `bool` | When `false`, the feature is tenant-only. |
+| `AllowedProviders` | `string` | CSV of allowed provider names — `E` (Edition), `T` (Tenant), `C` (Configuration). |
+| `ValueType` | `string` | Serialised `IValueType` (`ToggleStringValueType`, `FreeTextStringValueType`, …) including validator JSON. |
+
+### `FeatureGroupDefinitionRecord`
+
+```csharp
+public class FeatureGroupDefinitionRecord : BasicAggregateRoot<Guid>, IHasExtraProperties
+{
+    public virtual string Name { get; set; }
+    public virtual string DisplayName { get; set; }
+    public virtual ExtraPropertyDictionary ExtraProperties { get; protected set; }
+}
+```
+
+### `FeatureValue`
+
+```csharp
+public class FeatureValue : Entity<Guid>, IAggregateRoot<Guid>
+{
+    public virtual string Name { get; protected set; }
+    public virtual string Value { get; internal set; }
+    public virtual string ProviderName { get; protected set; }
+    public virtual string ProviderKey { get; protected set; }
+}
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `Name` | `string` | Matches `FeatureDefinitionRecord.Name`. |
+| `Value` | `string` | Plain string. Boolean toggles serialise as `"true"`/`"false"`. |
+| `ProviderName` | `string` | `E`, `T`, `C`. |
+| `ProviderKey` | `string` | Edition or tenant id. |
+
+`FeatureValueCacheItem` + `FeatureValueCacheItemInvalidator` mirror the `Setting` cache architecture.
+
+## Dynamic store + cache architecture
+
+Both Permission, Setting and Feature management share the same architecture:
+
+```mermaid
+flowchart TB
+    Code["*DefinitionProvider (static C# code)"] --> Saver["Static *Saver hosted service"]
+    Saver --> DefDb["*DefinitionRecord rows"]
+    DefDb --> DynStore["Dynamic*DefinitionStore"]
+    DynStore --> Cache["InMemoryCache + IDistributedCache"]
+    AppService["*Manager / *AppService"] --> Cache
+    AppService --> GrantDb["PermissionGrant / Setting / FeatureValue"]
+```
+
+- The **static saver** (`StaticPermissionSaver` / `StaticSettingSaver` / `StaticFeatureSaver`) runs on host start-up: it reconciles `*DefinitionRecord` rows with the C# providers using the `HasSameData` / `Patch` invariant.
+- The **dynamic store** (`DynamicPermissionDefinitionStore`, `DynamicSettingDefinitionStore`, `DynamicFeatureDefinitionStore`) reads the records on demand for runtime lookups and caches them in memory.
+- The **manager** layer reads from the store and the per-scope grant/value tables.
+
+## EF Core mapping
+
+| Class | SQL table |
+| --- | --- |
+| `PermissionDefinitionRecord` | `AbpPermissionDefinitions` |
+| `PermissionGroupDefinitionRecord` | `AbpPermissionGroups` |
+| `PermissionGrant` | `AbpPermissionGrants` |
+| `SettingDefinitionRecord` | `AbpSettingDefinitions` |
+| `Setting` | `AbpSettings` |
+| `FeatureDefinitionRecord` | `AbpFeatureDefinitions` |
+| `FeatureGroupDefinitionRecord` | `AbpFeatureGroups` |
+| `FeatureValue` | `AbpFeatureValues` |
+
+All connection-string prefixes come from the corresponding `*DbProperties` constant classes (`AbpPermissionManagementDbProperties`, `AbpSettingManagementDbProperties`, `AbpFeatureManagementDbProperties`).
+
+## Constants
+
+Each module defines `*Consts` types that constrain column widths used by EF Core. The most important defaults:
+
+| Class | Field | Default |
+| --- | --- | --- |
+| `PermissionDefinitionRecordConsts` | `MaxNameLength` | 128 |
+| `PermissionDefinitionRecordConsts` | `MaxDisplayNameLength` | 128 |
+| `PermissionGroupDefinitionRecordConsts` | `MaxNameLength` | 128 |
+| `SettingDefinitionRecordConsts` | `MaxNameLength` | 128 |
+| `SettingDefinitionRecordConsts` | `MaxDefaultValueLength` | 2048 |
+| `SettingDefinitionRecordConsts` | `MaxProvidersLength` | 128 |
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Permission management endpoints" icon="plug" href="../api/permission-management-endpoints" />
+  <Card title="Setting management endpoints" icon="gear" href="../api/setting-management-endpoints" />
+  <Card title="Feature management endpoints" icon="toggle-on" href="../api/feature-management-endpoints" />
+  <Card title="Entities & aggregates" icon="cube" href="./entities-and-aggregates" />
+</CardGroup>

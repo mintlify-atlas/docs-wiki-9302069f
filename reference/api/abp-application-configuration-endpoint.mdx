@@ -1,0 +1,88 @@
+---
+title: "/abp Application Configuration Endpoints Reference"
+sidebarTitle: "ABP Config API"
+description: "Reference for the /abp/application-configuration and related endpoints that bootstrap ABP UI clients with auth, settings, features, and localization."
+---
+
+ABP's Angular, MVC and Blazor clients call a small set of `/abp/...` endpoints to hydrate their in-memory configuration cache. The endpoints are implemented in `Volo.Abp.AspNetCore.Mvc.ApplicationConfigurations` and ship as part of the standard MVC module — every ABP host exposes them.
+
+## Endpoint catalogue
+
+| Method | Route | Controller | DTO |
+|---|---|---|---|
+| GET | `/api/abp/application-configuration` | `AbpApplicationConfigurationController` | `ApplicationConfigurationDto` |
+| GET | `/api/abp/application-localization` | `AbpApplicationLocalizationController` | `ApplicationLocalizationDto` |
+| GET | `/api/abp/api-definition` | `AbpApiDefinitionController` | `ApplicationApiDescriptionModel` |
+| GET | `/api/abp/multi-tenancy/tenants/by-name/{name}` | `AbpTenantController` | `FindTenantResultDto` |
+| GET | `/api/abp/multi-tenancy/tenants/by-id/{id}` | `AbpTenantController` | `FindTenantResultDto` |
+
+Source: `framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/ApplicationConfigurations/`.
+
+## /api/abp/application-configuration
+
+Returns everything a client needs to know about the current request:
+
+```jsonc
+{
+  "localization": { "currentCulture": { /* ... */ }, "languages": [/*...*/], "values": { /* per-resource string maps */ } },
+  "auth": { "policies": { /* permission policy → bool */ }, "grantedPolicies": { /* same */ } },
+  "setting": { "values": { "Abp.Localization.DefaultLanguage": "en", /* ... */ } },
+  "currentUser": { "isAuthenticated": true, "id": "guid", "tenantId": "guid|null", "userName": "...", "roles": ["admin"] },
+  "features": { "values": { /* feature name → string value */ } },
+  "globalFeatures": { "enabledFeatures": ["..."] },
+  "multiTenancy": { "isEnabled": true, "tenant": { "id": "...", "name": "..." } },
+  "currentTenant": { "id": "guid|null", "name": "..." },
+  "timing": { "timeZone": { /* ... */ } },
+  "clock": { "kind": "Utc" },
+  "objectExtensions": { /* extension metadata */ }
+}
+```
+
+The DTO is `ApplicationConfigurationDto` (`framework/src/Volo.Abp.AspNetCore.Mvc.Contracts/Volo/Abp/AspNetCore/Mvc/ApplicationConfigurations/ApplicationConfigurationDto.cs`).
+
+Implementation:
+
+```csharp
+[Route("api/abp/application-configuration")]
+public class AbpApplicationConfigurationController : AbpControllerBase
+{
+    private readonly IAbpApplicationConfigurationAppService _service;
+
+    [HttpGet]
+    public Task<ApplicationConfigurationDto> GetAsync(ApplicationConfigurationRequestOptions options)
+        => _service.GetAsync(options);
+}
+```
+
+`ApplicationConfigurationRequestOptions` lets the client skip heavy sections it doesn't need (e.g. `IncludeLocalizationResources=false`).
+
+## /api/abp/application-localization
+
+Returns just the localization values for one or more resources — used by the client when switching culture without reloading the whole configuration.
+
+```csharp
+public class ApplicationLocalizationRequestDto
+{
+    public string CultureName { get; set; }
+    public bool OnlyDynamics { get; set; }
+}
+```
+
+## /api/abp/api-definition
+
+Returns the `ApplicationApiDescriptionModel` (controllers → actions → parameters) used by `DynamicHttpProxyInterceptor` to call the server. See [dynamic-http-api](./dynamic-http-api) for how the model is consumed.
+
+## /api/abp/multi-tenancy/tenants/by-*
+
+Used by the tenant resolution chain when the host is configured with subdomain or query-string tenancy. Returns `FindTenantResultDto { Success, TenantId, Name, NormalizedName, IsActive }`.
+
+## Caching and invalidation
+
+The Angular client (`@abp/ng.core`'s `ConfigStateService`) calls `/api/abp/application-configuration` once on bootstrap and reloads on login/logout. MVC and Blazor hosts cache the result in a distributed cache and invalidate it through `CurrentApplicationConfigurationCacheResetEventHandler` — see [framework/cross/caching](../../framework/cross/caching) for the cache key scheme.
+
+## Cross-references
+
+- [aspnetcore-mvc](../../aspnetcore/core/aspnetcore-mvc)
+- [aspnetcore-mvc-contracts](../../aspnetcore/core/aspnetcore-mvc-contracts)
+- [dynamic-http-api](./dynamic-http-api)
+- [frontend/angular/core](../../frontend/angular/core)

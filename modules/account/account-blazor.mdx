@@ -1,0 +1,437 @@
+---
+title: "Account.Blazor — Profile Page for Blazor Hosts"
+sidebarTitle: "Account.Blazor"
+description: "Reference for Volo.Abp.Account.Blazor — the AccountManage razor page at /account/manage-profile, the AbpAccountComponentBase base type, the AbpAccountBlazorUserMenuContributor menu hook, the Mapperly mappers, and how the Blazor profile UI composes with IProfileAppService."
+---
+
+## Purpose
+
+`Volo.Abp.Account.Blazor` ships the **Blazor profile-management page** that pairs with
+`Volo.Abp.Account.HttpApi.Client` (or an in-proc `Volo.Abp.Account.Application`) to give a
+Blazor host the equivalent of `Volo.Abp.Account.Web`'s `Manage` Razor Page.
+
+There is no login, register, or forgot-password page here — those Blazor counterparts
+typically live in your host application or in the OpenIddict-flavoured commercial
+packages. The OSS Blazor module owns exactly **one** end-user-facing page,
+`AccountManage` at `/account/manage-profile`, plus a user-menu contributor and two
+Mapperly mappers between `ProfileDto` and the local view models.
+
+Source: [`modules/account/src/Volo.Abp.Account.Blazor/`](https://github.com/abpframework/abp/tree/dev/modules/account/src/Volo.Abp.Account.Blazor).
+
+## Public surface
+
+| Type | File | Role |
+| --- | --- | --- |
+| `AbpAccountBlazorModule` | `AbpAccountBlazorModule.cs` | Module bootstrap. |
+| `AbpAccountBlazorUserMenuContributor` | `AbpAccountBlazorUserMenuContributor.cs` | Adds *My account* (`/account/manage-profile`) to `StandardMenus.User`. |
+| `AbpAccountComponentBase` | `AbpAccountComponentBase.cs` | Abstract `AbpComponentBase` with `AccountResource` localization and account mapper context. |
+| `AccountManage` (page) | `Pages/Account/AccountManage.razor` + `.razor.cs` | Profile UI. |
+| `ChangePasswordModel` | `Pages/Account/AccountManage.razor.cs` | View model for the Password tab. |
+| `PersonalInfoModel` | `Pages/Account/AccountManage.razor.cs` | View model for the Personal info tab. |
+| `ProfileDtoToPersonalInfoModelMapper` | `AbpAccountBlazorMappers.cs` | Mapperly: `ProfileDto` → `PersonalInfoModel`. |
+| `PersonalInfoModelToUpdateProfileDtoMapper` | `AbpAccountBlazorMappers.cs` | Mapperly: `PersonalInfoModel` → `UpdateProfileDto`. |
+
+## Module bootstrap
+
+```csharp modules/account/src/Volo.Abp.Account.Blazor/AbpAccountBlazorModule.cs
+[DependsOn(
+    typeof(AbpAspNetCoreComponentsWebThemingModule),
+    typeof(AbpMapperlyModule),
+    typeof(AbpAccountApplicationContractsModule)
+    )]
+public class AbpAccountBlazorModule : AbpModule
+{
+    private readonly static OneTimeRunner OneTimeRunner = new OneTimeRunner();
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMapperlyObjectMapper<AbpAccountBlazorModule>();
+
+        Configure<AbpNavigationOptions>(options =>
+        {
+            options.MenuContributors.Add(new AbpAccountBlazorUserMenuContributor());
+        });
+
+        Configure<AbpRouterOptions>(options =>
+        {
+            options.AdditionalAssemblies.Add(typeof(AbpAccountBlazorModule).Assembly);
+        });
+    }
+
+    public override void PostConfigureServices(ServiceConfigurationContext context)
+    {
+        OneTimeRunner.Run(() =>
+        {
+            ModuleExtensionConfigurationHelper
+                .ApplyEntityConfigurationToUi(
+                    IdentityModuleExtensionConsts.ModuleName,
+                    IdentityModuleExtensionConsts.EntityNames.User,
+                    editFormTypes: new[] { typeof(PersonalInfoModel) }
+                );
+        });
+    }
+}
+```
+
+Three side-effects:
+
+1. **Mapperly registration** — `AddMapperlyObjectMapper<AbpAccountBlazorModule>()` picks
+   up both mappers below and exposes them through `IObjectMapper`.
+2. **Menu wiring** — `AbpAccountBlazorUserMenuContributor` is added to the navigation
+   options so it can contribute to `StandardMenus.User`.
+3. **Router discovery** — the module's own assembly is added to
+   `AbpRouterOptions.AdditionalAssemblies` so the themed router discovers
+   `@page "/account/manage-profile"`.
+4. **Extra-property surfacing** — `ApplyEntityConfigurationToUi` declares
+   `PersonalInfoModel` as the *edit form* for the Identity *User* entity so custom
+   properties registered through `ObjectExtensionManager` are rendered automatically
+   inside the personal-info tab via
+   `<ExtensibleObjectExtendedAttributes>`.
+
+Note the dependency on `AbpAccountApplicationContractsModule` only — the
+implementation is contributed elsewhere (either in-proc via
+`AbpAccountApplicationModule` or remote via `AbpAccountHttpApiClientModule`). The Blazor
+module never knows which one is wired.
+
+## `AbpAccountComponentBase`
+
+```csharp modules/account/src/Volo.Abp.Account.Blazor/AbpAccountComponentBase.cs
+public abstract class AbpAccountComponentBase : AbpComponentBase
+{
+    protected AbpAccountComponentBase()
+    {
+        LocalizationResource = typeof(AccountResource);
+        ObjectMapperContext  = typeof(AbpAccountBlazorModule);
+    }
+}
+```
+
+Every razor component in this module inherits from it. That gives `L["…"]` access to
+`AccountResource` strings and points `ObjectMapper.Map<…>(…)` at the Blazor module's
+Mapperly registration so the two mappers below are picked.
+
+## `AbpAccountBlazorUserMenuContributor`
+
+```csharp modules/account/src/Volo.Abp.Account.Blazor/AbpAccountBlazorUserMenuContributor.cs
+public class AbpAccountBlazorUserMenuContributor : IMenuContributor
+{
+    public Task ConfigureMenuAsync(MenuConfigurationContext context)
+    {
+        if (context.Menu.Name != StandardMenus.User)
+            return Task.CompletedTask;
+
+        var accountResource = context.GetLocalizer<AccountResource>();
+
+        context.Menu.AddItem(new ApplicationMenuItem(
+            "Account.Manage", accountResource["MyAccount"],
+            url: "account/manage-profile", icon: "fa fa-cog"));
+
+        return Task.CompletedTask;
+    }
+}
+```
+
+Unlike the MVC variant in `Volo.Abp.Account.Web`, this contributor does **not** add a
+`Logout` entry — sign-out in a Blazor host is normally handled by the theme module via
+`SignOutSessionStateManager` or an HTTP redirect to `/Account/Logout` of the API host.
+
+## `AccountManage` page
+
+### Razor template
+
+```razor modules/account/src/Volo.Abp.Account.Blazor/Pages/Account/AccountManage.razor
+@page "/account/manage-profile"
+@using Microsoft.AspNetCore.Components.Forms
+@using Volo.Abp.Account.Localization
+@using Volo.Abp.AspNetCore.Components.Web
+@using Volo.Abp.BlazoriseUI.Components.ObjectExtending
+@using Volo.Abp.ObjectExtending
+@using Volo.Abp.Data
+
+@inject AbpBlazorMessageLocalizerHelper<AccountResource> LH
+@inherits AbpAccountComponentBase
+
+<Row>
+    <Column ColumnSize="ColumnSize.Is12">
+        <Tabs @bind-SelectedTab="@SelectedTab" TabPosition="TabPosition.Start" Pills="true">
+            <Items>
+                <Tab Name="Password">@L["ProfileTab:Password"]</Tab>
+                <Tab Name="PersonalInfo">@L["ProfileTab:PersonalInfo"]</Tab>
+            </Items>
+            <Content>
+                @if (ChangePasswordModel != null)
+                {
+                    <TabPanel Name="Password">
+                        <EditForm id="ChangePasswordForm" Model="@ChangePasswordModel" OnValidSubmit="ChangePasswordAsync">
+                            <Field>
+                                <FieldLabel>@L["DisplayName:CurrentPassword"]</FieldLabel>
+                                <TextEdit Role="@TextRole.Password" @bind-Text="@ChangePasswordModel.CurrentPassword" />
+                            </Field>
+                            …
+                        </EditForm>
+                    </TabPanel>
+                }
+                @if (PersonalInfoModel != null)
+                {
+                    <TabPanel Name="PersonalInfo">
+                        <EditForm id="UpdatePersonalInfoForm" Model="@PersonalInfoModel" OnValidSubmit="UpdatePersonalInfoAsync">
+                            <Field>
+                                <FieldLabel>@L["DisplayName:UserName"]</FieldLabel>
+                                <TextEdit @bind-Text="@PersonalInfoModel.UserName" />
+                            </Field>
+                            …
+                        </EditForm>
+                    </TabPanel>
+                }
+            </Content>
+        </Tabs>
+    </Column>
+</Row>
+```
+
+`@page "/account/manage-profile"` matches the URL emitted by
+`AbpAccountBlazorUserMenuContributor`.
+
+### Code-behind
+
+```csharp modules/account/src/Volo.Abp.Account.Blazor/Pages/Account/AccountManage.razor.cs
+public partial class AccountManage
+{
+    [Inject] protected IProfileAppService ProfileAppService { get; set; }
+    [Inject] protected IUiMessageService  UiMessageService  { get; set; }
+
+    protected string SelectedTab = "Password";
+
+    protected ChangePasswordModel ChangePasswordModel;
+    protected PersonalInfoModel   PersonalInfoModel;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await GetUserInformations();
+    }
+
+    protected async Task GetUserInformations()
+    {
+        var user = await ProfileAppService.GetAsync();
+
+        ChangePasswordModel = new ChangePasswordModel
+        {
+            HideOldPasswordInput = !user.HasPassword
+        };
+
+        PersonalInfoModel = ObjectMapper.Map<ProfileDto, PersonalInfoModel>(user);
+    }
+}
+```
+
+### Change-password handler
+
+```csharp
+protected async Task ChangePasswordAsync()
+{
+    if (string.IsNullOrWhiteSpace(ChangePasswordModel.CurrentPassword))
+        return;
+
+    if (ChangePasswordModel.NewPassword != ChangePasswordModel.NewPasswordConfirm)
+    {
+        await UiMessageService.Warn(L["NewPasswordConfirmFailed"]);
+        return;
+    }
+
+    if (ChangePasswordModel.CurrentPassword == ChangePasswordModel.NewPassword)
+    {
+        await UiMessageService.Warn(L["NewPasswordSameAsOld"]);
+        return;
+    }
+
+    await ProfileAppService.ChangePasswordAsync(new ChangePasswordInput
+    {
+        CurrentPassword = ChangePasswordModel.CurrentPassword,
+        NewPassword     = ChangePasswordModel.NewPassword
+    });
+
+    ChangePasswordModel.Clear();
+    await UiMessageService.Success(L["PasswordChanged"]);
+}
+```
+
+Three client-side guards (empty current password, mismatched confirmation, same old +
+new) precede the server call. The same checks happen server-side in
+`ProfileAppService.ChangePasswordAsync`; the duplication is intentional — it gives
+faster UI feedback without an HTTP round-trip.
+
+### Personal-info handler
+
+```csharp
+protected virtual async Task UpdatePersonalInfoAsync()
+{
+    await ProfileAppService.UpdateAsync(
+        ObjectMapper.Map<PersonalInfoModel, UpdateProfileDto>(PersonalInfoModel)
+    );
+
+    await UiMessageService.Success(L["PersonalSettingsSaved"]);
+}
+```
+
+The `ObjectMapper` call goes through the second Mapperly mapper which preserves
+`ExtraProperties`.
+
+## View models
+
+```csharp modules/account/src/Volo.Abp.Account.Blazor/Pages/Account/AccountManage.razor.cs
+public class ChangePasswordModel
+{
+    public string CurrentPassword    { get; set; }
+    public string NewPassword        { get; set; }
+    public string NewPasswordConfirm { get; set; }
+    public bool   HideOldPasswordInput { get; set; }
+
+    public void Clear()
+    {
+        CurrentPassword    = string.Empty;
+        NewPassword        = string.Empty;
+        NewPasswordConfirm = string.Empty;
+    }
+}
+
+public class PersonalInfoModel : ExtensibleObject
+{
+    public string UserName             { get; set; }
+    public string Email                { get; set; }
+    public string Name                 { get; set; }
+    public string Surname              { get; set; }
+    public string PhoneNumber          { get; set; }
+    public bool   PhoneNumberConfirmed { get; set; }
+    public bool   EmailConfirmed       { get; set; }
+    public string ConcurrencyStamp     { get; set; }
+}
+```
+
+`PersonalInfoModel : ExtensibleObject` lets the Blazor edit form pick up any custom
+property declared via `ObjectExtensionManager` thanks to the
+`<ExtensibleObjectExtendedAttributes>` directive in the razor template and the
+`[MapExtraProperties]` attribute on the Mapperly mapper.
+
+`PhoneNumberConfirmed` / `EmailConfirmed` are surfaced because the *Pro* / commercial
+identity flows display badges next to verified contact data; they are not populated by
+`ProfileDto` in the OSS surface and therefore are explicitly ignored by the mapper.
+
+## Mapperly mappers
+
+```csharp modules/account/src/Volo.Abp.Account.Blazor/AbpAccountBlazorMappers.cs
+[Mapper(RequiredMappingStrategy = RequiredMappingStrategy.Target)]
+[MapExtraProperties]
+public partial class ProfileDtoToPersonalInfoModelMapper :
+    MapperBase<ProfileDto, PersonalInfoModel>
+{
+    [MapperIgnoreTarget(nameof(PersonalInfoModel.PhoneNumberConfirmed))]
+    [MapperIgnoreTarget(nameof(PersonalInfoModel.EmailConfirmed))]
+    public override partial PersonalInfoModel Map(ProfileDto source);
+
+    [MapperIgnoreTarget(nameof(PersonalInfoModel.PhoneNumberConfirmed))]
+    [MapperIgnoreTarget(nameof(PersonalInfoModel.EmailConfirmed))]
+    public override partial void Map(ProfileDto source, PersonalInfoModel destination);
+}
+
+[Mapper(RequiredMappingStrategy = RequiredMappingStrategy.Target)]
+[MapExtraProperties]
+public partial class PersonalInfoModelToUpdateProfileDtoMapper :
+    MapperBase<PersonalInfoModel, UpdateProfileDto>
+{
+    public override partial UpdateProfileDto Map(PersonalInfoModel source);
+    public override partial void Map(PersonalInfoModel source, UpdateProfileDto destination);
+}
+```
+
+`[MapExtraProperties]` is the bit that propagates `ExtraProperties` from
+`ProfileDto.ExtraProperties` to `PersonalInfoModel.ExtraProperties` and back to
+`UpdateProfileDto.ExtraProperties`.
+
+## Razor `_Imports`
+
+```razor modules/account/src/Volo.Abp.Account.Blazor/_Imports.razor
+@using Microsoft.AspNetCore.Components.Web
+@using Volo.Abp.BlazoriseUI
+@using Volo.Abp.BlazoriseUI.Components
+@using Blazorise
+@using Blazorise.DataGrid
+```
+
+The page therefore requires a Blazorise theme provider (Bootstrap 5, MudBlazor, Ant
+Design, …) — the host application is responsible for installing one.
+
+## Hosting the page
+
+<Steps>
+  <Step title="Reference the module">
+    Your Blazor host module declares `[DependsOn(typeof(AbpAccountBlazorModule))]` and a
+    transport — either `AbpAccountApplicationModule` (in-proc) or
+    `AbpAccountHttpApiClientModule` (HTTP).
+  </Step>
+  <Step title="Navigate to /account/manage-profile">
+    The route is picked up via `AbpRouterOptions.AdditionalAssemblies` and the page is
+    rendered under the host's themed layout.
+  </Step>
+  <Step title="User opens the avatar dropdown">
+    `AbpAccountBlazorUserMenuContributor` contributed *My account* to the user menu, so
+    the link is one click away.
+  </Step>
+  <Step title="Server calls">
+    `OnInitializedAsync` calls `IProfileAppService.GetAsync` (either in-proc or via the
+    `ProfileClientProxy`). The user then chooses to change the password
+    (`ChangePasswordAsync`) or update personal information (`UpdatePersonalInfoAsync`).
+  </Step>
+</Steps>
+
+## Object-extension surfacing
+
+```csharp modules/account/src/Volo.Abp.Account.Blazor/AbpAccountBlazorModule.cs
+public override void PostConfigureServices(ServiceConfigurationContext context)
+{
+    OneTimeRunner.Run(() =>
+    {
+        ModuleExtensionConfigurationHelper
+            .ApplyEntityConfigurationToUi(
+                IdentityModuleExtensionConsts.ModuleName,
+                IdentityModuleExtensionConsts.EntityNames.User,
+                editFormTypes: new[] { typeof(PersonalInfoModel) }
+            );
+    });
+}
+```
+
+Once that runs, the `<ExtensibleObjectExtendedAttributes>` block in the razor template
+auto-renders any custom property your application declared via
+`ObjectExtensionManager.Instance.Modules().ConfigureIdentity(...)`.
+
+## Customising the page
+
+1. **Replace the component.** Define `MyAccountManage` with the same `@page` directive and
+   `Components.Replace(typeof(AccountManage), typeof(MyAccountManage))` from a
+   `ThemeManager`-like helper.
+2. **Hide the password tab for federated users.** Override `OnInitializedAsync` to
+   leave `ChangePasswordModel = null` whenever `ProfileDto.IsExternal` is true.
+3. **Pre-validate on the client.** Add `[DataAnnotationsValidator]` and extra
+   `[Required]`/`[StringLength]` attributes on `PersonalInfoModel` — but remember the
+   server-side guardrails in `ProfileAppService.UpdateAsync` always win.
+4. **Add tabs.** Wrap the `<Tabs>` element with a custom `@switch` on a list of
+   contributors — this is essentially what the MVC profile-tab contributor model does in
+   `Volo.Abp.Account.Web`. (The Blazor variant doesn't currently ship that abstraction.)
+
+## Related types & namespaces
+
+- `Volo.Abp.Account.IProfileAppService` — server-side contract used by the page.
+- `Volo.Abp.Account.Application.Contracts.UpdateProfileDto` / `ChangePasswordInput` /
+  `ProfileDto` — DTOs exchanged with the server.
+- `Volo.Abp.AspNetCore.Components.Web.Theming` — themed router that discovers the page.
+- `Volo.Abp.BlazoriseUI.Components.ObjectExtending` — `<ExtensibleObjectExtendedAttributes>`
+  component used in the razor template.
+
+## Takeaways
+
+<Card title="One page, one base type, two mappers" icon="bolt">
+`Volo.Abp.Account.Blazor` is the Blazor counterpart of `Volo.Abp.Account.Web`'s *Manage
+profile* page. It contributes the route, the user-menu entry, the localization context,
+and the Mapperly mappers — and delegates every interesting decision back to
+`IProfileAppService`.
+</Card>

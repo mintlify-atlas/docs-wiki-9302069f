@@ -1,0 +1,565 @@
+---
+title: "Volo.Abp.Localization — Resources & String Localizer"
+sidebarTitle: "Localization"
+description: "ABP localization wraps IStringLocalizer with typed resources, language fallback, base/inheritance chains, enum localizers, and external stores."
+---
+
+## Purpose
+
+`Volo.Abp.Localization` builds on top of `Microsoft.Extensions.Localization` but replaces the
+default `ResourceManagerStringLocalizerFactory` with a **resource-driven, dictionary-backed
+factory** that understands ABP concepts: typed *localization resources*, contributor pipelines,
+base-resource inheritance, multi-culture fallback, and a pluggable external store for runtime
+text. The two assemblies that make up the module are:
+
+- **`Volo.Abp.Localization.Abstractions`** — the `ILocalizableString` / `LocalizableString` /
+  `FixedLocalizableString` value types and the `IAbpStringLocalizerFactory` extension surface
+  that other modules (Settings, Features, TextTemplating) consume without taking a hard
+  dependency on the full localization implementation.
+- **`Volo.Abp.Localization`** — the full module: `AbpStringLocalizerFactory`,
+  `AbpDictionaryBasedStringLocalizer`, JSON virtual-file contributors,
+  `AbpEnumLocalizer`, `ILanguageProvider`, `ILocalizableStringSerializer`, and the
+  `IExternalLocalizationStore` extension point.
+
+## Module composition
+
+```csharp framework/src/Volo.Abp.Localization/Volo/Abp/Localization/AbpLocalizationModule.cs
+[DependsOn(
+    typeof(AbpVirtualFileSystemModule),
+    typeof(AbpSettingsModule),
+    typeof(AbpLocalizationAbstractionsModule),
+    typeof(AbpThreadingModule)
+    )]
+public class AbpLocalizationModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        AbpStringLocalizerFactory.Replace(context.Services);
+        // ... virtual file registration + Resources.Add<DefaultResource>("en") ...
+    }
+}
+```
+
+The first line in `ConfigureServices` is the pivot: `AbpStringLocalizerFactory.Replace(...)`
+swaps the framework `IStringLocalizerFactory` for ABP's implementation while keeping the
+underlying `ResourceManagerStringLocalizerFactory` available for any `.resx` resources you
+still want to keep.
+
+```csharp framework/src/Volo.Abp.Localization/Volo/Abp/Localization/AbpStringLocalizerFactory.cs
+internal static void Replace(IServiceCollection services)
+{
+    services.Replace(ServiceDescriptor.Singleton<IStringLocalizerFactory, AbpStringLocalizerFactory>());
+    services.AddSingleton<ResourceManagerStringLocalizerFactory>();
+}
+```
+
+<Note>
+Because the factory is registered as a **singleton** and caches one
+`AbpDictionaryBasedStringLocalizer` per resource, contributor initialization (file IO,
+JSON parsing) runs once per resource per process — not per `IStringLocalizer<T>` resolution.
+</Note>
+
+## Options — `AbpLocalizationOptions`
+
+`AbpLocalizationOptions` is the single registration point for resources, languages, and
+global behaviour flags.
+
+```csharp framework/src/Volo.Abp.Localization/Volo/Abp/Localization/AbpLocalizationOptions.cs
+public class AbpLocalizationOptions
+{
+    public LocalizationResourceDictionary Resources { get; }
+    public Type? DefaultResourceType { get; set; }
+    public ITypeList<ILocalizationResourceContributor> GlobalContributors { get; }
+    public List<LanguageInfo> Languages { get; }
+    public Dictionary<string, List<NameValue>> LanguagesMap { get; }
+    public Dictionary<string, List<NameValue>> LanguageFilesMap { get; }
+    public bool TryToGetFromBaseCulture { get; set; }
+    public bool TryToGetFromDefaultCulture { get; set; }
+
+    public AbpLocalizationOptions()
+    {
+        Resources = new LocalizationResourceDictionary();
+        GlobalContributors = new TypeList<ILocalizationResourceContributor>();
+        Languages = new List<LanguageInfo>();
+        LanguagesMap = new Dictionary<string, List<NameValue>>();
+        LanguageFilesMap = new Dictionary<string, List<NameValue>>();
+        TryToGetFromBaseCulture = true;
+        TryToGetFromDefaultCulture = true;
+    }
+}
+```
+
+| Member | Role |
+| --- | --- |
+| `Resources` | Typed dictionary that maps a resource CLR type and resource name to a `LocalizationResource`. Built via `Resources.Add<TResource>("en")`. |
+| `DefaultResourceType` | Used by `AbpStringLocalizerFactory.CreateDefaultOrNull()` and by `LocalizableString` when no resource is set. |
+| `GlobalContributors` | Contributor types appended to **every** resource at first-use time — useful for cross-cutting JSON folders. |
+| `Languages` / `LanguagesMap` | `LanguageInfo` records exposed through `DefaultLanguageProvider` and surfaced to UI culture switchers. `LanguagesMap`/`LanguageFilesMap` allow remapping cultures and physical filenames. |
+| `TryToGetFromBaseCulture` | When `tr-TR` is missing a key, fall back to `tr`. Default `true`. |
+| `TryToGetFromDefaultCulture` | When everything fails, fall back to the resource's `DefaultCultureName`. Default `true`. |
+
+A typical configuration:
+
+```csharp
+Configure<AbpLocalizationOptions>(options =>
+{
+    options.Resources
+        .Add<MyProjectResource>("en")
+        .AddVirtualJson("/Localization/MyProject");
+
+    options.Languages.Add(new LanguageInfo("en", "en", "English"));
+    options.Languages.Add(new LanguageInfo("tr", "tr", "Türkçe"));
+    options.DefaultResourceType = typeof(MyProjectResource);
+});
+```
+
+## Resource model
+
+A *resource* is the unit of localization in ABP. Each resource has a name, a default culture,
+a list of base-resource names (for inheritance), and a list of contributors (JSON files,
+embedded resources, dynamic providers).
+
+```csharp framework/src/Volo.Abp.Localization/Volo/Abp/Localization/LocalizationResourceBase.cs
+public abstract class LocalizationResourceBase
+{
+    [NotNull] public string ResourceName { get; }
+    public List<string> BaseResourceNames { get; }
+    public string? DefaultCultureName { get; set; }
+    [NotNull] public LocalizationResourceContributorList Contributors { get; }
+    // ...
+}
+```
+
+`LocalizationResource` is the *typed* subclass — it remembers the CLR type and uses
+`LocalizationResourceNameAttribute` to compute the name. It also walks attributes on the type
+implementing `IInheritedResourceTypesProvider` to seed `BaseResourceNames`:
+
+```csharp framework/src/Volo.Abp.Localization/Volo/Abp/Localization/LocalizationResource.cs
+protected virtual void AddBaseResourceTypes()
+{
+    var descriptors = ResourceType
+        .GetCustomAttributes(true)
+        .OfType<IInheritedResourceTypesProvider>();
+
+    foreach (var descriptor in descriptors)
+    {
+        foreach (var baseResourceType in descriptor.GetInheritedResourceTypes())
+        {
+            BaseResourceNames.AddIfNotContains(LocalizationResourceNameAttribute.GetName(baseResourceType));
+        }
+    }
+}
+```
+
+`InheritResourceAttribute` is the standard implementation used by feature modules to declare
+that, for example, the `AccountResource` inherits from the `UiResource`. At runtime, missing
+keys in the derived resource are searched through all base resources before being declared
+"not found".
+
+### Resource dictionary
+
+`LocalizationResourceDictionary` (also exposed as `AbpLocalizationOptions.Resources`) keeps
+two synchronised maps: by **resource name** (string) and by **CLR type**. Both `Add<T>(...)`
+and `Add(string, ...)` (for "non-typed" resources) are supported, and the dictionary throws
+`AbpException("This resource is already added before")` to surface configuration mistakes.
+
+```csharp framework/src/Volo.Abp.Localization/Volo/Abp/Localization/LocalizationResourceDictionary.cs
+public LocalizationResource Add(Type resourceType, string? defaultCultureName = null)
+{
+    var resourceName = LocalizationResourceNameAttribute.GetName(resourceType);
+    if (ContainsKey(resourceName))
+        throw new AbpException("This resource is already added before: " + resourceType.AssemblyQualifiedName);
+
+    var resource = new LocalizationResource(resourceType, defaultCultureName);
+    this[resourceName] = resource;
+    _resourcesByTypes[resourceType] = resource;
+    return resource;
+}
+```
+
+## `AbpStringLocalizerFactory`
+
+The factory is the entry point — both the framework's `IStringLocalizerFactory` and ABP's
+extended `IAbpStringLocalizerFactory`.
+
+```csharp framework/src/Volo.Abp.Localization/Volo/Abp/Localization/AbpStringLocalizerFactory.cs
+public virtual IStringLocalizer Create(Type resourceType)
+{
+    return Create(resourceType, lockCache: true);
+}
+
+private IStringLocalizer Create(Type resourceType, bool lockCache)
+{
+    var resource = AbpLocalizationOptions.Resources.GetOrNull(resourceType);
+    if (resource == null)
+    {
+        return InnerFactory.Create(resourceType);
+    }
+    return CreateInternal(resource.ResourceName, resource, lockCache);
+}
+```
+
+Highlights of the implementation:
+
+<CardGroup cols={2}>
+<Card title="External resource lookup" icon="cloud">
+`CreateByResourceNameOrNull(name)` first tries `AbpLocalizationOptions.Resources` and then
+delegates to `IExternalLocalizationStore` for tenant- or DB-defined resources.
+</Card>
+<Card title="Concurrent cache" icon="bolt">
+A `ConcurrentDictionary<string, StringLocalizerCacheItem>` + `SemaphoreSlim` guarantees each
+resource is initialised exactly once even under heavy startup contention.
+</Card>
+<Card title="Global contributors" icon="layer-group">
+On first build, every type in `AbpLocalizationOptions.GlobalContributors` is instantiated
+and appended to the resource's contributor list.
+</Card>
+<Card title="Base localizers" icon="link">
+The resource's `BaseResourceNames` are resolved to `IStringLocalizer`s and passed to
+`AbpDictionaryBasedStringLocalizer`, enabling the inheritance lookup.
+</Card>
+</CardGroup>
+
+```csharp framework/src/Volo.Abp.Localization/Volo/Abp/Localization/AbpStringLocalizerFactory.cs
+private StringLocalizerCacheItem CreateStringLocalizerCacheItem(LocalizationResourceBase resource)
+{
+    foreach (var globalContributorType in AbpLocalizationOptions.GlobalContributors)
+    {
+        resource.Contributors.Add(
+            Activator.CreateInstance(globalContributorType)!
+                .As<ILocalizationResourceContributor>());
+    }
+
+    var context = new LocalizationResourceInitializationContext(resource, ServiceProvider);
+    foreach (var contributor in resource.Contributors)
+    {
+        contributor.Initialize(context);
+    }
+
+    return new StringLocalizerCacheItem(
+        new AbpDictionaryBasedStringLocalizer(
+            resource,
+            resource.BaseResourceNames
+                .Select(x => CreateByResourceNameOrNullInternal(x, lockCache: false))
+                .Where(x => x != null).ToList()!,
+            AbpLocalizationOptions));
+}
+```
+
+`CreateDefaultOrNull()` returns the localizer for `DefaultResourceType` (or `null` if
+unconfigured). This is what `LocalizableString.Localize` ultimately calls when no resource is
+specified.
+
+## `AbpDictionaryBasedStringLocalizer`
+
+The localizer is the runtime workhorse. It is a thin wrapper around a contributor list that
+implements `IAbpStringLocalizer` (ABP's extension of `IStringLocalizer`) with async
+variants and explicit base-localizer/dynamic-contributor toggles.
+
+```csharp framework/src/Volo.Abp.Localization/Volo/Abp/Localization/AbpDictionaryBasedStringLocalizer.cs
+public virtual LocalizedString this[string name] => GetLocalizedString(name);
+
+protected virtual LocalizedString GetLocalizedString(string name, string cultureName)
+{
+    var value = GetLocalizedStringOrNull(name, cultureName);
+
+    if (value == null)
+    {
+        foreach (var baseLocalizer in BaseLocalizers)
+        {
+            using (CultureHelper.Use(CultureInfo.GetCultureInfo(cultureName)))
+            {
+                var baseLocalizedString = baseLocalizer[name];
+                if (baseLocalizedString != null && !baseLocalizedString.ResourceNotFound)
+                {
+                    return baseLocalizedString;
+                }
+            }
+        }
+
+        return new LocalizedString(name, name, resourceNotFound: true);
+    }
+
+    return value;
+}
+```
+
+The actual lookup is delegated to `GetLocalizedStringOrNull(name, cultureName)`, which
+respects the two fallback flags on `AbpLocalizationOptions`:
+
+```csharp
+//Try to get from original dictionary (with country code)
+var strOriginal = Resource.Contributors.GetOrNull(cultureName, name);
+if (strOriginal != null) return strOriginal;
+
+if (AbpLocalizationOptions.TryToGetFromBaseCulture)
+{
+    if (cultureName.Contains("-")) //Example: "tr-TR" (length=5)
+    {
+        var strLang = Resource.Contributors.GetOrNull(
+            CultureHelper.GetBaseCultureName(cultureName), name);
+        if (strLang != null) return strLang;
+    }
+}
+```
+
+### Lookup flow
+
+```mermaid
+flowchart TD
+  A[Call localizer name] --> B{Found in current culture}
+  B -- yes --> Z[Return LocalizedString]
+  B -- no --> C{TryToGetFromBaseCulture}
+  C -- yes --> D{Found in base culture tr from tr-TR}
+  D -- yes --> Z
+  D -- no --> E{TryToGetFromDefaultCulture}
+  C -- no --> E
+  E -- yes --> F{Found in resource DefaultCultureName}
+  F -- yes --> Z
+  F -- no --> G[Check BaseLocalizers in order]
+  G -- match --> Z
+  G -- none --> H[Return ResourceNotFound true]
+```
+
+## Language provider
+
+`ILanguageProvider` and `LanguageInfo` expose configured languages to UI components and the
+language switcher.
+
+```csharp framework/src/Volo.Abp.Localization/Volo/Abp/Localization/DefaultLanguageProvider.cs
+public class DefaultLanguageProvider : ILanguageProvider, ITransientDependency
+{
+    protected AbpLocalizationOptions Options { get; }
+
+    public DefaultLanguageProvider(IOptions<AbpLocalizationOptions> options)
+    {
+        Options = options.Value;
+    }
+
+    public Task<IReadOnlyList<LanguageInfo>> GetLanguagesAsync()
+    {
+        return Task.FromResult((IReadOnlyList<LanguageInfo>)Options.Languages);
+    }
+}
+```
+
+Modules that load languages from a database (e.g. the LanguageManagement module) replace
+this with their own implementation while still backing onto `AbpLocalizationOptions.Languages`
+for code-defined defaults.
+
+## `ILocalizableString` and the abstractions
+
+`ILocalizableString` is the abstraction that lets modules (Features, Settings, TextTemplating,
+Navigation) describe display strings *without* taking a dependency on `IStringLocalizer`
+directly. There are two implementations.
+
+```csharp framework/src/Volo.Abp.Localization.Abstractions/Volo/Abp/Localization/LocalizableString.cs
+public class LocalizableString : ILocalizableString, IAsyncLocalizableString
+{
+    public string? ResourceName { get; }
+    public Type? ResourceType { get; }
+    [NotNull] public string Name { get; }
+
+    public LocalizedString Localize(IStringLocalizerFactory stringLocalizerFactory)
+    {
+        var localizer = CreateStringLocalizerOrNull(stringLocalizerFactory);
+        if (localizer == null)
+            return new LocalizedString(Name, Name, resourceNotFound: true);
+
+        var result = localizer[Name];
+
+        if (result.ResourceNotFound && ResourceName != null)
+        {
+            /* Search in the default resource if not found in the provided resource */
+            localizer = stringLocalizerFactory.CreateDefaultOrNull();
+            if (localizer != null) result = localizer[Name];
+        }
+
+        return result;
+    }
+}
+```
+
+`FixedLocalizableString` is the trivial fallback — it carries a literal string and ignores the
+factory:
+
+```csharp framework/src/Volo.Abp.Localization.Abstractions/Volo/Abp/Localization/FixedLocalizableString.cs
+public LocalizedString Localize(IStringLocalizerFactory stringLocalizerFactory)
+{
+    return new LocalizedString(Value, Value);
+}
+```
+
+<Tip>
+When you write `new SettingDefinition("App.SomeKey", displayName: LocalizableString.Create<MyResource>("DisplayName:SomeKey"))`,
+the `SettingDefinition` constructor will accept the `ILocalizableString` and only resolve it
+through the factory when (and if) the UI actually asks for the display value.
+</Tip>
+
+### `ILocalizableStringSerializer`
+
+For dynamic stores (e.g. when a `FeatureDefinition` is persisted to a database), the
+serializer compresses an `ILocalizableString` into a tagged string and back:
+
+```csharp framework/src/Volo.Abp.Localization/Volo/Abp/Localization/LocalizableStringSerializer.cs
+public virtual string? Serialize(ILocalizableString? localizableString)
+{
+    if (localizableString is LocalizableString r)  return $"L:{r.ResourceName},{r.Name}";
+    if (localizableString is FixedLocalizableString f) return $"F:{f.Value}";
+    throw new AbpException($"Unknown {nameof(ILocalizableString)} type: ...");
+}
+```
+
+The deserializer recognises the leading `F:` / `L:` and reconstructs the appropriate
+implementation; anything else is treated as a `FixedLocalizableString`.
+
+## Enum localizer
+
+`AbpEnumLocalizer` is a convenience for translating enum members. It tries a battery of keys
+in a deterministic order so that resources can be either compact (`MemberName`) or fully
+namespaced (`Enum:TypeName.MemberName`).
+
+```csharp framework/src/Volo.Abp.Localization/Volo/Abp/Localization/AbpEnumLocalizer.cs
+protected virtual string GetStringInternal(
+    Type enumType, object enumValue, params IStringLocalizer?[] specifyLocalizers)
+{
+    var memberName = enumType.GetEnumName(enumValue)!;
+    var localizedString = GetStringOrNull(
+        specifyLocalizers,
+        new[]
+        {
+            $"Enum:{enumType.Name}.{enumValue}",
+            $"Enum:{enumType.Name}.{memberName}",
+            $"{enumType.Name}.{enumValue}",
+            $"{enumType.Name}.{memberName}",
+            memberName
+        });
+
+    return localizedString ?? memberName;
+}
+```
+
+It first calls `StringLocalizerFactory.CreateDefaultOrNull()` to pick the resource, but the
+overload `GetString(enumType, enumValue, params IStringLocalizer?[])` lets a caller pass
+specific localizers — useful when an entity's enum should resolve against the module's
+own resource rather than the application's default.
+
+## External localization store
+
+`IExternalLocalizationStore` is the seam that the Language-Management module fills. By default
+the framework registers `NullExternalLocalizationStore` which returns `null` for every query.
+
+```csharp framework/src/Volo.Abp.Localization/Volo/Abp/Localization/External/IExternalLocalizationStore.cs
+public interface IExternalLocalizationStore
+{
+    LocalizationResourceBase? GetResourceOrNull([NotNull] string resourceName);
+    Task<LocalizationResourceBase?> GetResourceOrNullAsync([NotNull] string resourceName);
+    Task<string[]> GetResourceNamesAsync();
+    Task<LocalizationResourceBase[]> GetResourcesAsync();
+}
+```
+
+```csharp framework/src/Volo.Abp.Localization/Volo/Abp/Localization/External/NullExternalLocalizationStore.cs
+public class NullExternalLocalizationStore : IExternalLocalizationStore, ISingletonDependency
+{
+    public LocalizationResourceBase? GetResourceOrNull(string resourceName) => null;
+    public Task<LocalizationResourceBase?> GetResourceOrNullAsync(string resourceName)
+        => Task.FromResult<LocalizationResourceBase?>(null);
+    // ...
+}
+```
+
+When `AbpStringLocalizerFactory.CreateByResourceNameOrNull` is called, it first checks the
+in-memory dictionary and *then* the external store, which lets modules register
+"non-typed" resources at runtime without touching the options configuration.
+
+## Localization dictionary
+
+`ILocalizationDictionary` is the low-level abstraction that each contributor builds. It
+maps a culture name plus a key to a `LocalizedString`.
+
+```csharp framework/src/Volo.Abp.Localization/Volo/Abp/Localization/ILocalizationDictionary.cs
+public interface ILocalizationDictionary
+{
+    string CultureName { get; }
+    LocalizedString? GetOrNull(string name);
+    void Fill(Dictionary<string, LocalizedString> dictionary);
+}
+```
+
+The framework ships:
+
+- `StaticLocalizationDictionary` — an in-memory dictionary used by tests and code-defined
+  resources.
+- `JsonLocalizationDictionaryBuilder` — parses ABP's JSON file format
+  (`{ "culture": "en", "texts": { ... } }`) and produces a `StaticLocalizationDictionary`.
+- `VirtualFileLocalizationResourceContributorBase` (and the JSON specialisation
+  `JsonVirtualFileLocalizationResourceContributor`) — scans an embedded folder for those
+  files and registers one dictionary per culture.
+
+## `IInheritedResourceTypesProvider`
+
+The hook used by `InheritResourceAttribute`:
+
+```csharp framework/src/Volo.Abp.Localization/Volo/Abp/Localization/IInheritedResourceTypesProvider.cs
+public interface IInheritedResourceTypesProvider
+{
+    [NotNull] Type[] GetInheritedResourceTypes();
+}
+```
+
+`LocalizationResource.AddBaseResourceTypes()` scans the resource type's attributes for this
+interface and seeds `BaseResourceNames`. The factory then resolves each base name to an
+`IStringLocalizer` and stores them on `AbpDictionaryBasedStringLocalizer.BaseLocalizers` so
+that `GetLocalizedString` can iterate through them when the primary lookup misses.
+
+## Putting it together
+
+<Steps>
+<Step title="Define a resource">
+```csharp
+[LocalizationResourceName("MyProject")]
+public class MyProjectResource { }
+```
+</Step>
+<Step title="Register it">
+```csharp
+Configure<AbpLocalizationOptions>(o =>
+    o.Resources.Add<MyProjectResource>("en").AddVirtualJson("/Localization/MyProject"));
+```
+</Step>
+<Step title="Inject a localizer">
+```csharp
+public class MyService
+{
+    private readonly IStringLocalizer<MyProjectResource> _l;
+    public MyService(IStringLocalizer<MyProjectResource> l) => _l = l;
+
+    public string Hello() => _l["HelloWorld"];
+}
+```
+</Step>
+<Step title="Use ILocalizableString in cross-module APIs">
+```csharp
+context.Add(new SettingDefinition("App.PageSize",
+    displayName: LocalizableString.Create<MyProjectResource>("DisplayName:PageSize")));
+```
+</Step>
+</Steps>
+
+## Related reading
+
+<CardGroup cols={2}>
+<Card title="Settings" href="/framework/localization/settings-module" icon="sliders">
+Uses `ILocalizableString` for display names and depends on this module.
+</Card>
+<Card title="Features" href="/framework/localization/features-module" icon="toggle-on">
+Same pattern: display names and exceptions localized via `AbpFeatureResource`.
+</Card>
+<Card title="Text Templating" href="/framework/localization/text-templating" icon="file-lines">
+Templates resolve a localizer via `LocalizationResourceName` on the definition.
+</Card>
+<Card title="Multilingual Objects" href="/framework/localization/multilingual-objects" icon="language">
+Per-entity translations that reuse the localization culture/fallback semantics.
+</Card>
+</CardGroup>

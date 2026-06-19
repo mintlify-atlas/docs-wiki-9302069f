@@ -1,0 +1,309 @@
+---
+title: "Identity Domain Layer"
+sidebarTitle: "Domain"
+description: "Reference for Volo.Abp.Identity.Domain — IdentityUser, IdentityRole, OrganizationUnit, IdentityClaimType aggregates, the manager classes (IdentityUserManager, IdentityRoleManager, IdentitySecurityLogManager, IdentityLinkUserManager) and the data seeders."
+---
+
+The **`Volo.Abp.Identity.Domain`** package contains the [aggregate roots](../../framework/architecture/domain-driven-design/index.mdx), [domain services](../../framework/architecture/domain-driven-design/index.mdx) and repository abstractions for the Identity module. It is *persistence-agnostic* — concrete repository implementations ship in [`Volo.Abp.Identity.EntityFrameworkCore`](./identity-ef-core.mdx) and [`Volo.Abp.Identity.MongoDB`](./identity-mongodb.mdx).
+
+```csharp
+[DependsOn(
+    typeof(AbpDddDomainModule),
+    typeof(AbpIdentityDomainSharedModule),
+    typeof(AbpUsersDomainModule),
+    typeof(AbpMapperlyModule)
+)]
+public class AbpIdentityDomainModule : AbpModule { /* ... */ }
+```
+
+## Aggregates and entities
+
+| Type | Kind | Key | Notes |
+| --- | --- | --- | --- |
+| `IdentityUser` | `FullAuditedAggregateRoot<Guid>` | `Id` | Implements `IUser`, `IHasEntityVersion`. Owns `Roles`, `Claims`, `Logins`, `Tokens`, `OrganizationUnits`, `PasswordHistories`, `Passkeys`. |
+| `IdentityRole` | `AggregateRoot<Guid>` | `Id` | `IMultiTenant`, `IHasEntityVersion`, `IHasCreationTime`. Owns `Claims`. |
+| `IdentityClaimType` | `AggregateRoot<Guid>` | `Id` | Definitions for custom claims that can be attached to users/roles. |
+| `OrganizationUnit` | `FullAuditedAggregateRoot<Guid>` | `Id` | Hierarchical via materialised `Code` ("00001.00002"). Owns `Roles`. |
+| `IdentitySession` | `AggregateRoot<Guid>` | `Id` | Active sign-in session metadata used by the Sessions feature. |
+| `IdentitySecurityLog` | `AggregateRoot<Guid>` | `Id` | Append-only security audit log entry. |
+| `IdentityLinkUser` | `AggregateRoot<Guid>` | `Id` | Cross-account link between two users (e.g. tenant ↔ host). |
+| `IdentityUserDelegation` | `AggregateRoot<Guid>` | `Id` | Time-boxed delegation of one user's permissions to another. |
+| `IdentityUserClaim` | Owned entity | `Id` (int) | Child of `IdentityUser`. |
+| `IdentityRoleClaim` | Owned entity | `Id` (int) | Child of `IdentityRole`. |
+| `IdentityUserLogin` | Owned entity | composite | External login provider record. |
+| `IdentityUserToken` | Owned entity | composite | 2FA / token-provider tokens. |
+| `IdentityUserRole` | Owned entity | (UserId, RoleId) | Many-to-many join. |
+| `IdentityUserOrganizationUnit` | Owned entity | (UserId, OUId) | Many-to-many join. |
+| `IdentityUserPasswordHistory` | Owned entity | `Id` | Used by *prevent password reuse*. |
+| `IdentityUserPasskey` | Owned entity | `Id` | WebAuthn credential. |
+| `OrganizationUnitRole` | Owned entity | (OUId, RoleId) | Roles inherited through OU membership. |
+
+### `IdentityUser`
+
+```csharp
+public class IdentityUser : FullAuditedAggregateRoot<Guid>, IUser, IHasEntityVersion
+{
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual string UserName { get; protected internal set; }
+    public virtual string NormalizedUserName { get; protected internal set; }
+    public virtual string Name { get; set; }
+    public virtual string Surname { get; set; }
+    public virtual string Email { get; protected internal set; }
+    public virtual string NormalizedEmail { get; protected internal set; }
+    public virtual bool EmailConfirmed { get; protected internal set; }
+    public virtual string PasswordHash { get; protected internal set; }
+    public virtual string SecurityStamp { get; protected internal set; }
+    public virtual bool IsExternal { get; set; }
+    public virtual string PhoneNumber { get; protected internal set; }
+    public virtual bool PhoneNumberConfirmed { get; protected internal set; }
+    public virtual bool IsActive { get; protected internal set; }
+    public virtual bool TwoFactorEnabled { get; protected internal set; }
+    public virtual DateTimeOffset? LockoutEnd { get; protected internal set; }
+    public virtual bool LockoutEnabled { get; protected internal set; }
+    public virtual int AccessFailedCount { get; protected internal set; }
+    public virtual bool ShouldChangePasswordOnNextLogin { get; protected internal set; }
+    public virtual int EntityVersion { get; protected set; }
+    public virtual DateTimeOffset? LastPasswordChangeTime { get; protected set; }
+    public virtual DateTimeOffset? LastSignInTime { get; protected set; }
+
+    public virtual ICollection<IdentityUserRole> Roles { get; protected set; }
+    public virtual ICollection<IdentityUserClaim> Claims { get; protected set; }
+    public virtual ICollection<IdentityUserLogin> Logins { get; protected set; }
+    public virtual ICollection<IdentityUserToken> Tokens { get; protected set; }
+    public virtual ICollection<IdentityUserOrganizationUnit> OrganizationUnits { get; protected set; }
+    public virtual ICollection<IdentityUserPasswordHistory> PasswordHistories { get; protected set; }
+    public virtual ICollection<IdentityUserPasskey> Passkeys { get; protected set; }
+}
+```
+
+Most setters are `protected internal` — the aggregate exposes **explicit behavioural methods** rather than open property setters:
+
+| Method | Behaviour |
+| --- | --- |
+| `AddRole(Guid roleId)` / `RemoveRole(Guid roleId)` / `IsInRole(Guid roleId)` | Manages the `Roles` collection. |
+| `AddClaim(IGuidGenerator, Claim)` / `AddClaims(IGuidGenerator, IEnumerable<Claim>)` | Adds one or more user claims. |
+| `FindClaim(Claim)` / `ReplaceClaim(Claim, Claim)` / `RemoveClaim(Claim)` / `RemoveClaims(IEnumerable<Claim>)` | Reads / mutates user claims. |
+| `AddLogin(UserLoginInfo)` / `RemoveLogin(string loginProvider, string providerKey)` | External login bookkeeping. |
+| `FindToken(loginProvider, name)` / `SetToken(loginProvider, name, value)` / `RemoveToken(loginProvider, name)` | Token providers (2FA, recovery codes, etc.). |
+| `AddOrganizationUnit(Guid ouId)` / `RemoveOrganizationUnit(Guid ouId)` / `IsInOrganizationUnit(Guid ouId)` | OU membership. |
+| `AddPasswordHistory(string password)` | Records a password hash in the history for re-use prevention. |
+| `SetEmailConfirmed(bool confirmed)` | Allows trusted callers (the manager) to flip the flag. |
+
+`IsExternal` is `true` for users coming from an external login provider (OIDC, LDAP…). Some flows (most notably `ChangePassword`) will refuse external users using error code `IdentityErrorCodes.ExternalUserPasswordChange`.
+
+### `IdentityRole`
+
+```csharp
+public class IdentityRole : AggregateRoot<Guid>, IMultiTenant, IHasEntityVersion, IHasCreationTime
+{
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual string Name { get; protected internal set; }
+    public virtual string NormalizedName { get; protected internal set; }
+    public virtual ICollection<IdentityRoleClaim> Claims { get; protected set; }
+
+    public virtual bool IsDefault { get; set; }
+    public virtual bool IsStatic { get; set; }
+    public virtual bool IsPublic { get; set; }   // visible to other users
+    public virtual int EntityVersion { get; protected set; }
+    public virtual DateTime CreationTime { get; protected set; }
+}
+```
+
+- **`IsDefault`** — assigned to every new user automatically by `IdentityUserManager.AddDefaultRolesAsync`.
+- **`IsStatic`** — *cannot* be renamed or deleted (the manager throws `BusinessException` with `IdentityErrorCodes.StaticRoleRenaming` / `StaticRoleDeletion`). Typically used for `admin`.
+- **`IsPublic`** — visible to other users in pickers; private roles are hidden from non-administrators.
+
+Calling `ChangeName(string name)` raises an `IdentityRoleNameChangedEvent` so subscribers can keep denormalized data in sync.
+
+### `IdentityClaimType`
+
+```csharp
+public class IdentityClaimType : AggregateRoot<Guid>, IHasCreationTime
+{
+    public virtual string Name { get; protected set; }
+    public virtual bool Required { get; set; }
+    public virtual bool IsStatic { get; protected set; }
+    public virtual string Regex { get; set; }
+    public virtual string RegexDescription { get; set; }
+    public virtual string Description { get; set; }
+    public virtual IdentityClaimValueType ValueType { get; set; }   // String|Int|Boolean|DateTime
+    public virtual DateTime CreationTime { get; protected set; }
+}
+```
+
+Static claim types are seeded by the framework (e.g. `Name`, `Surname`, `Email`) and cannot be renamed/deleted (`IdentityErrorCodes.CanNotUpdateStaticClaimType`, `CanNotDeleteStaticClaimType`).
+
+### `OrganizationUnit`
+
+Hierarchical aggregate with a materialised path stored in `Code` (`"00001.00003.00002"`). The class exposes a battery of **static helpers** for working with codes — useful when implementing your own OU-aware queries.
+
+```csharp
+public class OrganizationUnit : FullAuditedAggregateRoot<Guid>, IMultiTenant, IHasEntityVersion
+{
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual Guid? ParentId { get; internal set; }
+    public virtual string Code { get; internal set; }      // materialised path
+    public virtual string DisplayName { get; set; }
+    public virtual int EntityVersion { get; set; }
+    public virtual ICollection<OrganizationUnitRole> Roles { get; protected set; }
+
+    public static string CreateCode(params int[] numbers);
+    public static string AppendCode(string parentCode, string childCode);
+    public static string GetRelativeCode(string code, string parentCode);
+    public static string CalculateNextCode(string code);
+    public static string GetLastUnitCode(string code);
+    public static string GetParentCode(string code);
+
+    public virtual void AddRole(Guid roleId);
+    public virtual void RemoveRole(Guid roleId);
+    public virtual bool IsInRole(Guid roleId);
+}
+```
+
+## Domain services
+
+The Identity module wraps every meaningful mutation behind a *manager* that adds multi-tenancy, validation, password history tracking, lockout management and security-log emission on top of the raw repository.
+
+### `IdentityUserManager`
+
+Inherits from `Microsoft.AspNetCore.Identity.UserManager<IdentityUser>` so the entire ASP.NET Core Identity surface (`AddPasswordAsync`, `CheckPasswordAsync`, `GenerateEmailConfirmationTokenAsync`, …) is available. The ABP-specific additions are:
+
+| Method | Purpose |
+| --- | --- |
+| `CreateAsync(IdentityUser user, string password, bool validatePassword)` | Like the standard `CreateAsync` but allows skipping password validation when seeding. |
+| `DeleteAsync(IdentityUser user)` override | Refuses to delete the *currently-logged-in* user (`IdentityErrorCodes.UserSelfDeletion`). |
+| `CallValidateUserAsync(IdentityUser user)` / `CallValidatePasswordAsync(IdentityUser user, string password)` | Exposes the internal validators for use in registration flows. |
+| `GetByIdAsync(Guid id)` | Strongly-typed lookup that throws `EntityNotFoundException` instead of returning `null`. |
+| `IsInOrganizationUnitAsync(Guid userId, Guid ouId)` / `IsInOrganizationUnitAsync(IdentityUser, OrganizationUnit)` | OU membership check. |
+| `AddToOrganizationUnitAsync(Guid userId, Guid ouId)` / `AddToOrganizationUnitAsync(IdentityUser, OrganizationUnit)` | Adds a user to an OU. Honours the `MaxUserMembershipCount` setting and throws `IdentityErrorCodes.MaxAllowedOuMembership` when exceeded. |
+| `RemoveFromOrganizationUnitAsync(...)` | Removes from a single OU. |
+| `SetOrganizationUnitsAsync(Guid userId, params Guid[] ouIds)` / `SetOrganizationUnitsAsync(IdentityUser, params Guid[])` | Replaces the full set of OUs. |
+| `AddDefaultRolesAsync(IdentityUser user)` | Adds all roles where `IsDefault == true`. |
+| `ShouldPeriodicallyChangePasswordAsync(IdentityUser)` | Returns `true` when the password is older than `Password.PasswordChangePeriodDays`. |
+| `ResetRecoveryCodesAsync(IdentityUser)` | Regenerates 2FA recovery codes. |
+| `SetEmailAsync(IdentityUser, string)` override | Enforces the `User.IsEmailUpdateEnabled` setting and writes to `LastSignInTime`/`SecurityStamp` correctly. |
+| `SetUserNameAsync(IdentityUser, string)` override | Enforces the `User.IsUserNameUpdateEnabled` setting. |
+| `UpdateRoleAsync(Guid sourceRoleId, Guid? targetRoleId)` | Bulk swap of one role for another across all users (used when a role is deleted). |
+| `UpdateOrganizationAsync(Guid sourceOuId, Guid? targetOuId)` | Bulk swap of OUs across all users. |
+| `ValidateUserNameAsync(string userName, Guid? userId = null)` | Checks uniqueness using the configured `IUserValidator<IdentityUser>` set. |
+| `GetRandomUserNameAsync(int length)` | Generates a random valid username (used for external sign-up). |
+| `GetUserNameFromEmailAsync(string email)` | Derives a username from an email. |
+
+`IdentityUserManager` also publishes `IdentityUserPasswordChanged` and writes `IdentitySecurityLog` rows for lockout / password / external-login events via the **security log store**.
+
+### `IdentityRoleManager`
+
+Inherits from `RoleManager<IdentityRole>`:
+
+```csharp
+public virtual Task<IdentityRole> GetByIdAsync(Guid id);
+public override Task<IdentityResult> SetRoleNameAsync(IdentityRole role, string name);
+public override Task<IdentityResult> DeleteAsync(IdentityRole role);
+```
+
+The overrides enforce the **static role guard** — `IsStatic == true` roles cannot be renamed (`IdentityErrorCodes.StaticRoleRenaming`) or deleted (`StaticRoleDeletion`). The `SetRoleNameAsync` override also raises `IdentityRoleNameChangedEvent` after the change is persisted so subscribers (e.g. permission management, OpenIddict) can update role-name references.
+
+### `IdentitySecurityLogManager`
+
+A small, transient service that buffers and persists `IdentitySecurityLog` entries.
+
+```csharp
+public class IdentitySecurityLogManager : ITransientDependency
+{
+    public IdentitySecurityLogManager(
+        IOptions<AbpSecurityLogOptions> securityLogOptions,
+        ICurrentTenant currentTenant,
+        IIdentitySecurityLogStore securityLogStore);
+
+    public async Task SaveAsync(IdentitySecurityLogContext context);
+}
+```
+
+Call `SaveAsync(new IdentitySecurityLogContext { Identity = "Identity", Action = "Login", UserName = ..., ... })` from any custom sign-in flow to drop a row into `AbpSecurityLogs`. The `AbpSecurityLogOptions.Enabled` and `ApplicationName` properties control whether and how entries are written.
+
+### `IdentityLinkUserManager`
+
+Manages **account linking** — for example connecting a tenant user to their host account, or one external IdP identity to a local user.
+
+```csharp
+public class IdentityLinkUserManager : DomainService
+{
+    public Task<List<IdentityLinkUser>> GetListAsync(
+        IdentityLinkUserInfo linkUserInfo,
+        bool includeIndirect = false,
+        int batchSize = 100 * 100,
+        CancellationToken cancellationToken = default);
+
+    public virtual Task LinkAsync(
+        IdentityLinkUserInfo source,
+        IdentityLinkUserInfo target,
+        CancellationToken cancellationToken = default);
+
+    public virtual Task<bool> IsLinkedAsync(
+        IdentityLinkUserInfo source,
+        IdentityLinkUserInfo target,
+        bool includeIndirect = false,
+        CancellationToken cancellationToken = default);
+
+    public virtual Task UnlinkAsync(
+        IdentityLinkUserInfo source,
+        IdentityLinkUserInfo target,
+        CancellationToken cancellationToken = default);
+
+    public virtual Task<string> GenerateLinkTokenAsync(
+        IdentityLinkUserInfo targetLinkUser,
+        string tokenPurpose,
+        CancellationToken cancellationToken = default);
+
+    public virtual Task<bool> VerifyLinkTokenAsync(
+        IdentityLinkUserInfo targetLinkUser,
+        string token,
+        string tokenPurpose,
+        CancellationToken cancellationToken = default);
+}
+```
+
+`IdentityLinkUserInfo` is a `(TenantId, UserId)` pair. `includeIndirect = true` traverses the link graph transitively (A → B → C). The token helpers issue short-lived tokens (`LinkUserTokenProviderConsts`) used to confirm an account-link request out-of-band.
+
+### Other managers worth knowing
+
+| Manager | Responsibility |
+| --- | --- |
+| `OrganizationUnitManager` | Create / move / delete OUs, materialise codes, prevent duplicate display names (`IdentityErrorCodes.DuplicateOrganizationUnitDisplayName`). |
+| `IdentityClaimTypeManager` | CRUD over `IdentityClaimType` aggregates, enforcing unique `Name` (`ClaimNameExist`) and the static-claim guard. |
+| `IdentityUserDelegationManager` | Manages time-boxed delegations and refuses self-delegation (`YouCannotDelegateYourself`). |
+
+## Repository abstractions
+
+| Interface | Notable methods |
+| --- | --- |
+| `IIdentityUserRepository` | `FindByNormalizedUserNameAsync`, `GetRoleNamesAsync(Guid id)`, `GetListAsync(sorting, max, skip, filter, ...)`, `GetCountAsync(filter, ...)`. |
+| `IIdentityRoleRepository` | `FindByNormalizedNameAsync`, `GetDefaultOnesAsync`, `GetListAsync(sorting, max, skip, filter, ...)`. |
+| `IIDentityClaimTypeRepository` | `FindByNameAsync`. |
+| `IOrganizationUnitRepository` | `GetListByParentAsync`, `GetChildrenAsync(code)`, `GetMembersAsync(ou, sorting, max, skip, filter)`. |
+| `IIdentitySecurityLogRepository` | `GetListAsync(filter, applicationName, identity, action, userName, ...)`. |
+| `IIdentityLinkUserRepository` | `GetListAsync(IdentityLinkUserInfo, includeIndirect)`. |
+| `IIdentityUserDelegationRepository` | `GetAllActiveDelegationsAsync(userId)`. |
+| `IIdentitySessionRepository` | `FindBySessionIdAsync(sessionId)`. |
+
+## Data seeding — `IdentityDataSeeder` / `IdentityDataSeedContributor`
+
+`IdentityDataSeedContributor` is an `IDataSeedContributor` that calls `IIdentityDataSeeder.SeedAsync(adminEmail, adminPassword, tenantId, adminUserId)`. The default implementation `IdentityDataSeeder`:
+
+1. Ensures an `admin` static role exists (`IsStatic = true`, `IsPublic = true`).
+2. Creates the `admin` user with the provided email & password if it does not already exist.
+3. Adds the admin role to the admin user.
+4. Returns an `IdentityDataSeedResult` describing what was created.
+
+You can replace `IIdentityDataSeeder` to customise the seed flow (e.g. seed additional default roles) without disturbing the contributor wiring.
+
+## Notable supporting types
+
+- `AbpIdentityErrorDescriber` — localised replacements for ASP.NET Core Identity's built-in error messages.
+- `AbpIdentityOptionsManager` — bridges `IOptions<IdentityOptions>` to the ABP setting system; rebuilds the options object whenever the relevant settings change.
+- `AbpIdentityUserValidator` — adds OU-scoped uniqueness rules on top of the default `UserValidator<IdentityUser>`.
+- `AbpUserClaimsPrincipalFactory` — emits the ABP claim names (`AbpClaimTypes.*`) and merges dynamic claims through `IdentityDynamicClaimsPrincipalContributor`.
+- `ExternalLoginProviderBase` / `ExternalLoginProviderWithPasswordBase` — base classes for plugging LDAP, Active Directory or other custom directories into the sign-in flow.
+- `UserEntityUpdatedOrDeletedEventHandler` — keeps `IdentitySecurityLog`, sessions, delegations and link-users tidy when a user is updated or deleted.
+
+Continue to the [Domain Shared](./identity-domain-shared.mdx) reference for the constants and enums every other layer depends on, or jump to [EF Core](./identity-ef-core.mdx) / [MongoDB](./identity-mongodb.mdx) to see how the repositories are implemented.

@@ -1,0 +1,241 @@
+---
+title: "Identity Module"
+sidebarTitle: "Identity Module"
+description: "Architecture overview of the ABP Identity Module — package layering, AddAbpIdentity wiring, IdentitySettingNames, IdentityPermissions and module dependency stack."
+---
+
+The **ABP Identity Module** (`Volo.Abp.Identity.*`) is a reusable, multi-tenant aware **user, role, organization unit, claim type, security log and session** management module built on top of **ASP.NET Core Identity**. It replaces the default `UserManager<TUser>`, `RoleManager<TRole>`, `IUserStore<TUser>` and `IRoleStore<TRole>` implementations with ABP-aware variants ([`IdentityUserManager`](./identity-domain.mdx#identityusermanager), [`IdentityRoleManager`](./identity-domain.mdx#identityrolemanager), [`IdentityUserStore`](./identity-domain.mdx), [`IdentityRoleStore`](./identity-domain.mdx)) that respect `ICurrentTenant`, multi-tenancy filters, dynamic claims, security stamps, organization units and the [permission management](../../framework/fundamentals/authorization/index.mdx) system.
+
+The module is split into the classic ABP **layered packages** (domain shared → domain → application contracts → application → HTTP API → HTTP API client) plus separate UI packages for **MVC Razor Pages** (`Web`), **Blazor WebAssembly** (`Blazor`) and **Blazor Server** (`Blazor.Server`), and persistence packages for **Entity Framework Core** and **MongoDB**.
+
+<Info>
+The Identity module is a foundational dependency of the [OpenIddict module](https://docs.abp.io/en/abp/latest/Modules/OpenIddict), the [Account module](https://docs.abp.io/en/abp/latest/Modules/Account) and the [Tenant Management module](https://docs.abp.io/en/abp/latest/Modules/Tenant-Management). Whenever you bootstrap a new ABP application with the CLI, these layers are already wired in.
+</Info>
+
+## Module dependency stack
+
+The Identity module is a textbook ABP module — each layer references only what is strictly necessary for its responsibilities. The diagram below illustrates the dependency direction (`A → B` means *A depends on B*):
+
+```mermaid
+graph TD
+    DS["Volo.Abp.Identity.Domain.Shared<br/>(consts, settings, enums, localization)"]
+    D["Volo.Abp.Identity.Domain<br/>(IdentityUser, IdentityRole, managers)"]
+    AC["Volo.Abp.Identity.Application.Contracts<br/>(IIdentityUserAppService, DTOs, permissions)"]
+    A["Volo.Abp.Identity.Application<br/>(IdentityUserAppService impl, DataSeedContributor)"]
+    H["Volo.Abp.Identity.HttpApi<br/>(IdentityUserController, IdentityRoleController)"]
+    HC["Volo.Abp.Identity.HttpApi.Client<br/>(dynamic & static client proxies)"]
+    EF["Volo.Abp.Identity.EntityFrameworkCore<br/>(IdentityDbContext, EfCore* repos)"]
+    MG["Volo.Abp.Identity.MongoDB<br/>(AbpIdentityMongoDbContext, Mongo* repos)"]
+    W["Volo.Abp.Identity.Web<br/>(Razor Pages, menus)"]
+    B["Volo.Abp.Identity.Blazor<br/>(shared Blazor components)"]
+    BS["Volo.Abp.Identity.Blazor.Server<br/>(server-side adapter)"]
+
+    D --> DS
+    AC --> DS
+    A --> D
+    A --> AC
+    H --> AC
+    HC --> AC
+    EF --> D
+    MG --> D
+    W --> AC
+    B --> AC
+    BS --> B
+```
+
+## Package layout
+
+| Package | Layer | Purpose |
+| --- | --- | --- |
+| [`Volo.Abp.Identity.Domain.Shared`](./identity-domain-shared.mdx) | Domain Shared | Constants (`IdentityUserConsts`, `IdentityRoleConsts`, `OrganizationUnitConsts`…), `IdentityErrorCodes`, `IdentitySettingNames`, `IdentityClaimValueType` enum, distributed event ETOs, localization. |
+| [`Volo.Abp.Identity.Domain`](./identity-domain.mdx) | Domain | Aggregate roots (`IdentityUser`, `IdentityRole`, `IdentityClaimType`, `OrganizationUnit`, `IdentitySession`, `IdentitySecurityLog`), managers (`IdentityUserManager`, `IdentityRoleManager`, `OrganizationUnitManager`, `IdentitySecurityLogManager`, `IdentityLinkUserManager`, `IdentityUserDelegationManager`, `IdentityClaimTypeManager`), repository interfaces and the `IdentityDataSeeder`. |
+| [`Volo.Abp.Identity.Application.Contracts`](./identity-application-contracts.mdx) | Application Contracts | App service interfaces, DTOs, `IdentityPermissions`, `IdentityPermissionDefinitionProvider`. |
+| [`Volo.Abp.Identity.Application`](./identity-application.mdx) | Application | `IdentityUserAppService`, `IdentityRoleAppService`, `IdentityUserLookupAppService`, `IdentityUserIntegrationService`, `IdentityDataSeedContributor`, Mapperly profiles. |
+| [`Volo.Abp.Identity.HttpApi`](./identity-http-api.mdx) | HTTP API | `IdentityUserController`, `IdentityRoleController`, `IdentityUserLookupController`, integration controllers. |
+| [`Volo.Abp.Identity.HttpApi.Client`](./identity-http-api-client.mdx) | HTTP API Client | Static *client proxies* auto-generated from the application service interfaces. |
+| [`Volo.Abp.Identity.EntityFrameworkCore`](./identity-ef-core.mdx) | Persistence | `IdentityDbContext`, `IIdentityDbContext`, EF Core repository implementations, `IdentityDbContextModelBuilderExtensions`. |
+| [`Volo.Abp.Identity.MongoDB`](./identity-mongodb.mdx) | Persistence | `AbpIdentityMongoDbContext`, `IAbpIdentityMongoDbContext`, Mongo repository implementations. |
+| [`Volo.Abp.Identity.Web`](./identity-web.mdx) | UI (MVC) | Razor Pages under `Pages/Identity/Users` and `Pages/Identity/Roles`, `AbpIdentityWebMainMenuContributor`. |
+| [`Volo.Abp.Identity.Blazor`](./identity-blazor.mdx) | UI (Blazor) | Shared Blazor components (`UserManagement.razor`, `RoleManagement.razor`) targeted at WebAssembly and Server. |
+| [`Volo.Abp.Identity.Blazor.Server`](./identity-blazor-server.mdx) | UI (Blazor Server) | Server-side adapter module that bundles `Volo.Abp.Identity.Blazor` with permission management server bits. |
+
+## `AbpIdentityServiceCollectionExtensions`
+
+`AbpIdentityDomainModule.ConfigureServices` calls `services.AddAbpIdentity(...)` to register the ABP-aware ASP.NET Core Identity stack. The extension lives under the standard `Microsoft.Extensions.DependencyInjection` namespace so it composes with `AddIdentityCore` / `AddRoles` naturally.
+
+```csharp
+public static class AbpIdentityServiceCollectionExtensions
+{
+    public static IdentityBuilder AddAbpIdentity(this IServiceCollection services)
+        => services.AddAbpIdentity(setupAction: null);
+
+    public static IdentityBuilder AddAbpIdentity(
+        this IServiceCollection services,
+        Action<IdentityOptions> setupAction)
+    {
+        services.TryAddScoped<IdentityRoleManager>();
+        services.TryAddScoped(typeof(RoleManager<IdentityRole>),
+            p => p.GetService(typeof(IdentityRoleManager)));
+
+        services.TryAddScoped<IdentityUserManager>();
+        services.TryAddScoped(typeof(UserManager<IdentityUser>),
+            p => p.GetService(typeof(IdentityUserManager)));
+
+        services.TryAddScoped<IdentityUserStore>();
+        services.TryAddScoped(typeof(IUserStore<IdentityUser>),
+            p => p.GetService(typeof(IdentityUserStore)));
+
+        services.TryAddScoped<IdentityRoleStore>();
+        services.TryAddScoped(typeof(IRoleStore<IdentityRole>),
+            p => p.GetService(typeof(IdentityRoleStore)));
+
+        return services
+            .AddIdentityCore<IdentityUser>(setupAction)
+            .AddRoles<IdentityRole>()
+            .AddClaimsPrincipalFactory<AbpUserClaimsPrincipalFactory>();
+    }
+}
+```
+
+The returned `IdentityBuilder` is **stashed as an `ObjectAccessor`** so other modules (most notably the `Account` module which wires sign-in cookies and the token providers) can resume configuration without having to reach back into `IServiceCollection`. Pre-configured actions registered with `PreConfigure<IdentityBuilder>(...)` are executed once the builder exists, which lets satellite modules add things like `AddDefaultTokenProviders()` or `AddPasskey()` from a `PreConfigureServices` hook.
+
+## `AbpIdentityDomainModule.ConfigureServices` highlights
+
+The domain module wires four major concerns:
+
+1. **Mapperly object mapper** — registers `AbpIdentityDomainMappers` so entities can map to their distributed-event ETOs.
+2. **Distributed entity events** — adds ETO mappings (`IdentityUser → UserEto`, `IdentityRole → IdentityRoleEto`, `OrganizationUnit → OrganizationUnitEto`, `IdentityClaimType → IdentityClaimTypeEto`) and registers `AutoEventSelectors` so create/update/delete of users and roles are auto-published to the distributed event bus.
+3. **ASP.NET Core Identity defaults** — overrides claim type names with `AbpClaimTypes.UserId`, `UserName`, `Role`, `Email` so any code using `ClaimsPrincipal` extensions sees ABP's canonical claim names.
+4. **Dynamic identity options** — registers `AbpIdentityOptionsManager` as the active `IOptions<IdentityOptions>` so password / lockout / sign-in / user policies are pulled from the [setting system](../../framework/fundamentals/settings.mdx) at runtime rather than baked in.
+
+```csharp
+[DependsOn(
+    typeof(AbpDddDomainModule),
+    typeof(AbpIdentityDomainSharedModule),
+    typeof(AbpUsersDomainModule),
+    typeof(AbpMapperlyModule)
+)]
+public class AbpIdentityDomainModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMapperlyObjectMapper<AbpIdentityDomainModule>();
+
+        Configure<AbpDistributedEntityEventOptions>(options =>
+        {
+            options.EtoMappings.Add<IdentityUser, UserEto>(typeof(AbpIdentityDomainModule));
+            options.EtoMappings.Add<IdentityClaimType, IdentityClaimTypeEto>(typeof(AbpIdentityDomainModule));
+            options.EtoMappings.Add<IdentityRole, IdentityRoleEto>(typeof(AbpIdentityDomainModule));
+            options.EtoMappings.Add<OrganizationUnit, OrganizationUnitEto>(typeof(AbpIdentityDomainModule));
+
+            options.AutoEventSelectors.Add<IdentityUser>();
+            options.AutoEventSelectors.Add<IdentityRole>();
+        });
+
+        var identityBuilder = context.Services.AddAbpIdentity(options =>
+        {
+            options.User.RequireUniqueEmail = true;
+        });
+
+        context.Services.AddObjectAccessor(identityBuilder);
+        context.Services.ExecutePreConfiguredActions(identityBuilder);
+
+        Configure<IdentityOptions>(options =>
+        {
+            options.ClaimsIdentity.UserIdClaimType = AbpClaimTypes.UserId;
+            options.ClaimsIdentity.UserNameClaimType = AbpClaimTypes.UserName;
+            options.ClaimsIdentity.RoleClaimType = AbpClaimTypes.Role;
+            options.ClaimsIdentity.EmailClaimType = AbpClaimTypes.Email;
+        });
+
+        context.Services.AddAbpDynamicOptions<IdentityOptions, AbpIdentityOptionsManager>();
+    }
+}
+```
+
+## Settings — `IdentitySettingNames`
+
+The Identity module surfaces every dynamic `IdentityOptions` knob as an ABP **setting** so it can be edited per-tenant at runtime. The full key list (`Abp.Identity.<area>.<name>`):
+
+### Password — `IdentitySettingNames.Password`
+
+| Key | Maps to | Description |
+| --- | --- | --- |
+| `Abp.Identity.Password.RequiredLength` | `IdentityOptions.Password.RequiredLength` | Minimum password length. |
+| `Abp.Identity.Password.RequiredUniqueChars` | `Password.RequiredUniqueChars` | Minimum number of distinct characters. |
+| `Abp.Identity.Password.RequireNonAlphanumeric` | `Password.RequireNonAlphanumeric` | Requires at least one non-alphanumeric character. |
+| `Abp.Identity.Password.RequireLowercase` | `Password.RequireLowercase` | Requires at least one lowercase letter. |
+| `Abp.Identity.Password.RequireUppercase` | `Password.RequireUppercase` | Requires at least one uppercase letter. |
+| `Abp.Identity.Password.RequireDigit` | `Password.RequireDigit` | Requires at least one digit. |
+| `Abp.Identity.Password.ForceUsersToPeriodicallyChangePassword` | (custom) | If true, the user must change password every `PasswordChangePeriodDays` days. |
+| `Abp.Identity.Password.PasswordChangePeriodDays` | (custom) | Period in days for the rule above. |
+| `Abp.Identity.Password.EnablePreventPasswordReuse` | (custom) | If true, the user cannot reuse one of the last N passwords. |
+| `Abp.Identity.Password.PreventPasswordReuseCount` | (custom) | Number of previous passwords kept in `IdentityUserPasswordHistory`. |
+
+### Lockout — `IdentitySettingNames.Lockout`
+
+| Key | Maps to |
+| --- | --- |
+| `Abp.Identity.Lockout.AllowedForNewUsers` | `IdentityOptions.Lockout.AllowedForNewUsers` |
+| `Abp.Identity.Lockout.LockoutDuration` | `IdentityOptions.Lockout.DefaultLockoutTimeSpan` (minutes) |
+| `Abp.Identity.Lockout.MaxFailedAccessAttempts` | `IdentityOptions.Lockout.MaxFailedAccessAttempts` |
+
+### Sign-In — `IdentitySettingNames.SignIn`
+
+| Key | Maps to |
+| --- | --- |
+| `Abp.Identity.SignIn.RequireConfirmedEmail` | `IdentityOptions.SignIn.RequireConfirmedEmail` |
+| `Abp.Identity.SignIn.RequireEmailVerificationToRegister` | (Account-module specific) |
+| `Abp.Identity.SignIn.EnablePhoneNumberConfirmation` | (Account-module specific) |
+| `Abp.Identity.SignIn.RequireConfirmedPhoneNumber` | `IdentityOptions.SignIn.RequireConfirmedPhoneNumber` |
+
+### User & OU
+
+| Key | Description |
+| --- | --- |
+| `Abp.Identity.User.IsUserNameUpdateEnabled` | Allow editing username after registration. |
+| `Abp.Identity.User.IsEmailUpdateEnabled` | Allow editing email after registration. |
+| `Abp.Identity.OrganizationUnit.MaxUserMembershipCount` | Max OUs a single user can belong to. |
+
+## Permissions — `IdentityPermissions`
+
+```csharp
+public static class IdentityPermissions
+{
+    public const string GroupName = "AbpIdentity";
+
+    public static class Roles
+    {
+        public const string Default            = GroupName + ".Roles";
+        public const string Create             = Default + ".Create";
+        public const string Update             = Default + ".Update";
+        public const string Delete             = Default + ".Delete";
+        public const string ManagePermissions  = Default + ".ManagePermissions";
+    }
+
+    public static class Users
+    {
+        public const string Default            = GroupName + ".Users";
+        public const string Create             = Default + ".Create";
+        public const string Update             = Default + ".Update";
+        public const string Delete             = Default + ".Delete";
+        public const string ManagePermissions  = Default + ".ManagePermissions";
+        public const string ManageRoles        = Update + ".ManageRoles";
+    }
+
+    public static class UserLookup
+    {
+        public const string Default = GroupName + ".UserLookup";
+    }
+}
+```
+
+Notable: `Users.ManageRoles` is **a child of `Users.Update`**, not of `Users.Default`. This means revoking *Edit* on a user automatically revokes *ManageRoles*. The `UserLookup` permission is bound to the `ClientPermissionValueProvider` so it is granted to **client applications** (machine-to-machine) rather than to individual users — this is what allows microservices to look up users by name/email through the integration endpoint without having a logged-in subject.
+
+## Where to go next
+
+- [Domain layer](./identity-domain.mdx) — entities and the manager APIs you can call from your own domain services.
+- [Application layer](./identity-application.mdx) — app services and DTOs you would call from `IIdentityUserAppService` / `IIdentityRoleAppService`.
+- [HTTP API](./identity-http-api.mdx) — REST endpoints exposed under `/api/identity/users` and `/api/identity/roles`.
+- [EF Core](./identity-ef-core.mdx) / [MongoDB](./identity-mongodb.mdx) — picking a persistence provider.
+- [Web UI](./identity-web.mdx) / [Blazor UI](./identity-blazor.mdx) — the bundled administration pages.

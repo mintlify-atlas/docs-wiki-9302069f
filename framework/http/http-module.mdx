@@ -1,0 +1,343 @@
+---
+title: "HTTP Module"
+description: "Volo.Abp.Http hosts the API description modeling system and the proxy-scripting pipeline that powers ABP's dynamic JavaScript client proxies."
+sidebarTitle: "HTTP Module"
+keywords: ["ABP HTTP", "Volo.Abp.Http", "ProxyScripting", "ApplicationApiDescriptionModel", "JQueryProxyScriptGenerator"]
+---
+
+## Overview
+
+`Volo.Abp.Http` is the foundation package that two distinct subsystems sit on top of:
+
+1. **API Description Modeling** — a serialisable representation of every controller/action that ABP exposes via HTTP. The same model drives Swagger augmentation, the static (`generate-proxy.json`) and dynamic client proxies, and the JavaScript proxy generators.
+2. **Proxy Scripting** — a pluggable pipeline that turns the API description model into client code (today: jQuery; tomorrow: anything you register).
+
+The package is tiny on the wire — it only contains POCOs, helpers, and the registration of the default script generator — but virtually every higher-level ABP HTTP feature consumes one of its types.
+
+<Info>
+The companion abstractions assembly `Volo.Abp.Http.Abstractions` carries only the empty `AbpHttpAbstractionsModule`, `ClientProxyExceptionEventData`, and `AbpApiDescriptionModelOptions`. Reference it from contracts/abstractions projects that must avoid pulling in JSON or minification dependencies.
+</Info>
+
+## Module Registration
+
+`AbpHttpModule` depends on the abstractions, JSON, and minification modules and registers the jQuery generator into `AbpApiProxyScriptingOptions`:
+
+```csharp
+[DependsOn(typeof(AbpHttpAbstractionsModule))]
+[DependsOn(typeof(AbpJsonModule))]
+[DependsOn(typeof(AbpMinifyModule))]
+public class AbpHttpModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpApiProxyScriptingOptions>(options =>
+        {
+            options.Generators[JQueryProxyScriptGenerator.Name] =
+                typeof(JQueryProxyScriptGenerator);
+        });
+    }
+}
+```
+
+`AbpHttpAbstractionsModule` itself is an empty marker module — it exists so the modeling/event types can be referenced from places that must not depend on `Newtonsoft.Json` or any of the minifiers.
+
+## Constants and Helpers
+
+### `AbpHttpConsts`
+
+| Constant | Value | Used by |
+| -------- | ----- | ------- |
+| `AbpErrorFormat` | `"_AbpErrorFormat"` | Response-header flag that tells the client to deserialise the body as `RemoteServiceErrorResponse`. |
+| `AbpTenantResolveError` | `"Abp-Tenant-Resolve-Error"` | Header emitted when tenant resolution fails so clients can surface a meaningful error. |
+
+### `HttpMethodHelper`
+
+`HttpMethodHelper` is what makes ABP's "convention over configuration" work — `Get…`, `Create…`, `Update…`, `Delete…`, and `Patch…` methods are mapped to the matching verb without an attribute.
+
+```csharp
+public static class HttpMethodHelper
+{
+    public const string DefaultHttpVerb = "POST";
+
+    public static Dictionary<string, string[]> ConventionalPrefixes { get; set; } = new()
+    {
+        { "GET",    new[] { "GetList", "GetAll", "Get" } },
+        { "PUT",    new[] { "Put", "Update" } },
+        { "DELETE", new[] { "Delete", "Remove" } },
+        { "POST",   new[] { "Create", "Add", "Insert", "Post" } },
+        { "PATCH",  new[] { "Patch" } }
+    };
+
+    public static string GetConventionalVerbForMethodName(string methodName);
+    public static string RemoveHttpMethodPrefix(string methodName, string httpMethod);
+    public static HttpMethod ConvertToHttpMethod(string? httpMethod);
+}
+```
+
+`ConvertToHttpMethod` recognises `GET`, `POST`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`, `HEAD`, and `PATCH`. Unknown verbs throw `AbpException("Unknown HTTP METHOD: …")`.
+
+<Tip>
+The dictionary is a *static* mutable property — you can extend it during module configuration (e.g. to map `Replace…` to `PUT`). Do it once at startup; mutations after the host is built are not thread-safe.
+</Tip>
+
+## API Description Modeling
+
+Every ABP service/action that is exposed via HTTP has a sister POCO under `Volo.Abp.Http.Modeling`. The hierarchy mirrors the ASP.NET Core MVC model:
+
+```
+ApplicationApiDescriptionModel
+├── Modules : IDictionary<string, ModuleApiDescriptionModel>
+│   └── Controllers : IDictionary<string, ControllerApiDescriptionModel>
+│       ├── Interfaces : List<ControllerInterfaceApiDescriptionModel>
+│       │   └── Methods : InterfaceMethodApiDescriptionModel[]
+│       │       ├── ParametersOnMethod : MethodParameterApiDescriptionModel[]
+│       │       └── ReturnValue       : ReturnValueApiDescriptionModel
+│       └── Actions : IDictionary<string, ActionApiDescriptionModel>
+│           ├── ParametersOnMethod : MethodParameterApiDescriptionModel[]
+│           ├── Parameters        : ParameterApiDescriptionModel[]
+│           └── ReturnValue       : ReturnValueApiDescriptionModel
+└── Types   : IDictionary<string, TypeApiDescriptionModel>
+                  ├── Properties : PropertyApiDescriptionModel[]
+                  └── BaseType / EnumNames / EnumValues / GenericArguments
+```
+
+### Type reference
+
+| Type | Purpose | Key members |
+| ---- | ------- | ----------- |
+| `ApplicationApiDescriptionModel` | Root document for the whole application. | `Modules`, `Types`, `Create()`, `AddModule()`, `GetOrAddModule()`, `CreateSubModel()` |
+| `ApplicationApiDescriptionModelRequestDto` | Input DTO for the `IApiDescriptionModelProvider`. | `IncludeTypes : bool` |
+| `ModuleApiDescriptionModel` | Logical grouping under a `RootPath` (default `"app"`) and `RemoteServiceName` (default `"Default"`). | `Controllers`, `Create()`, `AddController()`, `GetControllerOrNull()` |
+| `ControllerApiDescriptionModel` | A controller / app service. | `ControllerName`, `ControllerGroupName`, `IsRemoteService`, `IsIntegrationService`, `ApiVersion`, `Type`, `Interfaces`, `Actions` |
+| `ControllerInterfaceApiDescriptionModel` | Application-service interface implemented by a controller, used for client proxy matching. | `Type`, `Name`, `Methods` |
+| `InterfaceMethodApiDescriptionModel` | Method declared on an interface. | `Name`, `ParametersOnMethod`, `ReturnValue` |
+| `ActionApiDescriptionModel` | Single MVC action. | `UniqueName`, `Name`, `HttpMethod`, `Url`, `SupportedVersions`, `ParametersOnMethod`, `Parameters`, `ReturnValue`, `AllowAnonymous`, `ImplementFrom` |
+| `ParameterApiDescriptionModel` | A *bound* parameter (after MVC model binding). | `NameOnMethod`, `Name`, `JsonName`, `Type`, `TypeSimple`, `IsOptional`, `DefaultValue`, `ConstraintTypes`, `BindingSourceId`, `DescriptorName` |
+| `MethodParameterApiDescriptionModel` | A *physical* method-parameter (reflection-faithful). | `Name`, `TypeAsString`, `Type`, `TypeSimple`, `IsOptional`, `DefaultValue` |
+| `ReturnValueApiDescriptionModel` | Unwrapped (`Task<T>` → `T`) return type. | `Type`, `TypeSimple`, `Create(Type)` |
+| `TypeApiDescriptionModel` | Schema description of a DTO type. | `BaseType`, `IsEnum`, `EnumNames`, `EnumValues`, `GenericArguments`, `Properties` |
+| `PropertyApiDescriptionModel` | DTO property with validation metadata. | `Name`, `JsonName`, `Type`, `TypeSimple`, `IsRequired`, `MinLength`, `MaxLength`, `Minimum`, `Maximum`, `Regex`, `IsNullable` |
+| `IApiDescriptionModelProvider` | Abstraction that produces an `ApplicationApiDescriptionModel`. Implemented by `AspNetCoreApiDescriptionModelProvider`. | `CreateApiModel(ApplicationApiDescriptionModelRequestDto)` |
+| `ApiTypeNameHelper` | Builds the `TypeSimple` strings (`{string:[Foo]}`, etc.) used as cross-language type identifiers. | `GetTypeName(Type)`, `GetSimpleTypeName(Type)` |
+
+### `ActionApiDescriptionModel.Create`
+
+```csharp
+public static ActionApiDescriptionModel Create(
+    string uniqueName,
+    MethodInfo method,
+    string url,
+    string? httpMethod,
+    IList<string> supportedVersions,
+    bool? allowAnonymous = null,
+    string? implementFrom = null);
+```
+
+`UniqueName` is the key that ABP's proxies use to look up an action. The convention is:
+
+```
+{ServiceTypeFullName}.{MethodName}.{Parameter1Type}-{Parameter2Type}-…
+```
+
+Both static and dynamic proxies build the same string and call `ClientProxyApiDescriptionFinder.FindAction(uniqueName)`.
+
+### `ParameterApiDescriptionModel.BindingSourceId`
+
+`BindingSourceId` matches one of the constants on `ParameterBindingSources`:
+
+| Value | Meaning |
+| ----- | ------- |
+| `"ModelBinding"` | Default MVC binding (typically query string). |
+| `"Query"` | Bound from the query string (`[FromQuery]`). |
+| `"Body"` | Bound from the JSON body (`[FromBody]`). |
+| `"Path"` | Route value (`[FromRoute]`). |
+| `"Form"` | Form data (`[FromForm]`). |
+| `"FormFile"` | File upload. |
+| `"Header"` | HTTP header (`[FromHeader]`). |
+| `"Custom"` | Custom binder. |
+| `"Services"` | DI-resolved (`[FromServices]`); excluded from the wire. |
+
+Client proxies use this to decide where to inject a value at call time (URL, body, query string, header).
+
+### `AbpApiDescriptionModelOptions` (abstractions)
+
+The provider ignores interfaces listed here when scanning a controller's `Interfaces` collection:
+
+```csharp
+public class AbpApiDescriptionModelOptions
+{
+    public HashSet<Type> IgnoredInterfaces { get; } = new()
+    {
+        typeof(ITransientDependency),
+        typeof(ISingletonDependency),
+        typeof(IDisposable),
+        typeof(IAvoidDuplicateCrossCuttingConcerns)
+    };
+}
+```
+
+Add types here when you don't want a marker interface to show up as a `ControllerInterfaceApiDescriptionModel`.
+
+### `ClientProxyExceptionEventData` (abstractions)
+
+Published on the local event bus by every client-proxy that receives a non-success response. Subscribe to it to surface centralised UX (e.g. show a logout dialog when a `401` arrives):
+
+```csharp
+public class ClientProxyExceptionEventData
+{
+    public int?    StatusCode       { get; set; }
+    public string? ReasonPhrase     { get; set; }
+    public string? Error            { get; set; }
+    public string? ErrorDescription { get; set; }
+    public string? ErrorUri         { get; set; }
+}
+```
+
+`Error`/`ErrorDescription`/`ErrorUri` are parsed out of the `WWW-Authenticate` header so OAuth challenges (`error="invalid_token", error_description="The token expired"`) round-trip cleanly.
+
+## Proxy Scripting Pipeline
+
+Proxy scripting turns the API description model into runnable client code. The default generator emits jQuery-style functions (`abp.services.app.foo.bar(input)`), but the pipeline is open — you can register your own generator under any name and request it via the `?type=…` query string of `/api/abp/api-definition`-style endpoints.
+
+```mermaid
+flowchart LR
+    A[HTTP GET /api/abp/service-proxy-script?type=jquery] --> B[IProxyScriptManager]
+    B --> C{Cache hit?}
+    C -- yes --> D[Return cached script]
+    C -- no --> E[IApiDescriptionModelProvider.CreateApiModel]
+    E --> F[ApplicationApiDescriptionModel]
+    F --> G[Resolve IProxyScriptGenerator by name]
+    G --> H[generator.CreateScript(model)]
+    H --> I[IProxyScriptManagerCache.Set]
+    I --> D
+```
+
+### `IProxyScriptManager` / `ProxyScriptManager`
+
+```csharp
+public interface IProxyScriptManager
+{
+    string GetScript(ProxyScriptingModel scriptingModel);
+}
+```
+
+`ProxyScriptManager` is `ITransientDependency`. Its `GetScript` honours `ProxyScriptingModel.UseCache`:
+
+```csharp
+public string GetScript(ProxyScriptingModel scriptingModel)
+{
+    var cacheKey = CreateCacheKey(scriptingModel);
+
+    if (scriptingModel.UseCache)
+        return _cache.GetOrAdd(cacheKey, () => CreateScript(scriptingModel));
+
+    var script = CreateScript(scriptingModel);
+    _cache.Set(cacheKey, script);
+    return script;
+}
+```
+
+The cache key is the MD5 of the serialised request — so filtering down to a single controller produces a different cache entry than the full document.
+
+### `ProxyScriptingModel`
+
+| Property | Purpose |
+| -------- | ------- |
+| `GeneratorType` | Generator name (e.g. `"jquery"`). |
+| `Modules` | Optional comma-separated module filter. |
+| `Controllers` | Optional comma-separated controller filter. |
+| `Actions` | Optional comma-separated action filter. |
+| `UseCache` | When `false`, force regeneration but still update the cache. |
+| `Properties` | Free-form bag of generator-specific options. |
+| `IsPartialRequest()` | Returns `true` if any of `Modules`/`Controllers`/`Actions` is set. |
+
+When `IsPartialRequest()` is true, `ApplicationApiDescriptionModel.CreateSubModel(…)` is invoked to drop modules/controllers/actions outside the requested set.
+
+### Generators
+
+| Type | Description |
+| ---- | ----------- |
+| `IProxyScriptGenerator` | Single-method interface: `string CreateScript(ApplicationApiDescriptionModel model)`. |
+| `JQueryProxyScriptGenerator` (`Name = "jquery"`) | Default generator. Produces `abp.services.{module}.{controller}.{action} = function(…)` helpers. |
+| `DynamicJavaScriptProxyOptions` | Module-level switch. `DisabledModules.Add("custom")` suppresses script generation for the named module. |
+| `ProxyScriptingHelper` | Static helpers for URL templating and JS escaping. |
+| `ProxyScriptingJsFuncHelper` | Builds the `function(input){ … }` body. |
+| `AbpApiProxyScriptingConfiguration` | Static configuration entry-point (legacy). |
+
+### Registering a custom generator
+
+```csharp
+public class MyGenerator : IProxyScriptGenerator, ITransientDependency
+{
+    public const string Name = "axios";
+
+    public string CreateScript(ApplicationApiDescriptionModel model) =>
+        // … emit JS/TS …
+        ;
+}
+
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    Configure<AbpApiProxyScriptingOptions>(options =>
+    {
+        options.Generators[MyGenerator.Name] = typeof(MyGenerator);
+    });
+}
+```
+
+`ProxyScriptManager.CreateScript` resolves the generator from a child scope:
+
+```csharp
+using (var scope = _serviceProvider.CreateScope())
+{
+    return scope.ServiceProvider
+        .GetRequiredService(generatorType)
+        .As<IProxyScriptGenerator>()
+        .CreateScript(apiModel);
+}
+```
+
+so transient or scoped generator dependencies are disposed correctly per script-build.
+
+### Caching
+
+`IProxyScriptManagerCache` is implemented by `ProxyScriptManagerCache` (a singleton). It exposes:
+
+```csharp
+string? GetOrAdd(string cacheKey, Func<string> factory);
+void Set(string cacheKey, string script);
+```
+
+Backed by an in-process `ConcurrentDictionary`. To clear (e.g. after a hot-reload), resolve `IProxyScriptManagerCache` and reset the entry yourself — there is no public API.
+
+## End-to-end example
+
+Consume the model directly to build your own diagnostic page:
+
+```csharp
+public class ApiInspectorPageModel : AbpPageModel
+{
+    private readonly IApiDescriptionModelProvider _provider;
+
+    public ApiInspectorPageModel(IApiDescriptionModelProvider provider) =>
+        _provider = provider;
+
+    public ApplicationApiDescriptionModel Model { get; private set; } = default!;
+
+    public void OnGet()
+    {
+        Model = _provider.CreateApiModel(new ApplicationApiDescriptionModelRequestDto
+        {
+            IncludeTypes = true
+        });
+    }
+}
+```
+
+Render `Model.Modules` → `Controllers` → `Actions` to inspect every endpoint your app exposes — including its `UniqueName`, `HttpMethod`, `Url`, parameter binding sources, and version metadata.
+
+## See also
+
+- [HTTP Client](./http-client) — uses the same modeling types to dispatch outgoing calls.
+- [Remote Services](./remote-services) — configures the `BaseUrl`/`Version` consumed by the proxies.
+- [API Versioning](./api-versioning) — the abstraction backing `ActionApiDescriptionModel.SupportedVersions`.

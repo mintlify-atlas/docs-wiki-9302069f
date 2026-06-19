@@ -1,0 +1,682 @@
+---
+title: "Volo.Abp.Ddd.Application"
+sidebarTitle: "App Services"
+description: "ApplicationService, CrudAppService, ReadOnlyAppService, and the abstract Key* variants — the heart of ABP's HTTP-API surface and the implementation of the contracts in Volo.Abp.Ddd.Application.Contracts."
+---
+
+## Purpose
+
+`Volo.Abp.Ddd.Application` implements the contracts declared in
+[`Volo.Abp.Ddd.Application.Contracts`](/framework/ddd/application-contracts). It ships five base
+classes — `ApplicationService`, plus four generic families (`ReadOnlyAppService`, `CrudAppService`,
+`AbstractKeyReadOnlyAppService`, `AbstractKeyCrudAppService`) — that together cover every
+common CRUD-shaped HTTP endpoint and integrate with:
+
+- the [unit of work](/flows/unit-of-work-and-transactions),
+- [object mapping](/framework/ddd/object-mapping),
+- authorization, multi-tenancy, current user, current tenant,
+- localization,
+- features and global features,
+- guid generation for new entities.
+
+## `ApplicationService` — the universal base
+
+```csharp Volo/Abp/Application/Services/ApplicationService.cs
+public abstract class ApplicationService :
+    IApplicationService,
+    IAvoidDuplicateCrossCuttingConcerns,
+    IValidationEnabled,
+    IUnitOfWorkEnabled,
+    IAuditingEnabled,
+    IGlobalFeatureCheckingEnabled,
+    ITransientDependency
+{
+    public IAbpLazyServiceProvider LazyServiceProvider { get; set; } = default!;
+
+    [Obsolete("Use LazyServiceProvider instead.")]
+    public IServiceProvider ServiceProvider { get; set; } = default!;
+
+    public static string[] CommonPostfixes { get; set; }
+        = { "AppService", "ApplicationService", "Service" };
+
+    public List<string> AppliedCrossCuttingConcerns { get; } = new();
+
+    protected IUnitOfWorkManager UnitOfWorkManager
+        => LazyServiceProvider.LazyGetRequiredService<IUnitOfWorkManager>();
+    protected IAsyncQueryableExecuter AsyncExecuter
+        => LazyServiceProvider.LazyGetRequiredService<IAsyncQueryableExecuter>();
+
+    protected Type? ObjectMapperContext { get; set; }
+    protected IObjectMapper ObjectMapper => LazyServiceProvider.LazyGetService<IObjectMapper>(
+        provider => ObjectMapperContext == null
+            ? provider.GetRequiredService<IObjectMapper>()
+            : (IObjectMapper)provider.GetRequiredService(
+                typeof(IObjectMapper<>).MakeGenericType(ObjectMapperContext)));
+
+    protected IGuidGenerator     GuidGenerator     => ...;
+    protected ILoggerFactory     LoggerFactory     => ...;
+    protected ICurrentTenant     CurrentTenant     => ...;
+    protected IDataFilter        DataFilter        => ...;
+    protected ICurrentUser       CurrentUser       => ...;
+    protected ISettingProvider   SettingProvider   => ...;
+    protected IClock             Clock             => ...;
+    protected IAuthorizationService AuthorizationService => ...;
+    protected IFeatureChecker    FeatureChecker    => ...;
+    protected IStringLocalizerFactory StringLocalizerFactory => ...;
+
+    protected IStringLocalizer L { get { ... } }
+    protected Type? LocalizationResource { get { ... } set { ... } }
+    protected IUnitOfWork? CurrentUnitOfWork => UnitOfWorkManager?.Current;
+    protected ILogger Logger => ...;
+
+    protected virtual async Task CheckPolicyAsync(string? policyName)
+    {
+        if (string.IsNullOrEmpty(policyName)) return;
+        await AuthorizationService.CheckAsync(policyName!);
+    }
+
+    protected virtual IStringLocalizer CreateLocalizer() { ... }
+}
+```
+
+A lot is happening in this declaration — let's break it down.
+
+### Marker interfaces
+
+| Marker | Effect on the framework |
+| --- | --- |
+| `IApplicationService` | Auto-registered as transient; picked up by the conventional registrar. |
+| `IAvoidDuplicateCrossCuttingConcerns` | The interceptor pipeline checks `AppliedCrossCuttingConcerns` to avoid double-applying validation/audit/UoW when the service calls another `IApplicationService`. |
+| `IValidationEnabled` | The validation interceptor runs on every method (FluentValidation + DataAnnotations). |
+| `IUnitOfWorkEnabled` | Every method is wrapped in an `IUnitOfWork` automatically. |
+| `IAuditingEnabled` | Method calls produce audit-log entries when the audit log module is installed. |
+| `IGlobalFeatureCheckingEnabled` | `[RequiresGlobalFeature]` attributes on methods are honored. |
+| `ITransientDependency` | DI registration mode. |
+
+### Lazy service properties
+
+Every dependency is resolved through `IAbpLazyServiceProvider.LazyGet*` — services are
+resolved **on first access**, not at construction time. This keeps subclass constructors tiny
+and means an `ApplicationService` does not pay the cost of resolving (for example)
+`IAuthorizationService` if it never authorizes anything.
+
+### `CommonPostfixes`
+
+`CommonPostfixes = { "AppService", "ApplicationService", "Service" }` drives controller-route
+naming — when ABP generates a dynamic HTTP API for `ProductAppService`, the resulting controller
+is named `Product`, with the postfix stripped.
+
+### Localization
+
+```csharp
+protected IStringLocalizer L { get { ... } }
+
+protected Type? LocalizationResource
+{
+    get => _localizationResource;
+    set { _localizationResource = value; _localizer = null; }
+}
+private Type? _localizationResource = typeof(DefaultResource);
+
+protected virtual IStringLocalizer CreateLocalizer()
+{
+    if (LocalizationResource != null)
+        return StringLocalizerFactory.Create(LocalizationResource);
+
+    var localizer = StringLocalizerFactory.CreateDefaultOrNull();
+    if (localizer == null)
+        throw new AbpException($"Set {nameof(LocalizationResource)} or define ...");
+    return localizer;
+}
+```
+
+Setting `LocalizationResource = typeof(MyAppResource)` in a subclass constructor (or on the
+module level) makes `L["key"]` resolve against your own resource. The localizer is created
+lazily and cached.
+
+### Authorization hook
+
+```csharp
+protected virtual async Task CheckPolicyAsync(string? policyName)
+{
+    if (string.IsNullOrEmpty(policyName)) return;
+    await AuthorizationService.CheckAsync(policyName!);
+}
+```
+
+`CheckPolicyAsync(null)` is a no-op — the design choice means subclasses can leave a policy
+property unset and the call quietly does nothing.
+
+## The CRUD class family
+
+```mermaid
+classDiagram
+    direction LR
+    class ApplicationService
+    class AbstractKeyReadOnlyAppService~TEntity, TGet, TList, TKey, TInput~ {
+        +GetAsync(id)
+        +GetListAsync(input)
+        #GetEntityByIdAsync(id)*
+        #CreateFilteredQueryAsync(input)
+        #ApplySorting / ApplyPaging / ApplyDefaultSorting
+        #GetPolicyName, GetListPolicyName
+    }
+    class ReadOnlyAppService~TEntity, TGet, TList, TKey, TInput~ {
+        +Repository: IReadOnlyRepository&lt;TEntity, TKey&gt;
+    }
+    class AbstractKeyCrudAppService~TEntity, TGet, TList, TKey, TInput, TCreate, TUpdate~ {
+        +CreateAsync(input)
+        +UpdateAsync(id, input)
+        +DeleteAsync(id)
+        #DeleteByIdAsync(id)*
+        #MapToEntity / MapToEntityAsync
+        #CreatePolicyName, UpdatePolicyName, DeletePolicyName
+    }
+    class CrudAppService~TEntity, TGet, TList, TKey, TInput, TCreate, TUpdate~ {
+        +Repository: IRepository&lt;TEntity, TKey&gt;
+        #ApplyDefaultSorting (Id or CreationTime)
+    }
+    ApplicationService <|-- AbstractKeyReadOnlyAppService~TEntity, TGet, TList, TKey, TInput~
+    AbstractKeyReadOnlyAppService~TEntity, TGet, TList, TKey, TInput~ <|-- ReadOnlyAppService~TEntity, TGet, TList, TKey, TInput~
+    AbstractKeyReadOnlyAppService~TEntity, TGet, TList, TKey, TInput~ <|-- AbstractKeyCrudAppService~TEntity, TGet, TList, TKey, TInput, TCreate, TUpdate~
+    AbstractKeyCrudAppService~TEntity, TGet, TList, TKey, TInput, TCreate, TUpdate~ <|-- CrudAppService~TEntity, TGet, TList, TKey, TInput, TCreate, TUpdate~
+```
+
+The class names follow a strict pattern:
+
+| Prefix / suffix | Meaning |
+| --- | --- |
+| `ReadOnly*` | Only `GetAsync` + `GetListAsync` — uses `IReadOnlyRepository`. |
+| `Crud*` | Read + write — uses `IRepository`. |
+| `AbstractKey*` | Entity uses `IEntity` (composite or non-`Id` key); subclass overrides `GetEntityByIdAsync(TKey id)` to look the entity up. |
+| (no `AbstractKey`) | Entity uses `IEntity<TKey>`; the base resolves the `IRepository<TEntity, TKey>` and calls `Repository.GetAsync(id)` automatically. |
+
+Each family ships **five generic overloads** that cascade defaults upward. The most-collapsed
+form is the most commonly used — `CrudAppService<TEntity, TEntityDto, TKey>` — and it inherits
+through three additional layers to the fully-typed seven-parameter base.
+
+## `AbstractKeyReadOnlyAppService`
+
+```csharp Volo/Abp/Application/Services/AbstractKeyReadOnlyAppService.cs
+public abstract class AbstractKeyReadOnlyAppService<TEntity, TGetOutputDto, TGetListOutputDto, TKey, TGetListInput>
+    : ApplicationService
+    , IReadOnlyAppService<TGetOutputDto, TGetListOutputDto, TKey, TGetListInput>
+    where TEntity : class, IEntity
+{
+    protected IReadOnlyRepository<TEntity> ReadOnlyRepository { get; }
+
+    protected virtual string? GetPolicyName     { get; set; }
+    protected virtual string? GetListPolicyName { get; set; }
+
+    protected AbstractKeyReadOnlyAppService(IReadOnlyRepository<TEntity> repository)
+    {
+        ReadOnlyRepository = repository;
+    }
+
+    public virtual async Task<TGetOutputDto> GetAsync(TKey id)
+    {
+        await CheckGetPolicyAsync();
+        var entity = await GetEntityByIdAsync(id);
+        return await MapToGetOutputDtoAsync(entity);
+    }
+
+    public virtual async Task<PagedResultDto<TGetListOutputDto>> GetListAsync(TGetListInput input)
+    {
+        await CheckGetListPolicyAsync();
+
+        var query      = await CreateFilteredQueryAsync(input);
+        var totalCount = await AsyncExecuter.CountAsync(query);
+
+        var entities   = new List<TEntity>();
+        var entityDtos = new List<TGetListOutputDto>();
+
+        if (totalCount > 0)
+        {
+            query      = ApplySorting(query, input);
+            query      = ApplyPaging(query, input);
+
+            entities   = await AsyncExecuter.ToListAsync(query);
+            entityDtos = await MapToGetListOutputDtosAsync(entities);
+        }
+
+        return new PagedResultDto<TGetListOutputDto>(totalCount, entityDtos);
+    }
+
+    protected abstract Task<TEntity> GetEntityByIdAsync(TKey id);
+
+    protected virtual async Task CheckGetPolicyAsync()     => await CheckPolicyAsync(GetPolicyName);
+    protected virtual async Task CheckGetListPolicyAsync() => await CheckPolicyAsync(GetListPolicyName);
+}
+```
+
+### Sorting and paging hooks
+
+```csharp
+protected virtual IQueryable<TEntity> ApplySorting(IQueryable<TEntity> query, TGetListInput input)
+{
+    if (input is ISortedResultRequest sortInput && !sortInput.Sorting.IsNullOrWhiteSpace())
+        return query.OrderBy(sortInput.Sorting!);
+
+    if (input is ILimitedResultRequest)
+        return ApplyDefaultSorting(query);
+
+    return query;
+}
+
+protected virtual IQueryable<TEntity> ApplyDefaultSorting(IQueryable<TEntity> query)
+{
+    if (typeof(TEntity).IsAssignableTo<IHasCreationTime>())
+        return query.OrderByDescending(e => ((IHasCreationTime)e).CreationTime);
+
+    throw new AbpException("No sorting specified but this query requires sorting. ...");
+}
+
+protected virtual IQueryable<TEntity> ApplyPaging(IQueryable<TEntity> query, TGetListInput input)
+{
+    if (input is IPagedResultRequest pagedInput)
+        return query.PageBy(pagedInput);
+
+    if (input is ILimitedResultRequest limitedInput)
+        return query.Take(limitedInput.MaxResultCount);
+
+    return query;
+}
+```
+
+`ApplySorting` honors `ISortedResultRequest.Sorting` first, then falls back to
+`ApplyDefaultSorting`, which in turn requires `IHasCreationTime` unless you override it. The
+chain enforces a key invariant: **any query that takes a limited number of rows must specify
+deterministic ordering**, otherwise paging behavior would be undefined.
+
+### Mapping hooks
+
+```csharp
+protected virtual Task<TGetOutputDto> MapToGetOutputDtoAsync(TEntity entity)
+    => Task.FromResult(MapToGetOutputDto(entity));
+
+protected virtual TGetOutputDto MapToGetOutputDto(TEntity entity)
+    => ObjectMapper.Map<TEntity, TGetOutputDto>(entity);
+
+protected virtual async Task<List<TGetListOutputDto>> MapToGetListOutputDtosAsync(List<TEntity> entities)
+{
+    var dtos = new List<TGetListOutputDto>();
+    foreach (var entity in entities)
+        dtos.Add(await MapToGetListOutputDtoAsync(entity));
+    return dtos;
+}
+
+protected virtual Task<TGetListOutputDto> MapToGetListOutputDtoAsync(TEntity entity)
+    => Task.FromResult(MapToGetListOutputDto(entity));
+
+protected virtual TGetListOutputDto MapToGetListOutputDto(TEntity entity)
+    => ObjectMapper.Map<TEntity, TGetListOutputDto>(entity);
+```
+
+There are **two override points per mapping** — the async-method variant and the sync variant.
+The async one delegates to the sync one by default. The "async wins over sync" doc-comment is
+explicit:
+
+> Overriding this has higher priority than overriding the `MapToGetOutputDto`.
+
+## `ReadOnlyAppService`
+
+```csharp Volo/Abp/Application/Services/ReadOnlyAppService.cs
+public abstract class ReadOnlyAppService<TEntity, TGetOutputDto, TGetListOutputDto, TKey, TGetListInput>
+    : AbstractKeyReadOnlyAppService<TEntity, TGetOutputDto, TGetListOutputDto, TKey, TGetListInput>
+    where TEntity : class, IEntity<TKey>
+{
+    protected IReadOnlyRepository<TEntity, TKey> Repository { get; }
+
+    protected ReadOnlyAppService(IReadOnlyRepository<TEntity, TKey> repository) : base(repository)
+        => Repository = repository;
+
+    protected override async Task<TEntity> GetEntityByIdAsync(TKey id)
+        => await Repository.GetAsync(id);
+
+    protected override IQueryable<TEntity> ApplyDefaultSorting(IQueryable<TEntity> query)
+    {
+        if (typeof(TEntity).IsAssignableTo<ICreationAuditedObject>())
+            return query.OrderByDescending(e => ((ICreationAuditedObject)e).CreationTime);
+        return query.OrderByDescending(e => e.Id);
+    }
+}
+```
+
+By upgrading the constraint from `IEntity` to `IEntity<TKey>`, `ReadOnlyAppService` can:
+
+- Implement `GetEntityByIdAsync` by simply delegating to `Repository.GetAsync(id)`.
+- Provide a meaningful `ApplyDefaultSorting` that falls back to `Id` when no `CreationTime` is
+  present.
+
+The four convenience overloads collapse the seven-parameter base into shorter signatures:
+
+```csharp
+public abstract class ReadOnlyAppService<TEntity, TEntityDto, TKey> :
+    ReadOnlyAppService<TEntity, TEntityDto, TEntityDto, TKey, PagedAndSortedResultRequestDto>
+    where TEntity : class, IEntity<TKey>
+{
+    protected ReadOnlyAppService(IReadOnlyRepository<TEntity, TKey> repository) : base(repository) { }
+}
+```
+
+## `AbstractKeyCrudAppService`
+
+```csharp Volo/Abp/Application/Services/AbstractKeyCrudAppService.cs
+public abstract class AbstractKeyCrudAppService<TEntity, TGetOutputDto, TGetListOutputDto, TKey, TGetListInput, TCreateInput, TUpdateInput>
+    : AbstractKeyReadOnlyAppService<TEntity, TGetOutputDto, TGetListOutputDto, TKey, TGetListInput>,
+      ICrudAppService<TGetOutputDto, TGetListOutputDto, TKey, TGetListInput, TCreateInput, TUpdateInput>
+    where TEntity : class, IEntity
+{
+    protected IRepository<TEntity> Repository { get; }
+
+    protected virtual string? CreatePolicyName { get; set; }
+    protected virtual string? UpdatePolicyName { get; set; }
+    protected virtual string? DeletePolicyName { get; set; }
+
+    protected AbstractKeyCrudAppService(IRepository<TEntity> repository) : base(repository)
+        => Repository = repository;
+
+    public virtual async Task<TGetOutputDto> CreateAsync(TCreateInput input)
+    {
+        await CheckCreatePolicyAsync();
+        var entity = await MapToEntityAsync(input);
+        TryToSetTenantId(entity);
+        await Repository.InsertAsync(entity, autoSave: true);
+        return await MapToGetOutputDtoAsync(entity);
+    }
+
+    public virtual async Task<TGetOutputDto> UpdateAsync(TKey id, TUpdateInput input)
+    {
+        await CheckUpdatePolicyAsync();
+        var entity = await GetEntityByIdAsync(id);
+        await MapToEntityAsync(input, entity);
+        await Repository.UpdateAsync(entity, autoSave: true);
+        return await MapToGetOutputDtoAsync(entity);
+    }
+
+    public virtual async Task DeleteAsync(TKey id)
+    {
+        await CheckDeletePolicyAsync();
+        await DeleteByIdAsync(id);
+    }
+
+    protected abstract Task DeleteByIdAsync(TKey id);
+}
+```
+
+### Authorization policy hooks
+
+```csharp
+protected virtual async Task CheckCreatePolicyAsync() => await CheckPolicyAsync(CreatePolicyName);
+protected virtual async Task CheckUpdatePolicyAsync() => await CheckPolicyAsync(UpdatePolicyName);
+protected virtual async Task CheckDeletePolicyAsync() => await CheckPolicyAsync(DeletePolicyName);
+```
+
+The base exposes **five hookable policy-name properties**:
+
+| Property | Checked before | Default |
+| --- | --- | --- |
+| `GetPolicyName` | `GetAsync(id)` | `null` (no check) |
+| `GetListPolicyName` | `GetListAsync(input)` | `null` |
+| `CreatePolicyName` | `CreateAsync(input)` | `null` |
+| `UpdatePolicyName` | `UpdateAsync(id, input)` | `null` |
+| `DeletePolicyName` | `DeleteAsync(id)` | `null` |
+
+Set them in your subclass constructor to a permission constant:
+
+```csharp
+public class ProductAppService : CrudAppService<Product, ProductDto, Guid, GetProductsInput, CreateProductDto>
+{
+    public ProductAppService(IRepository<Product, Guid> repo) : base(repo)
+    {
+        GetPolicyName     = ShopPermissions.Products.Default;
+        GetListPolicyName = ShopPermissions.Products.Default;
+        CreatePolicyName  = ShopPermissions.Products.Create;
+        UpdatePolicyName  = ShopPermissions.Products.Update;
+        DeletePolicyName  = ShopPermissions.Products.Delete;
+    }
+}
+```
+
+### Mapping hooks for inputs
+
+```csharp
+protected virtual Task<TEntity> MapToEntityAsync(TCreateInput createInput)
+    => Task.FromResult(MapToEntity(createInput));
+
+protected virtual TEntity MapToEntity(TCreateInput createInput)
+{
+    var entity = ObjectMapper.Map<TCreateInput, TEntity>(createInput);
+    SetIdForGuids(entity);
+    return entity;
+}
+
+protected virtual void SetIdForGuids(TEntity entity)
+{
+    if (entity is IEntity<Guid> entityWithGuidId && entityWithGuidId.Id == Guid.Empty)
+    {
+        EntityHelper.TrySetId(entityWithGuidId, () => GuidGenerator.Create(), true);
+    }
+}
+
+protected virtual Task MapToEntityAsync(TUpdateInput updateInput, TEntity entity)
+{
+    MapToEntity(updateInput, entity);
+    return Task.CompletedTask;
+}
+
+protected virtual void MapToEntity(TUpdateInput updateInput, TEntity entity)
+{
+    ObjectMapper.Map(updateInput, entity);
+}
+```
+
+Two notable behaviors:
+
+1. **Guid-keyed entities are assigned an `Id` automatically** via the sequential `IGuidGenerator`
+   before insert. This avoids the database round-trip required by identity columns and produces
+   index-friendly (sequential) GUIDs.
+2. **Update-input mapping is in-place** — `ObjectMapper.Map(updateInput, entity)` copies properties
+   onto the existing tracked entity, preserving the change-tracking semantics of the unit of work.
+
+### Multi-tenancy
+
+```csharp
+protected virtual void TryToSetTenantId(TEntity entity)
+{
+    if (entity is IMultiTenant && HasTenantIdProperty(entity))
+    {
+        var tenantId = CurrentTenant.Id;
+        if (!tenantId.HasValue) return;
+
+        var propertyInfo = entity.GetType().GetProperty(nameof(IMultiTenant.TenantId));
+        if (propertyInfo == null || propertyInfo.GetSetMethod(true) == null) return;
+
+        propertyInfo.SetValue(entity, tenantId);
+    }
+}
+```
+
+The current tenant is stamped onto the new entity on `CreateAsync`. If the entity doesn't
+implement `IMultiTenant` or the property has no setter, the method exits quietly.
+
+## `CrudAppService`
+
+```csharp Volo/Abp/Application/Services/CrudAppService.cs
+public abstract class CrudAppService<TEntity, TGetOutputDto, TGetListOutputDto, TKey, TGetListInput, TCreateInput, TUpdateInput>
+    : AbstractKeyCrudAppService<TEntity, TGetOutputDto, TGetListOutputDto, TKey, TGetListInput, TCreateInput, TUpdateInput>
+    where TEntity : class, IEntity<TKey>
+{
+    protected new IRepository<TEntity, TKey> Repository { get; }
+
+    protected CrudAppService(IRepository<TEntity, TKey> repository) : base(repository)
+        => Repository = repository;
+
+    protected override async Task DeleteByIdAsync(TKey id) => await Repository.DeleteAsync(id);
+
+    protected override async Task<TEntity> GetEntityByIdAsync(TKey id)
+        => await Repository.GetAsync(id);
+
+    protected override void MapToEntity(TUpdateInput updateInput, TEntity entity)
+    {
+        if (updateInput is IEntityDto<TKey> entityDto)
+            entityDto.Id = entity.Id;
+        base.MapToEntity(updateInput, entity);
+    }
+
+    protected override IQueryable<TEntity> ApplyDefaultSorting(IQueryable<TEntity> query)
+    {
+        if (typeof(TEntity).IsAssignableTo<IHasCreationTime>())
+            return query.OrderByDescending(e => ((IHasCreationTime)e).CreationTime);
+        return query.OrderByDescending(e => e.Id);
+    }
+}
+```
+
+Key differences from `AbstractKeyCrudAppService`:
+
+- Stronger generic constraint — `TEntity : IEntity<TKey>`, allowing repository injection of
+  `IRepository<TEntity, TKey>`.
+- `GetEntityByIdAsync` and `DeleteByIdAsync` are auto-implemented by delegating to the typed
+  repository.
+- `MapToEntity` is overridden to normalize the `Id` on the update input — the client may pass an
+  `Id` value in the body, but the canonical `Id` is the URL parameter.
+- `ApplyDefaultSorting` falls back to `Id` when the entity is not creation-audited.
+
+### The five overloads, end to end
+
+```csharp
+// 3-param: Same DTO for Get/List/Create/Update, default paging input.
+public abstract class CrudAppService<TEntity, TEntityDto, TKey>
+    : CrudAppService<TEntity, TEntityDto, TKey, PagedAndSortedResultRequestDto>
+    where TEntity : class, IEntity<TKey>
+{
+    protected CrudAppService(IRepository<TEntity, TKey> repository) : base(repository) { }
+}
+
+// 4-param: custom list input.
+public abstract class CrudAppService<TEntity, TEntityDto, TKey, TGetListInput>
+    : CrudAppService<TEntity, TEntityDto, TKey, TGetListInput, TEntityDto>
+    where TEntity : class, IEntity<TKey>
+{
+    protected CrudAppService(IRepository<TEntity, TKey> repository) : base(repository) { }
+}
+
+// 5-param: distinct create input.
+public abstract class CrudAppService<TEntity, TEntityDto, TKey, TGetListInput, TCreateInput>
+    : CrudAppService<TEntity, TEntityDto, TKey, TGetListInput, TCreateInput, TCreateInput>
+    where TEntity : class, IEntity<TKey>
+{
+    protected CrudAppService(IRepository<TEntity, TKey> repository) : base(repository) { }
+}
+
+// 6-param: distinct create + update.
+public abstract class CrudAppService<TEntity, TEntityDto, TKey, TGetListInput, TCreateInput, TUpdateInput>
+    : CrudAppService<TEntity, TEntityDto, TEntityDto, TKey, TGetListInput, TCreateInput, TUpdateInput>
+    where TEntity : class, IEntity<TKey>
+{
+    protected CrudAppService(IRepository<TEntity, TKey> repository) : base(repository) { }
+
+    protected override Task<TEntityDto> MapToGetListOutputDtoAsync(TEntity entity)
+        => MapToGetOutputDtoAsync(entity);
+
+    protected override TEntityDto MapToGetListOutputDto(TEntity entity)
+        => MapToGetOutputDto(entity);
+}
+```
+
+When the **same DTO** is used for `Get` and `List`, the 6-param overload short-circuits the list
+mapping into the get mapping — avoiding the need to register two `IObjectMapper` profiles.
+
+## A complete example
+
+```csharp
+public class ProductAppService :
+    CrudAppService<
+        Product,         // TEntity
+        ProductDto,      // TGetOutputDto / TGetListOutputDto
+        Guid,            // TKey
+        GetProductListInput,
+        CreateProductDto,
+        UpdateProductDto>,
+    IProductAppService
+{
+    public ProductAppService(IRepository<Product, Guid> repository)
+        : base(repository)
+    {
+        GetPolicyName     = ShopPermissions.Products.Default;
+        GetListPolicyName = ShopPermissions.Products.Default;
+        CreatePolicyName  = ShopPermissions.Products.Create;
+        UpdatePolicyName  = ShopPermissions.Products.Update;
+        DeletePolicyName  = ShopPermissions.Products.Delete;
+
+        LocalizationResource = typeof(ShopResource);
+    }
+
+    protected override async Task<IQueryable<Product>> CreateFilteredQueryAsync(GetProductListInput input)
+    {
+        var query = await Repository.GetQueryableAsync();
+        if (!input.Filter.IsNullOrWhiteSpace())
+            query = query.Where(p => p.Name.Contains(input.Filter!));
+        return query;
+    }
+}
+```
+
+Implementation notes:
+
+- Constructor receives `IRepository<Product, Guid>` only.
+- Every endpoint (`/api/app/product`, `/api/app/product/{id}`, …) is generated automatically via
+  the dynamic HTTP API conventions.
+- `CreateFilteredQueryAsync` is the canonical extension point — *do not* call `ApplySorting` or
+  `ApplyPaging` yourself; the base will do it.
+
+## Method-level table
+
+The behaviors implemented by the framework for each public method:
+
+| Method | Authorization | Mapping | UoW | Auto-save | Extra |
+| --- | --- | --- | --- | --- | --- |
+| `GetAsync(id)` | `GetPolicyName` | `entity → TGetOutputDto` | wraps | n/a | |
+| `GetListAsync(input)` | `GetListPolicyName` | `entity → TGetListOutputDto` | wraps | n/a | `CreateFilteredQueryAsync` → `ApplySorting` → `ApplyPaging` → count + materialize. |
+| `CreateAsync(input)` | `CreatePolicyName` | `TCreateInput → entity` | wraps | yes (`autoSave: true`) | `TryToSetTenantId`, `SetIdForGuids`. |
+| `UpdateAsync(id, input)` | `UpdatePolicyName` | `TUpdateInput → existing entity` | wraps | yes | `IEntityDto<TKey>.Id` is normalized to the route id. |
+| `DeleteAsync(id)` | `DeletePolicyName` | n/a | wraps | yes | Soft-delete behavior comes from the entity (e.g. `FullAuditedEntity`). |
+
+## Selecting the right base class
+
+```mermaid
+flowchart TD
+    A{Does the entity<br/>implement IEntity&lt;TKey&gt;?}
+    A -- Yes --> B{Read + Write or Read only?}
+    A -- No --> E[AbstractKey* family]
+    B -- Read only --> C[ReadOnlyAppService]
+    B -- Read + Write --> D[CrudAppService]
+    E -- Read only --> F[AbstractKeyReadOnlyAppService]
+    E -- Read + Write --> G[AbstractKeyCrudAppService]
+```
+
+The "AbstractKey" branch is needed when:
+
+- The entity has a **composite key** (`GetKeys()` returns more than one value).
+- The entity's primary key is **not exposed as `Id`** (e.g. an entity that wraps a foreign-key
+  pair).
+- You want to **manually resolve** the entity by id (e.g. to apply caching) — override
+  `GetEntityByIdAsync`.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="App Contracts" icon="file-lines" href="/framework/ddd/application-contracts">
+    DTO base classes and `IApplicationService` / `ICrudAppService` contracts implemented here.
+  </Card>
+  <Card title="Object Mapping" icon="arrows-turn-to-dots" href="/framework/ddd/object-mapping">
+    How `ObjectMapperContext` selects an `IObjectMapper<TContext>` registration.
+  </Card>
+  <Card title="Authentication & Authorization" icon="lock" href="/flows/authentication-and-authorization">
+    The pipeline behind `CheckPolicyAsync` and `IAuthorizationService.CheckAsync`.
+  </Card>
+  <Card title="Dynamic HTTP API" icon="bolt" href="/flows/dynamic-http-api-and-client-proxies">
+    How methods on these app-service base classes become HTTP endpoints automatically.
+  </Card>
+</CardGroup>

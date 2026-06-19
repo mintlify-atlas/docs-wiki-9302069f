@@ -1,0 +1,311 @@
+---
+title: "Single-layer application template: rationale and shape"
+sidebarTitle: "Single-Layer"
+description: "Why templates/app-nolayers/ exists, how it folds Domain + Application + EF Core + Web into a single project, and the project list of every host variant it ships."
+---
+
+`templates/app-nolayers/` is the "flat" alternative to the [layered template](/templates/app-layered-overview). Instead of nine `csproj` projects per database provider, it produces **one** ASP.NET Core project that contains the entities, app services, DbContext, controllers and Razor pages side by side. The folder corresponds to `AppNoLayersTemplate` inside `Volo.Abp.Cli.ProjectBuilding` and is selected by `abp new Acme.BookStore -t app-nolayers`.
+
+## Why a single-project template?
+
+ABP defaults to a DDD-style layered solution because that scales well for product teams, libraries and microservices. But not every application needs eight layers and three host kinds. The no-layers template targets a specific niche:
+
+| Profile | Why no-layers fits |
+| --- | --- |
+| **Small line-of-business app** | One developer, one deployment unit, no module sharing — the layer boundaries add ceremony without benefit. |
+| **Demos / prototypes** | Faster to read in a single project. Easier to refactor when the design is still in flux. |
+| **Teams new to ABP** | Less new architecture to learn at once: ABP modularity is still there, but only one `*Module` class to write. |
+| **Apps that will never be re-used as a module** | If you don't plan to repackage the domain, you don't pay for the `Domain` / `Application.Contracts` split. |
+
+The trade-offs go the other way for anything that needs to scale into multiple teams, share its domain as a NuGet module, or be deployed as separate tiered hosts. In those cases the layered template is still the right choice.
+
+## What's inside `templates/app-nolayers/`
+
+```
+templates/app-nolayers/
+├── aspnet-core/
+│   ├── MyCompanyName.MyProjectName.slnx
+│   ├── NuGet.Config
+│   ├── README.md
+│   ├── migrate-database.ps1
+│   ├── MyCompanyName.MyProjectName.Mvc/                # default UI host (SQL Server)
+│   ├── MyCompanyName.MyProjectName.Mvc.Mongo/          # MVC host backed by MongoDB
+│   ├── MyCompanyName.MyProjectName.Blazor.Server/      # Blazor Server host (SQL Server)
+│   ├── MyCompanyName.MyProjectName.Blazor.Server.Mongo/
+│   ├── MyCompanyName.MyProjectName.Blazor.WebAssembly/
+│   │   ├── Client/                                     # WASM client app
+│   │   ├── Server/                                     # API + IdentityServer host (SQL)
+│   │   ├── Server.Mongo/                               # API host (Mongo)
+│   │   └── Shared/                                     # DTOs reused by client & server
+│   ├── MyCompanyName.MyProjectName.Host/               # API-only host for Angular (SQL)
+│   └── MyCompanyName.MyProjectName.Host.Mongo/         # API-only host (Mongo)
+└── angular/                                             # SPA matched to Host / Host.Mongo
+```
+
+Every folder under `aspnet-core/` is a stand-alone `csproj`. The `slnx` file is the meta-project that simply lists them so you can open them all at once. **You only build / deploy one of them** — the others are alternative starting points for different UI / database combinations.
+
+```xml
+<!-- templates/app-nolayers/aspnet-core/MyCompanyName.MyProjectName.slnx -->
+<Solution>
+  <Project Path="MyCompanyName.MyProjectName.Blazor.Server.Mongo/MyCompanyName.MyProjectName.Blazor.Server.Mongo.csproj" />
+  <Project Path="MyCompanyName.MyProjectName.Blazor.Server/MyCompanyName.MyProjectName.Blazor.Server.csproj" />
+  <Project Path="MyCompanyName.MyProjectName.Blazor.WebAssembly/Client/MyCompanyName.MyProjectName.Blazor.WebAssembly.Client.csproj" />
+  <Project Path="MyCompanyName.MyProjectName.Blazor.WebAssembly/Server.Mongo/MyCompanyName.MyProjectName.Blazor.WebAssembly.Server.Mongo.csproj" />
+  <Project Path="MyCompanyName.MyProjectName.Blazor.WebAssembly/Server/MyCompanyName.MyProjectName.Blazor.WebAssembly.Server.csproj" />
+  <Project Path="MyCompanyName.MyProjectName.Blazor.WebAssembly/Shared/MyCompanyName.MyProjectName.Blazor.WebAssembly.Shared.csproj" />
+  <Project Path="MyCompanyName.MyProjectName.Host.Mongo/MyCompanyName.MyProjectName.Host.Mongo.csproj" />
+  <Project Path="MyCompanyName.MyProjectName.Host/MyCompanyName.MyProjectName.Host.csproj" />
+  <Project Path="MyCompanyName.MyProjectName.Mvc.Mongo/MyCompanyName.MyProjectName.Mvc.Mongo.csproj" />
+  <Project Path="MyCompanyName.MyProjectName.Mvc/MyCompanyName.MyProjectName.Mvc.csproj" />
+</Solution>
+```
+
+## Variant matrix
+
+| Folder | UI | Database | Use when |
+| --- | --- | --- | --- |
+| `Mvc/` | Razor Pages + LeptonX Lite | SQL Server (EF Core) | Default MVC app |
+| `Mvc.Mongo/` | Razor Pages | MongoDB | MVC on Mongo |
+| `Blazor.Server/` | Blazor Server | SQL Server | Server-rendered Blazor |
+| `Blazor.Server.Mongo/` | Blazor Server | MongoDB | Server-rendered Blazor on Mongo |
+| `Blazor.WebAssembly/Client/` | Blazor WASM | (browser) | Compiled to `wwwroot` of `Server` |
+| `Blazor.WebAssembly/Server/` | hosts the WASM + acts as API | SQL Server | WASM standard model |
+| `Blazor.WebAssembly/Server.Mongo/` | hosts WASM + API | MongoDB | WASM on Mongo |
+| `Blazor.WebAssembly/Shared/` | classlib | n/a | DTOs reused by `Client` and `Server` |
+| `Host/` | API only (Swagger UI) | SQL Server | Backend for the [Angular project](/templates/app-nolayers-angular) |
+| `Host.Mongo/` | API only | MongoDB | Backend for Angular on Mongo |
+
+`abp new -t app-nolayers -u <ui> -d <db>` keeps only one combination in the unpacked output; the others are pruned by `TemplateProjectBuilder`.
+
+## Internal layout of each project
+
+A no-layers host is organised by **feature**, not by layer:
+
+```
+MyCompanyName.MyProjectName.Mvc/
+├── MyCompanyName.MyProjectName.Mvc.csproj
+├── MyProjectNameModule.cs                   # the single AbpModule for the whole app
+├── MyProjectNameBrandingProvider.cs
+├── MyProjectNameGlobalFeatureConfigurator.cs
+├── MyProjectNameModuleExtensionConfigurator.cs
+├── Program.cs
+├── appsettings.json
+├── package.json                             # client-side libraries (abp install-libs)
+├── web.config
+├── abp.resourcemapping.js                   # asset bundling map
+├── Data/                                    # DbContext, factory, migration service
+│   ├── MyProjectNameDbContext.cs
+│   ├── MyProjectNameDbContextFactory.cs
+│   ├── MyProjectNameDbMigrationService.cs
+│   ├── MyProjectNameEFCoreDbSchemaMigrator.cs
+│   ├── MyProjectNameEfCoreEntityExtensionMappings.cs
+│   └── OpenIddictDataSeedContributor.cs
+├── Entities/                                # domain entities (Book, Author, …)
+├── Services/                                # app services (= controllers via dynamic API)
+├── ObjectMapping/                           # Mapperly profiles
+├── Localization/                            # JSON resource files
+├── Menus/                                   # IMenuContributor implementations
+├── Migrations/                              # EF migrations (or removed in Mongo variant)
+├── Pages/                                   # Razor pages (MVC variant) / Components (Blazor)
+├── Properties/launchSettings.json
+└── wwwroot/                                 # static assets
+```
+
+Compared to the layered template, the most visible differences are:
+
+- A single `MyProjectNameModule.cs` instead of one per layer.
+- A single `csproj` with **every** ABP module reference (Account.Application, Identity.HttpApi, OpenIddict.EntityFrameworkCore, …) in one place.
+- `Data/MyProjectNameDbMigrationService.cs` replaces the separate `DbMigrator` console — the host knows how to migrate itself.
+- No separate `Application.Contracts`: DTOs sit next to the services that use them.
+
+## The single AbpModule
+
+A no-layers `MyProjectNameModule` lists every ABP module the host needs in one `[DependsOn]` attribute. The `Mvc` variant for example pulls in 30+ packages:
+
+```csharp
+// templates/app-nolayers/aspnet-core/MyCompanyName.MyProjectName.Mvc/MyProjectNameModule.cs (excerpt)
+[DependsOn(
+    // ABP Framework packages
+    typeof(AbpAspNetCoreMvcModule),
+    typeof(AbpAutofacModule),
+    typeof(AbpMapperlyModule),
+    typeof(AbpEntityFrameworkCoreSqlServerModule),
+    typeof(AbpSwashbuckleModule),
+    typeof(AbpAspNetCoreSerilogModule),
+    typeof(AbpAspNetCoreMvcUiLeptonXLiteThemeModule),
+
+    // Account module packages
+    typeof(AbpAccountApplicationModule),
+    typeof(AbpAccountHttpApiModule),
+    typeof(AbpAccountWebOpenIddictModule),
+
+    // Identity module packages
+    typeof(AbpPermissionManagementDomainIdentityModule),
+    typeof(AbpPermissionManagementDomainOpenIddictModule),
+    typeof(AbpIdentityApplicationModule),
+    typeof(AbpIdentityHttpApiModule),
+    typeof(AbpIdentityEntityFrameworkCoreModule),
+    typeof(AbpOpenIddictEntityFrameworkCoreModule),
+    typeof(AbpIdentityWebModule),
+    // ... TenantManagement, FeatureManagement, SettingManagement, AuditLogging ...
+)]
+public class MyProjectNameModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        // EF Core, OpenIddict, MVC, virtual file system, bundling, navigation,
+        // multi-tenancy, etc. — all configured here in one method.
+    }
+}
+```
+
+In the layered template these `DependsOn` references would be distributed across Domain, Application, HttpApi, Web; here they collapse into a single attribute.
+
+## Migrating the database from the host itself
+
+`Program.cs` inspects its arguments. If it sees `--migrate-database`, it runs the in-process `MyProjectNameDbMigrationService` and exits without starting Kestrel — this replaces the separate `DbMigrator` console of the layered template:
+
+```csharp
+// templates/app-nolayers/aspnet-core/MyCompanyName.MyProjectName.Mvc/Program.cs (excerpt)
+if (IsMigrateDatabase(args))
+{
+    builder.Services.AddDataMigrationEnvironment();
+}
+await builder.AddApplicationAsync<MyProjectNameModule>();
+var app = builder.Build();
+await app.InitializeApplicationAsync();
+
+if (IsMigrateDatabase(args))
+{
+    await app.Services.GetRequiredService<MyProjectNameDbMigrationService>().MigrateAsync();
+    return 0;
+}
+
+await app.RunAsync();
+return 0;
+
+private static bool IsMigrateDatabase(string[] args)
+    => args.Any(x => x.Contains("--migrate-database", StringComparison.OrdinalIgnoreCase));
+```
+
+There is even a helper script for it:
+
+```powershell
+# templates/app-nolayers/aspnet-core/migrate-database.ps1
+dotnet run --project MyCompanyName.MyProjectName --migrate-database
+```
+
+The Mongo variants skip the EF Core migration step and only seed reference data through the same hook.
+
+## Comparing the two template families
+
+```mermaid
+flowchart LR
+    subgraph Layered ["Layered (templates/app)"]
+        DomS[Domain.Shared]
+        Dom[Domain]
+        Con[Application.Contracts]
+        App[Application]
+        EFC[EntityFrameworkCore]
+        Api[HttpApi]
+        Web[Web]
+        Mig[DbMigrator]
+        Dom --> DomS
+        Con --> DomS
+        App --> Dom
+        App --> Con
+        EFC --> Dom
+        Api --> Con
+        Web --> App
+        Web --> Api
+        Web --> EFC
+        Mig --> EFC
+    end
+
+    subgraph NoLayers ["No-layers (templates/app-nolayers)"]
+        Single["Mvc (single project)"]
+    end
+
+    Layered -. "abp new -t app" .- Choice([Pick template])
+    NoLayers -. "abp new -t app-nolayers" .- Choice
+```
+
+Both templates compile against the same `Volo.Abp.*` framework, share the same OpenIddict / Identity / TenantManagement modules, and produce the same runtime behaviour at the HTTP boundary. The difference is **where** you write your code, not what ABP does at runtime.
+
+## Pruning behaviour of `abp new -t app-nolayers`
+
+The flag matrix is similar to the layered template — `TemplateProjectBuilder` keeps **one** project from `aspnet-core/` based on `-u` and `-d`:
+
+| `-u` | `-d ef` (default) | `-d mongodb` |
+| --- | --- | --- |
+| `mvc` (default) | `MyCompanyName.MyProjectName.Mvc/` | `MyCompanyName.MyProjectName.Mvc.Mongo/` |
+| `blazor` | `Blazor.WebAssembly/Server/` + `Blazor.WebAssembly/Client/` + `Blazor.WebAssembly/Shared/` | `Blazor.WebAssembly/Server.Mongo/` + `Client/` + `Shared/` |
+| `blazor-server` | `Blazor.Server/` | `Blazor.Server.Mongo/` |
+| `angular` | `Host/` (+ Angular project under `../angular/`) | `Host.Mongo/` (+ Angular) |
+| `no-ui` | `Host/` | `Host.Mongo/` |
+
+Every other folder is removed before the user sees the unpacked output. The CLI rewrites the `.slnx` to list only the surviving projects.
+
+## After the prune: install-libs and migrations
+
+The post-creation pipeline mirrors the layered one:
+
+```mermaid
+flowchart LR
+    Unzip[Unzip template] --> Replace[Token replacement]
+    Replace --> Prune["Prune unselected variant\n(only Mvc, or only Host, …)"]
+    Prune --> Restore[dotnet restore]
+    Restore --> Libs{UI variant has wwwroot?}
+    Libs -- yes --> InstallLibs[abp install-libs]
+    Libs -- no --> SkipLibs[skip]
+    InstallLibs --> Bundle[abp bundle]
+    SkipLibs --> Migrate
+    Bundle --> Migrate{db = ef ?}
+    Migrate -- yes --> Ef[dotnet ef migrations add Initial]
+    Migrate -- no --> Done
+    Ef --> Done([solution ready])
+```
+
+The migration step is what makes the host self-sufficient — the resulting binary already knows how to apply migrations when invoked with `--migrate-database`.
+
+## What changes between EF and Mongo variants
+
+The `*.Mongo` projects are not Mongo-only forks — they share `Entities/`, `Services/`, `Pages/`, `Menus/` etc. byte-for-byte with their EF Core siblings. The diff is concentrated in three places:
+
+| Concern | EF Core variant | Mongo variant |
+| --- | --- | --- |
+| `csproj` package set | `Volo.Abp.EntityFrameworkCore.SqlServer`, `Volo.Abp.Identity.EntityFrameworkCore`, `Volo.Abp.OpenIddict.EntityFrameworkCore` | `Volo.Abp.MongoDB`, `Volo.Abp.Identity.MongoDB`, `Volo.Abp.OpenIddict.MongoDB` |
+| `MyProjectNameModule.cs` `[DependsOn]` | `AbpEntityFrameworkCoreSqlServerModule`, every `*.EntityFrameworkCoreModule` | `AbpMongoDbModule`, every `*.MongoDbModule` |
+| `Data/` contents | `MyProjectNameDbContext`, `*.cs` migrations under `Migrations/` | `MyProjectNameMongoDbContext`, no `Migrations/` folder |
+
+Application code stays the same — that is the point of ABP's repository abstraction: a single `IRepository<Book, Guid>` works against either provider.
+
+## Trade-off summary
+
+| Dimension | Layered (`app`) | No-layers (`app-nolayers`) |
+| --- | --- | --- |
+| Projects per app | 22 src + 7 test | 1 src (+ helper files) |
+| AbpModule classes you write | 7 (one per layer) | 1 |
+| `DbMigrator` console | yes, separate exe | no, in-process via `--migrate-database` |
+| Switch UI host without rescaffold | yes (other hosts still in `src/`) | no (each variant is its own project) |
+| Module shareable as NuGet | yes (Domain/Application/HttpApi already isolated) | no (everything lives in one assembly) |
+| Tiered deployment | supported | not supported |
+| OpenAPI generation | yes | yes |
+| LeptonX theming | yes | yes |
+| Initial cognitive load | higher | lower |
+| Best fit | medium-to-large product, multi-team | small app, demo, prototype |
+
+## Migration paths between the two
+
+If you start with the no-layers template and outgrow it, you can manually refactor into the layered shape — extract `Entities/` into a new `Domain` classlib, extract `Services/` into `Application`, etc. The conversion is mechanical because both templates use the same ABP module / repository / app-service primitives.
+
+Conversely, peeling a layered solution down to no-layers is rarely worth it — the layered structure is what makes module extraction possible, and the cost of carrying a few extra `csproj` files is small once the dev environment is set up.
+
+## See also
+
+- [NoLayer ASP.NET Core](/templates/app-nolayers-aspnet-core) — per-folder anatomy of the single-project hosts.
+- [NoLayer Angular](/templates/app-nolayers-angular) — the SPA paired with `Host` / `Host.Mongo`.
+- [Layered app overview](/templates/app-layered-overview) — the alternative.
+- [`abp new`](/tooling/cli/new-command) — the `-t app-nolayers` flag and pruning behaviour.
+- [`abp install-libs`](/tooling/cli/install-libs) — the client-asset restore step.
+- [Modularity model](/overview/modularity-model) — applies the same way in both templates.

@@ -1,0 +1,359 @@
+---
+title: "Volo.Abp.AspNetCore.Authentication.OAuth"
+sidebarTitle: "OAuth"
+description: "Shared OAuth helpers for ABP — MapAbpClaimTypes, the MultipleClaimAction array claim mapper, and RemoveDuplicateClaimAction de-duplication, used by the OpenID Connect adapter and by social-login handlers."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Authentication.OAuth` is a **support library, not a runtime**.
+
+It contains the small set of `ClaimAction` types that ABP needs to make
+`Microsoft.AspNetCore.Authentication.OAuth.ClaimActionCollection` behave well when an OAuth /
+OIDC provider returns ABP-canonical claims:
+
+- `MultipleClaimAction` — maps a JSON property that may be a **string or a string array** (the
+  classic `role` / `roles` case) into one or more `Claim` instances on the identity.
+- `RemoveDuplicateClaimAction` — drops `Claim` instances that have the same type **and** value as
+  one already in the identity.
+- `AbpClaimActionCollectionExtensions.MapAbpClaimTypes()` — a one-shot extension that wires the
+  default OIDC claim names (`name`, `given_name`, `family_name`, `email`, `email_verified`,
+  `phone_number`, `phone_number_verified`, `role`) onto the configured `AbpClaimTypes.*`
+  identifiers.
+
+There is no DI registration, no middleware, and no event hooks defined here — every consumer
+(notably [`Volo.Abp.AspNetCore.Authentication.OpenIdConnect`](./openid-connect)) calls these helpers
+itself.
+
+## Module definition
+
+```csharp Volo/Abp/AspNetCore/Authentication/OAuth/AbpAspNetCoreAuthenticationOAuthModule.cs
+using Volo.Abp.Modularity;
+using Volo.Abp.Security;
+
+namespace Volo.Abp.AspNetCore.Authentication.OAuth;
+
+[DependsOn(typeof(AbpSecurityModule))]
+public class AbpAspNetCoreAuthenticationOAuthModule : AbpModule
+{
+
+}
+```
+
+The module is empty by design — it exists only to declare the dependency on
+`AbpSecurityModule`, which in turn brings in the `AbpClaimTypes` static (`UserName`, `Name`,
+`SurName`, `Email`, `EmailVerified`, `PhoneNumber`, `PhoneNumberVerified`, `Role`, `UserId`) that
+`MapAbpClaimTypes` reads.
+
+| Dependency | Why |
+| --- | --- |
+| `AbpSecurityModule` | Provides `AbpClaimTypes` — the static class that holds the canonical claim type names used by every ABP claims-principal contributor. The mapping helper checks each `AbpClaimTypes` value against the literal JSON key before adding a `MapJsonKey` action, so the resolved value of these properties matters at the time the consumer calls `MapAbpClaimTypes()`. |
+
+## `MapAbpClaimTypes` — the central helper
+
+```csharp Microsoft/AspNetCore/Authentication/OAuth/Claims/AbpClaimActionCollectionExtensions.cs
+public static void MapAbpClaimTypes(this ClaimActionCollection claimActions)
+{
+    if (AbpClaimTypes.UserName != "name")
+    {
+        claimActions.MapJsonKey(AbpClaimTypes.UserName, "name");
+        claimActions.DeleteClaim("name");
+        claimActions.RemoveDuplicate(AbpClaimTypes.UserName);
+    }
+
+    if (AbpClaimTypes.Name != "given_name")
+    {
+        claimActions.MapJsonKey(AbpClaimTypes.Name, "given_name");
+        claimActions.DeleteClaim("given_name");
+        claimActions.RemoveDuplicate(AbpClaimTypes.Name);
+    }
+
+    if (AbpClaimTypes.SurName != "family_name")
+    {
+        claimActions.MapJsonKey(AbpClaimTypes.SurName, "family_name");
+        claimActions.DeleteClaim("family_name");
+        claimActions.RemoveDuplicate(AbpClaimTypes.SurName);
+    }
+
+    if (AbpClaimTypes.Email != "email")
+    {
+        claimActions.MapJsonKey(AbpClaimTypes.Email, "email");
+        claimActions.DeleteClaim("email");
+        claimActions.RemoveDuplicate(AbpClaimTypes.Email);
+    }
+
+    if (AbpClaimTypes.EmailVerified != "email_verified")
+    {
+        claimActions.MapJsonKey(AbpClaimTypes.EmailVerified, "email_verified");
+    }
+
+    if (AbpClaimTypes.PhoneNumber != "phone_number")
+    {
+        claimActions.MapJsonKey(AbpClaimTypes.PhoneNumber, "phone_number");
+    }
+
+    if (AbpClaimTypes.PhoneNumberVerified != "phone_number_verified")
+    {
+        claimActions.MapJsonKey(AbpClaimTypes.PhoneNumberVerified, "phone_number_verified");
+    }
+
+    if (AbpClaimTypes.Role != "role")
+    {
+        claimActions.MapJsonKeyMultiple(AbpClaimTypes.Role, "role");
+    }
+
+    claimActions.RemoveDuplicate(AbpClaimTypes.Name);
+}
+```
+
+The structure is uniform: for each OIDC JSON key, if `AbpClaimTypes.<X>` does **not** already
+equal the literal key, the helper:
+
+1. Maps the JSON key to the configured claim type via `MapJsonKey`.
+2. Deletes the original literal-key claim so the principal does not carry both names.
+3. Adds a `RemoveDuplicateClaimAction` to clean up any equal values that survive.
+
+The mapping table the helper applies is:
+
+| ABP claim (`AbpClaimTypes.*` defaults) | Default value | OIDC JSON key | Multi-value? |
+| --- | --- | --- | --- |
+| `UserName` | `ClaimTypes.Name` | `name` | no |
+| `Name` | `ClaimTypes.GivenName` | `given_name` | no |
+| `SurName` | `ClaimTypes.Surname` | `family_name` | no |
+| `Email` | `ClaimTypes.Email` | `email` | no |
+| `EmailVerified` | `"email_verified"` | `email_verified` | no |
+| `PhoneNumber` | `"phone_number"` | `phone_number` | no |
+| `PhoneNumberVerified` | `"phone_number_verified"` | `phone_number_verified` | no |
+| `Role` | `ClaimTypes.Role` | `role` | **yes** (handled by `MultipleClaimAction`) |
+
+<Info>
+The `EmailVerified`, `PhoneNumber`, and `PhoneNumberVerified` branches **do not** call
+`DeleteClaim` or `RemoveDuplicate`. The default values for these `AbpClaimTypes.*` properties are
+already the literal JSON keys, so the corresponding `if` guards normally fall through with no
+work to do.
+</Info>
+
+The final `claimActions.RemoveDuplicate(AbpClaimTypes.Name);` is always added — this catches the
+case where the provider sends both the OIDC literal `given_name` and the canonical
+`ClaimTypes.GivenName` URI in the same payload (which happens for issuers that emit duplicate
+claim sets for legacy WS-Federation compatibility).
+
+### Calling the helper
+
+The OpenID Connect adapter calls this once during options configuration:
+
+```csharp Microsoft/Extensions/DependencyInjection/AbpOpenIdConnectExtensions.cs (excerpt)
+return builder.AddOpenIdConnect(authenticationScheme, displayName, options =>
+{
+    options.ClaimActions.MapAbpClaimTypes();
+    // ...
+});
+```
+
+For a social handler — say Google — you can apply the same map manually:
+
+```csharp
+context.Services.AddAuthentication()
+    .AddGoogle(options =>
+    {
+        options.ClientId = configuration["Authentication:Google:ClientId"];
+        options.ClientSecret = configuration["Authentication:Google:ClientSecret"];
+        options.ClaimActions.MapAbpClaimTypes();
+    });
+```
+
+## `MapJsonKeyMultiple` — array-aware mapping
+
+`ClaimActionCollection.MapJsonKey` only handles **scalar** JSON values. OIDC issuers, however,
+often return the `role` claim as a JSON array (`{"role":["admin","editor"]}`). The
+`MapJsonKeyMultiple` extension installs a `MultipleClaimAction` that copes with both shapes:
+
+```csharp
+public static void MapJsonKeyMultiple(this ClaimActionCollection claimActions, string claimType, string jsonKey)
+{
+    claimActions.Add(new MultipleClaimAction(claimType, jsonKey));
+}
+```
+
+### `MultipleClaimAction`
+
+```csharp Volo/Abp/AspNetCore/Authentication/OAuth/Claims/MultipleClaimAction.cs
+public class MultipleClaimAction : ClaimAction
+{
+    public MultipleClaimAction(string claimType, string jsonKey)
+        : base(claimType, jsonKey) { }
+
+    public override void Run(JsonElement userData, ClaimsIdentity identity, string issuer)
+    {
+        JsonElement prop;
+
+        if (!userData.TryGetProperty(ValueType, out prop))
+            return;
+
+        if (prop.ValueKind == JsonValueKind.Null)
+        {
+            return;
+        }
+
+        Claim claim;
+        switch (prop.ValueKind)
+        {
+            case JsonValueKind.String:
+                claim = new Claim(ClaimType, prop.GetString()!, ValueType, issuer);
+                if (!identity.Claims.Any(c => c.Type == claim.Type && c.Value == claim.Value))
+                {
+                    identity.AddClaim(claim);
+                }
+                break;
+            case JsonValueKind.Array:
+                foreach (var arramItem in prop.EnumerateArray())
+                {
+                    claim = new Claim(ClaimType, arramItem.GetString()!, ValueType, issuer);
+                    if (!identity.Claims.Any(c => c.Type == claim.Type && c.Value == claim.Value))
+                    {
+                        identity.AddClaim(claim);
+                    }
+                }
+                break;
+            default:
+                throw new AbpException("Unhandled JsonValueKind: " + prop.ValueKind);
+        }
+    }
+}
+```
+
+Behaviors worth knowing:
+
+| Input JSON for the configured key | Effect |
+| --- | --- |
+| Missing property | No-op. |
+| `null` | No-op. |
+| String `"admin"` | Adds one `Claim(ClaimType, "admin", ClaimValueTypes.String, issuer)` unless an identical (`Type` + `Value`) claim is already present. |
+| Array `["admin","editor"]` | Adds one `Claim` per element, again de-duped against existing claims. |
+| Boolean / number / object | Throws `AbpException("Unhandled JsonValueKind: ...")`. |
+
+<Warning>
+The throw on unsupported `JsonValueKind` values is intentional — it surfaces issuer
+non-conformance during local development rather than silently dropping data. If you integrate
+with a provider that emits roles as boolean flags or as objects, **do not** use
+`MapJsonKeyMultiple`; write a custom `ClaimAction` instead.
+</Warning>
+
+Note the underlying `ClaimAction.ValueType` field is used here as the **JSON key** name (this is
+the historical Microsoft constructor pattern: the second argument to `ClaimAction(claimType,
+valueType)` is what the framework's built-in `JsonKeyClaimAction` repurposes as the JSON key).
+
+## `RemoveDuplicateClaimAction` — collapsing repeats
+
+```csharp Volo/Abp/AspNetCore/Authentication/OAuth/Claims/RemoveDuplicateClaimAction.cs
+public class RemoveDuplicateClaimAction : ClaimAction
+{
+    public RemoveDuplicateClaimAction(string claimType)
+        : base(claimType, ClaimValueTypes.String)
+    {
+    }
+
+    public override void Run(JsonElement userData, ClaimsIdentity identity, string issuer)
+    {
+        var claims = identity.Claims.Where(c => c.Type == ClaimType).ToArray();
+        if (claims.Length < 2)
+        {
+            return;
+        }
+
+        var previousValues = new List<string>();
+        foreach (var claim in claims)
+        {
+            if (claim.Value.IsIn(previousValues))
+            {
+                identity.RemoveClaim(claim);
+            }
+            else
+            {
+                previousValues.Add(claim.Value);
+            }
+        }
+    }
+}
+```
+
+The action ignores the JSON payload entirely (`userData` is unused) — it inspects only the
+identity built so far and prunes duplicate values for a single claim type. Insertion order is
+preserved: the **first** occurrence wins, all subsequent equal values are removed.
+
+You typically do not need to install this manually because `MapAbpClaimTypes` adds one per ABP
+claim type. If you also write custom claim actions that may inject duplicates, queue
+`claimActions.RemoveDuplicate("your-claim")` last so it runs after every other action.
+
+### Order of execution
+
+ASP.NET Core executes `ClaimAction` instances in the order they were added. The cleanup
+guarantees in `MapAbpClaimTypes` rely on this:
+
+```mermaid
+flowchart LR
+    A[MapJsonKey<br/>name → AbpClaimTypes.UserName] --> B[DeleteClaim<br/>'name']
+    B --> C[RemoveDuplicate<br/>AbpClaimTypes.UserName]
+    C --> D[MapJsonKey<br/>given_name → AbpClaimTypes.Name]
+    D --> E[... etc. ...]
+    E --> F[MapJsonKeyMultiple<br/>role → AbpClaimTypes.Role]
+    F --> G[RemoveDuplicate<br/>AbpClaimTypes.Name]
+```
+
+If you sandwich your own actions between two ABP entries the dedup pass at the end may not catch
+the duplicates you introduce — keep custom actions either *before* `MapAbpClaimTypes` (so the
+dedup at the end runs over your work too) or queue your own `RemoveDuplicate` after them.
+
+## Why this package is so small
+
+ABP's OIDC adapter [`Volo.Abp.AspNetCore.Authentication.OpenIdConnect`](./openid-connect) lives in
+a sibling assembly and depends on this one. Everything else — registering the auth scheme,
+configuring the cookie handler, hooking `OnTokenValidated`, refresh-token reuse — is OIDC-specific
+and belongs there. By keeping the claim-mapping helpers separate, ABP can also be used from social
+OAuth handlers (Google, Microsoft, GitHub, …) and from custom remote authentication handlers
+without dragging in OpenID Connect or multi-tenancy.
+
+## Using the helpers from a non-OIDC handler
+
+A custom OAuth handler (the WS-Federation, the GitHub, or a vendor-specific provider) only needs
+to import the namespace and call the extension:
+
+```csharp
+using Microsoft.AspNetCore.Authentication.OAuth.Claims;
+
+context.Services
+    .AddAuthentication()
+    .AddOAuth("GitHub", options =>
+    {
+        options.AuthorizationEndpoint = "https://github.com/login/oauth/authorize";
+        options.TokenEndpoint         = "https://github.com/login/oauth/access_token";
+        options.UserInformationEndpoint = "https://api.github.com/user";
+
+        options.ClaimActions.MapJsonKey(AbpClaimTypes.UserName, "login");
+        options.ClaimActions.MapJsonKey(AbpClaimTypes.Email,    "email");
+        options.ClaimActions.MapJsonKeyMultiple(AbpClaimTypes.Role, "roles");
+        options.ClaimActions.RemoveDuplicate(AbpClaimTypes.Role);
+    });
+```
+
+The first three calls are stock `Microsoft.AspNetCore.Authentication.OAuth` extensions; the last
+two come from this package and are what give you ABP-style multi-value role mapping and
+de-duplication.
+
+## Summary
+
+| Helper | Where defined | Purpose |
+| --- | --- | --- |
+| `MapAbpClaimTypes()` | `AbpClaimActionCollectionExtensions` | Bulk-map all common OIDC JSON claim keys (`name`, `given_name`, `family_name`, `email`, `email_verified`, `phone_number`, `phone_number_verified`, `role`) onto their `AbpClaimTypes.*` equivalents. |
+| `MapJsonKeyMultiple(...)` | `AbpClaimActionCollectionExtensions` | Add a `MultipleClaimAction` that supports both scalar and array JSON values for a single claim. |
+| `RemoveDuplicate(...)` | `AbpClaimActionCollectionExtensions` | Add a `RemoveDuplicateClaimAction` for the given claim type. |
+| `MultipleClaimAction` | `Volo.Abp.AspNetCore.Authentication.OAuth.Claims` | Custom `ClaimAction` that walks JSON arrays and de-dupes per add. |
+| `RemoveDuplicateClaimAction` | `Volo.Abp.AspNetCore.Authentication.OAuth.Claims` | Custom `ClaimAction` that prunes equal-typed, equal-valued duplicates from a `ClaimsIdentity`. |
+
+## Related packages
+
+| Package | Why it matters |
+| --- | --- |
+| [`Volo.Abp.Security`](../core/security) | Owns `AbpClaimTypes` — every helper here decides what to do based on the static values exposed there. |
+| [`Volo.Abp.AspNetCore.Authentication.OpenIdConnect`](./openid-connect) | The primary consumer. Calls `MapAbpClaimTypes` from inside `AddAbpOpenIdConnect`. |
+| [`Volo.Abp.AspNetCore.Authentication.JwtBearer`](./jwt-bearer) | Does **not** depend on this package — JWT validation goes through `AbpClaimsPrincipalFactoryOptions.ClaimsMap` instead, since `ClaimActionCollection` is an OAuth/OIDC concept and is not invoked by the JWT bearer handler. |

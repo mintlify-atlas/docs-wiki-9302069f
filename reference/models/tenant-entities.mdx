@@ -1,0 +1,188 @@
+---
+title: "Tenant management entities"
+sidebarTitle: "Tenant entities"
+description: "Reference for Volo.Abp.TenantManagement domain entities — the Tenant aggregate root and the TenantConnectionString child entity that backs per-tenant database routing."
+icon: "building"
+keywords:
+  - "Tenant"
+  - "TenantConnectionString"
+  - "ITenantStore"
+  - "AbpTenants table"
+  - "ITenantValidator"
+  - "ITenantRepository"
+  - "Multi-database tenancy"
+---
+
+`Volo.Abp.TenantManagement.Domain` exposes the smallest aggregate in the ABP ecosystem — a single `Tenant` aggregate root with a child collection of `TenantConnectionString` rows — yet it is the lynchpin of every multi-tenant ABP deployment. The classes documented here back the `ITenantStore` resolution pipeline, the per-tenant data-filter (`IDataFilter<IMultiTenant>`) and the **tenant-management dashboard**.
+
+Source: [`modules/tenant-management/src/Volo.Abp.TenantManagement.Domain/Volo/Abp/TenantManagement/`](https://github.com/abpframework/abp/tree/dev/modules/tenant-management/src/Volo.Abp.TenantManagement.Domain/Volo/Abp/TenantManagement).
+
+## `Tenant`
+
+[`Tenant.cs`](https://github.com/abpframework/abp/blob/dev/modules/tenant-management/src/Volo.Abp.TenantManagement.Domain/Volo/Abp/TenantManagement/Tenant.cs):
+
+```csharp
+public class Tenant : FullAuditedAggregateRoot<Guid>, IHasEntityVersion
+{
+    public virtual string Name { get; protected set; }
+    public virtual string NormalizedName { get; protected set; }
+    public virtual int EntityVersion { get; protected set; }
+    public virtual List<TenantConnectionString> ConnectionStrings { get; protected set; }
+
+    protected Tenant() { }
+
+    protected internal Tenant(Guid id, string name, string normalizedName)
+        : base(id)
+    {
+        SetName(name);
+        SetNormalizedName(normalizedName);
+        ConnectionStrings = new List<TenantConnectionString>();
+    }
+}
+```
+
+### Properties
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `Id` | `Guid` | Inherited from `FullAuditedAggregateRoot<Guid>`. |
+| `Name` | `string` | Display name. Validated against `TenantConsts.MaxNameLength` (64 by default). |
+| `NormalizedName` | `string` | Uppercased canonical name used for tenant resolution (e.g. host header `acme.app.com`). |
+| `EntityVersion` | `int` | Bumped on every save; surfaced to the admin UI for stale-update detection. |
+| `ConnectionStrings` | `List<TenantConnectionString>` | Per-tenant connection strings (default + named). |
+| `IsDeleted` / `DeleterId` / `DeletionTime` | from `IFullAuditedObject` | Soft delete supported — restoring a tenant only flips `IsDeleted`. |
+| `ExtraProperties` | from `IHasExtraProperties` | Stores any tenant-extension fields registered via `ObjectExtensionManager.Instance.AddOrUpdateProperty<Tenant, …>()`. |
+| `ConcurrencyStamp` | from `IHasConcurrencyStamp` | EF Core concurrency token. |
+
+<Note>
+The constructor is `protected internal`. Creation is done through [`TenantManager.CreateAsync`](https://github.com/abpframework/abp/blob/dev/modules/tenant-management/src/Volo.Abp.TenantManagement.Domain/Volo/Abp/TenantManagement/TenantManager.cs) which calls the configured `ITenantValidator` and assigns a `Guid` from `IGuidGenerator`.
+</Note>
+
+### Behavioural methods
+
+```csharp
+public virtual string FindDefaultConnectionString();
+public virtual string FindConnectionString(string name);
+
+public virtual void SetDefaultConnectionString(string connectionString);
+public virtual void SetConnectionString(string name, string connectionString);
+
+public virtual void RemoveDefaultConnectionString();
+public virtual void RemoveConnectionString(string name);
+
+protected internal virtual void SetName(string name);
+protected internal virtual void SetNormalizedName(string normalizedName);
+```
+
+Connection-string operations enforce the `Tenant`/`TenantConnectionString` invariant: at most one row per `(TenantId, Name)`. `SetConnectionString` updates the existing row or appends a new one; `RemoveConnectionString` is a no-op when the name is absent.
+
+The two named methods that use the constant `Data.ConnectionStrings.DefaultConnectionStringName` (`"Default"`) handle the implicit "default DB" case so most callers never have to touch the literal name.
+
+## `TenantConnectionString`
+
+[`TenantConnectionString.cs`](https://github.com/abpframework/abp/blob/dev/modules/tenant-management/src/Volo.Abp.TenantManagement.Domain/Volo/Abp/TenantManagement/TenantConnectionString.cs):
+
+```csharp
+public class TenantConnectionString : Entity
+{
+    public virtual Guid TenantId { get; protected set; }
+    public virtual string Name { get; protected set; }
+    public virtual string Value { get; protected set; }
+
+    public TenantConnectionString(Guid tenantId, string name, string value);
+    public virtual void SetValue(string value);
+
+    public override object[] GetKeys() => new object[] { TenantId, Name };
+}
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `TenantId` | `Guid` | FK to `Tenant.Id`. |
+| `Name` | `string` | Logical name (`"Default"`, `"Reporting"`, …). Validated against `TenantConnectionStringConsts.MaxNameLength`. |
+| `Value` | `string` | Raw provider-specific connection string. Validated against `TenantConnectionStringConsts.MaxValueLength`. |
+
+`GetKeys()` returns the composite key `(TenantId, Name)` — there is no surrogate `Id` column.
+
+<Tip>
+Connection-string `Value` is stored **in plain text** by default. If your deployment cannot tolerate this, enable EF Core value-converter encryption via the [`AbpStringValueProtector`](../../framework/data/value-protection.mdx) infrastructure, or store ciphertext and decrypt in a custom `ITenantConfigurationProvider`.
+</Tip>
+
+## Validation pipeline
+
+`ITenantValidator` is invoked from `TenantManager` before persistence. The default [`AbpTenantValidator`](https://github.com/abpframework/abp/blob/dev/modules/tenant-management/src/Volo.Abp.TenantManagement.Domain/Volo/Abp/TenantManagement/AbpTenantValidator.cs) checks:
+
+| Rule | Failure |
+| --- | --- |
+| `Name` is not null/whitespace | `AbpValidationException` (`Volo.Abp.TenantManagement:010001`) |
+| `Name` length ≤ `TenantConsts.MaxNameLength` | same |
+| `Name` is unique per host | `BusinessException` (`Volo.Abp.TenantManagement:010002`) |
+
+You can swap in a custom validator by registering an `ITenantValidator` implementation; the abstract base [`ITenantValidator`](https://github.com/abpframework/abp/blob/dev/modules/tenant-management/src/Volo.Abp.TenantManagement.Domain/Volo/Abp/TenantManagement/ITenantValidator.cs) takes a `Tenant` plus the requested name/id, throwing on failure.
+
+## How `Tenant` powers `ITenantStore`
+
+```mermaid
+sequenceDiagram
+    participant R as HTTP request
+    participant TS as ITenantStore
+    participant Repo as ITenantRepository
+    participant Cache as IDistributedCache<TenantConfiguration>
+    R->>TS: FindAsync("acme") / FindAsync(tenantId)
+    TS->>Cache: GetOrAdd("Acme")
+    Cache-->>TS: hit
+    alt cache miss
+        TS->>Repo: FindByNameAsync / FindAsync
+        Repo->>TS: Tenant entity
+        TS->>TS: Project to TenantConfiguration<br/>(Id, Name, ConnectionStrings, IsActive)
+        TS->>Cache: Set + expire
+    end
+    TS-->>R: TenantConfiguration
+```
+
+[`TenantStore`](https://github.com/abpframework/abp/blob/dev/modules/tenant-management/src/Volo.Abp.TenantManagement.Domain/Volo/Abp/TenantManagement/TenantStore.cs) is the in-memory `ITenantStore` implementation that all upstream middleware (multi-tenancy resolver, current-tenant scope, data filter) ultimately calls.
+
+`TenantConfigurationCacheItemInvalidator` listens for `EntityChangedEventData<Tenant>` and `EntityChangedEventData<TenantConnectionString>` and busts the cache so dashboard edits propagate to all nodes.
+
+## Constants
+
+```csharp
+public static class TenantConsts
+{
+    public const int MaxNameLength = 64;
+}
+
+public static class TenantConnectionStringConsts
+{
+    public const int MaxNameLength = 64;
+    public const int MaxValueLength = 1024;
+}
+```
+
+These also drive EF Core column lengths (`HasMaxLength(64)` etc.).
+
+## EF Core mapping
+
+| Class | SQL table | Columns | Indexes |
+| --- | --- | --- | --- |
+| `Tenant` | `AbpTenants` | `Id` (PK), `Name`, `NormalizedName`, audit columns, `ExtraProperties`, `ConcurrencyStamp`, `EntityVersion` | Unique on `NormalizedName`. |
+| `TenantConnectionString` | `AbpTenantConnectionStrings` | `TenantId`, `Name`, `Value` | PK `(TenantId, Name)`, FK on `TenantId`. |
+
+Connection-string prefixes / property defaults live in [`AbpTenantManagementDbProperties`](https://github.com/abpframework/abp/blob/dev/modules/tenant-management/src/Volo.Abp.TenantManagement.Domain/Volo/Abp/TenantManagement/AbpTenantManagementDbProperties.cs).
+
+## MongoDB notes
+
+The MongoDB provider stores `Tenant` as a single document with an embedded array of `TenantConnectionString` sub-documents. `GetKeys` is irrelevant on Mongo — the composite key is implicit in the array element identity, but the same `(TenantId, Name)` invariant is enforced through `TenantManager`.
+
+## Mapping with Mapperly
+
+[`AbpTenantManagementDomainMapperlyMappers`](https://github.com/abpframework/abp/blob/dev/modules/tenant-management/src/Volo.Abp.TenantManagement.Domain/Volo/Abp/TenantManagement/AbpTenantManagementDomainMapperlyMappers.cs) generates compile-time projections between `Tenant` and `TenantConfiguration` (an immutable record consumed by `ITenantStore`). The mapper drops the connection-string `Value` from the projection so caches can be safely logged.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Tenant management endpoints" icon="plug" href="../api/tenant-management-endpoints" />
+  <Card title="Entities & aggregates" icon="cube" href="./entities-and-aggregates" />
+  <Card title="ABP application configuration endpoint" icon="sliders" href="../api/abp-application-configuration-endpoint" />
+  <Card title="Identity entities" icon="user-shield" href="./identity-entities" />
+</CardGroup>

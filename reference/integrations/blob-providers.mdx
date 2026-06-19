@@ -1,0 +1,201 @@
+---
+title: "BLOB storing providers"
+sidebarTitle: "BLOB Providers"
+description: "A high-level matrix of every ABP BLOB-storing provider — FileSystem, Azure, AWS S3, MinIO, Aliyun OSS, Google Cloud Storage, BunnyCDN, Database, Memory — with cross-links to per-provider deep dives."
+---
+
+ABP's BLOB-storing pipeline is a tiny core (`Volo.Abp.BlobStoring`) plus a family of provider packages. Each provider implements `IBlobProvider`, registers itself under a named **container**, and exposes a strongly-typed `AbpXxxContainerConfiguration`. The application code only ever sees `IBlobContainer` / `IBlobContainer<TContainer>`.
+
+```mermaid
+flowchart LR
+  A["IBlobContainer&lt;TContainer&gt;"] --> B["BlobContainer"]
+  B --> C["IBlobProvider (by container name)"]
+  C --> D1["FileSystemBlobProvider"]
+  C --> D2["AzureBlobProvider"]
+  C --> D3["AwsBlobProvider"]
+  C --> D4["MinioBlobProvider"]
+  C --> D5["AliyunBlobProvider"]
+  C --> D6["GoogleCloudBlobProvider"]
+  C --> D7["BunnyCdnBlobProvider"]
+  C --> D8["DatabaseBlobProvider (module)"]
+  C --> D9["InMemoryBlobProvider"]
+```
+
+This page is the **provider matrix** — every provider, its package, its `AbpXxxOptions` (when one exists), and a pointer to the deep-dive page in the framework docs section.
+
+## Matrix
+
+| Provider | Package | Module | Container config class | Deep dive |
+| --- | --- | --- | --- | --- |
+| Memory | `Volo.Abp.BlobStoring.Memory` | `AbpBlobStoringMemoryModule` | `MemoryBlobContainerConfiguration` | `/framework/blobs/memory` |
+| File system | `Volo.Abp.BlobStoring.FileSystem` | `AbpBlobStoringFileSystemModule` | `FileSystemBlobContainerConfiguration` | `/framework/blobs/file-system` |
+| Azure Blob Storage | `Volo.Abp.BlobStoring.Azure` | `AbpBlobStoringAzureModule` | `AzureBlobContainerConfiguration` | `/framework/blobs/azure` |
+| AWS S3 | `Volo.Abp.BlobStoring.Aws` | `AbpBlobStoringAwsModule` | `AwsBlobContainerConfiguration` | `/framework/blobs/aws` |
+| MinIO | `Volo.Abp.BlobStoring.Minio` | `AbpBlobStoringMinioModule` | `MinioBlobContainerConfiguration` | `/framework/blobs/minio` |
+| Aliyun OSS | `Volo.Abp.BlobStoring.Aliyun` | `AbpBlobStoringAliyunModule` | `AliyunBlobContainerConfiguration` | `/framework/blobs/aliyun` |
+| Google Cloud Storage | `Volo.Abp.BlobStoring.Google` | `AbpBlobStoringGoogleModule` | `GoogleCloudBlobContainerConfiguration` | `/framework/blobs/google` |
+| BunnyCDN | `Volo.Abp.BlobStoring.Bunny` | `AbpBlobStoringBunnyModule` | `BunnyCdnBlobContainerConfiguration` | `/framework/blobs/bunny` |
+| Database (ABP module) | `Volo.Abp.BlobStoring.Database` (+ EF / Mongo) | `AbpBlobStoringDatabaseModule` | `DatabaseBlobContainerConfiguration` | `/modules/blob-storing-database` |
+
+### Pinned NuGet dependencies
+
+From `Directory.Packages.props`:
+
+```xml
+<PackageVersion Include="Azure.Storage.Blobs"        Version="12.25.0" />
+<PackageVersion Include="Azure.Identity"             Version="1.14.2" />
+<PackageVersion Include="AWSSDK.S3"                  Version="4.0.7.2" />
+<PackageVersion Include="AWSSDK.SecurityToken"       Version="4.0.2.2" />
+<PackageVersion Include="Minio"                      Version="6.0.5" />
+<PackageVersion Include="Aliyun.OSS.SDK.NetCore"     Version="2.14.1" />
+<PackageVersion Include="aliyun-net-sdk-sts"         Version="3.1.3" />
+<PackageVersion Include="Google.Cloud.Storage.V1"    Version="4.13.0" />
+<PackageVersion Include="BunnyCDN.Net.Storage"       Version="1.0.4" />
+```
+
+Each provider package consumes the matching SDK; the Database provider is special — it ships its own DDD module + EF Core / MongoDB persistence layers.
+
+## How a container picks a provider
+
+The core `AbpBlobStoringOptions` is a registry of named container configurations. Each configuration says "for this container, use provider X with this configuration":
+
+```csharp framework/src/Volo.Abp.BlobStoring/.../AbpBlobStoringOptions.cs (intent)
+public class AbpBlobStoringOptions
+{
+    public BlobContainerConfigurations Containers { get; }
+    public AbpBlobStoringOptions() => Containers = new BlobContainerConfigurations();
+}
+```
+
+Wiring example:
+
+```csharp Your *.Domain or host module
+Configure<AbpBlobStoringOptions>(options =>
+{
+    options.Containers.Configure<MyProfilePicturesContainer>(container =>
+    {
+        container.UseAzure(azure =>
+        {
+            azure.ConnectionString = configuration["BlobStoring:Azure:ConnectionString"];
+            azure.ContainerName    = "profile-pictures";
+        });
+    });
+
+    options.Containers.ConfigureDefault(container =>
+    {
+        container.UseFileSystem(fs =>
+        {
+            fs.BasePath = "/srv/abp-blobs";
+        });
+    });
+});
+```
+
+A strongly-typed marker class names the container:
+
+```csharp
+[BlobContainerName("profile-pictures")]
+public class MyProfilePicturesContainer { }
+```
+
+Then it's just DI:
+
+```csharp
+private readonly IBlobContainer<MyProfilePicturesContainer> _profilePictures;
+await _profilePictures.SaveAsync("alice.png", stream);
+```
+
+Switching from Azure to S3 for that container is **one configuration change** — the consumer code doesn't move.
+
+## Provider notes (high-level)
+
+### File system
+
+Defaults the most. `BasePath` + per-tenant sub-folder convention (one subdir per tenant when `IMultiTenant` containers are used). Streams are written via `FileStream`; large files don't buffer.
+
+### Azure Blob Storage
+
+Wraps `Azure.Storage.Blobs.BlobServiceClient`. Authenticates via connection string **or** `DefaultAzureCredential` if the consumer plugs `ConfigureClient` callbacks. Supports managed identities, RBAC.
+
+### AWS S3
+
+Wraps `AWSSDK.S3.AmazonS3Client`. Region, access-key/secret, optional STS-issued temporary creds via `AWSSDK.SecurityToken`. Server-side encryption flags exposed on the container configuration.
+
+### MinIO
+
+Wraps `Minio.MinioClient`. Same shape as the S3 provider but pointing at a self-hosted endpoint. Useful for on-prem.
+
+### Aliyun OSS
+
+Wraps `Aliyun.OSS.SDK.NetCore.OssClient`. Optional STS support via `aliyun-net-sdk-sts` for short-lived credentials.
+
+### Google Cloud Storage
+
+Wraps `Google.Cloud.Storage.V1.StorageClient`. Auth via Application Default Credentials or service-account JSON.
+
+### BunnyCDN
+
+Wraps `BunnyCDN.Net.Storage.BunnyCDNStorage`. Useful when you want CDN-fronted blob storage with a single SDK.
+
+### Database (the BLOB Storing Database module)
+
+Unlike the other providers, this one is a **module**: it ships its own DDD aggregates (`BlobContainer`, `BlobInfo`), EF Core / MongoDB repositories, and an `[ConnectionStringName("AbpBlobStoring")]` DbContext. Pairs with [Conn Strings](/reference/config/connection-strings) — you can run BLOBs on a separate DB.
+
+### Memory
+
+In-process. Used by tests and for ephemeral scenarios.
+
+## Multi-tenancy
+
+Every container configuration has an `IsMultiTenant` flag (default `true`). When set:
+
+- Provider sub-folders / prefixes / metadata isolate by `CurrentTenant.Id`.
+- A tenant override of `ConnectionStrings[AbpBlobStoring]` (for the Database provider) routes blobs to a per-tenant DB the same way every other ABP module's DB choice does.
+
+## Streaming vs buffering
+
+Every `IBlobContainer` method comes in **stream** and **bytes** flavours:
+
+```csharp
+Task SaveAsync(string name, Stream stream, …);
+Task SaveAsync(string name, byte[] bytes, …);
+Task<Stream?> GetOrNullAsync(string name, …);
+Task<byte[]?> GetAllBytesOrNullAsync(string name, …);
+```
+
+Providers never buffer streams into memory — pass-through to the underlying SDK is the design rule.
+
+## Health checks and probes
+
+Each provider package exposes (or can be extended with) a quick-check that probes connectivity at module-install time. The Database provider integrates with `IConnectionStringChecker` (see [DB Providers](/reference/integrations/database-providers)).
+
+## How to register multiple providers
+
+A single app can mix providers across containers:
+
+```csharp
+Configure<AbpBlobStoringOptions>(options =>
+{
+    options.Containers.Configure<UserAvatars>(c => c.UseAzure(a => { … }));
+    options.Containers.Configure<InvoicePdfs>(c => c.UseAws(a => { … }));
+    options.Containers.Configure<EmailAttachments>(c => c.UseFileSystem(fs => { fs.BasePath = "/var/abp/emails"; }));
+    options.Containers.ConfigureDefault(c => c.UseDatabase());
+});
+```
+
+Each container chooses independently. Only the **default** container has a "fallback" semantic.
+
+## Practical guidance
+
+1. **Always declare a typed container class** (`[BlobContainerName(...)]`). Querying `IBlobContainer` (untyped) only hits the default container.
+2. **Keep secrets out of `appsettings.json`**; put them in `appsettings.Secrets.json` or env vars. See [appsettings conventions](/reference/config/appsettings-conventions).
+3. **Use the Database provider for BLOBs you treat as records** (small, queryable, transactional). For large media, prefer a cloud provider.
+4. **Set `IsMultiTenant=false`** on shared system containers (e.g. compiled CSS bundles served by every tenant).
+
+## Related references
+
+- [Module Options](/reference/config/abp-module-options) — `AbpBlobStoringOptions`.
+- [Conn Strings](/reference/config/connection-strings) — Database provider uses `AbpBlobStoring` connection-string name.
+- [DB Providers](/reference/integrations/database-providers) — backing options for Database provider.
+- [Central Pkgs](/reference/config/directory-packages-and-versions) — pinned SDK versions for every provider.
+- Framework deep-dive pages under `/framework/blobs/*`.

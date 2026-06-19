@@ -1,0 +1,307 @@
+---
+title: "Volo.Abp.FluentValidation"
+sidebarTitle: "FluentValidation"
+description: "Plug FluentValidation validators into ABP's contributor chain — every IValidator&lt;T&gt; you write becomes part of the same method-invocation pipeline as DataAnnotations."
+---
+
+## Purpose
+
+`Volo.Abp.FluentValidation` is a thin integration package: it tells ABP how to discover and
+invoke [FluentValidation](https://github.com/FluentValidation/FluentValidation) validators inside
+the same `IObjectValidator` chain that already runs DataAnnotations. The whole package contains
+three classes:
+
+| File | Role |
+| --- | --- |
+| `AbpFluentValidationModule` | The module — depends on `AbpValidationModule` and installs a conventional registrar. |
+| `AbpFluentValidationConventionalRegistrar` | A conventional registrar that registers every `IValidator<T>` from your assemblies as **transient** DI services. |
+| `FluentObjectValidationContributor` | The contributor — added automatically through ABP's `AutoAddObjectValidationContributors` hook in `AbpValidationModule`. |
+
+Because the contributor is just another `IObjectValidationContributor`, the rest of the
+behavior described in [`framework/cross/validation`](./validation) — the interceptor,
+`AbpValidationException`, `[DisableValidation]` / `[EnableValidation]`, the `null` parameter
+rules — applies unchanged.
+
+## Module wiring
+
+```csharp framework/src/Volo.Abp.FluentValidation/Volo/Abp/FluentValidation/AbpFluentValidationModule.cs
+[DependsOn(
+    typeof(AbpValidationModule)
+    )]
+public class AbpFluentValidationModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddConventionalRegistrar(new AbpFluentValidationConventionalRegistrar());
+    }
+}
+```
+
+A single side effect — `AddConventionalRegistrar` plugs `AbpFluentValidationConventionalRegistrar`
+into ABP's startup so that, when ABP scans your assemblies for service registration, every
+`IValidator<T>` implementation is picked up.
+
+`FluentObjectValidationContributor` is auto-added through
+`AbpValidationModule.AutoAddObjectValidationContributors` because the type implements
+`IObjectValidationContributor` — no explicit configuration needed in your `Program.cs`.
+
+## `AbpFluentValidationConventionalRegistrar`
+
+```csharp framework/src/Volo.Abp.FluentValidation/Volo/Abp/FluentValidation/AbpFluentValidationConventionalRegistrar.cs
+public class AbpFluentValidationConventionalRegistrar : DefaultConventionalRegistrar
+{
+    protected override bool IsConventionalRegistrationDisabled(Type type)
+    {
+        return !type.GetInterfaces().Any(x => x.IsGenericType
+                  && x.GetGenericTypeDefinition() == typeof(IValidator<>))
+               || base.IsConventionalRegistrationDisabled(type);
+    }
+
+    protected override ServiceLifetime? GetDefaultLifeTimeOrNull(Type type)
+    {
+        return ServiceLifetime.Transient;
+    }
+
+    protected override List<Type> GetExposedServiceTypes(Type type)
+    {
+        return new List<Type>()
+            {
+                type,
+                typeof(IValidator<>).MakeGenericType(GetFirstGenericArgumentOrNull(type, 1)!)
+            };
+    }
+
+    private static Type? GetFirstGenericArgumentOrNull(Type type, int depth)
+    {
+        const int maxFindDepth = 8;
+        if (depth >= maxFindDepth) return null;
+        if (type.IsGenericType && type.GetGenericArguments().Length >= 1)
+            return type.GetGenericArguments()[0];
+        return GetFirstGenericArgumentOrNull(type.BaseType!, depth + 1);
+    }
+}
+```
+
+| Behavior | Why |
+| --- | --- |
+| `IsConventionalRegistrationDisabled` returns `true` for anything **not** implementing `IValidator<T>` | The registrar deliberately processes only validator types; everything else passes through to the next registrar. |
+| `GetDefaultLifeTimeOrNull` ⇒ `Transient` | Validators are usually stateless but may depend on scoped services; transient is the safe default. |
+| `GetExposedServiceTypes` exposes both the concrete validator class **and** `IValidator<T>` | The contributor below resolves the closed generic `IValidator<TInput>`. Exposing the concrete type lets you also inject `BookValidator` by its concrete name in tests. |
+| `GetFirstGenericArgumentOrNull` climbs the base-type chain | A typical validator inherits from `AbstractValidator<T>`; this walks up the inheritance chain (up to 8 levels) to find that closing `T`. |
+
+A `[Dependency(...)]` attribute on your validator (e.g.
+`[Dependency(Lifetime = ServiceLifetime.Singleton)]`) overrides the transient default — the
+`DefaultConventionalRegistrar` base class honors it.
+
+## `FluentObjectValidationContributor`
+
+The contributor itself is short and self-contained:
+
+```csharp framework/src/Volo.Abp.FluentValidation/Volo/Abp/FluentValidation/FluentObjectValidationContributor.cs
+public class FluentObjectValidationContributor : IObjectValidationContributor, ITransientDependency
+{
+    private readonly IServiceProvider _serviceProvider;
+
+    public FluentObjectValidationContributor(IServiceProvider serviceProvider)
+    {
+        _serviceProvider = serviceProvider;
+    }
+
+    public virtual async Task AddErrorsAsync(ObjectValidationContext context)
+    {
+        var serviceType = typeof(IValidator<>).MakeGenericType(context.ValidatingObject.GetType());
+        var validator = _serviceProvider.GetService(serviceType) as IValidator;
+        if (validator == null)
+        {
+            return;
+        }
+
+        var result = await validator.ValidateAsync((IValidationContext)Activator.CreateInstance(
+            typeof(ValidationContext<>).MakeGenericType(context.ValidatingObject.GetType()),
+            context.ValidatingObject)!);
+
+        if (!result.IsValid)
+        {
+            context.Errors.AddRange(
+                result.Errors.Select(
+                    error =>
+                        new ValidationResult(error.ErrorMessage, new[] { error.PropertyName })
+                )
+            );
+        }
+    }
+}
+```
+
+Step by step:
+
+1. **Resolve by runtime type.** The contributor uses
+   `context.ValidatingObject.GetType()` — *not* the declared parameter type — so a
+   `CreateBookDto` instance passed as `object` still finds `IValidator<CreateBookDto>`.
+2. **No registered validator ⇒ no errors.** If FluentValidation has nothing to say about this
+   type, the contributor is silent. Coupled with the DataAnnotations contributor still running,
+   you can mix `[Required]` and FluentValidation rules on the same DTO.
+3. **Build the `ValidationContext<T>`.** FluentValidation's non-generic `IValidator.ValidateAsync`
+   needs an `IValidationContext`; the contributor constructs the right closed generic by
+   reflection.
+4. **Convert errors.** Each `ValidationFailure` becomes a `ValidationResult` with the
+   `PropertyName` as the single member name — exactly the shape `AbpValidationException` carries.
+
+```mermaid
+flowchart LR
+    OV[ObjectValidator.GetErrorsAsync] --> DA[DataAnnotationObjectValidationContributor]
+    OV --> FV[FluentObjectValidationContributor]
+    FV -->|IValidator&lt;T&gt; found?| Yes[Run ValidateAsync]
+    FV -->|not found| Skip[return]
+    Yes --> Convert[ValidationFailure → ValidationResult]
+    Convert --> Errors[(context.Errors)]
+    DA --> Errors
+```
+
+## Authoring a validator
+
+A FluentValidation validator is just an `AbstractValidator<T>` subclass — ABP discovers it
+automatically thanks to the conventional registrar:
+
+```csharp
+public class CreateBookDtoValidator : AbstractValidator<CreateBookDto>
+{
+    public CreateBookDtoValidator(IStringLocalizer<BookStoreResource> l)
+    {
+        RuleFor(x => x.Name)
+            .NotEmpty().WithMessage(l["BookNameIsRequired"])
+            .MaximumLength(BookConsts.MaxNameLength);
+
+        RuleFor(x => x.Price)
+            .GreaterThanOrEqualTo(0)
+            .LessThan(10_000);
+
+        RuleFor(x => x.PublishDate)
+            .Must(d => d <= DateTime.UtcNow)
+            .When(x => x.PublishDate != default)
+            .WithMessage("Publish date cannot be in the future.");
+    }
+}
+```
+
+Three things to note:
+
+- The validator can take dependencies — the registrar registered it as transient.
+- The DTO does not need any `[Required]` or `[StringLength]` attributes; FluentValidation rules
+  are enough. (If you keep DataAnnotations as well, both contributors will run.)
+- `AbstractValidator<T>` implements `IValidator<T>` via its base hierarchy — the registrar's
+  `GetFirstGenericArgumentOrNull` finds `T` even when `AbstractValidator<T>` is several base
+  classes away.
+
+## How the contributor plays with the rest of the stack
+
+| Scenario | Result |
+| --- | --- |
+| `CreateBookDto` carries `[Required]` AND a `CreateBookDtoValidator` exists | Both contributors run; the resulting `AbpValidationException` contains errors from both. |
+| `CreateBookDto` has only a FluentValidation validator | Only FluentValidation errors appear. |
+| The method or class is marked `[DisableValidation]` | `MethodInvocationValidator.IsValidationDisabled` short-circuits; *neither* contributor runs. |
+| `CreateBookDto` instance is `null` and the parameter is nullable | `ObjectValidator.GetErrorsAsync` returns an empty list before the contributor chain is consulted. |
+| The validator is registered as a singleton via `[Dependency(Lifetime = Singleton)]` | The contributor still resolves it through `IServiceProvider.GetService`; the registrar's transient default was overridden by the attribute. |
+
+## Trade-offs and tips
+
+<Tip>
+**Order matters when a property has both `[Required]` and a FluentValidation `NotEmpty`.** Both
+contributors will add an error. If you want exactly one, either drop the attribute or remove
+FluentValidation's rule.
+</Tip>
+
+<Info>
+The contributor builds the `ValidationContext<T>` with no metadata, no `RootContextData`, and
+no property-selector restrictions. If you need that level of control (rule sets, partial
+property validation, the validation pipeline's `PreValidate` hook), call the validator
+directly inside an application service method and use the contributor as a generic fallback.
+</Info>
+
+## Replacing or extending
+
+Because both the registrar and the contributor are plain classes, you can subclass either:
+
+```csharp
+[Dependency(ReplaceServices = true)]
+[ExposeServices(typeof(IObjectValidationContributor))]
+public class MyFluentObjectValidationContributor : FluentObjectValidationContributor
+{
+    public MyFluentObjectValidationContributor(IServiceProvider sp) : base(sp) { }
+
+    public override async Task AddErrorsAsync(ObjectValidationContext context)
+    {
+        // e.g. choose a rule set based on a header
+        await base.AddErrorsAsync(context);
+    }
+}
+```
+
+Or, if you do not want validators registered automatically (for example because you ship your
+own composition root for FluentValidation), drop the registrar:
+
+```csharp
+[DependsOn(typeof(AbpFluentValidationModule))]
+public class MyOverrideModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        // Find and remove the registrar
+        context.Services.RemoveAll<IConventionalRegistrar>(
+            r => r is AbpFluentValidationConventionalRegistrar);
+    }
+}
+```
+
+The contributor will still be present; it simply has nothing to resolve and silently no-ops on
+each object.
+
+## Comparison with raw FluentValidation usage
+
+| Concern | Raw FluentValidation (no ABP integration) | With `Volo.Abp.FluentValidation` |
+| --- | --- | --- |
+| Where do `IValidator<T>` instances live? | You register them by hand (`services.AddTransient<IValidator<X>, XValidator>()`) or via `services.AddValidatorsFromAssembly(...)`. | The conventional registrar finds them automatically when ABP scans your module's assemblies. |
+| When does validation fire? | You call `validator.ValidateAsync(input)` explicitly, or use the ASP.NET Core integration `services.AddFluentValidationAutoValidation()`. | Validation fires through `ValidationInterceptor` on every public method of any class participating in ABP's dynamic-proxy pipeline (application services, MVC controllers when the integration is on, hosted services with interception). |
+| Exception type on failure | `ValidationException` from FluentValidation. | `AbpValidationException` — ABP's exception filter knows how to map it to RFC 7807 problem details. |
+| Coexistence with DataAnnotations | Whoever runs first wins; you choose. | Both contributors run; errors are merged into the same `ValidationResult` list. |
+| Localization | `RuleFor(...).WithMessage(...)` typically uses a localizer you injected. | Same — you can inject `IStringLocalizer<T>` into the validator because it is registered through DI. |
+| Opt-out per method | Drop the auto-validation filter from the controller. | `[DisableValidation]` on the method or its class; opt back in with method-level `[EnableValidation]`. |
+
+## Limitations to know
+
+<Info>
+The contributor builds `ValidationContext<T>` with **no rule set selector**. FluentValidation
+rule sets (`RuleFor(...).When(...).RuleSet(...)`) are still authored, but
+`FluentObjectValidationContributor` always runs the **default** rule set. If you need
+ruleset selection (e.g. `Create` vs `Update`), keep two validator classes (one per ruleset)
+or call FluentValidation directly in the application service.
+</Info>
+
+<Info>
+`ValidationContext<T>` is created via `Activator.CreateInstance` — runtime polymorphism is
+preserved (the runtime type of `context.ValidatingObject` is what resolves the validator),
+but reflection startup cost on the very first call is non-zero. For trimmed/AOT scenarios
+you may need to keep `DynamicallyAccessedMembers` annotations on your validators.
+</Info>
+
+## Summary
+
+`Volo.Abp.FluentValidation` is the smallest possible bridge between FluentValidation and ABP's
+validation pipeline. It does not invent a new validation model — it lets the existing
+`IObjectValidator`/`ValidationInterceptor` machinery discover and call your validators. The
+practical consequence: any DTO already participating in `Volo.Abp.Validation` (application
+service parameters, manually validated objects, MVC model binding when integrated) gains
+FluentValidation rules **without** changing the calling code.
+
+The three-file footprint is the whole story:
+
+- **`AbpFluentValidationModule`** glues the registrar into ABP's startup.
+- **`AbpFluentValidationConventionalRegistrar`** discovers and registers `IValidator<T>`
+  implementations.
+- **`FluentObjectValidationContributor`** runs the discovered validator inside the contributor
+  chain so its output joins DataAnnotations errors in a single `AbpValidationException`.
+
+The runtime cost is one extra DI scope per validated object (already incurred by the
+DataAnnotations contributor) plus one reflection-backed `ValidationContext<T>`
+construction. In return, every DTO in your codebase gets a uniform exception shape, a uniform
+opt-out attribute, and a uniform place to plug in additional validators alongside.

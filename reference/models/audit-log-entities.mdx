@@ -1,0 +1,216 @@
+---
+title: "Audit logging entities"
+sidebarTitle: "Audit log entities"
+description: "Reference for Volo.Abp.AuditLogging.Domain — AuditLog, AuditLogAction, EntityChange and EntityPropertyChange aggregate / child entities that power request, action and entity-change auditing across ABP."
+icon: "clipboard-list"
+keywords:
+  - "AuditLog"
+  - "AuditLogAction"
+  - "EntityChange"
+  - "EntityPropertyChange"
+  - "AuditingStore"
+  - "AbpAuditLogs table"
+  - "IAuditingStore"
+---
+
+`Volo.Abp.AuditLogging.Domain` is the persistence side of ABP's auditing pipeline: each HTTP request, app-service call and tracked entity change produces a single `AuditLog` aggregate with a tree of child entities. The cross-cutting `IAuditingStore` writes them through this aggregate.
+
+Source: [`modules/audit-logging/src/Volo.Abp.AuditLogging.Domain/Volo/Abp/AuditLogging/`](https://github.com/abpframework/abp/tree/dev/modules/audit-logging/src/Volo.Abp.AuditLogging.Domain/Volo/Abp/AuditLogging).
+
+## Aggregate map
+
+```mermaid
+flowchart LR
+    L[AuditLog] -- 1..* --> A[AuditLogAction]
+    L -- 1..* --> E[EntityChange]
+    E -- 1..* --> P[EntityPropertyChange]
+```
+
+One row in `AbpAuditLogs` corresponds to one HTTP request (or background job invocation). Its child `AuditLogAction` rows describe every application-service method invoked during the request, and the `EntityChange` rows describe each modified entity together with the per-property `EntityPropertyChange` diff.
+
+## `AuditLog`
+
+[`AuditLog.cs`](https://github.com/abpframework/abp/blob/dev/modules/audit-logging/src/Volo.Abp.AuditLogging.Domain/Volo/Abp/AuditLogging/AuditLog.cs):
+
+```csharp
+public class AuditLog : AggregateRoot<Guid>, IMultiTenant
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `ApplicationName` | `string` | Logical service name (e.g. `"BookStore.Web"`). |
+| `UserId` / `UserName` | `Guid?` / `string` | Captured from `ICurrentUser`. `null` for anonymous calls. |
+| `TenantId` / `TenantName` | `Guid?` / `string` | Captured from `ICurrentTenant`. |
+| `ImpersonatorUserId` / `ImpersonatorUserName` | `Guid?` / `string` | When a host operator impersonates a tenant user. |
+| `ImpersonatorTenantId` / `ImpersonatorTenantName` | `Guid?` / `string` | |
+| `ExecutionTime` | `DateTime` | Start of the request. |
+| `ExecutionDuration` | `int` | Milliseconds. |
+| `ClientIpAddress` / `ClientName` / `ClientId` | `string` | Network + OAuth client. |
+| `CorrelationId` | `string` | Logical request id (matches `X-Correlation-Id`). |
+| `BrowserInfo` | `string` | User-agent. |
+| `HttpMethod` / `Url` | `string` | |
+| `Exceptions` | `string` | Concatenated `Exception.ToString()` for all exceptions thrown during the request. |
+| `Comments` | `string` | Free-form developer notes (`AbpAuditingOptions.Comments`). |
+| `HttpStatusCode` | `int?` | |
+
+### Navigation collections
+
+```csharp
+public virtual ICollection<EntityChange> EntityChanges { get; protected set; }
+public virtual ICollection<AuditLogAction> Actions { get; protected set; }
+```
+
+### Inherited members
+
+From `AggregateRoot<Guid>`:
+
+- `ExtraProperties` — arbitrary JSON. Pluggable contributors can record additional payload (e.g. structured request body).
+- `ConcurrencyStamp` — not normally relevant (audit logs are insert-only).
+
+`IMultiTenant.TenantId` is *protected set* — populated by `AuditingStore` from the current scope.
+
+## `AuditLogAction`
+
+[`AuditLogAction.cs`](https://github.com/abpframework/abp/blob/dev/modules/audit-logging/src/Volo.Abp.AuditLogging.Domain/Volo/Abp/AuditLogging/AuditLogAction.cs):
+
+```csharp
+public class AuditLogAction : Entity<Guid>, IMultiTenant, IHasExtraProperties
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `TenantId` | `Guid?` | |
+| `AuditLogId` | `Guid` | FK to `AuditLog.Id`. |
+| `ServiceName` | `string` | Fully qualified type name of the called app service. |
+| `MethodName` | `string` | Method that was invoked. |
+| `Parameters` | `string` | JSON of method arguments (filtered by `AbpAuditingOptions.IgnoredTypes` and `[DisableAuditing]`). |
+| `ExecutionTime` | `DateTime` | When the method started. |
+| `ExecutionDuration` | `int` | Milliseconds. |
+| `ExtraProperties` | `ExtraPropertyDictionary` | Free-form augmentation. |
+
+Even though the class is `Entity<Guid>` (not an aggregate root) it has its own `Id` — useful to deep-link from log search UIs.
+
+## `EntityChange`
+
+[`EntityChange.cs`](https://github.com/abpframework/abp/blob/dev/modules/audit-logging/src/Volo.Abp.AuditLogging.Domain/Volo/Abp/AuditLogging/EntityChange.cs):
+
+```csharp
+public class EntityChange : Entity<Guid>, IMultiTenant, IHasExtraProperties
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `AuditLogId` | `Guid` | FK to `AuditLog.Id`. |
+| `TenantId` | `Guid?` | Tenant scope of the audit log. |
+| `ChangeTime` | `DateTime` | `SaveChanges` timestamp. |
+| `ChangeType` | `EntityChangeType` | `Created (0)`, `Updated (1)`, `Deleted (2)`. |
+| `EntityTenantId` | `Guid?` | Tenant scope of the *changed entity* — can differ from `TenantId` (e.g. host operator updating a tenant entity). |
+| `EntityId` | `string` | Primary key serialised as JSON (composite keys supported). |
+| `EntityTypeFullName` | `string` | Resolved via [`AuditLogEntityTypeFullNameConverter`](https://github.com/abpframework/abp/blob/dev/modules/audit-logging/src/Volo.Abp.AuditLogging.Domain/Volo/Abp/AuditLogging/AuditLogEntityTypeFullNameConverter.cs) which strips EF Core proxy suffixes. |
+| `PropertyChanges` | `ICollection<EntityPropertyChange>` | One row per changed scalar property. |
+| `ExtraProperties` | `ExtraPropertyDictionary` | |
+
+`EntityChangeType` is shared with the [`Volo.Abp.Auditing`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/EntityChangeType.cs) abstraction.
+
+## `EntityPropertyChange`
+
+[`EntityPropertyChange.cs`](https://github.com/abpframework/abp/blob/dev/modules/audit-logging/src/Volo.Abp.AuditLogging.Domain/Volo/Abp/AuditLogging/EntityPropertyChange.cs):
+
+```csharp
+public class EntityPropertyChange : Entity<Guid>, IMultiTenant
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `TenantId` | `Guid?` | |
+| `EntityChangeId` | `Guid` | FK to `EntityChange.Id`. |
+| `NewValue` / `OriginalValue` | `string` | JSON-encoded scalar value. Truncated at `EntityPropertyChangeConsts.MaxValueLength`. |
+| `PropertyName` | `string` | Plain C# property name (post-EF projection). |
+| `PropertyTypeFullName` | `string` | Fully qualified CLR type. |
+
+`[DisableAuditing]` on the originating property suppresses creation of an `EntityPropertyChange` row — used heavily on `PasswordHash`, `SecurityStamp`, `NormalizedUserName`, etc.
+
+## Auxiliary types
+
+### `EntityChangeWithUsername`
+
+[`EntityChangeWithUsername.cs`](https://github.com/abpframework/abp/blob/dev/modules/audit-logging/src/Volo.Abp.AuditLogging.Domain/Volo/Abp/AuditLogging/EntityChangeWithUsername.cs) is a read DTO returned by `IAuditLogRepository.GetEntityChangeListWithUsernameAsync(…)`. It projects an `EntityChange` together with the user name pulled from the joined `AuditLog`. Not persisted.
+
+### `AuditLogExcelFile`
+
+Some Pro-tier modules add an `AuditLogExcelFile` aggregate used to stage long-running Excel export jobs. The OSS module ships the abstraction class and an `IAuditLogExcelFileRepository` interface but no concrete entity.
+
+## `AuditingStore`
+
+[`AuditingStore.cs`](https://github.com/abpframework/abp/blob/dev/modules/audit-logging/src/Volo.Abp.AuditLogging.Domain/Volo/Abp/AuditLogging/AuditingStore.cs) is the `IAuditingStore` implementation. The pipeline is:
+
+```mermaid
+sequenceDiagram
+    participant Mid as AbpAuditingMiddleware
+    participant Mgr as IAuditingManager
+    participant Conv as IAuditLogInfoToAuditLogConverter
+    participant Store as AuditingStore (IAuditingStore)
+    participant Repo as IAuditLogRepository
+    Mid->>Mgr: BeginScope()
+    Mid->>Mgr: <process request>
+    Mid->>Mgr: SaveAsync() on dispose
+    Mgr->>Store: SaveAsync(AuditLogInfo)
+    Store->>Conv: Convert(info)
+    Conv-->>Store: AuditLog + child rows
+    Store->>Repo: InsertAsync(auditLog)
+```
+
+`IAuditLogInfoToAuditLogConverter` (default: [`AuditLogInfoToAuditLogConverter`](https://github.com/abpframework/abp/blob/dev/modules/audit-logging/src/Volo.Abp.AuditLogging.Domain/Volo/Abp/AuditLogging/AuditLogInfoToAuditLogConverter.cs)) is responsible for flattening `AuditLogInfo` (a transient in-memory DTO from `Volo.Abp.Auditing`) into the aggregate.
+
+## Repository
+
+[`IAuditLogRepository`](https://github.com/abpframework/abp/blob/dev/modules/audit-logging/src/Volo.Abp.AuditLogging.Domain/Volo/Abp/AuditLogging/IAuditLogRepository.cs) extends the generic `IRepository<AuditLog, Guid>` with paged, filtered queries used by the Audit-Log dashboard:
+
+```csharp
+Task<List<AuditLog>> GetListAsync(
+    string sorting = null,
+    int maxResultCount = 50,
+    int skipCount = 0,
+    DateTime? startTime = null,
+    DateTime? endTime = null,
+    string httpMethod = null,
+    string url = null,
+    string userName = null,
+    string applicationName = null,
+    string clientIpAddress = null,
+    string correlationId = null,
+    int? maxDuration = null,
+    int? minDuration = null,
+    bool? hasException = null,
+    HttpStatusCode? httpStatusCode = null,
+    bool includeDetails = false,
+    CancellationToken cancellationToken = default);
+```
+
+## EF Core mapping
+
+| Class | SQL table | PK | Notes |
+| --- | --- | --- | --- |
+| `AuditLog` | `AbpAuditLogs` | `Id` | Indexed by `ExecutionTime`, `UserId`, `TenantId`. |
+| `AuditLogAction` | `AbpAuditLogActions` | `Id` | FK `AuditLogId`. |
+| `EntityChange` | `AbpEntityChanges` | `Id` | FK `AuditLogId`; indexed by `EntityTypeFullName`. |
+| `EntityPropertyChange` | `AbpEntityPropertyChanges` | `Id` | FK `EntityChangeId`. |
+
+Connection-string prefix from [`AbpAuditLoggingDbProperties`](https://github.com/abpframework/abp/blob/dev/modules/audit-logging/src/Volo.Abp.AuditLogging.Domain/Volo/Abp/AuditLogging/AbpAuditLoggingDbProperties.cs).
+
+## Retention
+
+ABP does not provide a built-in retention worker. Operators typically:
+
+- Run a SQL Agent / cron job that `DELETE`s rows older than N days from `AbpAuditLogs` (cascade deletes flow to the three child tables via the FK).
+- Or replace the repository implementation with a partitioned-table version.
+
+Soft delete is **not** enabled on these aggregates (`AuditLog` is not `IFullAuditedObject`) so direct `DELETE` is safe.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Audit logging endpoints" icon="plug" href="../api/audit-logging-endpoints" />
+  <Card title="Entities & aggregates" icon="cube" href="./entities-and-aggregates" />
+  <Card title="Identity security log entity" icon="user-shield" href="./identity-entities#identitysecuritylog" />
+</CardGroup>

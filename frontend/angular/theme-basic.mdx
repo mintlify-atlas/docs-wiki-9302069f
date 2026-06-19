@@ -1,0 +1,382 @@
+---
+title: "@abp/ng.theme.basic — Bootstrap Theme Shell"
+sidebarTitle: "NG Basic Theme"
+description: "The @abp/ng.theme.basic library — application/account/empty layouts, nav menu builder, LayoutService, user menu, and provideThemeBasicConfig."
+---
+
+`@abp/ng.theme.basic` is the **Basic** theme: a Bootstrap 5 + Bootstrap-Icons shell that gives an
+ABP-Angular application its top header, side menu, account layout, and validation styling. It is
+one of two themes shipped from this repo (the other is the commercial / OSS LeptonX).
+
+Folder — [`packages/theme-basic/src/lib/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/theme-basic/src/lib):
+
+```text
+components/    constants/   enums/      handlers/
+models/        providers/   services/   tests/
+theme-basic.module.ts       tokens/
+```
+
+Public surface
+([`public-api.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/theme-basic/src/public-api.ts))
+re-exports every component, the `LayoutService`, the `provideThemeBasicConfig()` function, and a
+set of enums (`eThemeBasicComponents`, `eUserMenuItems`, `eThemeBasicRouteNames`).
+
+## Module shape
+
+Source —
+[`theme-basic.module.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/theme-basic/src/lib/theme-basic.module.ts):
+
+```ts theme-basic.module.ts
+export const LAYOUTS = [ApplicationLayoutComponent, AccountLayoutComponent, EmptyLayoutComponent];
+
+export const THEME_BASIC_COMPONENTS = [
+  ...LAYOUTS,
+  ValidationErrorComponent,
+  LogoComponent,
+  NavItemsComponent,
+  RoutesComponent,
+  CurrentUserComponent,
+  LanguagesComponent,
+  PageAlertContainerComponent,
+  AuthWrapperComponent,
+  TenantBoxComponent,
+];
+
+@NgModule({
+  declarations: [],
+  exports: [...THEME_BASIC_COMPONENTS],
+  imports: [...THEME_BASIC_COMPONENTS],
+})
+export class BaseThemeBasicModule {}
+
+@NgModule({ exports: [BaseThemeBasicModule], imports: [BaseThemeBasicModule] })
+export class ThemeBasicModule {
+  /** @deprecated use `provideThemeBasicConfig` instead. */
+  static forRoot(): ModuleWithProviders<ThemeBasicModule> {
+    return {
+      ngModule: ThemeBasicModule,
+      providers: [provideThemeBasicConfig()],
+    };
+  }
+}
+```
+
+The components are all standalone — the module is purely for legacy compatibility. New apps use
+the providers function.
+
+## The three layouts
+
+| Component | Selector | `static type = eLayoutType.*` | Used for |
+| --- | --- | --- | --- |
+| `ApplicationLayoutComponent` | `abp-layout-application` | `application` | Authenticated app pages — header, side menu, page content. |
+| `AccountLayoutComponent` | `abp-layout-account` | `account` | Login, register, forgot password — narrow centred panel with the tenant box. |
+| `EmptyLayoutComponent` | `abp-layout-empty` | `empty` | Splash / public landing — no chrome, just `<router-outlet>`. |
+
+The layouts are picked by **`DynamicLayoutComponent`** from `@abp/ng.core`, which looks up the
+`layout: eLayoutType.application` field on a route descriptor (registered through `RoutesService`)
+and renders the matching component from `DYNAMIC_LAYOUTS_TOKEN`. Source —
+[`providers/styles.provider.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/theme-basic/src/lib/providers/styles.provider.ts):
+
+```ts providers/styles.provider.ts (excerpt — initLayouts)
+export const BASIC_THEME_STYLES_PROVIDERS = [
+  provideAppInitializer(() => {
+    const initializerFn = configureStyles(
+      inject(DomInsertionService),
+      inject(ReplaceableComponentsService),
+    );
+    return initializerFn();
+  }),
+];
+
+export function configureStyles(
+  domInsertion: DomInsertionService,
+  replaceableComponents: ReplaceableComponentsService,
+) {
+  return () => {
+    domInsertion.insertContent(CONTENT_STRATEGY.AppendStyleToHead(styles));
+    initLayouts(replaceableComponents);
+  };
+}
+```
+
+`initLayouts(...)` registers the three layouts against `ReplaceableComponentsService` under keys
+like `eThemeBasicComponents.ApplicationLayout`, so a host can swap one layout without writing a
+whole new theme.
+
+### `ApplicationLayoutComponent`
+
+Source —
+[`components/application-layout/application-layout.component.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/theme-basic/src/lib/components/application-layout/application-layout.component.ts):
+
+```ts components/application-layout/application-layout.component.ts
+@Component({
+  selector: 'abp-layout-application',
+  templateUrl: './application-layout.component.html',
+  animations: [slideFromBottom, collapseWithMargin],
+  providers: [LayoutService, SubscriptionService],
+  imports: [
+    NgTemplateOutlet, LogoComponent, PageAlertContainerComponent,
+    RoutesComponent, NavItemsComponent, ReplaceableTemplateDirective, RouterOutlet,
+  ],
+})
+export class ApplicationLayoutComponent implements AfterViewInit {
+  public readonly service = inject(LayoutService);
+  static type = eLayoutType.application;
+
+  ngAfterViewInit() {
+    this.service.subscribeWindowSize();
+  }
+}
+```
+
+What you get visually:
+
+- `<abp-logo>` in the brand area (replaceable via `LayoutService.logoComponentKey`).
+- `<abp-routes>` rendering the main side-menu tree from `RoutesService`.
+- `<abp-nav-items>` rendering the top-right action items (`<abp-languages>`, `<abp-current-user>`).
+- The page body inside `<router-outlet>`.
+- `<abp-page-alert-container>` overlaying alerts pushed via `PageAlertService` from
+  `@abp/ng.theme.shared`.
+
+## `LayoutService`
+
+Source —
+[`services/layout.service.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/theme-basic/src/lib/services/layout.service.ts):
+
+```ts services/layout.service.ts
+@Injectable()
+export class LayoutService {
+  private subscription = inject(SubscriptionService);
+  private cdRef = inject(ChangeDetectorRef);
+
+  document = inject(DOCUMENT);
+  isCollapsed = true;
+  smallScreen!: boolean;
+
+  logoComponentKey       = eThemeBasicComponents.Logo;
+  routesComponentKey     = eThemeBasicComponents.Routes;
+  navItemsComponentKey   = eThemeBasicComponents.NavItems;
+
+  constructor() {
+    const routerEvents = inject(RouterEvents);
+    this.subscription.addOne(routerEvents.getNavigationEvents("End"), () => {
+      this.isCollapsed = true;
+    });
+  }
+
+  private checkWindowWidth() {
+    const isSmallScreen = this.document.defaultView.innerWidth < 992;
+    if (isSmallScreen && this.smallScreen === false) {
+      this.isCollapsed = false;
+      setTimeout(() => { this.isCollapsed = true; }, 100);
+    }
+    this.smallScreen = isSmallScreen;
+    this.cdRef.detectChanges();
+  }
+
+  subscribeWindowSize() {
+    this.checkWindowWidth();
+    const resize$ = fromEvent(this.document.defaultView, 'resize').pipe(debounceTime(150));
+    this.subscription.addOne(resize$, () => this.checkWindowWidth());
+  }
+}
+```
+
+The service is **provided on `ApplicationLayoutComponent`** (not root) so it's destroyed when the
+user navigates to an account layout. Two responsibilities:
+
+- Sidebar collapse state — auto-collapses on small screens and on every successful navigation.
+- Component-key bookkeeping — the layout template uses `service.logoComponentKey` /
+  `routesComponentKey` / `navItemsComponentKey` with `*abpReplaceableTemplate`, so each piece can
+  be swapped through `ReplaceableComponentsService`.
+
+## Menu / route tree — `<abp-routes>` and `RoutesService`
+
+The Basic theme doesn't define menu items itself. It reads them from `RoutesService` (in
+`@abp/ng.core`), which is the same registry that *every* feature `/config` package writes into:
+
+- `@abp/ng.identity/config` adds *Administration → Identity Management → Users / Roles*.
+- `@abp/ng.tenant-management/config` adds *Administration → Tenant Management → Tenants*.
+- `@abp/ng.setting-management/config` adds *Administration → Settings*.
+- `@abp/ng.account/config` adds *Account → Login / Register / Manage Profile*.
+
+`<abp-routes>` recursively renders the tree, filtering each node by `requiredPolicy`
+(via `PermissionService.getGrantedPolicy`) and `invisible: true` flags.
+
+## Top-right nav items
+
+The "Languages" dropdown and "Current user" dropdown are contributed via `NavItemsService` from
+`@abp/ng.theme.shared`. Source —
+[`providers/nav-item.provider.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/theme-basic/src/lib/providers/nav-item.provider.ts):
+
+```ts providers/nav-item.provider.ts
+export const BASIC_THEME_NAV_ITEM_PROVIDERS = [
+  provideAppInitializer(() => { configureNavItems(); }),
+];
+
+export function configureNavItems() {
+  const navItems = inject(NavItemsService);
+  navItems.addItems([
+    { id: eThemeBasicComponents.Languages,   order: 100, component: LanguagesComponent },
+    { id: eThemeBasicComponents.CurrentUser, order: 100, component: CurrentUserComponent },
+  ]);
+}
+```
+
+A host can add its own items the same way:
+
+```ts
+provideAppInitializer(() => {
+  inject(NavItemsService).addItems([
+    { id: 'AppNotifications', order: 50, component: NotificationsBellComponent },
+  ]);
+});
+```
+
+## User menu
+
+The "Current user" dropdown's items come from `UserMenuService` (also from `@abp/ng.theme.shared`).
+The theme registers the defaults in
+[`providers/user-menu.provider.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/theme-basic/src/lib/providers/user-menu.provider.ts):
+
+```ts providers/user-menu.provider.ts
+export function configureUserMenu(injector: Injector) {
+  const userMenu = injector.get(UserMenuService);
+  const authService = injector.get(AuthService);
+  const navigateToManageProfile = injector.get(NAVIGATE_TO_MANAGE_PROFILE);
+
+  return () => {
+    userMenu.addItems([
+      {
+        id: eUserMenuItems.MyAccount,
+        order: 100,
+        textTemplate: { text: 'AbpAccount::MyAccount', icon: 'fa fa-cog' },
+        action: () => navigateToManageProfile(),
+      },
+      {
+        id: eUserMenuItems.Logout,
+        order: 101,
+        textTemplate: { text: 'AbpUi::Logout', icon: 'fa fa-power-off' },
+        action: () => { authService.logout().subscribe(); },
+      },
+    ]);
+  };
+}
+```
+
+`NAVIGATE_TO_MANAGE_PROFILE` is the injection token provided by
+`@abp/ng.account/config`'s `provideAccountConfig()` — that's how the theme triggers a navigation
+to `/account/manage` without statically importing `@abp/ng.account`.
+
+## Account layout & tenant box
+
+The account-layout chrome is composed of three pieces, all in
+[`components/account-layout/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/theme-basic/src/lib/components/account-layout):
+
+- `AccountLayoutComponent` — the centred panel and brand area.
+- `AuthWrapperComponent` — uses `AuthWrapperService` from
+  [`@abp/ng.account.core`](/frontend/angular/account-core) to decide whether to show the local
+  login form (internal auth) or simply trigger a redirect (external auth).
+- `TenantBoxComponent` — the "Switch tenant" UI; bound to `TenantBoxService` from
+  `@abp/ng.account.core`.
+
+## `provideThemeBasicConfig()` — wire-up
+
+Source —
+[`providers/theme-basic-config.provider.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/theme-basic/src/lib/providers/theme-basic-config.provider.ts):
+
+```ts providers/theme-basic-config.provider.ts
+export function provideThemeBasicConfig() {
+  return makeEnvironmentProviders([
+    BASIC_THEME_NAV_ITEM_PROVIDERS,
+    BASIC_THEME_USER_MENU_PROVIDERS,
+    BASIC_THEME_STYLES_PROVIDERS,
+    { provide: VALIDATION_ERROR_TEMPLATE,   useValue: ValidationErrorComponent },
+    { provide: VALIDATION_TARGET_SELECTOR,  useValue: '.form-group' },
+    { provide: VALIDATION_INVALID_CLASSES,  useValue: 'is-invalid' },
+    LazyStyleHandler,
+    provideAppInitializer(() => { inject(LazyStyleHandler); }),
+  ]);
+}
+```
+
+Four things this does:
+
+1. **Nav items** — registers the languages + user dropdowns.
+2. **User menu** — registers *My Account* + *Logout*.
+3. **Styles** — injects Bootstrap + theme CSS into `<head>` and registers the three layouts as
+   replaceable components.
+4. **Validation** — wires `@ngx-validate/core` to use the Basic theme's
+   `ValidationErrorComponent`, targeting `.form-group` and applying `is-invalid` on errors.
+
+`LazyStyleHandler` listens for the active language and lazy-loads RTL stylesheets when Arabic or
+Hebrew is selected.
+
+## Style strategy
+
+The theme's CSS lives in
+[`constants/styles`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/theme-basic/src/lib/constants) and is appended to `<head>` via `DomInsertionService.insertContent(...)` with the
+`AppendStyleToHead` content strategy. There's no `styleUrls` in any of the layout components —
+this approach guarantees the styles ship once even when multiple route activations construct
+layout components.
+
+## Wiring in a host
+
+```ts main.ts
+import { provideAbpCore, withOptions } from '@abp/ng.core';
+import { provideAbpOAuth } from '@abp/ng.oauth';
+import { provideAbpThemeShared } from '@abp/ng.theme.shared';
+import { provideThemeBasicConfig } from '@abp/ng.theme.basic';
+
+bootstrapApplication(AppComponent, {
+  providers: [
+    provideAbpCore(withOptions({ environment })),
+    provideAbpOAuth(),
+    provideAbpThemeShared(),
+    provideThemeBasicConfig(),
+    // ... feature configs
+  ],
+});
+```
+
+That's the entire theme wiring. Visiting `/identity/users` now renders the user list **inside**
+`ApplicationLayoutComponent`, with the side menu populated from `RoutesService` and the user menu
+in the top-right.
+
+## Swapping individual pieces
+
+| Replace | Key (use with `ReplaceableComponentsService.add({ key, component })`) |
+| --- | --- |
+| Logo | `eThemeBasicComponents.Logo` |
+| Side menu | `eThemeBasicComponents.Routes` |
+| Top-right nav items host | `eThemeBasicComponents.NavItems` |
+| Current user dropdown | `eThemeBasicComponents.CurrentUser` |
+| Language dropdown | `eThemeBasicComponents.Languages` |
+| Application layout | `eThemeBasicComponents.ApplicationLayout` |
+| Account layout | `eThemeBasicComponents.AccountLayout` |
+| Empty layout | `eThemeBasicComponents.EmptyLayout` |
+| Auth wrapper | `eThemeBasicComponents.AuthWrapper` |
+| Tenant box | `'Account.TenantBoxComponent'` (`AuthWrapperService.tenantBoxKey`) |
+
+No fork or rebuild required — register the replacement once at bootstrap and every subsequent
+navigation will use it.
+
+## Relationship to `@abp/ng.theme.shared`
+
+```mermaid
+graph LR
+  TB["@abp/ng.theme.basic"]
+  TS["@abp/ng.theme.shared"]
+  ACCORE["@abp/ng.account.core"]
+  CORE["@abp/ng.core"]
+
+  TB --> CORE
+  TB --> TS
+  TB --> ACCORE
+  TS --> CORE
+```
+
+The Basic theme depends on `@abp/ng.theme.shared` for the theme-neutral primitives
+(`<abp-button>`, `<abp-modal>`, `ConfirmationService`, `ToasterService`) and on
+`@abp/ng.account.core` for the auth-wrapper / tenant-box state. It depends on **no feature
+package** — you can ship Basic without Identity, without Tenant Management, etc.

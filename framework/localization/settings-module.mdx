@@ -1,0 +1,557 @@
+---
+title: "Volo.Abp.Settings — Definitions, Providers & Encryption"
+sidebarTitle: "Settings"
+description: "Static + dynamic setting definitions resolved through a layered provider chain (default, configuration, global, tenant, user) with optional encryption."
+---
+
+## Purpose
+
+`Volo.Abp.Settings` is the framework's strongly-described **configuration values** module. A
+setting is anything that you might want a tenant or end user to override at runtime: theme
+defaults, email templates, password complexity, etc. The module gives you:
+
+- A **typed definition catalogue** built from `ISettingDefinitionProvider` implementations
+  (static) and from any `IDynamicSettingDefinitionStore` you plug in (database, remote service).
+- A **layered value provider chain** — *Default → Configuration → Global → Tenant → User* —
+  that resolves the effective value at request time.
+- An optional **encryption** layer driven by `SettingDefinition.IsEncrypted`, backed by
+  `Volo.Abp.Security.Encryption.IStringEncryptionService`.
+- The orchestrator types `ISettingDefinitionManager`, `ISettingValueProviderManager`, and the
+  public `ISettingProvider` facade.
+
+## Module composition
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/AbpSettingsModule.cs
+[DependsOn(
+    typeof(AbpLocalizationAbstractionsModule),
+    typeof(AbpSecurityModule),
+    typeof(AbpDataModule)
+)]
+public class AbpSettingsModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        AutoAddDefinitionProviders(context.Services);
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpSettingOptions>(options =>
+        {
+            options.ValueProviders.Add<DefaultValueSettingValueProvider>();
+            options.ValueProviders.Add<ConfigurationSettingValueProvider>();
+            options.ValueProviders.Add<GlobalSettingValueProvider>();
+            options.ValueProviders.Add<UserSettingValueProvider>();
+        });
+    }
+    // ...
+}
+```
+
+Two things to note:
+
+1. The module **auto-registers every `ISettingDefinitionProvider`** in the IoC container; you
+   never add them by hand to `AbpSettingOptions.DefinitionProviders`.
+2. The default value-provider order is **Default → Configuration → Global → User**. Modules
+   that depend on multi-tenancy (e.g. `Volo.Abp.TenantManagement`) splice
+   `TenantSettingValueProvider` into the chain in their own `ConfigureServices`.
+
+## Options — `AbpSettingOptions`
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/AbpSettingOptions.cs
+public class AbpSettingOptions
+{
+    public ITypeList<ISettingDefinitionProvider> DefinitionProviders { get; }
+    public ITypeList<ISettingValueProvider> ValueProviders { get; }
+    public HashSet<string> DeletedSettings { get; }
+
+    /// <summary>
+    /// Default: true.
+    /// This is useful when you change <see cref="SettingDefinition.IsEncrypted"/> of an
+    /// existing setting definition to true and don't want to lose the original value.
+    /// </summary>
+    public bool ReturnOriginalValueIfDecryptFailed { get; set; }
+
+    public AbpSettingOptions()
+    {
+        DefinitionProviders = new TypeList<ISettingDefinitionProvider>();
+        ValueProviders = new TypeList<ISettingValueProvider>();
+        DeletedSettings = new HashSet<string>();
+        ReturnOriginalValueIfDecryptFailed = true;
+    }
+}
+```
+
+| Member | Purpose |
+| --- | --- |
+| `DefinitionProviders` | The types whose `Define` is called once at static-store build time. Populated automatically. |
+| `ValueProviders` | The ordered list of value providers. **First registered = lowest priority**; `SettingProvider` reverses the list at read time. |
+| `DeletedSettings` | Names to suppress from `IStaticSettingDefinitionStore`. Used when a downstream module replaces a base-module setting. |
+| `ReturnOriginalValueIfDecryptFailed` | Compatibility flag: returns the unmodified ciphertext if decryption throws, instead of an empty string. |
+
+## Defining settings
+
+### `SettingDefinition`
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/SettingDefinition.cs
+public class SettingDefinition
+{
+    [NotNull] public string Name { get; }
+    [NotNull] public ILocalizableString DisplayName { get; set; }
+    public ILocalizableString? Description { get; set; }
+    public string? DefaultValue { get; set; }
+    public bool IsVisibleToClients { get; set; }
+    public List<string> Providers { get; }
+    public bool IsInherited { get; set; }
+    [NotNull] public Dictionary<string, object> Properties { get; }
+    public bool IsEncrypted { get; set; }
+
+    public SettingDefinition(
+        string name,
+        string? defaultValue = null,
+        ILocalizableString? displayName = null,
+        ILocalizableString? description = null,
+        bool isVisibleToClients = false,
+        bool isInherited = true,
+        bool isEncrypted = false)
+    {
+        Name = name;
+        DefaultValue = defaultValue;
+        IsVisibleToClients = isVisibleToClients;
+        DisplayName = displayName ?? new FixedLocalizableString(name);
+        Description = description;
+        IsInherited = isInherited;
+        IsEncrypted = isEncrypted;
+        Properties = new Dictionary<string, object>();
+        Providers = new List<string>();
+    }
+    // ...
+}
+```
+
+| Member | Effect |
+| --- | --- |
+| `Name` | Globally unique key, e.g. `"Abp.Mailing.SmtpHost"`. |
+| `DefaultValue` | Served by `DefaultValueSettingValueProvider` when no higher-priority provider returns a value. |
+| `IsVisibleToClients` | When `false`, the setting is not exposed through the `AbpApplicationConfigurationDto` to client apps — useful for secrets. |
+| `Providers` | Restricts which provider names may serve this setting. Empty = no restriction. Set with `WithProviders("U")` to make a setting *user-only*. |
+| `IsInherited` | Reserved for hierarchical fallback (the `SettingProvider` has a `//TODO` for this). |
+| `Properties` | Free-form dictionary; use `WithProperty(key, value)`. |
+| `IsEncrypted` | When `true`, the value is round-tripped through `ISettingEncryptionService`. |
+
+### `ISettingDefinitionProvider` and the context
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/SettingDefinitionProvider.cs
+public abstract class SettingDefinitionProvider : ISettingDefinitionProvider, ITransientDependency
+{
+    public abstract void Define(ISettingDefinitionContext context);
+}
+```
+
+`SettingDefinitionContext` keeps a dictionary so the same setting can be redefined (last-write
+wins) — important for downstream modules that need to change a default:
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/SettingDefinitionContext.cs
+public virtual void Add(params SettingDefinition[] definitions)
+{
+    if (definitions.IsNullOrEmpty()) return;
+    foreach (var definition in definitions)
+    {
+        Settings[definition.Name] = definition;
+    }
+}
+```
+
+A typical provider:
+
+```csharp
+public class DemoSettingDefinitionProvider : SettingDefinitionProvider
+{
+    public override void Define(ISettingDefinitionContext context)
+    {
+        context.Add(
+            new SettingDefinition("Demo.PageSize", "10",
+                displayName: LocalizableString.Create<DemoResource>("DisplayName:PageSize"),
+                isVisibleToClients: true),
+            new SettingDefinition("Demo.SmtpPassword", null, isEncrypted: true)
+                .WithProviders(GlobalSettingValueProvider.ProviderName)
+        );
+    }
+}
+```
+
+### The definition manager
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/SettingDefinitionManager.cs
+public class SettingDefinitionManager : ISettingDefinitionManager, ISingletonDependency
+{
+    protected readonly IStaticSettingDefinitionStore StaticStore;
+    protected readonly IDynamicSettingDefinitionStore DynamicStore;
+
+    public virtual async Task<SettingDefinition?> GetOrNullAsync(string name)
+    {
+        Check.NotNull(name, nameof(name));
+        return await StaticStore.GetOrNullAsync(name) ?? await DynamicStore.GetOrNullAsync(name);
+    }
+
+    public virtual async Task<IReadOnlyList<SettingDefinition>> GetAllAsync()
+    {
+        var staticSettings = await StaticStore.GetAllAsync();
+        var staticSettingNames = staticSettings.Select(p => p.Name).ToImmutableHashSet();
+        var dynamicSettings = await DynamicStore.GetAllAsync();
+
+        /* We prefer static settings over dynamics */
+        return staticSettings.Concat(
+            dynamicSettings.Where(d => !staticSettingNames.Contains(d.Name))
+        ).ToImmutableList();
+    }
+}
+```
+
+The static store builds its catalogue once (cached through
+`IStaticDefinitionCache<SettingDefinition, …>`); the dynamic store fills it in at runtime — for
+example, the Setting-Management module persists user-defined settings and exposes them via
+`IDynamicSettingDefinitionStore`. **Static definitions win on name collision.**
+
+### Static and dynamic stores
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/IStaticSettingDefinitionStore.cs
+public interface IStaticSettingDefinitionStore
+{
+    Task<SettingDefinition> GetAsync([NotNull] string name);
+    Task<IReadOnlyList<SettingDefinition>> GetAllAsync();
+    Task<SettingDefinition?> GetOrNullAsync([NotNull] string name);
+}
+```
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/IDynamicSettingDefinitionStore.cs
+public interface IDynamicSettingDefinitionStore
+{
+    Task<SettingDefinition> GetAsync([NotNull] string name);
+    Task<IReadOnlyList<SettingDefinition>> GetAllAsync();
+    Task<SettingDefinition?> GetOrNullAsync([NotNull] string name);
+}
+```
+
+By default `IDynamicSettingDefinitionStore` is implemented by
+`NullDynamicSettingDefinitionStore` (returns empty). The Setting-Management module replaces it
+with one that reads from the database.
+
+## Value-provider chain
+
+### `ISettingValueProvider`
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/ISettingValueProvider.cs
+public interface ISettingValueProvider
+{
+    string Name { get; }
+    Task<string?> GetOrNullAsync([NotNull] SettingDefinition setting);
+    Task<List<SettingValue>> GetAllAsync([NotNull] SettingDefinition[] settings);
+}
+```
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/SettingValueProvider.cs
+public abstract class SettingValueProvider : ISettingValueProvider, ITransientDependency
+{
+    public abstract string Name { get; }
+    protected ISettingStore SettingStore { get; }
+    // ...
+}
+```
+
+Each provider exposes a stable **`Name`** (a short code) used both as a key when filtering
+`SettingDefinition.Providers` and as a provider key prefix in the database.
+
+| Provider | Name | Source | Scope |
+| --- | --- | --- | --- |
+| `DefaultValueSettingValueProvider` | `D` | `SettingDefinition.DefaultValue` | Lowest priority; returns the value baked into the definition. |
+| `ConfigurationSettingValueProvider` | `C` | `IConfiguration["Settings:" + name]` | `appsettings.json`, env vars, secret stores. |
+| `GlobalSettingValueProvider` | `G` | `ISettingStore` keyed `(name, "G", null)` | Host-wide overrides persisted to a store. |
+| `TenantSettingValueProvider` | `T` | `ISettingStore` keyed `(name, "T", CurrentTenant.Id)` | Multi-tenant module; per-tenant value. |
+| `UserSettingValueProvider` | `U` | `ISettingStore` keyed `(name, "U", CurrentUser.Id)` | Per-user override (null when anonymous). |
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/DefaultValueSettingValueProvider.cs
+public class DefaultValueSettingValueProvider : SettingValueProvider
+{
+    public const string ProviderName = "D";
+    public override string Name => ProviderName;
+
+    public override Task<string?> GetOrNullAsync(SettingDefinition setting)
+    {
+        return Task.FromResult(setting.DefaultValue);
+    }
+}
+```
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/ConfigurationSettingValueProvider.cs
+public class ConfigurationSettingValueProvider : ISettingValueProvider, ITransientDependency
+{
+    public const string ConfigurationNamePrefix = "Settings:";
+    public const string ProviderName = "C";
+    public string Name => ProviderName;
+
+    public virtual Task<string?> GetOrNullAsync(SettingDefinition setting)
+    {
+        return Task.FromResult(Configuration[ConfigurationNamePrefix + setting.Name]);
+    }
+}
+```
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/GlobalSettingValueProvider.cs
+public class GlobalSettingValueProvider : SettingValueProvider
+{
+    public const string ProviderName = "G";
+    public override Task<string?> GetOrNullAsync(SettingDefinition setting)
+    {
+        return SettingStore.GetOrNullAsync(setting.Name, Name, null);
+    }
+}
+```
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/UserSettingValueProvider.cs
+public class UserSettingValueProvider : SettingValueProvider
+{
+    public const string ProviderName = "U";
+    protected ICurrentUser CurrentUser { get; }
+
+    public override async Task<string?> GetOrNullAsync(SettingDefinition setting)
+    {
+        if (CurrentUser.Id == null) return null;
+        return await SettingStore.GetOrNullAsync(setting.Name, Name, CurrentUser.Id.ToString());
+    }
+}
+```
+
+### `SettingValueProviderManager`
+
+The manager resolves every registered `ISettingValueProvider` once (lazily) and validates
+that no two providers share a name:
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/SettingValueProviderManager.cs
+public class SettingValueProviderManager : ISettingValueProviderManager, ISingletonDependency
+{
+    public List<ISettingValueProvider> Providers => _lazyProviders.Value;
+
+    protected virtual List<ISettingValueProvider> GetProviders()
+    {
+        var providers = Options.ValueProviders
+            .Select(type => (ServiceProvider.GetRequiredService(type) as ISettingValueProvider)!)
+            .ToList();
+
+        var multipleProviders = providers.GroupBy(p => p.Name).FirstOrDefault(x => x.Count() > 1);
+        if(multipleProviders != null)
+        {
+            throw new AbpException($"Duplicate setting value provider name detected: {multipleProviders.Key}. ...");
+        }
+
+        return providers;
+    }
+}
+```
+
+## Resolving values — `SettingProvider`
+
+`ISettingProvider` is what consumers (services, controllers, Razor pages) actually inject. Its
+`SettingProvider` implementation drives the chain.
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/SettingProvider.cs
+public virtual async Task<string?> GetOrNullAsync(string name)
+{
+    var setting = await SettingDefinitionManager.GetOrNullAsync(name);
+    if (setting == null) return null;
+
+    var providers = Enumerable
+        .Reverse(SettingValueProviderManager.Providers);
+
+    if (setting.Providers.Any())
+    {
+        providers = providers.Where(p => setting.Providers.Contains(p.Name));
+    }
+
+    //TODO: How to implement setting.IsInherited?
+
+    var value = await GetOrNullValueFromProvidersAsync(providers, setting);
+    if (value != null && setting.IsEncrypted)
+    {
+        value = SettingEncryptionService.Decrypt(setting, value);
+    }
+
+    return value;
+}
+```
+
+Key behaviours:
+
+1. **Reverse order matters.** Providers are registered in low-to-high priority order
+   (`Default → Configuration → Global → User`) but resolved in **reverse** — the user provider
+   is queried first.
+2. **Provider whitelist.** When `SettingDefinition.Providers` is non-empty, only matching
+   providers participate. This is how a definition is marked "user-only" or "config-only".
+3. **First non-null wins.** `GetOrNullValueFromProvidersAsync` short-circuits on the first
+   provider that returns a non-null string.
+4. **Decryption on read.** If `IsEncrypted` and the value came back non-null, it is decrypted
+   *after* the provider has returned its raw value.
+
+### Resolution flow
+
+```mermaid
+flowchart LR
+  A[SettingProvider GetOrNullAsync name] --> B[SettingDefinitionManager.GetOrNullAsync]
+  B -- null --> Z[Return null]
+  B -- definition --> C[Reverse providers list]
+  C --> D{Definition Providers filter}
+  D -- yes --> E[Filter providers by Name]
+  D -- no --> F
+  E --> F[Iterate providers]
+  F --> G[U User]
+  G -- value --> H{IsEncrypted}
+  G -- null --> I[T Tenant]
+  I -- value --> H
+  I -- null --> J[G Global]
+  J -- value --> H
+  J -- null --> K[C Configuration]
+  K -- value --> H
+  K -- null --> L[D Default]
+  L -- value --> H
+  L -- null --> Z
+  H -- yes --> M[SettingEncryptionService.Decrypt]
+  H -- no --> Y[Return value]
+  M --> Y
+```
+
+### Bulk reads
+
+`GetAllAsync(string[] names)` performs a single pass per provider, merging results into a
+dictionary so a setting is only resolved once even if multiple providers would have answered:
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/SettingProvider.cs
+foreach (var provider in Enumerable.Reverse(SettingValueProviderManager.Providers))
+{
+    var settingValues = await provider.GetAllAsync(
+        settingDefinitions.Where(x => !x.Providers.Any() || x.Providers.Contains(provider.Name)).ToArray());
+
+    var notNullValues = settingValues.Where(x => x.Value != null).ToList();
+    foreach (var settingValue in notNullValues)
+    {
+        var settingDefinition = settingDefinitions.First(x => x.Name == settingValue.Name);
+        if (settingDefinition.IsEncrypted)
+            settingValue.Value = SettingEncryptionService.Decrypt(settingDefinition, settingValue.Value);
+
+        if (result.ContainsKey(settingValue.Name) && result[settingValue.Name].Value == null)
+            result[settingValue.Name].Value = settingValue.Value;
+    }
+
+    settingDefinitions.RemoveAll(x => notNullValues.Any(v => v.Name == x.Name));
+    if (!settingDefinitions.Any()) break;
+}
+```
+
+## Persistence — `ISettingStore`
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/ISettingStore.cs
+public interface ISettingStore
+{
+    Task<string?> GetOrNullAsync([NotNull] string name, string? providerName, string? providerKey);
+    Task<List<SettingValue>> GetAllAsync([NotNull] string[] names, string? providerName, string? providerKey);
+}
+```
+
+The store is the **storage seam** that the `Global`, `Tenant`, and `User` providers call. The
+core module ships `NullSettingStore` (always returns `null`); the `Volo.Abp.SettingManagement`
+module replaces it with a database-backed implementation. The `providerKey` is the tenant id
+or user id, depending on the calling provider.
+
+## Encryption — `ISettingEncryptionService`
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/ISettingEncryptionService.cs
+public interface ISettingEncryptionService
+{
+    string? Encrypt([NotNull] SettingDefinition settingDefinition, string? plainValue);
+    string? Decrypt([NotNull] SettingDefinition settingDefinition, string? encryptedValue);
+}
+```
+
+The default implementation delegates to
+`Volo.Abp.Security.Encryption.IStringEncryptionService`:
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/SettingEncryptionService.cs
+public virtual string? Decrypt(SettingDefinition settingDefinition, string? encryptedValue)
+{
+    if (encryptedValue.IsNullOrEmpty()) return encryptedValue;
+    try
+    {
+        return StringEncryptionService.Decrypt(encryptedValue);
+    }
+    catch (Exception e)
+    {
+        if (Options.Value.ReturnOriginalValueIfDecryptFailed)
+        {
+            Logger.LogWarning(e, "Failed to decrypt the setting: {0}. Returning the original value...", settingDefinition.Name);
+            return encryptedValue;
+        }
+        Logger.LogException(e);
+        return string.Empty;
+    }
+}
+```
+
+<Tip>
+The flag `ReturnOriginalValueIfDecryptFailed` is a migration aid: if you toggle
+`IsEncrypted` from `false` to `true` on an existing definition, previously stored *plain*
+values still round-trip through the API without throwing.
+</Tip>
+
+## Putting it together
+
+<Steps>
+<Step title="Define settings in a provider">
+```csharp
+public class DemoSettingDefinitionProvider : SettingDefinitionProvider
+{
+    public override void Define(ISettingDefinitionContext context)
+    {
+        context.Add(
+            new SettingDefinition("Demo.SiteName", "ABP Demo",
+                isVisibleToClients: true),
+            new SettingDefinition("Demo.SmtpPassword", isEncrypted: true)
+                .WithProviders(GlobalSettingValueProvider.ProviderName));
+    }
+}
+```
+</Step>
+<Step title="Override via configuration">
+```jsonc
+// appsettings.json
+"Settings": {
+  "Demo.SiteName": "Production"
+}
+```
+</Step>
+<Step title="Persist a tenant or user override">
+Use the Setting Management module's UI / app service — it writes to `ISettingStore` with the
+appropriate `providerName` / `providerKey`.
+</Step>
+<Step title="Read at runtime">
+```csharp
+var name = await _settingProvider.GetOrDefaultAsync("Demo.SiteName");
+var pwd  = await _settingProvider.GetOrDefaultAsync("Demo.SmtpPassword"); // decrypted
+```
+</Step>
+</Steps>
+
+## Related reading
+
+<CardGroup cols={2}>
+<Card title="Features" href="/framework/localization/features-module" icon="toggle-on">
+Mirror architecture for boolean / typed feature flags.
+</Card>
+<Card title="Localization" href="/framework/localization/localization" icon="globe">
+Where `SettingDefinition.DisplayName` (an `ILocalizableString`) is resolved.
+</Card>
+<Card title="Static definitions" href="/framework/core/options-and-static-definitions" icon="folder-gear">
+The general pattern shared by Settings, Features, Permissions, Templates.
+</Card>
+<Card title="Multilingual" href="/framework/localization/multilingual-objects" icon="language">
+Reads the `Abp.Localization.DefaultLanguage` setting for translation fallback.
+</Card>
+</CardGroup>

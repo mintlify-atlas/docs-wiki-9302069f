@@ -1,0 +1,353 @@
+---
+title: "Components Core — AbpComponentBase, Messages, Notifications, Alerts, BlockUi"
+sidebarTitle: "Components Core"
+description: "The Volo.Abp.AspNetCore.Components package — UI-framework-neutral base class, message/notification/alert/block-ui service contracts, page progress, and the conventional registrar that powers ABP Blazor apps."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Components` is the **UI-framework-neutral foundation** shared by every
+ABP Blazor flavour — Server, WebAssembly, and MAUI/Hybrid. It contributes:
+
+- An [`AbpComponentBase`](#abpcomponentbase) base class that every page or component derives from.
+- A small set of **service contracts** for talking to the user: messages, notifications, alerts, block-ui, page progress, and a generic user-exception informer.
+- An **[`AbpAspNetCoreComponentsModule`](#module)** that wires the conventional registrar, ignores Blazor types from dynamic proxying, and depends on the timing / object-mapping / security / multi-tenancy abstraction modules.
+
+Concrete UI implementations (Blazorise, MAUI dialogs, etc.) live in higher-level packages such as
+[`Volo.Abp.BlazoriseUI`](/aspnetcore/components/blazorise-ui); this package only defines the **interfaces** so the rest of the framework can stay UI-agnostic.
+
+All source lives under
+[`framework/src/Volo.Abp.AspNetCore.Components/Volo/Abp/AspNetCore/Components/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Components).
+
+## Module
+
+`AbpAspNetCoreComponentsModule` does three small but important things on startup:
+
+```csharp
+[DependsOn(
+    typeof(AbpObjectMappingModule),
+    typeof(AbpSecurityModule),
+    typeof(AbpTimingModule),
+    typeof(AbpMultiTenancyAbstractionsModule)
+)]
+public class AbpAspNetCoreComponentsModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        DynamicProxyIgnoreTypes.Add<ComponentBase>();
+        context.Services.AddConventionalRegistrar(new AbpWebAssemblyConventionalRegistrar());
+    }
+}
+```
+
+| Step | Why it matters |
+| --- | --- |
+| `DynamicProxyIgnoreTypes.Add<ComponentBase>()` | Razor components must be subclassed by the Blazor compiler — Castle DynamicProxy must not wrap them. |
+| `AbpWebAssemblyConventionalRegistrar` | Reduces reflection at WASM startup by ignoring assembly scanning for any type whose assembly does not declare `[Dependency]` or related markers; keeps `ITransient/Scoped/SingletonDependency` working everywhere. |
+| `[DependsOn(...)]` | Pulls in object-mapping, security (current user/principal), timing (clock + timezone provider) and multi-tenancy abstractions, which `AbpComponentBase` resolves on demand. |
+
+## `AbpComponentBase`
+
+`AbpComponentBase` is an [`OwningComponentBase`](https://learn.microsoft.com/aspnet/core/blazor/fundamentals/dependency-injection#owningcomponentbase) (so a fresh DI scope is created per-component and torn down on dispose) augmented with the most common ABP application services.
+
+```csharp
+public abstract class AbpComponentBase : OwningComponentBase
+{
+    protected IStringLocalizer L { get; }
+    protected Type? LocalizationResource { get; set; } = typeof(DefaultResource);
+    protected ILogger Logger { get; }
+    protected IAuthorizationService AuthorizationService { get; }
+    protected ICurrentUser CurrentUser { get; }
+    protected ICurrentTenant CurrentTenant { get; }
+    protected IUiMessageService Message { get; }
+    protected IUiNotificationService Notify { get; }
+    protected IUserExceptionInformer UserExceptionInformer { get; }
+    protected IAlertManager AlertManager { get; }
+    protected AlertList Alerts => AlertManager.Alerts;
+    protected IClock Clock { get; }
+    protected IObjectMapper ObjectMapper { get; }
+    protected Type? ObjectMapperContext { get; set; }
+
+    [Inject]
+    protected IServiceProvider NonScopedServices { get; set; } = default!;
+
+    protected virtual Task HandleErrorAsync(Exception exception) { /* ... */ }
+}
+```
+
+### Two service-resolution flavours
+
+`AbpComponentBase` offers **two parallel families of lazy getters** that decide *which* DI scope a
+service is taken from:
+
+| Family | Source scope | Use for |
+| --- | --- | --- |
+| `LazyGetRequiredService` / `LazyGetService` | `ScopedServices` (per-component scope from `OwningComponentBase`) | Scoped or transient services whose lifetime should match the component (e.g. `IStringLocalizerFactory`, `IAuthorizationService`, `ICurrentUser`). |
+| `LazyGetNonScopedRequiredService` / `LazyGetNonScopedService` | `NonScopedServices` (the **app/circuit** scope, injected from `[Inject] IServiceProvider`) | Services that should outlive the component or be **shared** with `MainLayout` (e.g. `IUiMessageService`, `IUiNotificationService`, `IAlertManager`, `IClock`). |
+
+This is why injecting `IUiMessageService` directly into a component would break the message dialog
+pattern: the dialog needs to subscribe to events from the **same** message-service instance that
+the page is calling — both must come from the non-scoped (parent) provider.
+
+### Logging
+
+```csharp
+protected ILogger Logger => _lazyLogger.Value;
+private Lazy<ILogger> _lazyLogger =>
+    new Lazy<ILogger>(() => LoggerFactory?.CreateLogger(GetType().FullName!) ?? NullLogger.Instance, true);
+```
+
+Each component gets its own typed `ILogger` named after its full type — no `[Inject] ILogger<MyComp>` needed.
+
+### Localization
+
+```csharp
+protected IStringLocalizer L { get; }
+protected Type? LocalizationResource {
+    get => _localizationResource;
+    set { _localizationResource = value; _localizer = null; }
+}
+private Type? _localizationResource = typeof(DefaultResource);
+```
+
+Override `LocalizationResource` in your component to pick the module's resource:
+
+```csharp
+public partial class IndexPage : AbpComponentBase
+{
+    public IndexPage() { LocalizationResource = typeof(MyProjectResource); }
+}
+```
+
+If no resource is set and no default resource is configured via `AbpLocalizationOptions.DefaultResourceType`,
+the `L` getter throws an `AbpException` to fail loudly rather than silently localize to nothing.
+
+### Error handling
+
+```csharp
+protected virtual async Task HandleErrorAsync(Exception exception)
+{
+    if (IsDisposed) return;
+    await InvokeAsync(async () =>
+    {
+        await UserExceptionInformer.InformAsync(new UserExceptionInformerContext(exception));
+        StateHasChanged();
+    });
+}
+```
+
+Call `HandleErrorAsync` from `try/catch` blocks in your event handlers; the framework will surface
+the exception through `IUserExceptionInformer` (Blazorise shows a modal, MAUI shows a dialog, etc.).
+
+## Component lifecycle
+
+```mermaid
+sequenceDiagram
+    participant R as Renderer
+    participant C as AbpComponentBase
+    participant S as ScopedServices
+    participant N as NonScopedServices
+    R->>C: SetParametersAsync(parameters)
+    C->>C: OnInitialized / OnInitializedAsync
+    Note over C: L, Logger, CurrentUser, ObjectMapper<br/>are lazy-resolved on first access
+    C->>S: ScopedServices.GetRequiredService<IStringLocalizerFactory>
+    C->>N: NonScopedServices.GetRequiredService<IUiMessageService>
+    C->>C: OnParametersSet / OnParametersSetAsync
+    R->>C: BuildRenderTree (first render)
+    C->>C: OnAfterRender(firstRender:true)
+    Note over C: User clicks button → handler may throw
+    C->>C: HandleErrorAsync(ex)
+    C->>N: UserExceptionInformer.InformAsync(ctx)
+    C->>R: StateHasChanged via InvokeAsync
+    R->>C: Dispose
+    C->>S: ScopedServices.Dispose() (frees Scoped graph)
+```
+
+## `IUiMessageService` — modal dialogs
+
+```csharp
+public interface IUiMessageService
+{
+    Task Info(string message, string? title = null, Action<UiMessageOptions>? options = null);
+    Task Success(string message, string? title = null, Action<UiMessageOptions>? options = null);
+    Task Warn(string message, string? title = null, Action<UiMessageOptions>? options = null);
+    Task Error(string message, string? title = null, Action<UiMessageOptions>? options = null);
+    Task<bool> Confirm(string message, string? title = null, Action<UiMessageOptions>? options = null);
+}
+
+public enum UiMessageType { Info, Success, Warning, Error, Confirmation }
+```
+
+`UiMessageOptions` lets a caller override the dialog's appearance:
+
+| Property | Default | Description |
+| --- | --- | --- |
+| `CenterMessage` | `false` | Centre the dialog on screen. |
+| `ShowMessageIcon` | `false` | Show the large per-type icon. |
+| `MessageIcon` | `null` | Custom icon for the message body. |
+| `OkButtonText` / `OkButtonIcon` | `null` | Override OK button. |
+| `ConfirmButtonText` / `ConfirmButtonIcon` | `null` | Override confirmation primary action. |
+| `CancelButtonText` / `CancelButtonIcon` | `null` | Override cancel action. |
+| `IsMessageHtmlMarkup` | `false` | Treat `message` as HTML. |
+
+Inside a component:
+
+```csharp
+protected async Task DeleteAsync(Guid id)
+{
+    var confirmed = await Message.Confirm(L["AreYouSure"], L["DeleteConfirmationTitle"]);
+    if (!confirmed) return;
+    await AppService.DeleteAsync(id);
+    await Notify.Success(L["SuccessfullyDeleted"]);
+}
+```
+
+A no-op base implementation, `SimpleUiMessageService`, lives in
+[`Volo.Abp.AspNetCore.Components.Web/Messages`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Components.Web/Volo/Abp/AspNetCore/Components/Web/Messages/SimpleUiMessageService.cs)
+and simply calls `window.alert(...)` via `IJSRuntime` — useful while bootstrapping a project that
+has no theme yet. `Volo.Abp.BlazoriseUI` then [replaces it](/aspnetcore/components/blazorise-ui) with a Blazorise modal.
+
+## `IUiNotificationService` — toast notifications
+
+```csharp
+public interface IUiNotificationService
+{
+    Task Info(string message, string? title = null, Action<UiNotificationOptions>? options = null);
+    Task Success(string message, string? title = null, Action<UiNotificationOptions>? options = null);
+    Task Warn(string message, string? title = null, Action<UiNotificationOptions>? options = null);
+    Task Error(string message, string? title = null, Action<UiNotificationOptions>? options = null);
+}
+
+public enum UiNotificationType { Info, Success, Warning, Error }
+
+public class UiNotificationOptions
+{
+    public ILocalizableString? OkButtonText { get; set; }
+    public object? OkButtonIcon { get; set; }
+}
+```
+
+A `NullUiNotificationService` is the fallback when no theme registers its own implementation.
+
+## `IAlertManager` — page-bound alert banners
+
+```csharp
+public interface IAlertManager
+{
+    AlertList Alerts { get; }
+}
+
+public class AlertList : ObservableCollection<AlertMessage>
+{
+    public void Add(AlertType type, string text, string? title = null, bool dismissible = true);
+    public void Info(string text, string? title = null, bool dismissible = true);
+    public void Warning(string text, string? title = null, bool dismissible = true);
+    public void Danger(string text, string? title = null, bool dismissible = true);
+    public void Success(string text, string? title = null, bool dismissible = true);
+}
+
+public enum AlertType { Default, Primary, Secondary, Success, Danger, Warning, Info, Light, Dark }
+```
+
+Because `AlertList` derives from `ObservableCollection<AlertMessage>`, the layout's `PageAlert`
+component re-renders automatically whenever you `Alerts.Warning("Almost out of stock")` from a page.
+`AlertMessage` itself enforces non-blank text:
+
+```csharp
+public class AlertMessage
+{
+    [NotNull]
+    public string Text { get => _text; set => _text = Check.NotNullOrWhiteSpace(value, nameof(value)); }
+    public AlertType Type { get; set; }
+    public string? Title { get; set; }
+    public bool Dismissible { get; set; }
+}
+```
+
+## `IUiBlockService` — busy/blocking overlays
+
+```csharp
+public interface IBlockUiService
+{
+    Task Block(string? selectors, bool busy = false);
+    Task UnBlock();
+}
+```
+
+`NullBlockUiService` is registered by default; the Blazorise theme replaces it with an implementation
+that wraps the selected elements in an overlay with a spinner when `busy` is `true`.
+
+```csharp
+await BlockUi.Block("form#editForm", busy: true);
+try { await AppService.SaveAsync(model); }
+finally { await BlockUi.UnBlock(); }
+```
+
+## `IUserExceptionInformer` — central exception surface
+
+```csharp
+public interface IUserExceptionInformer
+{
+    void Inform(UserExceptionInformerContext context);
+    Task InformAsync(UserExceptionInformerContext context);
+}
+
+public class UserExceptionInformerContext
+{
+    [NotNull] public Exception Exception { get; }
+    public UserExceptionInformerContext(Exception exception);
+}
+```
+
+The default `NullUserExceptionInformer` does nothing; the Web package ships a real
+[`UserExceptionInformer`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Components.Web/Volo/Abp/AspNetCore/Components/Web/ExceptionHandling/UserExceptionInformer.cs)
+that funnels exceptions through `IUiMessageService.Error`, applying ABP's exception/localization
+contracts (`IUserFriendlyException`, `BusinessException`, `IHasErrorDetails`, …).
+
+## `IUiPageProgressService` — top-of-page progress bar
+
+```csharp
+public interface IUiPageProgressService
+{
+    event EventHandler<UiPageProgressEventArgs> ProgressChanged;
+    Task Go(int? percentage, Action<UiPageProgressOptions>? options = null);
+}
+
+public enum UiPageProgressType { Default, Info, Success, Warning, Error }
+
+public class UiPageProgressOptions
+{
+    public UiPageProgressType Type { get; set; }
+}
+```
+
+`AbpBlazorClientHttpMessageHandler` (in the Web package) automatically calls
+`Go(null, …)` before every HTTP call and `Go(-1)` after, so the progress bar
+animates while client-proxy calls are in flight without any extra code.
+
+## Conventional registration & component activation
+
+| Type | File | Purpose |
+| --- | --- | --- |
+| `AbpWebAssemblyConventionalRegistrar` | `DependencyInjection/AbpWebAssemblyConventionalRegistrar.cs` | Filters assemblies on WASM so component-only assemblies aren't scanned for `ITransient/Scoped/SingletonDependency`. |
+| `ServiceProviderComponentActivator` | `DependencyInjection/ServiceProviderComponentActivator.cs` | Replaces Blazor's default `IComponentActivator` with one that activates components through the DI scope — so `[Inject]` works for ABP services registered via interception. |
+
+`ServiceProviderComponentActivator` is registered by the **Web** module (a level up) rather than the
+core module, so the same WASM registrar can also be used in stripped-down scenarios.
+
+## Next steps
+
+<CardGroup cols={2}>
+<Card title="Components Web" icon="globe" href="/aspnetcore/components/components-web">
+The shared `*.Web` package that adds cookies, local storage, JS interop, anti-forgery, and the configuration cache reset service.
+</Card>
+<Card title="Web Theming" icon="palette" href="/aspnetcore/components/components-web-theming">
+`ITheme`, `IThemeManager`, page toolbars, layout hooks, and the dynamic layout component.
+</Card>
+<Card title="Blazorise UI" icon="grid" href="/aspnetcore/components/blazorise-ui">
+The concrete Blazorise-based implementations of the contracts on this page (`AbpCrudPageBase`, `AbpExtensibleDataGrid`, …).
+</Card>
+<Card title="WebAssembly" icon="square-code" href="/aspnetcore/components/components-webassembly">
+`AbpWebAssemblyHostBuilderExtensions.AddApplicationAsync<TStartupModule>` and the WASM module pipeline.
+</Card>
+</CardGroup>

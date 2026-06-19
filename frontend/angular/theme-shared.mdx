@@ -1,0 +1,370 @@
+---
+title: "@abp/ng.theme.shared — Theme-Neutral Primitives"
+sidebarTitle: "Theme Shared"
+description: "The @abp/ng.theme.shared library — ConfirmationService, ToasterService, AbpVisibleDirective, BreadcrumbComponent, ModalComponent, and the providers consumed by every theme."
+---
+
+`@abp/ng.theme.shared` is the **theme-neutral** layer that every ABP-Angular theme (Basic, LeptonX,
+custom) builds on. It owns the directives, services, and component primitives that are not
+specific to a Bootstrap-vs-Tailwind-vs-anything-else choice — confirmations, toasts,
+breadcrumbs, modals, visibility, loaders.
+
+Folder — [`packages/theme-shared/src/lib/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/theme-shared/src/lib):
+
+```text
+adapters/       animations/     components/    constants/
+directives/     enums/          handlers/      models/
+providers/      services/       tests/         tokens/
+utils/          theme-shared.module.ts
+```
+
+The public surface is everything (`public-api.ts` is the full `export *`). The interesting pieces
+fall into three groups: **services**, **directives**, and **components**.
+
+## Module and `provideAbpThemeShared`
+
+The NgModule
+([`theme-shared.module.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/theme-shared/src/lib/theme-shared.module.ts))
+exports a flat list of standalone components and directives. The recommended entry point is the
+providers function from
+[`providers/theme-shared-config.provider.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/theme-shared/src/lib/providers):
+
+```ts providers/theme-shared-config.provider.ts (excerpt)
+export function provideAbpThemeShared(...features: ThemeSharedFeature<ThemeSharedFeatureKind>[]) {
+  return makeEnvironmentProviders([
+    /* default providers */,
+    ...features.flatMap(f => f.ɵproviders),
+  ]);
+}
+
+export function withConfirmationIcon(icon: { /* per-severity icons */ }): ThemeSharedFeature<...>;
+export function withHttpErrorConfig(config: HttpErrorConfig): ThemeSharedFeature<...>;
+export function withValidationBluePrint(blueprint: ValidationBluePrint): ThemeSharedFeature<...>;
+export function withValidationMapErrorsFn(fn: MapErrorsFn): ThemeSharedFeature<...>;
+export function withValidateOnSubmit(value: boolean): ThemeSharedFeature<...>;
+```
+
+The `withXyz` helpers follow the same pattern as `@abp/ng.core`'s `withOptions` — they return
+feature flags that get spread into the final `makeEnvironmentProviders([...])` call.
+
+## Services
+
+### `ConfirmationService`
+
+Source —
+[`services/confirmation.service.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/theme-shared/src/lib/services/confirmation.service.ts):
+
+```ts services/confirmation.service.ts
+@Injectable({ providedIn: 'root' })
+export class ConfirmationService {
+  private contentProjectionService = inject(ContentProjectionService);
+  private document = inject(DOCUMENT);
+
+  status$!: Subject<Confirmation.Status>;
+  confirmation$ = new ReplaySubject<Confirmation.DialogData | null>(1);
+
+  clear = (status: Confirmation.Status = Confirmation.Status.dismiss) => {
+    this.confirmation$.next(null);
+    this.status$.next(status);
+  };
+
+  info(message, title, options?): Observable<Confirmation.Status>;
+  success(message, title, options?): Observable<Confirmation.Status>;
+  warn(message, title, options?): Observable<Confirmation.Status>;
+  error(message, title, options?): Observable<Confirmation.Status>;
+  show(message, title, severity?, options?): Observable<Confirmation.Status>;
+}
+```
+
+Internally the service uses `ContentProjectionService.projectContent(AppendComponentToBody(...))`
+to render a `ConfirmationComponent` into `document.body` on first use — no template ceremony
+needed in the caller's HTML.
+
+Typical use inside a feature page:
+
+```ts
+this.confirmationService
+  .warn('AbpUi::AreYouSureToDelete', 'AbpUi::AreYouSure')
+  .subscribe(status => {
+    if (status === Confirmation.Status.confirm) {
+      this.service.delete(record.id).subscribe(/* ... */);
+    }
+  });
+```
+
+Configure the icons with `withConfirmationIcon({ info: '...', success: '...', warning: '...', error: '...' })`.
+
+### `ToasterService`
+
+```ts services/toaster.service.ts (excerpt)
+@Injectable({ providedIn: 'root' })
+export class ToasterService implements ToasterContract {
+  private toasts$ = new ReplaySubject<Toaster.Toast[]>(1);
+  private lastId = -1;
+  private toasts = [] as Toaster.Toast[];
+  private containerComponentRef!: ComponentRef<ToastContainerComponent>;
+  private contentProjectionService: ContentProjectionService;
+
+  private setContainer() {
+    this.containerComponentRef = this.contentProjectionService.projectContent(
+      PROJECTION_STRATEGY.AppendComponentToBody(ToastContainerComponent, {
+        toasts$: this.toasts$,
+        remove: this.remove,
+      }),
+    );
+    this.containerComponentRef.changeDetectorRef.detectChanges();
+  }
+
+  info(message, title?, options?): Toaster.ToasterId;
+  success(message, title?, options?): Toaster.ToasterId;
+  warn(message, title?, options?): Toaster.ToasterId;
+  error(message, title?, options?): Toaster.ToasterId;
+}
+```
+
+Same projection pattern — a `ToastContainerComponent` is appended to `<body>` lazily; each
+`info/success/warn/error` call pushes a `Toaster.Toast` into the shared stream.
+
+### Other shipped services
+
+| Service | Role |
+| --- | --- |
+| `NavItemsService` | Registry for the top-right nav items (used by themes). |
+| `UserMenuService` | Registry for the current-user dropdown items. |
+| `AbstractMenuService` | Base for hierarchical menus. |
+| `PageAlertService` | Push in-page alerts rendered by `<abp-page-alert-container>`. |
+| `AbpFormatErrorHandler` / `AuthenticationErrorHandler` / `RouterErrorHandler` / `StatusCodeErrorHandler` / `UnknownStatusCodeErrorHandler` / `TenantResolveErrorHandler` | The chain that turns HTTP errors into toasts or full-page error displays. |
+| `CreateErrorComponentService` | Projects the appropriate error component into the page. |
+
+The error-handler chain is driven by `withHttpErrorConfig({ skipHandledErrorCodes, errorScreen })`.
+
+## Directives
+
+[`src/lib/directives/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/theme-shared/src/lib/directives):
+
+### `AbpVisibleDirective`
+
+Source —
+[`directives/visible.directive.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/theme-shared/src/lib/directives/visible.directive.ts):
+
+```ts directives/visible.directive.ts
+@Directive({ selector: '[abpVisible]' })
+export class AbpVisibleDirective implements OnDestroy, OnInit {
+  private viewContainerRef = inject(ViewContainerRef);
+  private templateRef = inject<TemplateRef<unknown>>(TemplateRef);
+
+  conditionSubscription: Subscription | undefined;
+  isVisible: boolean | undefined;
+
+  @Input() set abpVisible(
+    value: boolean | Promise<boolean> | Observable<boolean> | undefined | null,
+  ) {
+    this.condition$ = checkType(value);
+    this.subscribeToCondition();
+  }
+
+  private condition$: Observable<boolean> = of(false);
+
+  ngOnInit(): void { this.updateVisibility(); }
+  ngOnDestroy(): void { this.conditionSubscription?.unsubscribe(); }
+
+  private updateVisibility() {
+    this.viewContainerRef.clear();
+    if (this.isVisible === false) return; // strict false, not falsy
+    /* otherwise create the embedded view */
+  }
+}
+```
+
+The directive is the ABP equivalent of `*ngIf`, with one crucial difference: it checks for
+**`isVisible === false`** rather than falsiness. That means an undefined input renders the
+content. The pattern came from "show until permissions resolve" requirements.
+
+### Other directives
+
+| Directive | Selector | Purpose |
+| --- | --- | --- |
+| `LoadingDirective` | `[abpLoading]` | Overlays a spinner when the bound condition is true. |
+| `DisabledDirective` | `[abpDisabled]` | Disables a button without rebuilding its content. |
+| `EllipsisDirective` | `[abpEllipsis]` | Truncates text with hover-to-expand. |
+| `NgxDatatableDefaultDirective` | (selector) | Sets sensible defaults on `<ngx-datatable>`. |
+| `NgxDatatableListDirective` | (selector) | Binds `ListService` to `<ngx-datatable>` for the standard "paged list" UX. |
+
+## Components
+
+### `<abp-modal>`
+
+The framework's wrapped `NgbModal`. Source —
+[`components/modal/modal.component.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/theme-shared/src/lib/components/modal/modal.component.ts):
+
+```ts components/modal/modal.component.ts (excerpt)
+export type ModalSize = 'sm' | 'md' | 'lg' | 'xl';
+
+@Component({
+  selector: 'abp-modal',
+  templateUrl: './modal.component.html',
+  styleUrls: ['./modal.component.scss'],
+  providers: [SubscriptionService],
+  imports: [NgTemplateOutlet],
+})
+export class ModalComponent implements OnInit, OnDestroy, DismissableModal {
+  protected readonly confirmationService = inject(ConfirmationService);
+  protected readonly modal = inject(NgbModal);
+  protected readonly modalRefService = inject(ModalRefService);
+  protected readonly suppressUnsavedChangesWarningToken =
+    inject(SUPPRESS_UNSAVED_CHANGES_WARNING, { optional: true });
+  // signal-based inputs/outputs:
+  visible = model(false);
+  size    = input<ModalSize>('md');
+  /* ... */
+}
+```
+
+Highlights:
+
+- **Signal API** — `visible` is a `model<boolean>(false)` so it's two-way bindable both as a
+  signal in templates and as `[(visible)]`.
+- **Unsaved-changes guard** — `ConfirmationService` is injected so that clicking ✕ with a dirty
+  form pops a "discard changes?" prompt. Opt out per-modal with `[suppressUnsavedChangesWarning]`
+  or globally via `SUPPRESS_UNSAVED_CHANGES_WARNING`.
+- **`ModalRefService`** — sibling service for imperative `open(...)` / `close(...)` from
+  components that need to control the modal lifecycle programmatically.
+- **`ModalCloseDirective`** (`[abpModalClose]`) is the structural directive you put on buttons to
+  close the surrounding modal without wiring an output.
+
+### `<abp-breadcrumb>`
+
+Source —
+[`components/breadcrumb/breadcrumb.component.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/theme-shared/src/lib/components/breadcrumb/breadcrumb.component.ts):
+
+```ts components/breadcrumb/breadcrumb.component.ts (excerpt)
+@Component({
+  selector: 'abp-breadcrumb',
+  templateUrl: './breadcrumb.component.html',
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  providers: [SubscriptionService],
+  imports: [BreadcrumbItemsComponent],
+})
+export class BreadcrumbComponent implements OnInit {
+  readonly cdRef = inject(ChangeDetectorRef);
+  private router = inject(Router);
+  private routes = inject(RoutesService);
+  private subscription = inject(SubscriptionService);
+  private routerEvents = inject(RouterEvents);
+
+  segments: Partial<ABP.Route>[] = [];
+  // ...
+}
+```
+
+The component subscribes to `RouterEvents.getNavigationEvents('End')` and walks the route tree from
+`RoutesService` to build the segment chain — there's no manual `data.breadcrumb` array to
+maintain. Each route descriptor's `breadcrumbText` (set by feature `/config` packages) becomes a
+breadcrumb entry.
+
+### Other components
+
+| Selector | Component | Notes |
+| --- | --- | --- |
+| `<abp-button>` | `ButtonComponent` | `[loading]` / `[disabled]` / `[type]` inputs. |
+| `<abp-loader-bar>` | `LoaderBarComponent` | Global top-of-page progress bar driven by `HttpWaitService`. |
+| `<abp-loading>` | `LoadingComponent` | Inline spinner. |
+| `<abp-toast>` / `<abp-toast-container>` | Toast UI | Rendered by `ToasterService`; you don't place them yourself. |
+| `<abp-confirmation>` | `ConfirmationComponent` | Same — projected by `ConfirmationService`. |
+| `<abp-form-input>` / `<abp-form-checkbox>` | Reactive-form scaffolds | Label + input + validation error in one. |
+| `<abp-password>` | `PasswordComponent` | Password field with show/hide toggle and strength hints. |
+| `<abp-card>` | `CardModule` | Bootstrap card wrapper. |
+| `<abp-http-error-wrapper>` | `HttpErrorWrapperComponent` | Full-page error screen rendered by the error handlers. |
+| `<abp-internet-connection-status>` | `InternetConnectionStatusComponent` | Online/offline indicator bound to `InternetConnectionService` from `@abp/ng.core`. |
+| `<abp-spinner>` | `SpinnerComponent` | Plain SVG spinner. |
+| `<abp-breadcrumb-items>` | `BreadcrumbItemsComponent` | The renderer for one breadcrumb segment. |
+
+## Animations
+
+[`animations/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/theme-shared/src/lib/animations)
+exports reusable Angular animations:
+
+| Animation | Use |
+| --- | --- |
+| `slideFromBottom` | Toast container; account layout. |
+| `collapseWithMargin` | Sidebar collapse in `ApplicationLayoutComponent`. |
+| `fade` | Page transitions, modal backdrop. |
+
+Themes import these directly into their layout components.
+
+## Token reference
+
+[`src/lib/tokens/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/theme-shared/src/lib/tokens):
+
+| Token | Default | Effect |
+| --- | --- | --- |
+| `SUPPRESS_UNSAVED_CHANGES_WARNING` | `undefined` | If `true`, modals never ask for confirmation on dirty close. |
+| `THEME_SHARED_HTTP_ERROR_CONFIG` | sane defaults | The `HttpErrorConfig` consumed by error handlers. |
+| `CONFIRMATION_ICONS` | Bootstrap-icon classes | Per-severity confirmation icon. |
+| `VALIDATION_BLUEPRINT` | minimal | The `@ngx-validate/core` blueprint used by `<abp-form-input>` etc. |
+
+## Error handler chain
+
+The error handlers — `AuthenticationErrorHandler`, `RouterErrorHandler`, `StatusCodeErrorHandler`,
+`UnknownStatusCodeErrorHandler`, `TenantResolveErrorHandler` — subscribe to
+`HttpErrorReporterService` from `@abp/ng.core`. Each examines the error and either:
+
+- shows a toast via `ToasterService`,
+- navigates somewhere (e.g. `/account/login` on 401),
+- or renders `<abp-http-error-wrapper>` for unhandled cases.
+
+`withHttpErrorConfig({...})` is the configuration entry:
+
+```ts
+provideAbpThemeShared(
+  withHttpErrorConfig({
+    skipHandledErrorCodes: [401, 403],
+    errorScreen: { component: MyCustomErrorComponent },
+  }),
+)
+```
+
+## Putting it together — wiring in a host
+
+```ts main.ts
+import { provideAbpThemeShared, withHttpErrorConfig } from '@abp/ng.theme.shared';
+
+bootstrapApplication(AppComponent, {
+  providers: [
+    provideAbpCore(withOptions({ environment })),
+    provideAbpOAuth(),
+    provideAbpThemeShared(
+      withHttpErrorConfig({ skipHandledErrorCodes: [401, 403, 404] }),
+    ),
+    provideThemeBasicConfig(), // adds the actual layouts/styles
+  ],
+});
+```
+
+`provideAbpThemeShared(...)` plugs in:
+
+- ng-bootstrap defaults (modal `centered: true`, toast positions).
+- The shared menu group named `eThemeSharedRouteNames.Administration` so feature `/config` packages
+  have something to attach to.
+- The default `@ngx-validate/core` configuration.
+
+A second `provide*Config()` call for the actual theme (Basic, LeptonX, …) then overrides
+validation classes, supplies layouts, and decorates the menu.
+
+## When to import directly
+
+Almost every feature module imports something from `@abp/ng.theme.shared`. The most common
+direct imports inside application code are:
+
+```ts
+import {
+  ConfirmationService, ToasterService, Confirmation,
+  ModalComponent, ButtonComponent, BreadcrumbComponent,
+  AbpVisibleDirective,
+} from '@abp/ng.theme.shared';
+```
+
+For pure-Angular code that has its own design system, the *services* (`ConfirmationService`,
+`ToasterService`) are still useful — they're theme-neutral and self-render into `<body>` so they
+don't drag CSS in. The components and directives, however, assume Bootstrap classes are present;
+they're best paired with a theme that ships those styles.

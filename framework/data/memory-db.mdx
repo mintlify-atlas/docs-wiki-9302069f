@@ -1,0 +1,325 @@
+---
+title: "In-memory database"
+sidebarTitle: "Memory DB"
+description: "Volo.Abp.MemoryDb is a JSON-backed in-memory IRepository implementation for prototyping, demos, and integration tests."
+---
+
+`Volo.Abp.MemoryDb` ships a tiny in-process database that satisfies the same `IRepository<TEntity>` contract as the EF Core and MongoDB integrations. It is intended for prototypes, tutorials, and integration tests where standing up a real database is heavier than needed. **Do not use it in production**: there is no transaction support, no concurrency control beyond `IHasConcurrencyStamp` checks, and the storage is process-local.
+
+## File inventory
+
+| Path | Purpose |
+| --- | --- |
+| `Volo/Abp/MemoryDb/AbpMemoryDbModule.cs` | Module manifest; registers the UoW-scoped database provider and the default collection. |
+| `Volo/Abp/MemoryDb/AbpMemoryDbConsts.cs` | `ProviderName = "Volo.Abp.MemoryDb"`. |
+| `Volo/Abp/MemoryDb/MemoryDbContext.cs` | Abstract base that returns the list of entity types managed by the context. |
+| `Volo/Abp/MemoryDb/IMemoryDatabaseProvider.cs` | UoW-scoped accessor for the per-context `IMemoryDatabase` and the `MemoryDbContext`. |
+| `Volo/Abp/MemoryDb/DependencyInjection/AbpMemoryDbContextRegistrationOptions.cs`, `IAbpMemoryDbContextRegistrationOptionsBuilder.cs`, `MemoryDbRepositoryRegistrar.cs` | Conventional repository registrar — `AddAbpMemoryDbContext<T>()` ties entities to a `MemoryDbContext`. |
+| `Volo/Abp/Uow/MemoryDb/MemoryDbDatabaseApi.cs` | Wraps `IMemoryDatabase` in an `IDatabaseApi` so it can live on a UoW. |
+| `Volo/Abp/Uow/MemoryDb/UnitOfWorkMemoryDatabaseProvider.cs` | Looks up the per-connection-string database and stashes it on the active UoW. |
+| `Volo/Abp/Domain/Repositories/MemoryDb/IMemoryDatabase.cs`, `MemoryDatabase.cs` | The top-level database — a dictionary of collections keyed by entity type. |
+| `Volo/Abp/Domain/Repositories/MemoryDb/IMemoryDatabaseCollection.cs`, `MemoryDatabaseCollection.cs` | The per-entity collection — a JSON-encoded `Dictionary<string, byte[]>`. |
+| `Volo/Abp/Domain/Repositories/MemoryDb/IMemoryDbRepository.cs`, `MemoryDbRepository.cs` | The `IRepository<TEntity>` / `IRepository<TEntity, TKey>` implementation. |
+| `Volo/Abp/Domain/Repositories/MemoryDb/IMemoryDbSerializer.cs`, `Utf8JsonMemoryDbSerializer.cs`, `Utf8JsonMemoryDbSerializerOptions.cs` | Pluggable serializer — defaults to `System.Text.Json`. |
+| `Volo/Abp/Domain/Repositories/MemoryDb/InMemoryIdGenerator.cs` | Sequential `int`/`long`/`Guid` id generator. |
+| `Volo/Abp/Domain/Repositories/MemoryDb/MemoryDatabaseManager.cs` | Process-wide singleton that maps a connection string to its `MemoryDatabase` instance. |
+| `Volo/Abp/Domain/Repositories/MemoryDbCoreRepositoryExtensions.cs` | `repository.ToMemoryDbRepository()`, `GetDatabaseAsync`, `GetCollectionAsync`. |
+| `Microsoft/Extensions/DependencyInjection/AbpMemoryDbServiceCollectionExtensions.cs` | `services.AddAbpMemoryDbContext<TContext>(...)`. |
+
+## .NET dependencies
+
+| Package | Why |
+| --- | --- |
+| `Volo.Abp.Ddd.Domain` | `IRepository<>`, audit/seed hooks, distributed events. |
+| `Microsoft.Extensions.DependencyInjection.Abstractions` | Standard registration. |
+| `System.Text.Json` | The default serializer. |
+
+## `AbpMemoryDbModule`
+
+```csharp Volo/Abp/MemoryDb/AbpMemoryDbModule.cs
+[DependsOn(typeof(AbpDddDomainModule))]
+public class AbpMemoryDbModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.TryAddTransient(typeof(IMemoryDatabaseProvider<>),
+            typeof(UnitOfWorkMemoryDatabaseProvider<>));
+        context.Services.TryAddTransient(typeof(IMemoryDatabaseCollection<>),
+            typeof(MemoryDatabaseCollection<>));
+    }
+}
+```
+
+The module is intentionally tiny — repository registration happens through `AddAbpMemoryDbContext<TContext>` (see [Usage](#usage)).
+
+## `MemoryDbContext`
+
+```csharp Volo/Abp/MemoryDb/MemoryDbContext.cs
+public abstract class MemoryDbContext : ISingletonDependency
+{
+    private static readonly Type[] EmptyTypeList = new Type[0];
+
+    public virtual IReadOnlyList<Type> GetEntityTypes() => EmptyTypeList;
+}
+```
+
+A concrete context typically returns the entity types it owns:
+
+```csharp
+[ConnectionStringName("Default")]
+public class MyAppMemoryDbContext : MemoryDbContext
+{
+    public override IReadOnlyList<Type> GetEntityTypes()
+        => new[] { typeof(Book), typeof(Author) };
+}
+```
+
+The `ConnectionStringName` attribute drives which `MemoryDatabase` instance the context resolves — different connection-string names yield different in-memory stores.
+
+## `IMemoryDatabase` and `MemoryDatabase`
+
+```csharp Volo/Abp/Domain/Repositories/MemoryDb/IMemoryDatabase.cs
+public interface IMemoryDatabase
+{
+    IMemoryDatabaseCollection<TEntity> Collection<TEntity>()
+        where TEntity : class, IEntity;
+
+    TKey GenerateNextId<TEntity, TKey>();
+}
+```
+
+```csharp Volo/Abp/Domain/Repositories/MemoryDb/MemoryDatabase.cs
+public class MemoryDatabase : IMemoryDatabase, ITransientDependency
+{
+    private readonly ConcurrentDictionary<Type, object> _sets;
+    private readonly ConcurrentDictionary<Type, InMemoryIdGenerator> _entityIdGenerators;
+    private readonly IServiceProvider _serviceProvider;
+
+    public IMemoryDatabaseCollection<TEntity> Collection<TEntity>()
+        where TEntity : class, IEntity
+        => (_sets.GetOrAdd(typeof(TEntity),
+            _ => _serviceProvider.GetRequiredService<IMemoryDatabaseCollection<TEntity>>())
+            as IMemoryDatabaseCollection<TEntity>)!;
+
+    public TKey GenerateNextId<TEntity, TKey>()
+        => _entityIdGenerators.GetOrAdd(typeof(TEntity), () => new InMemoryIdGenerator())
+            .GenerateNext<TKey>();
+}
+```
+
+Note: the `IMemoryDatabase` instance is the per-connection-string store. The dictionary that maps a connection string to an `IMemoryDatabase` lives in `MemoryDatabaseManager` (singleton), so two tests pointing at the same connection string share state — which is usually a bug in test isolation. Use a per-test connection-string name when you need isolation.
+
+### `InMemoryIdGenerator`
+
+```csharp Volo/Abp/Domain/Repositories/MemoryDb/InMemoryIdGenerator.cs
+internal class InMemoryIdGenerator
+{
+    private int _lastInt;
+    private long _lastLong;
+
+    public TKey GenerateNext<TKey>()
+    {
+        if (typeof(TKey) == typeof(Guid)) return (TKey)(object)Guid.NewGuid();
+        if (typeof(TKey) == typeof(int))  return (TKey)(object)Interlocked.Increment(ref _lastInt);
+        if (typeof(TKey) == typeof(long)) return (TKey)(object)Interlocked.Increment(ref _lastLong);
+        throw new AbpException("Not supported PrimaryKey type: " + typeof(TKey).FullName);
+    }
+}
+```
+
+`Guid`/`int`/`long` are the only supported key types. Strings or composite keys are rejected.
+
+## `MemoryDatabaseCollection`
+
+```csharp Volo/Abp/Domain/Repositories/MemoryDb/MemoryDatabaseCollection.cs
+public class MemoryDatabaseCollection<TEntity> : IMemoryDatabaseCollection<TEntity>
+    where TEntity : class, IEntity
+{
+    private readonly Dictionary<string, byte[]> _dictionary = new();
+    private readonly IMemoryDbSerializer _memoryDbSerializer;
+
+    public void Add(TEntity entity)
+        => _dictionary.Add(GetEntityKey(entity), _memoryDbSerializer.Serialize(entity));
+
+    public void Update(TEntity entity)
+    {
+        if (!_dictionary.ContainsKey(GetEntityKey(entity))) return;
+
+        var original = _memoryDbSerializer
+            .Deserialize(_dictionary[GetEntityKey(entity)], typeof(TEntity))
+            .As<TEntity>();
+
+        if (entity is IHasConcurrencyStamp hcs && original is IHasConcurrencyStamp ohcs
+            && hcs.ConcurrencyStamp != ohcs.ConcurrencyStamp)
+            throw new AbpDbConcurrencyException(
+                "Database operation expected to affect 1 row but actually affected 0 row. ...");
+
+        _dictionary[GetEntityKey(entity)] = _memoryDbSerializer.Serialize(entity);
+    }
+
+    public void Remove(TEntity entity)
+        => _dictionary.Remove(GetEntityKey(entity));
+
+    private string GetEntityKey(TEntity entity) => entity.GetKeys().JoinAsString(",");
+}
+```
+
+Three things to notice:
+
+- **Storage is `byte[]`** — each entity is serialised on write and deserialised on read. That means every read returns a *fresh* instance, exactly like a real database round-trip. Mutating the returned entity does not affect the stored copy until you call `UpdateAsync`.
+- **Composite keys** — `entity.GetKeys().JoinAsString(",")` is the dictionary key. Composite keys work; their order is determined by the entity's `GetKeys()` implementation.
+- **Optimistic concurrency** — entities implementing `IHasConcurrencyStamp` get a proper concurrency exception, mirroring the EF Core / MongoDB behaviour.
+
+The default serializer is `System.Text.Json`:
+
+```csharp Volo/Abp/Domain/Repositories/MemoryDb/Utf8JsonMemoryDbSerializer.cs
+public class Utf8JsonMemoryDbSerializer : IMemoryDbSerializer, ITransientDependency
+{
+    public Utf8JsonMemoryDbSerializerOptions Options { get; }
+
+    public Utf8JsonMemoryDbSerializer(IOptions<Utf8JsonMemoryDbSerializerOptions> options)
+    {
+        Options = options.Value;
+    }
+
+    byte[] IMemoryDbSerializer.Serialize(object obj)
+        => JsonSerializer.SerializeToUtf8Bytes(obj, Options.JsonSerializerOptions);
+
+    public object Deserialize(byte[] value, Type type)
+        => JsonSerializer.Deserialize(value, type, Options.JsonSerializerOptions)!;
+}
+```
+
+Plug your own `IMemoryDbSerializer` if entities contain types that `System.Text.Json` cannot round-trip (e.g. polymorphic hierarchies that need custom converters).
+
+## `MemoryDbRepository`
+
+```csharp Volo/Abp/Domain/Repositories/MemoryDb/IMemoryDbRepository.cs
+public interface IMemoryDbRepository<TEntity> : IRepository<TEntity>
+    where TEntity : class, IEntity
+{
+    Task<IMemoryDatabase> GetDatabaseAsync();
+    Task<IMemoryDatabaseCollection<TEntity>> GetCollectionAsync();
+}
+
+public interface IMemoryDbRepository<TEntity, TKey>
+    : IMemoryDbRepository<TEntity>, IRepository<TEntity, TKey>
+    where TEntity : class, IEntity<TKey> { }
+```
+
+`MemoryDbRepository<TMemoryDbContext, TEntity>` (and the keyed variant) implement everything `IRepository<TEntity, TKey>` requires:
+
+- `InsertAsync`, `UpdateAsync`, `DeleteAsync` — call `Collection.Add/Update/Remove`, set audit fields via `IAuditPropertySetter`, and push entity events on the current UoW.
+- `GetAsync`, `FindAsync`, `GetListAsync`, `GetCountAsync`, `GetPagedListAsync` — read from the collection, apply soft-delete and multi-tenant filters when the corresponding `IDataFilter` slot is enabled, then `Where`/`OrderBy`/`Skip`/`Take` in-process.
+- `GetQueryableAsync` — returns `IQueryable<TEntity>` over the deserialised entities. LINQ-to-objects, so anything `Enumerable` supports works.
+
+### LINQ method support
+
+Every standard LINQ-to-objects extension method is available. `WhereIf`, `OrderByDescending`, `Select`, `GroupBy`, `Aggregate`, `Join` — all of them. ABP's `IAsyncQueryableExecuter` is implemented for in-memory queries, so async repository methods (`ToListAsync`, `FirstOrDefaultAsync`, `CountAsync`, ...) work in tests without changing call sites.
+
+There is *no* server-side push-down; everything is enumerated in process, so large data sets are a bad fit.
+
+## `UnitOfWorkMemoryDatabaseProvider`
+
+```csharp Volo/Abp/Uow/MemoryDb/UnitOfWorkMemoryDatabaseProvider.cs (excerpt)
+public class UnitOfWorkMemoryDatabaseProvider<TMemoryDbContext>
+    : IMemoryDatabaseProvider<TMemoryDbContext>
+    where TMemoryDbContext : MemoryDbContext
+{
+    public async Task<IMemoryDatabase> GetDatabaseAsync()
+    {
+        var unitOfWork = _unitOfWorkManager.Current;
+        if (unitOfWork == null)
+            throw new AbpException($"A {nameof(IMemoryDatabase)} instance can only be created inside a unit of work!");
+
+        var connectionString = await _connectionStringResolver.ResolveAsync<TMemoryDbContext>();
+        var dbContextKey = $"{typeof(TMemoryDbContext).FullName}_{connectionString}";
+
+        var databaseApi = unitOfWork.GetOrAddDatabaseApi(
+            dbContextKey,
+            () => new MemoryDbDatabaseApi(_memoryDatabaseManager.Get(connectionString)));
+
+        return ((MemoryDbDatabaseApi)databaseApi).Database;
+    }
+}
+```
+
+The provider:
+
+1. Requires an ambient UoW. Calling outside one throws — symmetric with EF Core/MongoDB providers.
+2. Resolves the connection-string name via the `[ConnectionStringName]` attribute on the `MemoryDbContext`. Two contexts with the same name share storage; two contexts with different names get separate stores.
+3. Caches the database on the UoW under a key that combines the context type and connection string, so multiple repositories sharing a context see one consistent dictionary.
+
+`MemoryDbDatabaseApi` is the trivial `IDatabaseApi` wrapper:
+
+```csharp Volo/Abp/Uow/MemoryDb/MemoryDbDatabaseApi.cs
+public class MemoryDbDatabaseApi : IDatabaseApi
+{
+    public IMemoryDatabase Database { get; }
+    public MemoryDbDatabaseApi(IMemoryDatabase database) { Database = database; }
+}
+```
+
+There is no `ISupportsSavingChanges` and no `ITransactionApi` registration: writes are immediate, the UoW has nothing to flush, and `CompleteAsync` simply triggers event publication.
+
+## Usage
+
+### Register a context
+
+```csharp
+[DependsOn(typeof(AbpMemoryDbModule))]
+public class MyAppMemoryDbModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpMemoryDbContext<MyAppMemoryDbContext>(options =>
+        {
+            options.AddDefaultRepositories(includeAllEntities: true);
+            options.AddRepository<Book, MyAppMemoryDbContext_BookRepository>(); // optional override
+        });
+    }
+}
+```
+
+```csharp
+[ConnectionStringName("Default")]
+public class MyAppMemoryDbContext : MemoryDbContext
+{
+    public override IReadOnlyList<Type> GetEntityTypes()
+        => new[] { typeof(Book), typeof(Author) };
+}
+```
+
+Once registered, `IRepository<Book, Guid>` resolves to `MemoryDbRepository<MyAppMemoryDbContext, Book, Guid>` and behaves like any other `IRepository`.
+
+### Inspect the store
+
+```csharp
+var collection = await _bookRepository.GetCollectionAsync();
+foreach (var book in collection)
+    output.WriteLine($"{book.Id}\t{book.Name}");
+```
+
+### Reset between tests
+
+The `MemoryDatabaseManager` is a singleton; it keeps the same `MemoryDatabase` instance for the same connection string across the process. For test isolation either:
+
+- Override `AbpDbConnectionOptions.ConnectionStrings.Default` per test with a unique string (e.g. `Guid.NewGuid().ToString()`), or
+- Replace `MemoryDatabaseManager` in the DI container with a per-test fixture.
+
+## When to choose it
+
+| Scenario | Recommendation |
+| --- | --- |
+| Prototype an application service end-to-end before picking a database | ✅ |
+| Integration tests where stubbing the repository would lose audit/event semantics | ✅ |
+| Sample projects in documentation / tutorials | ✅ |
+| Production storage | ❌ |
+| Multi-process or distributed scenarios | ❌ |
+| Anything that needs transactions across multiple entities | ❌ (writes are immediate) |
+
+## Related pages
+
+- [Data Module](/framework/data/data-module) — `IConnectionStringResolver` and `IDataFilter`.
+- [Unit of Work](/framework/data/unit-of-work) — how `MemoryDbDatabaseApi` plugs in.
+- [EF Core](/framework/data/entity-framework-core), [MongoDB](/framework/data/mongodb) — production-grade alternatives.

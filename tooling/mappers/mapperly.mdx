@@ -1,0 +1,562 @@
+---
+title: "Volo.Abp.Mapperly — source-generated object mapping"
+sidebarTitle: "Mapperly"
+description: "How AbpMapperlyModule plugs Riok.Mapperly source-generated mappers into ABP's IObjectMapper: IAbpMapperlyMapper / IAbpReverseMapperlyMapper contracts, MapperBase / TwoWayMapperBase, MapperlyAutoObjectMappingProvider, collection mapping cache and extra-property handling."
+---
+
+## Why Mapperly
+
+[Mapperly](https://github.com/riok/mapperly) is a Roslyn source generator: you declare a
+`partial class` with `[Mapper]`-attributed methods, and it generates the mapping code at
+build time. No reflection, no expression trees, no runtime configuration — just hand-written
+performance with the maintenance burden of generated code.
+
+`Volo.Abp.Mapperly` is a thin shim that lets you use these generated mappers anywhere ABP
+expects an `IObjectMapper`, without losing extra-property handling or collection mapping.
+
+The integration lives under
+`framework/src/Volo.Abp.Mapperly/Volo/Abp/Mapperly/` and has six files.
+
+## `AbpMapperlyModule`
+
+```csharp Volo/Abp/Mapperly/AbpMapperlyModule.cs
+[DependsOn(
+    typeof(AbpObjectMappingModule),
+    typeof(AbpObjectExtendingModule),
+    typeof(AbpAuditingModule)
+)]
+public class AbpMapperlyModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddConventionalRegistrar(new AbpMapperlyConventionalRegistrar());
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMapperlyObjectMapper();
+    }
+}
+```
+
+It depends on exactly the same three foundational modules as
+`AbpAutoMapperModule` (object-mapping abstraction, object-extending, auditing). Two lines
+of wiring:
+
+1. **`AbpMapperlyConventionalRegistrar`** — finds your mapper classes and registers them
+   under all of their `IAbpMapperlyMapper<,>` / `IAbpReverseMapperlyMapper<,>` interfaces.
+2. **`AddMapperlyObjectMapper()`** — extension method registering
+   `MapperlyAutoObjectMappingProvider` as the `IAutoObjectMappingProvider`.
+
+There is no analog of `AbpAutoMapperOptions` because Mapperly does its configuration via
+attributes and source generation, not runtime calls.
+
+## The mapper contracts
+
+```csharp Volo/Abp/Mapperly/IAbpMapperlyMapper.cs
+public interface IAbpMapperlyMapper<in TSource, TDestination>
+{
+    TDestination Map(TSource source);
+
+    void Map(TSource source, TDestination destination);
+
+    void BeforeMap(TSource source);
+
+    void AfterMap(TSource source, TDestination destination);
+}
+
+public interface IAbpReverseMapperlyMapper<TSource, TDestination>
+    : IAbpMapperlyMapper<TSource, TDestination>
+{
+    TSource ReverseMap(TDestination destination);
+
+    void ReverseMap(TDestination destination, TSource source);
+
+    void BeforeReverseMap(TDestination destination);
+
+    void AfterReverseMap(TDestination destination, TSource source);
+}
+```
+
+- **`IAbpMapperlyMapper<TSource, TDestination>`** is a one-way map. It mirrors the two
+  AutoMapper-style operations (create new vs. update existing) and adds
+  `BeforeMap` / `AfterMap` hooks that fire around the call.
+- **`IAbpReverseMapperlyMapper<TSource, TDestination>`** extends the one-way contract with
+  symmetrical `ReverseMap` operations + hooks, used when the same mapper handles both
+  directions of an entity ↔ DTO pair.
+
+You will rarely implement these interfaces directly — the base classes below do it for
+you.
+
+## `MapperBase` / `TwoWayMapperBase`
+
+```csharp Volo/Abp/Mapperly/MapperBase.cs
+public abstract class MapperBase<TSource, TDestination>
+    : IAbpMapperlyMapper<TSource, TDestination>, ITransientDependency
+{
+    public abstract TDestination Map(TSource source);
+
+    public abstract void Map(TSource source, TDestination destination);
+
+    public virtual void BeforeMap(TSource source) { }
+    public virtual void AfterMap(TSource source, TDestination destination) { }
+}
+
+public abstract class TwoWayMapperBase<TSource, TDestination>
+    : MapperBase<TSource, TDestination>, IAbpReverseMapperlyMapper<TSource, TDestination>
+{
+    public abstract TSource ReverseMap(TDestination destination);
+
+    public abstract void ReverseMap(TDestination destination, TSource source);
+
+    public virtual void BeforeReverseMap(TDestination destination) { }
+    public virtual void AfterReverseMap(TDestination destination, TSource source) { }
+}
+```
+
+Two important properties:
+
+1. **`ITransientDependency`** — instances are produced on demand.
+2. **`abstract Map` methods** — your subclass implements them as `partial` so the Mapperly
+   generator can supply the bodies.
+
+A typical mapper:
+
+```csharp
+[Mapper]
+public partial class BookMapper : TwoWayMapperBase<Book, BookDto>
+{
+    public override partial BookDto Map(Book source);
+    public override partial void Map(Book source, BookDto destination);
+
+    public override partial Book ReverseMap(BookDto destination);
+    public override partial void ReverseMap(BookDto destination, Book source);
+}
+```
+
+Mapperly generates the four method bodies from the property layout of `Book` and
+`BookDto`. The `BeforeMap` / `AfterMap` overrides give you a place for cross-cutting
+concerns without polluting the generated code.
+
+## `AbpMapperlyConventionalRegistrar`
+
+```csharp Volo/Abp/Mapperly/AbpMapperlyConventionalRegistrar.cs
+public class AbpMapperlyConventionalRegistrar : DefaultConventionalRegistrar
+{
+    protected override bool IsConventionalRegistrationDisabled(Type type)
+    {
+        return !type.GetInterfaces().Any(x =>
+            x.IsGenericType && typeof(IAbpMapperlyMapper<,>) == x.GetGenericTypeDefinition())
+            || base.IsConventionalRegistrationDisabled(type);
+    }
+
+    protected override List<Type> GetExposedServiceTypes(Type type)
+    {
+        var exposedServiceTypes = base.GetExposedServiceTypes(type);
+        var mapperlyInterfaces = type.GetInterfaces().Where(x =>
+            x.IsGenericType && (
+                typeof(IAbpMapperlyMapper<,>)        == x.GetGenericTypeDefinition() ||
+                typeof(IAbpReverseMapperlyMapper<,>) == x.GetGenericTypeDefinition()));
+        return exposedServiceTypes
+            .Union(mapperlyInterfaces)
+            .Distinct()
+            .ToList();
+    }
+}
+```
+
+Two filters:
+
+- **`IsConventionalRegistrationDisabled`** — only register types that implement
+  `IAbpMapperlyMapper<,>`. Everything else falls through to the default registrar.
+- **`GetExposedServiceTypes`** — make sure each mapper is exposed under both
+  `IAbpMapperlyMapper<,>` and (if present) `IAbpReverseMapperlyMapper<,>`. This is what
+  lets `MapperlyAutoObjectMappingProvider` resolve a `BookMapper` as
+  `IAbpMapperlyMapper<Book, BookDto>` **and** `IAbpReverseMapperlyMapper<Book, BookDto>`.
+
+## `MapperlyAutoObjectMappingProvider`
+
+This is the largest piece (≈230 lines). It implements `IAutoObjectMappingProvider` on top
+of the registered mappers and adds two cross-cutting features AutoMapper users take for
+granted: **collection mapping** and **extra-property handling**.
+
+### Single-object mapping
+
+```csharp Volo/Abp/Mapperly/MapperlyAutoObjectMappingProvider.cs
+public virtual TDestination Map<TSource, TDestination>(object source)
+{
+    if (TryToMapCollection<TSource, TDestination>((TSource)source, default, out var collectionResult))
+    {
+        return collectionResult;
+    }
+
+    var mapper = ServiceProvider.GetService<IAbpMapperlyMapper<TSource, TDestination>>();
+    if (mapper != null)
+    {
+        mapper.BeforeMap((TSource)source);
+        var destination = mapper.Map((TSource)source);
+        TryMapExtraProperties(
+            mapper.GetType().GetSingleAttributeOrNull<MapExtraPropertiesAttribute>(),
+            (TSource)source, destination, GetExtraProperties(destination));
+        mapper.AfterMap((TSource)source, destination);
+        return destination;
+    }
+
+    var reverseMapper = ServiceProvider.GetService<IAbpReverseMapperlyMapper<TDestination, TSource>>();
+    if (reverseMapper != null)
+    {
+        reverseMapper.BeforeReverseMap((TSource)source);
+        var destination = reverseMapper.ReverseMap((TSource)source);
+        TryMapExtraProperties(
+            reverseMapper.GetType().GetSingleAttributeOrNull<MapExtraPropertiesAttribute>(),
+            (TSource)source, destination, GetExtraProperties(destination));
+        reverseMapper.AfterReverseMap((TSource)source, destination);
+        return destination;
+    }
+
+    throw GetNoMapperFoundException<TSource, TDestination>();
+}
+```
+
+The dispatch order:
+
+1. **Try collection path** — handled separately, see below.
+2. **Forward mapper** — `IAbpMapperlyMapper<TSource, TDestination>`.
+3. **Reverse mapper** — look for a `IAbpReverseMapperlyMapper<TDestination, TSource>` that
+   handles the inverse direction.
+4. **Throw** with an actionable message.
+
+### The "no mapper found" message
+
+```csharp
+protected virtual AbpException GetNoMapperFoundException<TSource, TDestination>()
+{
+    var newLine = Environment.NewLine;
+    var message = "No object mapping was found for the specified source and destination types." +
+                  newLine + newLine +
+                  "Mapping attempted:" + newLine +
+                  $"{typeof(TSource).Name} -> {typeof(TDestination).Name}" + newLine +
+                  $"{typeof(TSource).FullName} -> {typeof(TDestination).FullName}" +
+                  newLine + newLine +
+                  "How to fix:" + newLine +
+                  "Define a mapping class for these types:" + newLine +
+                  "   - Use MapperBase<TSource, TDestination> for one-way mapping." + newLine +
+                  "   - Use TwoWayMapperBase<TDestination, TSource> for two-way mapping." +
+                  newLine + newLine +
+                  "For details, see the Mapperly integration document " +
+                  "https://abp.io/docs/latest/framework/infrastructure/object-to-object-mapping#mapperly-integration";
+
+    return new AbpException(message);
+}
+```
+
+This is one of the most reader-friendly exception messages in the framework — it tells
+you exactly which base class to inherit, and links the docs.
+
+### Collection mapping
+
+Mapperly does not (yet) generate list-of-X → list-of-Y mappers automatically. The
+provider does it here by element-wise reflection:
+
+```csharp
+protected virtual bool TryToMapCollection<TSource, TDestination>(
+    TSource source, TDestination? destination, out TDestination collectionResult)
+{
+    if (!ObjectMappingHelper.IsCollectionGenericType<TSource, TDestination>(
+            out var sourceArgumentType, out var destinationArgumentType, out var definitionGenericType))
+    {
+        collectionResult = default!;
+        return false;
+    }
+
+    var mapperType = typeof(IAbpMapperlyMapper<,>)
+        .MakeGenericType(sourceArgumentType, destinationArgumentType);
+    var mapper = ServiceProvider.GetService(mapperType);
+    if (mapper == null)
+    {
+        mapperType = typeof(IAbpReverseMapperlyMapper<,>)
+            .MakeGenericType(destinationArgumentType, sourceArgumentType);
+        mapper = ServiceProvider.GetService(mapperType);
+        if (mapper == null)
+        {
+            collectionResult = default!;
+            return false;
+        }
+    }
+
+    var invoker = MapCache.GetOrAdd(
+        $"{mapperType.FullName}_{(destination == null ? "MapMethodWithSingleParameter" : "MapMethodWithDoubleParameters")}",
+        _ => CreateMapDelegate(mapperType, sourceArgumentType, destinationArgumentType, destination != null));
+
+    var sourceList = source!.As<IList>();
+    var result = definitionGenericType.IsGenericType
+        ? Activator.CreateInstance(definitionGenericType.MakeGenericType(destinationArgumentType))!.As<IList>()
+        : Array.CreateInstance(destinationArgumentType, sourceList.Count);
+
+    if (destination != null && !destination.GetType().IsArray)
+    {
+        // Clear destination collection if destination not an array, We won't change array just same behavior as AutoMapper.
+        destination.As<IList>().Clear();
+    }
+
+    for (var i = 0; i < sourceList.Count; i++)
+    {
+        var invokeResult = destination == null
+            ? invoker(this, sourceList[i]!, null!)
+            : invoker(this, sourceList[i]!, Activator.CreateInstance(destinationArgumentType)!);
+
+        if (definitionGenericType.IsGenericType)
+        {
+            result.Add(invokeResult);
+            destination?.As<IList>().Add(invokeResult);
+        }
+        else
+        {
+            result[i] = invokeResult;
+        }
+    }
+
+    if (destination != null && destination.GetType().IsArray)
+    {
+        // Return the new collection if destination is an array, ... same behavior as AutoMapper.
+        collectionResult = (TDestination)result;
+        return true;
+    }
+
+    // Return the destination if destination exists.
+    collectionResult = destination ?? (TDestination)result;
+    return true;
+}
+```
+
+Highlights:
+
+- **`ObjectMappingHelper.IsCollectionGenericType`** detects `List<>`, arrays, `IEnumerable<>`,
+  etc., and pulls out the element type.
+- **`MapCache`** is a `ConcurrentDictionary<string, Func<object, object, object, object?>>`
+  shared across the AppDomain. Each unique `(mapperType, single-vs-double-arg)` pair gets
+  one compiled expression-tree delegate — built once with
+  `Expression.Lambda<...>().Compile()` so subsequent element calls are nearly direct.
+- **Behaviour parity with AutoMapper** — when the destination is an array a **new** array
+  is returned; when it is a `List<>` the existing instance is cleared and re-filled, so
+  references in the caller stay valid.
+
+### The compiled invoker
+
+```csharp
+protected virtual Func<object, object, object, object?> CreateMapDelegate(
+    Type mapperType,
+    Type sourceArgumentType,
+    Type destinationArgumentType,
+    bool hasDestination)
+{
+    var method = !hasDestination
+        ? MapMethods.First(x => x.GetParameters().Length == 1)
+                    .MakeGenericMethod(sourceArgumentType, destinationArgumentType)
+        : MapMethods.First(x => x.GetParameters().Length == 2)
+                    .MakeGenericMethod(sourceArgumentType, destinationArgumentType);
+
+    var instanceParam = Expression.Parameter(typeof(object), "mapper");
+    var sourceParam = Expression.Parameter(typeof(object), "source");
+    var destinationParam = Expression.Parameter(typeof(object), "destination");
+
+    var instanceCast = Expression.Convert(instanceParam, method.DeclaringType!);
+    var callParams = new List<Expression>
+    {
+        Expression.Convert(sourceParam, sourceArgumentType)
+    };
+
+    if (hasDestination)
+    {
+        callParams.Add(Expression.Convert(destinationParam, destinationArgumentType));
+    }
+
+    var call = Expression.Call(instanceCast, method, callParams);
+    var callConvert = Expression.Convert(call, typeof(object));
+
+    return Expression.Lambda<Func<object, object, object, object?>>(
+        callConvert, instanceParam, sourceParam, destinationParam).Compile();
+}
+```
+
+This is the only piece of reflection on the hot path — and even that is amortized to a
+compiled delegate via `MapCache`.
+
+## Extra properties: `MapExtraPropertiesAttribute`
+
+```csharp Volo/Abp/Mapperly/MapExtraPropertiesAttribute.cs
+[AttributeUsage(AttributeTargets.Class)]
+public class MapExtraPropertiesAttribute : Attribute
+{
+    public MappingPropertyDefinitionChecks DefinitionChecks { get; set; }
+        = MappingPropertyDefinitionChecks.Null;
+
+    public string[]? IgnoredProperties { get; set; }
+
+    public bool MapToRegularProperties { get; set; }
+}
+```
+
+Apply this attribute to a mapper class to enable ABP's object-extending support — the
+provider then mirrors entries from `IHasExtraProperties.ExtraProperties` on the source
+into the destination, with optional `IgnoredProperties` and `MapToRegularProperties`.
+
+The provider calls `TryMapExtraProperties` automatically:
+
+```csharp
+protected virtual void TryMapExtraProperties<TSource, TDestination>(
+    MapExtraPropertiesAttribute? mapExtraPropertiesAttribute,
+    TSource source, TDestination destination,
+    ExtraPropertyDictionary destinationExtraProperty)
+{
+    if (source is not IHasExtraProperties sourceHasExtraProperties) { return; }
+    if (destination is not IHasExtraProperties destinationHasExtraProperties) { return; }
+
+    if (sourceHasExtraProperties.ExtraProperties != null &&
+        sourceHasExtraProperties.ExtraProperties == destinationHasExtraProperties.ExtraProperties)
+    {
+        ObjectHelper.TrySetProperty(destinationHasExtraProperties,
+            x => x.ExtraProperties,
+            () => new ExtraPropertyDictionary(destinationHasExtraProperties.ExtraProperties));
+    }
+
+    if (mapExtraPropertiesAttribute != null)
+    {
+        MapExtraProperties<TSource, TDestination>(
+            sourceHasExtraProperties,
+            destinationHasExtraProperties,
+            destinationExtraProperty,
+            mapExtraPropertiesAttribute.DefinitionChecks,
+            mapExtraPropertiesAttribute.IgnoredProperties,
+            mapExtraPropertiesAttribute.MapToRegularProperties
+        );
+    }
+}
+```
+
+Two important behaviours:
+
+1. **Reference-sharing protection** — if a Mapperly-generated `Map(source, dest)` simply
+   assigned `dest.ExtraProperties = source.ExtraProperties`, subsequent edits would leak
+   between the two objects. The provider detects identical references and clones the
+   dictionary defensively.
+2. **`ExtensibleObjectMapper`** — when `MapExtraPropertiesAttribute` is present, the
+   provider delegates the actual key-by-key copy to the same `ExtensibleObjectMapper`
+   helper used by the AutoMapper integration, so the semantics are identical.
+
+## End-to-end picture
+
+```mermaid
+flowchart TB
+    A[AbpMapperlyModule.PreConfigureServices] --> B[AbpMapperlyConventionalRegistrar]
+    B --> C[Scan assemblies for IAbpMapperlyMapper&lt;,&gt;]
+    C --> D[Register MapperBase / TwoWayMapperBase subclasses transient]
+    A2[AbpMapperlyModule.ConfigureServices] --> E[MapperlyAutoObjectMappingProvider as IAutoObjectMappingProvider]
+    E --> F["IObjectMapper / IObjectMapper&lt;TContext&gt;"]
+    F --> G[ApplicationService.ObjectMapper]
+    H[User code calls ObjectMapper.Map&lt;Book, BookDto&gt;] --> E
+    E --> I{Collection?}
+    I -- Yes --> J["TryToMapCollection (MapCache delegate)"]
+    I -- No --> K[Forward IAbpMapperlyMapper]
+    K --> L[Generated Map method]
+    L --> M["TryMapExtraProperties (if attributed)"]
+```
+
+## Recipes
+
+<AccordionGroup>
+<Accordion title="One-way DTO ← Entity">
+
+```csharp
+[Mapper]
+public partial class BookToDtoMapper : MapperBase<Book, BookDto>
+{
+    public override partial BookDto Map(Book source);
+    public override partial void Map(Book source, BookDto destination);
+}
+```
+
+Pick up via `IObjectMapper`:
+
+```csharp
+var dto = ObjectMapper.Map<Book, BookDto>(book);
+```
+
+</Accordion>
+
+<Accordion title="Two-way Entity ↔ DTO">
+
+```csharp
+[Mapper]
+public partial class BookMapper : TwoWayMapperBase<Book, BookDto>
+{
+    public override partial BookDto Map(Book source);
+    public override partial void Map(Book source, BookDto destination);
+
+    public override partial Book ReverseMap(BookDto destination);
+    public override partial void ReverseMap(BookDto destination, Book source);
+}
+```
+
+Both `ObjectMapper.Map<Book, BookDto>(...)` and
+`ObjectMapper.Map<BookDto, Book>(...)` resolve to the same instance.
+
+</Accordion>
+
+<Accordion title="Preserve extra properties">
+
+```csharp
+[Mapper]
+[MapExtraProperties]
+public partial class BookMapper : TwoWayMapperBase<Book, BookDto>
+{
+    public override partial BookDto Map(Book source);
+    public override partial void Map(Book source, BookDto destination);
+
+    public override partial Book ReverseMap(BookDto destination);
+    public override partial void ReverseMap(BookDto destination, Book source);
+}
+```
+
+Set `IgnoredProperties = new[] { "InternalNote" }` to skip specific entries.
+
+</Accordion>
+
+<Accordion title="Run code before / after">
+
+```csharp
+public override void BeforeMap(Book source)
+{
+    _logger.LogDebug("Mapping book {Id}", source.Id);
+}
+
+public override void AfterMap(Book source, BookDto destination)
+{
+    destination.Slug = SlugHelper.Slugify(source.Name);
+}
+```
+
+</Accordion>
+</AccordionGroup>
+
+## Choosing between AutoMapper and Mapperly
+
+| Concern | AutoMapper | Mapperly |
+| --- | --- | --- |
+| Setup | `AbpAutoMapperOptions.AddProfile<>()` | `[Mapper]` on a `partial` class |
+| Runtime perf | Reflection / IL emit | Hand-written generated code |
+| Compile-time safety | Limited — `AssertConfigurationIsValid` at startup | Strong — missing members are build errors |
+| DI value resolvers | First-class via `IValueResolver<,,>` | Plain DI in the partial class |
+| Mature ecosystem | Yes | Newer, smaller |
+
+You can register both modules in the same solution if you really want — they implement
+different `IAutoObjectMappingProvider` contracts and ABP picks whichever was added last
+unless you scope by context.
+
+## Related
+
+- [AutoMapper integration](/tooling/mappers/automapper) — the alternative implementation.
+- `Volo.Abp.ObjectMapping` — the consumer-facing `IObjectMapper` API both providers
+  satisfy.
+- `Volo.Abp.ObjectExtending` — where `IHasExtraProperties` and `ExtensibleObjectMapper`
+  live.

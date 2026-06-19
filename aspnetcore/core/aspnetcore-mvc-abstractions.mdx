@@ -1,0 +1,253 @@
+---
+title: "Volo.Abp.AspNetCore.Mvc — Public Abstractions"
+sidebarTitle: "MVC Abs"
+description: "The pluggable interfaces exposed by Volo.Abp.AspNetCore.Mvc — service conventions, route builders, anti-forgery manager, model-state validator, query-string culture replacement and object-extension DTO services."
+---
+
+## Purpose
+
+The MVC integration package does not ship a separate `*.Abstractions` assembly — instead the
+contracts live inside `Volo.Abp.AspNetCore.Mvc` alongside their default implementations. This
+page documents the **publicly extensible interfaces** in that package, the ones you replace via
+`services.AddSingleton<IFoo, MyFoo>()` to customise behaviour without forking the module.
+
+Most of these interfaces are paired with a transient default registered through the
+`AbpAspNetCoreMvcConventionalRegistrar`; some have a singleton default. The table below shows
+both the lifetime and the default type.
+
+| Interface                                       | Default implementation                              | Lifetime   |
+| ----------------------------------------------- | --------------------------------------------------- | ---------- |
+| `IAbpServiceConvention`                         | `AbpServiceConvention`                              | Transient  |
+| `IConventionalRouteBuilder`                     | `ConventionalRouteBuilder`                          | Transient  |
+| `IModelStateValidator`                          | `ModelStateValidator`                               | Transient  |
+| `IAbpAntiForgeryManager`                        | `AspNetCoreAbpAntiForgeryManager`                   | Transient  |
+| `IQueryStringCultureReplacement`                | `AbpAspNetCoreMvcQueryStringCultureReplacement`     | Transient  |
+| `IApiDescriptionModelProvider`                  | `AspNetCoreApiDescriptionModelProvider`             | Transient  |
+| `ICachedObjectExtensionsDtoService`             | `CachedObjectExtensionsDtoService`                  | Singleton  |
+| `IExtensionPropertyAttributeDtoFactory`         | `ExtensionPropertyAttributeDtoFactory`              | Transient  |
+| `IAbpMvcLibsService`                            | `AbpMvcLibsService`                                 | Transient  |
+
+## Service Conventions
+
+### `IAbpServiceConvention`
+
+```csharp
+public interface IAbpServiceConvention : IApplicationModelConvention
+{
+}
+```
+
+A marker that combines `IApplicationModelConvention` with ABP's DI lifetime. Any custom
+convention you register through this interface is automatically picked up by the
+`AbpServiceConventionWrapper` and applied to the live MVC application model.
+
+Replace it when you need to:
+
+- Override the default URL style for the entire host.
+- Add metadata to every conventional controller (e.g. a tenant filter attribute).
+- Drop controllers by reflection that you cannot reach via `IgnoredControllersOnModelExclusion`.
+
+### `IConventionalRouteBuilder`
+
+```csharp
+public interface IConventionalRouteBuilder
+{
+    string Build(string rootPath, string controllerName, ActionModel action,
+                 string httpMethod, ConventionalControllerSetting configuration);
+}
+```
+
+The default builds `api/<root>/<controller>/<action?>`. Replace it to support different URL
+schemes — for example, GraphQL-flavoured `/<root>/<verb>-<entity>` or RPC-style `/svc/<action>`.
+
+The `Build` arguments give you access to the resolved root path, the controller name (already
+normalised through `UrlControllerNameNormalizer`), the `ActionModel` and the HTTP method
+chosen by `ConventionalControllerSetting` or the action's name prefix (`Get`, `Create`,
+`Update`, `Delete`).
+
+## Validation
+
+### `IModelStateValidator`
+
+```csharp
+public interface IModelStateValidator
+{
+    void Validate(ModelStateDictionary modelState);
+}
+```
+
+The default `ModelStateValidator` throws an `AbpValidationException` containing the
+`ValidationResult` list extracted from `ModelState`:
+
+```csharp
+public virtual void Validate(ModelStateDictionary modelState)
+{
+    var validationResult = new AbpValidationResult();
+    AddErrors(validationResult, modelState);
+    if (validationResult.Errors.Any())
+        throw new AbpValidationException(
+            "ModelState is not valid! See ValidationErrors for details.",
+            validationResult.Errors);
+}
+```
+
+Replace this when:
+
+- You want to attach extra context (e.g. tenant-id, correlation-id) to each error message.
+- Your front-end needs validation errors in a non-RFC shape.
+- You want to log validation failures before they bubble up to `AbpExceptionFilter`.
+
+## Anti-Forgery
+
+### `IAbpAntiForgeryManager`
+
+```csharp
+public interface IAbpAntiForgeryManager
+{
+    void SetCookie(HttpContext httpContext, ClaimsPrincipal? claimsPrincipal = null);
+}
+```
+
+The default `AspNetCoreAbpAntiForgeryManager` regenerates the antiforgery token cookie and
+respects the auth-cookie schema configured in `AbpAntiForgeryOptions.AuthCookieSchemaName`,
+so the token is bound to the current authenticated session.
+
+Authentication handlers (cookie / OpenIddict / OIDC) call `SetCookie` from their `OnSignedIn`
+callbacks to refresh `XSRF-TOKEN` exactly once per sign-in.
+
+## Localization
+
+### `IQueryStringCultureReplacement`
+
+```csharp
+public interface IQueryStringCultureReplacement
+{
+    void Replace(QueryStringCultureReplacementContext context);
+}
+```
+
+Used by `AbpLanguagesController` and a couple of UI helpers when generating "language switcher"
+URLs. Replace the culture segment in the query string while preserving other parameters.
+
+The default supports both `culture=` and `ui-culture=` keys and rewrites them in-place so links
+like `/products?page=2&culture=tr` survive a switch.
+
+## API Description
+
+### `IApiDescriptionModelProvider`
+
+```csharp
+public interface IApiDescriptionModelProvider
+{
+    ApplicationApiDescriptionModel CreateApiModel(ApplicationApiDescriptionModelRequestDto input);
+}
+```
+
+The bridge between MVC's `IApiDescriptionGroupCollectionProvider` and ABP's
+`ApplicationApiDescriptionModel`. The default implementation,
+`AspNetCoreApiDescriptionModelProvider`, walks every action description, applies module/area
+filters and produces the metadata consumed by:
+
+- The `abp generate-proxy` CLI tool.
+- The dynamic JS service-proxy script (`/api/abp/service-proxy-script`).
+- `AbpApiDefinitionController` (returns the JSON via `GET /api/abp/api-definition`).
+
+Replace it when you ship a custom transport (gRPC, GraphQL, OData) and need to surface those
+endpoints to ABP's client-proxy tooling.
+
+`AspNetCoreApiDescriptionModelProviderOptions` lets you exclude action descriptors by predicate
+before the model is built.
+
+## Object Extension DTOs
+
+### `ICachedObjectExtensionsDtoService`
+
+```csharp
+public interface ICachedObjectExtensionsDtoService
+{
+    Task<ObjectExtensionsDto> GetAsync();
+}
+```
+
+Caches the result of `ObjectExtensionsDto.Build()` for the lifetime of the process; the cache
+is rebuilt only when `ObjectExtensionManager.Instance` is mutated, which is generally only at
+startup. The DTO is shipped to clients inside `ApplicationConfigurationDto.ObjectExtensions`.
+
+### `IExtensionPropertyAttributeDtoFactory`
+
+```csharp
+public interface IExtensionPropertyAttributeDtoFactory
+{
+    ExtensionPropertyAttributeDto? CreateOrNull(Attribute attribute);
+}
+```
+
+Plug-in point for emitting client-facing metadata about a *custom* validation attribute. ABP
+ships factories for `RequiredAttribute`, `StringLengthAttribute`, `RangeAttribute`,
+`EmailAddressAttribute`, `RegularExpressionAttribute`, `MinLengthAttribute`, etc. If you write
+your own `[CreditCard]`, implement this interface to surface it in the dynamic UIs without
+client-side changes.
+
+## Library Manager
+
+### `IAbpMvcLibsService`
+
+```csharp
+public interface IAbpMvcLibsService
+{
+    Task<List<string>> CheckLibsAsync(IServiceProvider serviceProvider);
+}
+```
+
+Validates that the static client-side libraries declared by modules (`abp.libs.json`) are
+present under `wwwroot/libs`. The default implementation runs at first request in development
+mode and renders an HTML diagnostic page (`AbpMvcLibsErrorPage`) when files are missing,
+guiding the developer to run `abp install-libs`.
+
+`AbpMvcLibsOptions` exposes:
+
+| Property                | Default | Purpose                                                                |
+| ----------------------- | ------- | ---------------------------------------------------------------------- |
+| `CheckLibs`             | `true`  | Master switch.                                                         |
+| `IgnoredPackagePrefixes`| empty   | Package names to skip (e.g. third-party libraries shipped externally). |
+
+## Filter Markers
+
+Although `IAbpFilter` itself lives in `Volo.Abp.AspNetCore.Abstractions`, every filter shipped
+by this package implements it. That includes:
+
+- `AbpAuditActionFilter`, `AbpAuditPageFilter`
+- `AbpUowActionFilter`, `AbpUowPageFilter`
+- `AbpValidationActionFilter`
+- `AbpFeatureActionFilter`, `AbpFeaturePageFilter`
+- `GlobalFeatureActionFilter`, `GlobalFeaturePageFilter`
+- `AbpNoContentActionFilter`
+- `AbpExceptionFilter`, `AbpExceptionPageFilter`
+- `AbpAutoValidateAntiforgeryTokenAuthorizationFilter`
+- `AbpValidateAntiforgeryTokenAuthorizationFilter`
+
+The `AbpAspNetCoreMvcConventionalRegistrar` discovers them by scanning for `IAbpFilter` and
+registers each as transient.
+
+## Replacing a default
+
+Use `Replace` or `AddSingleton` *after* the module configuration runs:
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    context.Services.Replace(
+        ServiceDescriptor.Transient<IModelStateValidator, MyModelStateValidator>());
+}
+```
+
+Because every default is `[Dependency(ReplaceServices = true)]` you can also derive your
+implementation from the original and inherit behaviour, then `Replace` against the original
+interface — the wrapper preserves DI ordering.
+
+## Related
+
+- [AspNetCore Abs](aspnetcore-abstractions.mdx) — for `IAbpFilter`, `IWebClientInfoProvider`,
+  `IWebContentFileProvider`.
+- [AspNetCore MVC](aspnetcore-mvc.mdx) — concrete implementations and pipeline order.
+- [MVC Contracts](aspnetcore-mvc-contracts.mdx) — DTOs returned by `IApiDescriptionModelProvider`.

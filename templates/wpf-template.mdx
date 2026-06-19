@@ -1,0 +1,320 @@
+---
+title: "Windows WPF desktop client template"
+sidebarTitle: "WPF Tmpl"
+description: "Walk through templates/wpf/: the single-project WPF desktop app that wires Serilog, Autofac and an AbpApplicationFactory bootstrap into a net10.0-windows host."
+---
+
+`templates/wpf/` is the WPF (Windows Presentation Foundation) starter that ships with ABP. It produces a single-project Windows desktop app that uses `AbpApplicationFactory.CreateAsync` to bootstrap the framework around the WPF `App` lifecycle. The CLI selects it via `abp new Acme.BookStoreDesktop -t wpf` (`WpfTemplate` inside `Volo.Abp.Cli.ProjectBuilding`).
+
+## When to use it
+
+| Use case | Why WPF |
+| --- | --- |
+| Internal Windows desktop tool | Mature stack, rich XAML controls, runs on any modern Windows. |
+| Replacing an old WinForms/WPF app | Keep the UI familiar to Windows-only users while adopting ABP DI, settings and logging. |
+| Companion utility for a backend | Pair with the [layered](/templates/app-aspnet-core) or [single-project](/templates/app-nolayers-aspnet-core) backend over HTTP. |
+
+Like the [MAUI template](/templates/maui-template), this is a **client**: there is no Kestrel host, no Razor, no Blazor — just XAML windows and ABP services.
+
+## Folder layout
+
+```
+templates/wpf/
+├── MyCompanyName.MyProjectName.slnx
+├── common.props
+└── src/
+    └── MyCompanyName.MyProjectName/
+        ├── App.xaml
+        ├── App.xaml.cs
+        ├── AssemblyInfo.cs
+        ├── HelloWorldService.cs
+        ├── MainWindow.xaml
+        ├── MainWindow.xaml.cs
+        ├── MyCompanyName.MyProjectName.csproj
+        ├── MyProjectNameModule.cs
+        └── appsettings.json
+```
+
+A single project, just like the [console template](/templates/console-template). The `slnx` file is minimal:
+
+```xml
+<!-- templates/wpf/MyCompanyName.MyProjectName.slnx -->
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/MyCompanyName.MyProjectName/MyCompanyName.MyProjectName.csproj" />
+  </Folder>
+</Solution>
+```
+
+`common.props` is the same minimal pair of properties used by the console template:
+
+```xml
+<!-- templates/wpf/common.props -->
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Version>0.1.0</Version>
+    <NoWarn>$(NoWarn);CS1591;CS0436</NoWarn>
+  </PropertyGroup>
+</Project>
+```
+
+## csproj
+
+The project uses `Microsoft.NET.Sdk` with `OutputType=WinExe` (no console window on launch) and `UseWPF=true`. The only ABP reference is `Volo.Abp.Autofac`:
+
+```xml
+<!-- templates/wpf/src/MyCompanyName.MyProjectName/MyCompanyName.MyProjectName.csproj -->
+<Project Sdk="Microsoft.NET.Sdk">
+    <Import Project="..\..\common.props" />
+
+    <PropertyGroup>
+        <OutputType>WinExe</OutputType>
+        <TargetFramework>net10.0-windows</TargetFramework>
+        <Nullable>enable</Nullable>
+        <UseWPF>true</UseWPF>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\..\..\framework\src\Volo.Abp.Autofac\Volo.Abp.Autofac.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.2" />
+        <PackageReference Include="Serilog.Extensions.Hosting" Version="9.0.0" />
+        <PackageReference Include="Serilog.Extensions.Logging" Version="9.0.2" />
+        <PackageReference Include="Serilog.Sinks.Async" Version="2.1.0" />
+        <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
+    </ItemGroup>
+
+    <ItemGroup>
+      <None Remove="appsettings.json" />
+      <Content Include="appsettings.json">
+        <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+      </Content>
+    </ItemGroup>
+</Project>
+```
+
+Compared to the console template, the differences are:
+
+| Setting | Difference |
+| --- | --- |
+| `OutputType` | `WinExe` instead of `Exe` — suppresses the console window. |
+| `TargetFramework` | `net10.0-windows` — required by WPF. |
+| `UseWPF=true` | Enables XAML build targets. |
+| Serilog console sink | Not referenced — the app is windowed, so console output is pointless. Only the file sink stays. |
+| `appsettings.json` | `Content Include` (not `EmbeddedResource`) so users can edit it next to the exe at runtime. |
+
+## App.xaml.cs — ABP bootstrap inside WPF lifecycle
+
+The WPF `App` class hooks `OnStartup` / `OnExit` to create and dispose the ABP application. Because WPF runs on the UI thread, the template uses `AbpApplicationFactory.CreateAsync` (the *standalone* factory, not `WebApplication.CreateBuilder`):
+
+```csharp
+// templates/wpf/src/MyCompanyName.MyProjectName/App.xaml.cs
+public partial class App : Application
+{
+    private IAbpApplicationWithInternalServiceProvider? _abpApplication;
+
+    protected override async void OnStartup(StartupEventArgs e)
+    {
+        Log.Logger = new LoggerConfiguration()
+#if DEBUG
+            .MinimumLevel.Debug()
+#else
+            .MinimumLevel.Information()
+#endif
+            .MinimumLevel.Override("Microsoft", LogEventLevel.Information)
+            .Enrich.FromLogContext()
+            .WriteTo.Async(c => c.File("Logs/logs.txt"))
+            .CreateLogger();
+
+        try
+        {
+            Log.Information("Starting WPF host.");
+
+            _abpApplication = await AbpApplicationFactory.CreateAsync<MyProjectNameModule>(options =>
+            {
+                options.UseAutofac();
+                options.Services.AddLogging(loggingBuilder => loggingBuilder.AddSerilog(dispose: true));
+            });
+
+            await _abpApplication.InitializeAsync();
+
+            _abpApplication.Services.GetRequiredService<MainWindow>()?.Show();
+        }
+        catch (Exception ex)
+        {
+            Log.Fatal(ex, "Host terminated unexpectedly!");
+        }
+    }
+
+    protected override async void OnExit(ExitEventArgs e)
+    {
+        if (_abpApplication != null)
+        {
+            await _abpApplication.ShutdownAsync();
+        }
+        Log.CloseAndFlush();
+    }
+}
+```
+
+| API | Purpose |
+| --- | --- |
+| `IAbpApplicationWithInternalServiceProvider` | The standalone variant of the ABP application (vs. `WithExternalServiceProvider` used by MAUI / ASP.NET Core). ABP owns its own DI container. |
+| `AbpApplicationFactory.CreateAsync<T>(options)` | Builds the module graph asynchronously. |
+| `options.UseAutofac()` | Switches the internal container to Autofac. |
+| `options.Services.AddLogging(... .AddSerilog(...))` | Wires Serilog into the internal `ILoggerFactory`. |
+| `InitializeAsync` | Runs `OnApplicationInitialization` on every module. |
+| `Services.GetRequiredService<MainWindow>()` | Resolves the registered singleton from the container. |
+| `ShutdownAsync` | Calls each module's `OnApplicationShutdown` in reverse order. |
+
+The asynchronous `OnStartup` works because WPF allows `async void` overrides on the lifecycle methods — the message pump keeps spinning while `AbpApplicationFactory.CreateAsync` is awaited.
+
+## The module
+
+`MyProjectNameModule` registers `MainWindow` as a singleton so the container can resolve it:
+
+```csharp
+// templates/wpf/src/MyCompanyName.MyProjectName/MyProjectNameModule.cs
+[DependsOn(typeof(AbpAutofacModule))]
+public class MyProjectNameModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddSingleton<MainWindow>();
+    }
+}
+```
+
+Adding more pages or services follows the standard ABP convention: any class that implements `ITransientDependency` / `IScopedDependency` / `ISingletonDependency` is auto-registered, and any extra `[DependsOn]` you list participates in module initialisation.
+
+## MainWindow.xaml
+
+The window is intentionally trivial — one label whose text is set after the window is rendered:
+
+```xml
+<!-- templates/wpf/src/MyCompanyName.MyProjectName/MainWindow.xaml -->
+<Window x:Class="MyCompanyName.MyProjectName.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:local="clr-namespace:MyCompanyName.MyProjectName"
+        mc:Ignorable="d"
+        Title="MainWindow" Height="450" Width="800">
+    <Grid>
+        <Label Name="HelloLabel" FontSize="90" Margin="58,129,-58,-129"/>
+    </Grid>
+</Window>
+```
+
+```csharp
+// templates/wpf/src/MyCompanyName.MyProjectName/MainWindow.xaml.cs
+public partial class MainWindow : Window
+{
+    private readonly HelloWorldService _helloWorldService;
+
+    public MainWindow(HelloWorldService helloWorldService)
+    {
+        _helloWorldService = helloWorldService;
+        InitializeComponent();
+    }
+
+    protected override void OnContentRendered(EventArgs e)
+    {
+        HelloLabel.Content = _helloWorldService.SayHello();
+    }
+}
+```
+
+The constructor parameter is what makes ABP DI shine in WPF — `MainWindow` is resolved from the Autofac container, so its dependencies are injected like in any other ABP service.
+
+`HelloWorldService` is the same `ITransientDependency` pattern as in the [console template](/templates/console-template):
+
+```csharp
+// templates/wpf/src/MyCompanyName.MyProjectName/HelloWorldService.cs
+public class HelloWorldService : ITransientDependency
+{
+    public ILogger<HelloWorldService> Logger { get; set; }
+
+    public HelloWorldService()
+    {
+        Logger = NullLogger<HelloWorldService>.Instance;
+    }
+
+    public string SayHello()
+    {
+        Logger.LogInformation("Call SayHello");
+        return "Hello world!";
+    }
+}
+```
+
+## appsettings.json
+
+Empty by default; copy-to-output makes it editable next to the exe:
+
+```json
+{
+}
+```
+
+Any keys you add are exposed through the standard `IConfiguration` — request it via constructor injection from any ABP service.
+
+## Lifecycle
+
+```mermaid
+sequenceDiagram
+    participant WPF as WPF runtime
+    participant App as App.OnStartup
+    participant Abp as AbpApplicationFactory
+    participant Auto as Autofac
+    participant Module as MyProjectNameModule
+    participant Win as MainWindow
+
+    WPF->>App: OnStartup
+    App->>Abp: CreateAsync<MyProjectNameModule>(UseAutofac, Serilog)
+    Abp->>Auto: build container
+    Auto->>Module: ConfigureServices (register MainWindow as singleton)
+    App->>Abp: InitializeAsync
+    Abp->>Module: OnApplicationInitialization
+    App->>Auto: resolve MainWindow
+    Auto-->>App: MainWindow + injected HelloWorldService
+    App->>Win: Show()
+    Win->>Win: OnContentRendered → HelloLabel.Content = "Hello world!"
+
+    note over WPF,Win: ...user uses the app...
+
+    WPF->>App: OnExit
+    App->>Abp: ShutdownAsync (OnApplicationShutdown per module)
+```
+
+## Extending the template
+
+| Goal | What to add |
+| --- | --- |
+| Multiple windows | Register each `Window` as a singleton (or transient) in `MyProjectNameModule.ConfigureServices`, resolve via DI from the parent. |
+| Calling a backend API | Reference `Volo.Abp.Http.Client`, depend on `AbpHttpClientModule`, declare an `[RemoteService]` interface mirroring the server's app service. |
+| Persisting per-user settings | Reference `Volo.Abp.SettingManagement`, configure a setting store, inject `ISettingManager`. |
+| EF Core local data | Reference `Volo.Abp.EntityFrameworkCore.Sqlite`, depend on `AbpEntityFrameworkCoreSqliteModule`, configure a `DbContext`. |
+| MVVM with `CommunityToolkit.Mvvm` | Register view-models as `ITransientDependency`, bind via XAML `DataContext`. |
+
+## Comparing to the other client templates
+
+| Template | Output | Targets | DI bootstrap |
+| --- | --- | --- | --- |
+| Console | Exe | net10.0 (any OS) | Generic Host + `AddApplicationAsync` |
+| WPF | WinExe | net10.0-windows | `AbpApplicationFactory.CreateAsync` (standalone) |
+| MAUI | Exe (per-platform) | net10.0-{android,ios,maccatalyst,windows} | `MauiApp.CreateBuilder` + `AddApplication` |
+
+All three pull in `Volo.Abp.Autofac` as the only required ABP reference, and all three follow the same `[DependsOn]` model for adding new modules.
+
+## See also
+
+- [`abp new`](/tooling/cli/new-command) — the `-t wpf` flag.
+- [Console template](/templates/console-template) — server-side counterpart.
+- [MAUI template](/templates/maui-template) — cross-platform counterpart.
+- [Application startup flow](/flows/application-startup) — what `InitializeAsync` actually does.
+- [Modularity model](/overview/modularity-model) — how `[DependsOn]` is processed inside `AbpApplicationFactory`.

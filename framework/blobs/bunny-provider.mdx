@@ -1,0 +1,103 @@
+---
+title: "bunny.net BLOB provider"
+sidebarTitle: "bunny.net"
+description: "Volo.Abp.BlobStoring.Bunny stores blobs in bunny.net Storage Zones via BunnyCDN.Net.Storage, with cached storage‑zone metadata and optional zone auto‑creation."
+---
+
+`Volo.Abp.BlobStoring.Bunny` is the ABP integration for [bunny.net](https://bunny.net) Storage — a CDN‑centric object store. It looks up the per‑zone FTP password from the bunny.net REST API once, caches it (encrypted) in `IDistributedCache`, and then talks to the storage zone via the official `BunnyCDN.Net.Storage` client.
+
+## Public surface
+
+| Type | Role |
+| --- | --- |
+| `AbpBlobStoringBunnyModule` (file name `AbpBunnyBlobStoringModule.cs`) | `[DependsOn(typeof(AbpBlobStoringModule), typeof(AbpCachingModule))]` — `ConfigureServices` calls `services.AddHttpClient()` for the bunny.net REST client. |
+| `BunnyBlobProvider` | `BlobProviderBase, ITransientDependency` implementation. |
+| `BunnyBlobContainerConfigurationExtensions` | `UseBunny(...)` / `GetBunnyConfiguration()`. |
+| `BunnyBlobProviderConfiguration` | Typed view: `Region`, `ContainerName`, `CreateContainerIfNotExists`, `AccessKey`. |
+| `BunnyBlobProviderConfigurationNames` | String keys (`"Bunny.Region"`, `"Bunny.AccessKey"`, …). |
+| `BunnyBlobNamingNormalizer` | Enforces bunny.net zone naming (lowercase, hyphens, 4–64 chars). |
+| `IBunnyClientFactory` / `DefaultBunnyClientFactory` | Builds a `BunnyCDNStorage` client; handles zone discovery, creation, caching. |
+| `IBunnyBlobNameCalculator` / `DefaultBunnyBlobNameCalculator` | Per‑tenant object path. |
+| `BunnyStorageZoneModel` | DTO: `Id`, `Name`, `Region`, `Password`, `Deleted`. |
+| `BunnyApiException` | Thrown by the factory when the bunny.net REST API misbehaves. |
+
+## NuGet dependencies
+
+| Package | Purpose |
+| --- | --- |
+| `Volo.Abp.BlobStoring` | Core abstractions. |
+| `Volo.Abp.Caching` | Distributed cache for storage‑zone metadata. |
+| `Volo.Abp.Security` | `IStringEncryptionService` to encrypt cached zone passwords. |
+| `BunnyCDN.Net.Storage` | Official bunny.net storage client. |
+
+## Configuration
+
+```csharp
+public static BlobContainerConfiguration UseBunny(
+    this BlobContainerConfiguration containerConfiguration,
+    Action<BunnyBlobProviderConfiguration> bunnyConfigureAction)
+{
+    containerConfiguration.ProviderType = typeof(BunnyBlobProvider);
+    containerConfiguration.NamingNormalizers.TryAdd<BunnyBlobNamingNormalizer>();
+    bunnyConfigureAction(new BunnyBlobProviderConfiguration(containerConfiguration));
+    return containerConfiguration;
+}
+```
+
+| Option | Type | Default | Config key | Notes |
+| --- | --- | --- | --- | --- |
+| `Region` | `string?` | `"de"` | `Bunny.Region` | Primary region of the storage zone (`de`, `ny`, `la`, `sg`, `syd`, `uk`, `se`, `br`, `jh`). |
+| `ContainerName` | `string?` | `null` | `Bunny.ContainerName` | Storage‑zone name (globally unique, lowercase, hyphens, 4–64 chars). When `null`, the ABP container name is used. |
+| `AccessKey` | `string` | – (required) | `Bunny.AccessKey` | bunny.net account API access key — used against the `https://api.bunny.net/storagezone` endpoint, **not** the per‑zone FTP password (which is discovered automatically). |
+| `CreateContainerIfNotExists` | `bool` | `false` | `Bunny.CreateContainerIfNotExists` | When `true`, `EnsureStorageZoneExistsAsync` will `POST /storagezone` to create the zone with `ZoneTier = 0` (standard). |
+
+```csharp
+Configure<AbpBlobStoringOptions>(options =>
+{
+    options.Containers.ConfigureDefault(container =>
+    {
+        container.UseBunny(bunny =>
+        {
+            bunny.AccessKey = configuration["Bunny:AccessKey"];
+            bunny.ContainerName = "my-app-default";
+            bunny.Region = "de";
+            bunny.CreateContainerIfNotExists = true;
+        });
+    });
+});
+```
+
+## Client factory and caching
+
+`DefaultBunnyClientFactory.CreateAsync` is the choke point:
+
+```csharp
+var storageZoneInfo = await _cache.GetOrAddAsync(
+    cacheKey,
+    async () => {
+        var result = await GetStorageZoneAsync(accessKey, containerName);
+        if (result == null) throw new AbpException(...);
+        result.Password = _stringEncryptionService.Encrypt(result.Password!)!;
+        return result;
+    },
+    () => new DistributedCacheEntryOptions
+    {
+        AbsoluteExpiration = DateTimeOffset.Now.Add(CacheDuration) // 12 hours
+    }
+);
+
+var decryptedPassword = _stringEncryptionService.Decrypt(storageZoneInfo.Password);
+return new BunnyCDNStorage(containerName, decryptedPassword, region);
+```
+
+* The cache key is `"BunnyStorageZone:{containerName}"` and the TTL is `12 hours` (hardcoded).
+* The zone password (the FTP password the SDK actually needs) is encrypted with `IStringEncryptionService` **before** being put into `IDistributedCache<BunnyStorageZoneModel>`, so a leaked Redis snapshot does not expose zone credentials.
+* `EnsureStorageZoneExistsAsync(accessKey, containerName, region, createIfNotExists)` calls `GET /storagezone`, looks for a non‑deleted zone with a matching name, and either `POST`s a new zone (when `createIfNotExists` is true) or throws `AbpException`.
+
+The bunny.net REST client uses a named `HttpClient` ("BunnyApiClient") obtained from the `IHttpClientFactory` that the module registered via `services.AddHttpClient()`.
+
+## When to use
+
+* You want object storage **and** a CDN behind the same control plane — bunny.net storage zones are first‑class CDN origins.
+* Cost‑sensitive workloads that need a global edge cache without standing up CloudFront / Front Door.
+* Single‑container deployments — the 12‑hour password cache and the auto‑creation flow are designed for "one zone, many tenants, prefix per tenant".

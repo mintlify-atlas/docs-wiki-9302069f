@@ -1,0 +1,253 @@
+---
+title: "OpenIddict Pro Domain"
+description: "What the commercial OpenIddict Pro module layers on top of the OSS domain — and which Pro-flavoured extension points the OSS domain already exposes."
+icon: "crown"
+keywords: ["openiddict pro", "Volo.Abp.OpenIddict.Pro.Domain", "abp commercial openiddict", "openiddict application manager", "openiddict scope manager"]
+---
+
+<Warning>
+The `Volo.Abp.OpenIddict.Pro.Domain` package is **not part of the open-source repository** at `abpframework/abp`. It ships as part of the commercial [ABP Team / Business / Enterprise](https://abp.io/pricing) plans together with the rest of the Pro module set (`Volo.Abp.OpenIddict.Pro.Application`, `…Application.Contracts`, `…HttpApi`, `…Web`).
+
+This page documents:
+
+1. The Pro-flavoured **extension points the OSS Domain layer already provides** — so you can implement Pro-grade scenarios without a license, or so you understand what Pro is built on.
+2. The features the **Pro Domain layer publicly advertises** on the marketplace and migration guides.
+</Warning>
+
+## Why isn't there a Pro Domain package in OSS?
+
+The OSS `Volo.Abp.OpenIddict.Domain` package contains everything required to run a fully-featured OAuth 2.0 / OpenID Connect server. The Pro version adds **application services**, **admin UI**, **HTTP API**, and **management-friendly helpers** on top of the same domain — it does not change the underlying entity model.
+
+Concretely, the OSS package already provides:
+
+- The four aggregate roots (`OpenIddictApplication`, `OpenIddictAuthorization`, `OpenIddictScope`, `OpenIddictToken`).
+- Repository contracts with management-friendly finders (paged `GetListAsync(sorting, skip, take, filter)`, `GetCountAsync(filter)`).
+- The `AbpApplicationManager` override exposing the three ABP-only URIs (`FrontChannelLogoutUri`, `ClientUri`, `LogoUri`).
+- Object-extension hooks for all four entities.
+- Token cleanup, distributed caching, security logging.
+
+Pro merely orchestrates these primitives into administrative DTOs + services + Razor / Angular / Blazor UIs.
+
+## Pro Domain — public surface (from the official docs)
+
+The Pro Domain package is described in [`docs/en/modules/openiddict-pro.md`](https://github.com/abpframework/abp/blob/dev/docs/en/modules/openiddict-pro.md) (commercial docs). It adds:
+
+| Concept | OSS equivalent | Pro adds |
+| --- | --- | --- |
+| Application management | `IOpenIddictApplicationRepository` + `IAbpApplicationManager` | Admin DTOs + create/update/delete with consent type, redirect URIs, permissions and **token lifetime overrides**. |
+| Scope (API resource) management | `IOpenIddictScopeRepository` + `IOpenIddictScopeManager` | Admin DTOs + create/update/delete with display name and description localization. |
+| Client (application) permissions | `Volo.Abp.PermissionManagement.Domain.OpenIddict` | UI to grant ABP permissions to a client (application) — same domain layer as OSS. |
+| Token lifetimes | OSS stores `Settings` as raw JSON | Pro exposes strongly-typed accessors on the application descriptor (Access / Refresh / Identity / Authorization / Device token lifetimes). |
+| Data seed | OSS `OpenIddictDataSeedContributorBase` | Pro extends the seed to also write back into the management entities. |
+
+<Info>
+**Source code citation:** the open-source repository contains [`docs/en/modules/openiddict-pro.md`](https://github.com/abpframework/abp/blob/dev/docs/en/modules/openiddict-pro.md) but no `src/Volo.Abp.OpenIddict.Pro.Domain` folder — the implementation lives in the private commercial `abp` repository. If you have a commercial license you can browse the package contents through your subscription.
+</Info>
+
+## Pro-flavoured extension points already in OSS Domain
+
+You can implement most "Pro features" yourself by leaning on the public OSS hooks listed below.
+
+### 1. Strongly-typed extra properties on `OpenIddictApplication`
+
+Use the object-extension manager (registered by `AbpOpenIddictDomainModule.PostConfigureServices`):
+
+```csharp
+ObjectExtensionManager.Instance
+    .AddOrUpdate<OpenIddictApplication, OpenIddictApplicationModel>(e =>
+    {
+        e.AddOrUpdateProperty<string>("BusinessUnitCode", p =>
+        {
+            p.Attributes.Add(new RequiredAttribute());
+            p.UI.OnTable.IsVisible = true;
+            p.UI.OnCreateForm.IsVisible = true;
+        });
+
+        e.AddOrUpdateProperty<TimeSpan?>("AccessTokenLifetimeOverride");
+    });
+```
+
+The persisted entity (`OpenIddictApplication`) and the runtime model (`OpenIddictApplicationModel`) both see the property because both types are registered with `OpenIddictModuleExtensionConsts.EntityNames.Application`.
+
+### 2. Custom application descriptor properties
+
+`AbpApplicationDescriptor : OpenIddictApplicationDescriptor` already adds `FrontChannelLogoutUri`, `ClientUri`, `LogoUri`. You can derive again to add your own:
+
+```csharp
+public class MyApplicationDescriptor : AbpApplicationDescriptor
+{
+    public TimeSpan? AccessTokenLifetimeOverride { get; set; }
+}
+
+public class MyApplicationManager : AbpApplicationManager
+{
+    public override async ValueTask PopulateAsync(OpenIddictApplicationDescriptor descriptor,
+        OpenIddictApplicationModel application,
+        CancellationToken cancellationToken = default)
+    {
+        await base.PopulateAsync(descriptor, application, cancellationToken);
+        if (descriptor is MyApplicationDescriptor my && my.AccessTokenLifetimeOverride is not null)
+        {
+            application.SetProperty("AccessTokenLifetime", my.AccessTokenLifetimeOverride);
+        }
+    }
+}
+```
+
+Register `MyApplicationManager` after the base module:
+
+```csharp
+PreConfigure<OpenIddictCoreBuilder>(b =>
+    b.ReplaceApplicationManager<OpenIddictApplicationModel, MyApplicationManager>());
+```
+
+### 3. Strongly-typed scope features
+
+`OpenIddictScope` exposes `DisplayNames` and `Descriptions` (both JSON objects). Pro's UI maps them to a dictionary; you can do the same:
+
+```csharp
+public static class OpenIddictScopeLocalizationExtensions
+{
+    public static IReadOnlyDictionary<string, string> GetDisplayNamesAsDictionary(this OpenIddictScope scope)
+        => string.IsNullOrEmpty(scope.DisplayNames)
+            ? new Dictionary<string, string>()
+            : JsonSerializer.Deserialize<IReadOnlyDictionary<string, string>>(scope.DisplayNames);
+}
+```
+
+`OpenIddictScope.Resources` is also a JSON array of audience names — you can flatten it through `JsonSerializer.Deserialize<string[]>`.
+
+### 4. Reading the JSON `Settings` bag
+
+OpenIddict-core writes per-application lifetimes into the `Settings` JSON bag. The Pro UI exposes them as form fields, but you can read them yourself:
+
+```csharp
+var settings = JsonSerializer.Deserialize<Dictionary<string, string>>(application.Settings ?? "{}");
+
+// e.g. lookup OpenIddictConstants.Settings.TokenLifetimes.AccessToken / RefreshToken / IdentityToken
+if (settings.TryGetValue("oi_tkl_at", out var atLifetime))
+{
+    var lifetime = TimeSpan.Parse(atLifetime, CultureInfo.InvariantCulture);
+}
+```
+
+(The actual constants live in `OpenIddictConstants.Settings.TokenLifetimes.*`).
+
+### 5. Front-channel logout / Client URI / Logo URI
+
+Already first-class on the OSS Domain. No additional package required:
+
+```csharp
+var app = await ApplicationManager.FindByClientIdAsync("my-client");
+var logo = await ApplicationManager.As<IAbpApplicationManager>().GetLogoUriAsync(app);
+```
+
+### 6. Distributed cache invalidation
+
+`AbpApplicationManager.UpdateAsync` already removes the application from the distributed cache before the base update runs. If you write your own update endpoints, route through `ApplicationManager.UpdateAsync(...)` rather than touching the repository directly to keep cache and store in sync.
+
+### 7. Listing and filtering applications
+
+The OSS repository contract already provides paged search:
+
+```csharp
+public interface IOpenIddictApplicationRepository : IBasicRepository<OpenIddictApplication, Guid>
+{
+    Task<List<OpenIddictApplication>> GetListAsync(string sorting, int skipCount,
+        int maxResultCount, string filter = null, CancellationToken cancellationToken = default);
+
+    Task<long> GetCountAsync(string filter = null, CancellationToken cancellationToken = default);
+    // ...
+}
+```
+
+Both EF Core and Mongo implement `filter` as a `ClientId.Contains(filter)` predicate, with default sort by `CreationTime desc`. Re-use this when building admin endpoints.
+
+The same shape is replicated by `IOpenIddictScopeRepository` and `IOpenIddictTokenRepository`, so building paged admin lists for scopes and tokens is straightforward.
+
+### 8. Client (application) permission management
+
+OSS ships `Volo.Abp.PermissionManagement.Domain.OpenIddict`, which registers an `OpenIddictApplicationPermissionManagementProvider`. It plugs `Client` as a new permission provider key alongside `R`ole, `U`ser. The Pro UI surfaces this — but the **persistence layer is OSS**.
+
+## What Pro adds on top — concretely
+
+Quoting the public Pro overview:
+
+> * Manage **Application** and **API scopes** in the system.
+> * Set **permissions** for clients.
+
+Translated into ABP terms, Pro ships:
+
+| Pro package | Purpose | OSS substitute |
+| --- | --- | --- |
+| `Volo.Abp.OpenIddict.Pro.Domain` | Domain services for application & scope admin scenarios. | Hand-rolled domain services on top of the OSS repositories / managers. |
+| `Volo.Abp.OpenIddict.Pro.Application.Contracts` | DTOs + `IApplicationApplicationService` / `IScopeApplicationService` interfaces. | Write your own admin DTOs and `IApplicationService`. |
+| `Volo.Abp.OpenIddict.Pro.Application` | Application service implementations. | Same — orchestrate `IAbpApplicationManager` + `IOpenIddictScopeManager`. |
+| `Volo.Abp.OpenIddict.Pro.HttpApi` | Auto-API-controllers for the application services. | `[RemoteService]` your services or expose them via your own controllers. |
+| `Volo.Abp.OpenIddict.Pro.HttpApi.Client` | Static client proxies. | Generate proxies from your own controllers. |
+| `Volo.Abp.OpenIddict.Pro.Web` (MVC / Blazor / Angular packages) | Admin UI. | Use the standard ABP CRUD UI builders. |
+
+If you are evaluating whether to upgrade, the rule of thumb is:
+
+- **Stay on OSS** if you only need an OAuth/OIDC server, custom seeders, and your own thin admin UI for power-users.
+- **Upgrade to Pro** if you want a turnkey admin experience covering applications, scopes, token lifetimes, application permissions and localization out of the box.
+
+## Migration notes
+
+The OSS module is **wire-compatible** with the Pro module: tables, collections, entity shapes and runtime managers are identical. Upgrading from OSS to Pro therefore typically requires only:
+
+1. Swapping the NuGet references (`Volo.Abp.OpenIddict.*` ➝ `Volo.Abp.OpenIddict.Pro.*`).
+2. Replacing `AbpOpenIddictAspNetCoreModule` in your `DependsOn` chain with the Pro variant (which itself depends on the OSS one).
+3. Removing any hand-rolled admin controllers in favor of the Pro HTTP API.
+
+Conversely, downgrading from Pro to OSS only requires you to remove the management UI and HTTP API — the domain remains untouched.
+
+## Pro-equivalent recipe with OSS
+
+If you want to reproduce the Pro admin experience using only OSS dependencies, the recipe is:
+
+| Pro feature | OSS recipe |
+| --- | --- |
+| Applications grid with paged search | `IOpenIddictApplicationRepository.GetListAsync(sorting, skip, take, filter)` + `GetCountAsync(filter)`. |
+| Create application form | `IAbpApplicationManager.CreateAsync(new AbpApplicationDescriptor { ... })`. Push grant types and scopes as `"gt:authorization_code"` / `"scp:my_api"` strings in `descriptor.Permissions`. |
+| Edit application form | `await ApplicationManager.FindByIdAsync(id)` → mutate the resulting `OpenIddictApplicationModel` → `ApplicationManager.UpdateAsync(model)`. Cache invalidation is automatic (see `AbpApplicationManager.UpdateAsync` in [openiddict-domain](./openiddict-domain)). |
+| Delete application | `ApplicationManager.DeleteAsync(model)` — the store cascades to tokens in a transactional UoW. |
+| Per-application token lifetime override | Push values into `OpenIddictApplicationModel.Settings` (JSON dictionary, keys from `OpenIddictConstants.Settings.TokenLifetimes.*`). |
+| Scopes grid + edit | `IOpenIddictScopeRepository.GetListAsync(...)` + `IOpenIddictScopeManager.CreateAsync(OpenIddictScopeDescriptor)`. |
+| Localized display names / descriptions | Serialize a `Dictionary<string, string>` into `DisplayNames` / `Descriptions`. |
+| Application permissions | Reference `Volo.Abp.PermissionManagement.Domain.OpenIddict` and use the standard ABP permission management UI primitives. |
+| Token & authorization browsing | `IOpenIddictTokenRepository.ListAsync(count, offset)` / `IOpenIddictAuthorizationRepository.ListAsync(count, offset)` for paged dumps; `FindBySubjectAsync(...)` for user-scoped queries. |
+| Bulk revoke | `IOpenIddictTokenRepository.RevokeBySubjectAsync` / `RevokeByApplicationIdAsync` / `RevokeByAuthorizationIdAsync` (already implemented for both EF Core and Mongo). |
+
+In other words, **every Pro capability has an OSS primitive backing it.** Pro saves you the time of building the application services, HTTP API and admin UI yourself.
+
+## Frequently asked questions
+
+<AccordionGroup>
+  <Accordion title="Can I keep the OSS module and only buy Pro for the admin UI?">
+    No — Pro replaces the OSS Domain dependency in your module graph with the Pro Domain (which itself depends on the OSS Domain). You either fully migrate to Pro, or stay on OSS and build the admin layer yourself.
+  </Accordion>
+  <Accordion title="Are tables / collections compatible between OSS and Pro?">
+    Yes. The persisted entities (`OpenIddictApplication`, `OpenIddictAuthorization`, `OpenIddictScope`, `OpenIddictToken`), table names, indexes and column shapes are identical. Migrating from OSS to Pro doesn't require a database migration.
+  </Accordion>
+  <Accordion title="Does Pro change the OAuth/OIDC server endpoints?">
+    No. Both ship `Volo.Abp.OpenIddict.AspNetCore` and therefore expose the same `connect/authorize`, `connect/token`, `connect/userinfo` and `connect/endsession` endpoints. Pro only adds management API endpoints under `api/openiddict/*`.
+  </Accordion>
+  <Accordion title="Where can I see the Pro source code?">
+    Customers with a commercial license can browse the source under their ABP commercial account. The OSS GitHub repository will only show this documentation file plus the public Pro overview at `docs/en/modules/openiddict-pro.md`.
+  </Accordion>
+  <Accordion title="Can I extend the OSS application entity with token lifetime fields, without Pro?">
+    Yes. Add an object-extension property and persist the value to either an extra column (via EF Core extension mappings) or into the OpenIddict `Settings` JSON bag. The runtime model (`OpenIddictApplicationModel`) sees the value through `IHasExtraProperties`, so handlers downstream pick it up. See [openiddict-domain](./openiddict-domain) for the extension manager snippet.
+  </Accordion>
+</AccordionGroup>
+
+## Reference
+
+- [openiddict-domain](./openiddict-domain) — the full OSS domain reference.
+- [openiddict-application](./openiddict-application) — what the Pro application layer looks like and how to roll your own.
+- [openiddict-ef-core](./openiddict-ef-core) — EF Core persistence used by both OSS and Pro.
+- [openiddict-mongodb](./openiddict-mongodb) — MongoDB persistence used by both OSS and Pro.
+- [openiddict-aspnetcore](./openiddict-aspnetcore) — the controllers and OpenIddict-server wiring (identical in OSS and Pro).
+- [openiddict-module](./openiddict-module) — module-level overview.
+- Official Pro overview: https://abp.io/modules/Volo.OpenIddict.
+- Source for OSS domain: `modules/openiddict/src/Volo.Abp.OpenIddict.Domain/` in [abpframework/abp](https://github.com/abpframework/abp).

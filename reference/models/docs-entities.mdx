@@ -1,0 +1,212 @@
+---
+title: "Docs module entities"
+sidebarTitle: "Docs entities"
+description: "Reference for Volo.Docs.Domain aggregate roots — Project, Document, ProjectPdfFile and the DocumentContributor child entity that back the abp.io documentation site engine."
+icon: "book"
+keywords:
+  - "Volo.Docs"
+  - "Document entity"
+  - "Project entity"
+  - "DocumentContributor"
+  - "ProjectPdfFile"
+  - "IDocumentSource"
+  - "GitHub document source"
+  - "IDocumentRepository"
+---
+
+`Volo.Docs.Domain` is the heart of the **Docs** module — the same engine that powers [docs.abp.io](https://docs.abp.io). It defines two aggregate roots, `Project` and `Document`, plus a couple of child entities that let an application:
+
+- register multi-version, multi-language documentation projects,
+- cache document content fetched from external sources (GitHub, file system, on-prem store, …),
+- attach contributor metadata pulled from the source repository,
+- ship PDF exports per version/language.
+
+Source: [`modules/docs/src/Volo.Docs.Domain/Volo/Docs/`](https://github.com/abpframework/abp/tree/dev/modules/docs/src/Volo.Docs.Domain/Volo/Docs).
+
+## Aggregate map
+
+```mermaid
+flowchart LR
+    P[Project] -- 1..* --> D[Document]
+    P -- 1..* --> PF[ProjectPdfFile]
+    D -- 1..* --> DC[DocumentContributor]
+```
+
+A `Project` represents one logical product (`abp`, `commercial`, `mvc-ui`). Each `Document` is the cached rendering of one file at one `(Version, LanguageCode)` coordinate.
+
+## `Project`
+
+[`Projects/Project.cs`](https://github.com/abpframework/abp/blob/dev/modules/docs/src/Volo.Docs.Domain/Volo/Docs/Projects/Project.cs):
+
+```csharp
+public class Project : AggregateRoot<Guid>
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `Name` | `string` | Display name. |
+| `ShortName` | `string` | Lowercased URL segment (`abp`, `mvc-ui`). Unique — `ProjectShortNameAlreadyExistsException` otherwise. |
+| `Format` | `string` | Source file format (`md`, `html`, …) for default rendering. |
+| `DefaultDocumentName` | `string` | Defaults to `"Index"`. Rendered as the project landing page. |
+| `NavigationDocumentName` | `string` | Defaults to `"docs-nav.json"`. JSON outline that builds the left-hand TOC. |
+| `ParametersDocumentName` | `string` | Defaults to `"docs-params.json"`. Defines pluggable parameter selectors for code-fence variants. |
+| `MinimumVersion` | `string` | Versions older than this are hidden from the version picker. |
+| `DocumentStoreType` | `string` | Identifies the `IDocumentSource` implementation (`github`, `filesystem`, `azure-blob`, …). |
+| `MainWebsiteUrl` | `string` | External product homepage shown in the project header. |
+| `LatestVersionBranchName` | `string` | Git branch name that maps to "latest" (`main`, `master`, `dev`). |
+| `PdfFiles` | `List<ProjectPdfFile>` | Per-version downloadable PDFs. |
+
+Inherited from `AggregateRoot<Guid>`: `ExtraProperties` is heavily used to store source-specific config (GitHub `RepositoryName`, `Owner`, `AccessToken` reference, etc.).
+
+### Behavioural methods
+
+```csharp
+public void SetName(string name);
+public void SetFormat(string format);
+public void SetNavigationDocumentName(string navigationDocumentName);
+public void SetParametersDocumentName(string parametersDocumentName);
+public void SetDefaultDocumentName(string defaultDocumentName);
+public virtual ProjectPdfFile FindPdfFile(string fileName);
+public virtual void AddPdfFile(Guid projectId, string fileName, string version, string languageCode);
+public virtual void RemovePdfFile(string fileName);
+public virtual string GetFullVersion(string version);
+```
+
+`GetFullVersion` resolves the alias `"latest"` to the actual version string stored on the project. The constructor calls `NormalizeShortName()` which lower-cases `ShortName`.
+
+### `ProjectPdfFile`
+
+[`Projects/ProjectPdfFile.cs`](https://github.com/abpframework/abp/blob/dev/modules/docs/src/Volo.Docs.Domain/Volo/Docs/Projects/ProjectPdfFile.cs):
+
+| Property | Type |
+| --- | --- |
+| `ProjectId` | `Guid` |
+| `FileName` | `string` |
+| `Version` | `string` |
+| `LanguageCode` | `string` |
+
+`GetKeys()` returns `(ProjectId, FileName)`.
+
+### `ProjectWithoutDetails`
+
+A `Project` projection without the heavy `ExtraProperties` and `PdfFiles` collections, returned by `IProjectRepository.GetListAsync(...)` for index pages.
+
+## `Document`
+
+[`Documents/Document.cs`](https://github.com/abpframework/abp/blob/dev/modules/docs/src/Volo.Docs.Domain/Volo/Docs/Documents/Document.cs):
+
+```csharp
+public class Document : AggregateRoot<Guid>
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `ProjectId` | `Guid` | FK to `Project`. |
+| `Name` | `string` | Logical document name (matches the path in nav.json — `Tutorials/Part-1`). |
+| `Version` | `string` | Project version. Stored verbatim. |
+| `LanguageCode` | `string` | ISO 639 culture (`en`, `zh-Hans`). |
+| `FileName` | `string` | Source file (`Index.md`). |
+| `Content` | `string` | The rendered document — Markdown or HTML, depending on `Format`. |
+| `Format` | `string` | Mirrors `Project.Format` but can override per-document. |
+| `EditLink` | `string` | "Edit on GitHub" URL written into the document header. |
+| `RootUrl` | `string` | Documentation root URL — used to rewrite relative links. |
+| `RawRootUrl` | `string` | Raw root for image links (e.g. `https://raw.githubusercontent.com/...`). |
+| `LocalDirectory` | `string` | Directory the file lives in within the source tree. |
+| `CreationTime` | `DateTime` | When the row was created (first cache fill). |
+| `LastUpdatedTime` | `DateTime` | When the underlying source file was last modified. |
+| `LastSignificantUpdateTime` | `DateTime?` | When the source had a non-cosmetic change. Used by the "Updated since" filter. |
+| `LastCachedTime` | `DateTime` | When the row was last refreshed from the source. Drives cache staleness checks. |
+| `Contributors` | `List<DocumentContributor>` | Per-author contribution metadata. |
+
+The constructor validates all required strings with `Check.NotNullOrWhiteSpace` and seeds `Contributors`.
+
+### Behavioural methods
+
+```csharp
+public virtual void AddContributor(
+    string username,
+    string userProfileUrl,
+    string avatarUrl,
+    int commitCount = 1);
+public virtual void RemoveAllContributors();
+public virtual void RemoveContributor(
+    string username, string userProfileUrl, string avatarUrl);
+public virtual DocumentContributor FindContributor(
+    string username, string userProfileUrl, string avatarUrl);
+```
+
+`AddContributor` increments `CommitCount` when the (username, profile URL, avatar URL) tuple already exists.
+
+### `DocumentContributor`
+
+[`Documents/DocumentContributor.cs`](https://github.com/abpframework/abp/blob/dev/modules/docs/src/Volo.Docs.Domain/Volo/Docs/Documents/DocumentContributor.cs):
+
+| Property | Type |
+| --- | --- |
+| `DocumentId` | `Guid` |
+| `Username` | `string` |
+| `CommitCount` | `int` |
+| `UserProfileUrl` | `string` |
+| `AvatarUrl` | `string` |
+
+`Equals(Guid documentId, string username)` is used by the `AddContributor` lookup.
+
+### Read-only projections
+
+- `DocumentWithoutContent` — `Document` minus the (potentially huge) `Content` column. Used by listing endpoints.
+- `DocumentWithoutDetails` — even smaller, used for navigation. Both come from `IDocumentRepository.GetXxxAsync(...)` projections.
+
+## Document sources
+
+`IDocumentSource` abstracts where the markdown lives:
+
+```csharp
+public interface IDocumentSource
+{
+    Task<Document> GetDocumentAsync(Project project, string documentName, string version, string languageCode);
+    Task<List<VersionInfo>> GetVersionsAsync(Project project);
+    Task<DocumentResource> GetResource(Project project, string resourceName, string version, string languageCode);
+}
+```
+
+Implementations:
+
+| Source | Project (`DocumentStoreType`) | Notes |
+| --- | --- | --- |
+| GitHub | `"github"` | `Volo.Docs.GitHub`. Reads markdown via the GitHub API. |
+| File system | `"file-system"` | `Volo.Docs.FileSystem`. Reads from a local directory. |
+| External (cached) | Custom | Implement your own and register with `IDocumentSourceFactory`. |
+
+`DocumentResource` carries the raw byte payload of non-Markdown resources (images, PDFs) so the controller can stream them with the right MIME type.
+
+## Document caching
+
+`IDocumentRepository` exposes `GetByCachedAsync(...)`:
+
+1. If a row exists and `LastCachedTime + Project.RefreshInterval > now` → return cached.
+2. Otherwise call `IDocumentSource.GetDocumentAsync(...)`, persist a new `Document` row (or update the existing one), then return it.
+
+`Pdf/` contains the printable-aggregate generators (`ProjectPdfFile.cs` + builders), and `FullSearch/` adds the Elasticsearch indexer that mirrors `Document.Content` into a search engine.
+
+## EF Core mapping
+
+| Class | SQL table | Indexes |
+| --- | --- | --- |
+| `Project` | `DocsProjects` | Unique on `ShortName`. |
+| `Document` | `DocsDocuments` | Unique on `(ProjectId, Name, Version, LanguageCode)`. |
+| `DocumentContributor` | `DocsDocumentContributors` | FK on `DocumentId`. |
+| `ProjectPdfFile` | `DocsProjectPdfFiles` | PK `(ProjectId, FileName)`. |
+
+Table prefix comes from [`AbpDocsDbProperties`](https://github.com/abpframework/abp/blob/dev/modules/docs/src/Volo.Docs.Domain/Volo/Docs/AbpDocsDbProperties.cs) (`Docs`).
+
+## Cache invalidation
+
+`Caching/` contains `DocumentUpdateInfo` cache items consumed by `IDocumentRepository`. Invalidators react to entity-changed events so multi-node deployments share cache state.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="CMS Kit entities" icon="newspaper" href="./cmskit-entities" />
+  <Card title="Entities & aggregates" icon="cube" href="./entities-and-aggregates" />
+  <Card title="Docs module" icon="book" href="../../modules/docs/docs-module" />
+</CardGroup>

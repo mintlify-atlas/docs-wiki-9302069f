@@ -1,0 +1,482 @@
+---
+title: "Volo.Abp.Validation"
+sidebarTitle: "Validation"
+description: "Method-invocation and object-graph validation for ABP services — interceptor, contributor chain, DataAnnotations integration, and the AbpValidationException that maps cleanly to HTTP problem details."
+---
+
+## Purpose
+
+`Volo.Abp.Validation` provides:
+
+- **`ValidationInterceptor`** — automatic argument validation for any class registered with ABP
+  whose public methods cross a service boundary (application services, controllers via the
+  Mvc integration, hosted services that go through the proxy).
+- **`IObjectValidator`** — an injectable, pluggable validator that walks an object graph and
+  collects `ValidationResult` errors.
+- **A contributor chain (`IObjectValidationContributor`)** — pluggable strategies. The default
+  ships with `DataAnnotationObjectValidationContributor`; the FluentValidation integration adds
+  another (see [`framework/cross/fluent-validation`](./fluent-validation)).
+- **`AbpValidationException`** — the canonical exception type that ABP's exception filter
+  recognizes and maps to RFC 7807 problem details.
+
+The companion `Volo.Abp.Validation.Abstractions` package owns the **contract** types
+(`AbpValidationException`, `IHasValidationErrors`, `ValidationHelper`) so domain assemblies can
+throw validation errors without referencing the full validation engine.
+
+## Module composition
+
+```csharp framework/src/Volo.Abp.Validation/Volo/Abp/Validation/AbpValidationModule.cs
+[DependsOn(
+    typeof(AbpValidationAbstractionsModule),
+    typeof(AbpLocalizationModule)
+)]
+public class AbpValidationModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.OnRegistered(ValidationInterceptorRegistrar.RegisterIfNeeded);
+        AutoAddObjectValidationContributors(context.Services);
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context) { ... }
+
+    private static void AutoAddObjectValidationContributors(IServiceCollection services)
+    {
+        var contributorTypes = new List<Type>();
+        services.OnRegistered(context =>
+        {
+            if (typeof(IObjectValidationContributor).IsAssignableFrom(context.ImplementationType))
+            {
+                contributorTypes.Add(context.ImplementationType);
+            }
+        });
+
+        services.Configure<AbpValidationOptions>(options =>
+        {
+            options.ObjectValidationContributors.AddIfNotContains(contributorTypes);
+        });
+    }
+}
+```
+
+Two patterns repeat from `Volo.Abp.Auditing` and `Volo.Abp.Authorization`:
+
+- `OnRegistered(...RegisterIfNeeded)` attaches the interceptor to anything that needs it.
+- `AutoAddObjectValidationContributors` discovers `IObjectValidationContributor` types at
+  registration time so consumers do not have to manually append them to
+  `AbpValidationOptions.ObjectValidationContributors`.
+
+## Options
+
+```csharp framework/src/Volo.Abp.Validation/Volo/Abp/Validation/AbpValidationOptions.cs
+public class AbpValidationOptions
+{
+    public List<Type> IgnoredTypes { get; }
+    public ITypeList<IObjectValidationContributor> ObjectValidationContributors { get; set; }
+
+    public AbpValidationOptions()
+    {
+        IgnoredTypes = new List<Type>();
+        ObjectValidationContributors = new TypeList<IObjectValidationContributor>();
+    }
+}
+```
+
+| Option | Effect |
+| --- | --- |
+| `IgnoredTypes` | Types whose **instances** are skipped during recursive object-graph validation in `DataAnnotationObjectValidationContributor`. Add `Stream`, `IFormFile`, or large infrastructure types here. |
+| `ObjectValidationContributors` | The ordered list of strategies invoked by `ObjectValidator`. Auto-populated, but you can `Insert(0, …)` your own to run first. |
+
+## Pipeline overview
+
+```mermaid
+flowchart LR
+    Call[Application service call] --> Interceptor[ValidationInterceptor]
+    Interceptor --> MIV[MethodInvocationValidator]
+    MIV -->|each parameter| OV[ObjectValidator.GetErrorsAsync]
+    OV --> C1[DataAnnotationObjectValidationContributor]
+    OV --> C2[FluentObjectValidationContributor]
+    OV --> Cn[Your IObjectValidationContributor]
+    C1 & C2 & Cn --> Errors[List&lt;ValidationResult&gt;]
+    Errors -->|any| Throw[Throw AbpValidationException]
+```
+
+## `ValidationInterceptor`
+
+```csharp framework/src/Volo.Abp.Validation/Volo/Abp/Validation/ValidationInterceptor.cs
+public class ValidationInterceptor : AbpInterceptor, ITransientDependency
+{
+    private readonly IMethodInvocationValidator _methodInvocationValidator;
+
+    public ValidationInterceptor(IMethodInvocationValidator methodInvocationValidator)
+    {
+        _methodInvocationValidator = methodInvocationValidator;
+    }
+
+    public override async Task InterceptAsync(IAbpMethodInvocation invocation)
+    {
+        await ValidateAsync(invocation);
+        await invocation.ProceedAsync();
+    }
+
+    protected virtual async Task ValidateAsync(IAbpMethodInvocation invocation)
+    {
+        await _methodInvocationValidator.ValidateAsync(
+            new MethodInvocationValidationContext(
+                invocation.TargetObject,
+                invocation.Method,
+                invocation.Arguments
+            )
+        );
+    }
+}
+```
+
+The interceptor itself is intentionally tiny. The real decisions live in
+`MethodInvocationValidator` and `ObjectValidator`.
+
+## `MethodInvocationValidator`
+
+```csharp framework/src/Volo.Abp.Validation/Volo/Abp/Validation/MethodInvocationValidator.cs
+public virtual async Task ValidateAsync(MethodInvocationValidationContext context)
+{
+    if (context.Parameters.IsNullOrEmpty()) return;
+    if (!context.Method.IsPublic) return;
+    if (IsValidationDisabled(context)) return;
+
+    if (context.Parameters.Length != context.ParameterValues.Length)
+        throw new Exception("Method parameter count does not match with argument count!");
+
+    if (context.Errors.Any() && HasSingleNullArgument(context))
+        ThrowValidationError(context);
+
+    await AddMethodParameterValidationErrorsAsync(context);
+
+    if (context.Errors.Any())
+        ThrowValidationError(context);
+}
+
+protected virtual bool IsValidationDisabled(MethodInvocationValidationContext context)
+{
+    if (context.Method.IsDefined(typeof(EnableValidationAttribute), true))
+        return false;
+
+    if (ReflectionHelper.GetSingleAttributeOfMemberOrDeclaringTypeOrDefault<DisableValidationAttribute>(context.Method) != null)
+        return true;
+
+    return false;
+}
+```
+
+| Skip condition | Reason |
+| --- | --- |
+| No parameters | Nothing to validate. |
+| Non-public method | Cross-cutting concerns target the public API surface. |
+| `[DisableValidation]` on the method or its declaring type | Explicit opt-out. |
+| `[EnableValidation]` on the method | Explicit opt-in — beats the type-level `[DisableValidation]`. |
+
+Allow-null logic for each parameter:
+
+```csharp framework/src/Volo.Abp.Validation/Volo/Abp/Validation/MethodInvocationValidator.cs
+protected virtual async Task AddMethodParameterValidationErrorsAsync(
+    IAbpValidationResult context, ParameterInfo parameterInfo, object? parameterValue)
+{
+    var allowNulls = parameterInfo.IsOptional ||
+                     parameterInfo.IsOut ||
+                     TypeHelper.IsNullable(parameterInfo.ParameterType) ||
+                     TypeHelper.IsPrimitiveExtended(parameterInfo.ParameterType, includeEnums: true);
+
+    context.Errors.AddRange(
+         await _objectValidator.GetErrorsAsync(parameterValue, parameterInfo.Name, allowNulls));
+}
+```
+
+`allowNulls = true` means the validator will return zero errors for a `null` argument — useful
+for `string?`, `int?`, enums with default 0, and `out` parameters.
+
+## `IObjectValidator` / `ObjectValidator`
+
+```csharp framework/src/Volo.Abp.Validation/Volo/Abp/Validation/IObjectValidator.cs
+public interface IObjectValidator
+{
+    Task ValidateAsync(object? validatingObject, string? name = null, bool allowNull = false);
+    Task<List<ValidationResult>> GetErrorsAsync(object? validatingObject, string? name = null,
+        bool allowNull = false);
+}
+```
+
+```csharp framework/src/Volo.Abp.Validation/Volo/Abp/Validation/ObjectValidator.cs
+public virtual async Task<List<ValidationResult>> GetErrorsAsync(
+    object? validatingObject, string? name = null, bool allowNull = false)
+{
+    if (validatingObject == null)
+    {
+        if (allowNull) return new List<ValidationResult>();
+        return new List<ValidationResult>
+        {
+            name == null
+                ? new ValidationResult("Given object is null!")
+                : new ValidationResult(name + " is null!", new[] {name})
+        };
+    }
+
+    var context = new ObjectValidationContext(validatingObject);
+
+    using (var scope = ServiceScopeFactory.CreateScope())
+    {
+        foreach (var contributorType in Options.ObjectValidationContributors)
+        {
+            var contributor = (IObjectValidationContributor)
+                scope.ServiceProvider.GetRequiredService(contributorType);
+            await contributor.AddErrorsAsync(context);
+        }
+    }
+    return context.Errors;
+}
+```
+
+You can call `IObjectValidator` directly when you need validation **outside** the interception
+path (e.g. validating a CSV row before mapping to a command):
+
+```csharp
+public class ImportService : ITransientDependency
+{
+    private readonly IObjectValidator _validator;
+    public ImportService(IObjectValidator validator) => _validator = validator;
+
+    public async Task ImportRowAsync(CreateBookDto row)
+    {
+        var errors = await _validator.GetErrorsAsync(row, nameof(row));
+        if (errors.Any()) { /* log, continue, skip … */ }
+    }
+}
+```
+
+## `IObjectValidationContributor`
+
+```csharp framework/src/Volo.Abp.Validation/Volo/Abp/Validation/IObjectValidationContributor.cs
+public interface IObjectValidationContributor
+{
+    Task AddErrorsAsync(ObjectValidationContext context);
+}
+```
+
+```csharp framework/src/Volo.Abp.Validation/Volo/Abp/Validation/ObjectValidationContext.cs
+public class ObjectValidationContext
+{
+    public object ValidatingObject { get; }
+    public List<ValidationResult> Errors { get; }
+}
+```
+
+Contributors are run **in the order they appear** in
+`AbpValidationOptions.ObjectValidationContributors`. They share the same `Errors` list, so two
+contributors can independently add errors against the same object without coordination.
+
+### `DataAnnotationObjectValidationContributor`
+
+This is the built-in contributor and the only one shipped from `Volo.Abp.Validation`. It walks
+the object tree using `TypeDescriptor` (so it understands `MetadataType` and dynamic property
+descriptors) and applies any `ValidationAttribute` it finds:
+
+```csharp framework/src/Volo.Abp.Validation/Volo/Abp/Validation/DataAnnotationObjectValidationContributor.cs
+public const int MaxRecursiveParameterValidationDepth = 8;
+
+public Task AddErrorsAsync(ObjectValidationContext context)
+{
+    ValidateObjectRecursively(context.Errors, context.ValidatingObject, currentDepth: 1);
+    return Task.CompletedTask;
+}
+```
+
+Recursion rules:
+
+| Case | Behavior |
+| --- | --- |
+| Depth > 8 | Stop; defensive against cyclic graphs. |
+| `null` value | Stop. |
+| `IEnumerable` (but not `IQueryable`) | Iterate items; stop at the first primitive item to avoid silly costs. |
+| Primitive type (per `TypeHelper.IsPrimitiveExtended`) | Stop. |
+| Instance of `Options.IgnoredTypes` | Stop. |
+| Property carries `[DisableValidation]` | Skip that property entirely. |
+| Object implements `IValidatableObject` | Call `Validate(...)` and merge the results. |
+| Otherwise | Iterate properties, apply each property's `ValidationAttribute`s. |
+
+Errors from `ValidationAttribute`s are produced by `IAttributeValidationResultProvider` — the
+default `DefaultAttributeValidationResultProvider` simply invokes
+`attribute.GetValidationResult(value, validationContext)`. Replacing this provider lets you
+plug in a translation layer (for example, mapping `RequiredAttribute` to a localized message).
+
+### `IValidatableObject` integration
+
+If your DTO implements `IValidatableObject`, the contributor runs your `Validate(...)` method
+**after** processing the property-level attributes:
+
+```csharp
+public class CreateBookDto : IValidatableObject
+{
+    [Required] public string Name { get; set; } = default!;
+    public DateTime PublishDate { get; set; }
+
+    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+    {
+        if (PublishDate > DateTime.Today)
+            yield return new ValidationResult("Publish date cannot be in the future.",
+                new[] { nameof(PublishDate) });
+    }
+}
+```
+
+The `ValidationContext` is constructed with the DI `ServiceProvider`, so cross-field rules can
+resolve services (use sparingly).
+
+## Disable / enable attributes
+
+```csharp framework/src/Volo.Abp.Validation/Volo/Abp/Validation/DisableValidationAttribute.cs
+[AttributeUsage(AttributeTargets.Method | AttributeTargets.Class | AttributeTargets.Property)]
+public class DisableValidationAttribute : Attribute { }
+```
+
+| Target | Effect |
+| --- | --- |
+| **Class** | The whole class opts out — the interceptor short-circuits via `IsValidationDisabled`. |
+| **Method** | The method opts out. Method-level `[EnableValidation]` undoes a class-level `[DisableValidation]`. |
+| **Property** | The property is skipped during recursive validation (see the DataAnnotations contributor above). |
+
+## `AbpValidationException`
+
+The exception type that the framework expects — it carries a structured list of validation
+errors and self-logs at `Warning` level by default.
+
+```csharp framework/src/Volo.Abp.Validation.Abstractions/Volo/Abp/Validation/AbpValidationException.cs
+public class AbpValidationException : AbpException,
+    IHasLogLevel,
+    IHasValidationErrors,
+    IExceptionWithSelfLogging
+{
+    public IList<ValidationResult> ValidationErrors { get; }
+    public LogLevel LogLevel { get; set; }
+
+    public AbpValidationException()
+    {
+        ValidationErrors = new List<ValidationResult>();
+        LogLevel = LogLevel.Warning;
+    }
+    public AbpValidationException(string message) : base(message) { ... }
+    public AbpValidationException(IList<ValidationResult> validationErrors) { ... }
+    public AbpValidationException(string message, IList<ValidationResult> validationErrors)
+        : base(message) { ... }
+
+    public void Log(ILogger logger)
+    {
+        if (ValidationErrors.IsNullOrEmpty()) return;
+        var sb = new StringBuilder();
+        sb.AppendLine("There are " + ValidationErrors.Count + " validation errors:");
+        foreach (var r in ValidationErrors)
+        {
+            var members = r.MemberNames != null && r.MemberNames.Any()
+                ? " (" + string.Join(", ", r.MemberNames) + ")" : "";
+            sb.AppendLine(r.ErrorMessage + members);
+        }
+        logger.LogWithLevel(LogLevel, sb.ToString());
+    }
+}
+```
+
+Implementations of interest:
+
+- `IHasValidationErrors` — surfaces the error list to the ASP.NET Core exception filter.
+- `IHasLogLevel` — keeps validation noise out of `Error`-level logs.
+- `IExceptionWithSelfLogging` — the exception writes its own formatted summary; ABP's logging
+  middleware checks for this interface to avoid double-logging.
+
+`MethodInvocationValidator.ThrowValidationError` constructs the exception with the canonical
+message:
+
+```csharp framework/src/Volo.Abp.Validation/Volo/Abp/Validation/MethodInvocationValidator.cs
+protected virtual void ThrowValidationError(MethodInvocationValidationContext context)
+{
+    throw new AbpValidationException(
+        "Method arguments are not valid! See ValidationErrors for details.",
+        context.Errors
+    );
+}
+```
+
+## End-to-end example
+
+```csharp
+public class CreateBookDto
+{
+    [Required, StringLength(128)]
+    public string Name { get; set; } = default!;
+
+    [Range(0, 9999.99)]
+    public decimal Price { get; set; }
+
+    [DisableValidation]                    // do not validate this nested config
+    public Dictionary<string, string>? Metadata { get; set; }
+}
+
+public class BookAppService : ApplicationService, IBookAppService
+{
+    // The ValidationInterceptor invokes ObjectValidator over `input` before this body runs.
+    public Task<BookDto> CreateAsync(CreateBookDto input)
+    {
+        // safe to use input here
+        return _bookManager.CreateAsync(input);
+    }
+
+    [DisableValidation]                    // skip everything for this method
+    public Task<BookDto> ImportRawAsync(byte[] payload, Stream attachment) { ... }
+}
+```
+
+Calling `CreateAsync(null)` results in an `AbpValidationException` whose `ValidationErrors` is
+`[ { ErrorMessage = "input is null!", MemberNames = ["input"] } ]` — because the parameter is a
+reference type that is not nullable per `TypeHelper.IsNullable`, `allowNulls` is `false`.
+
+Calling `CreateAsync(new CreateBookDto { Price = 12000 })`:
+
+```json
+{
+  "ValidationErrors": [
+    { "ErrorMessage": "The Name field is required.",  "MemberNames": ["Name"]  },
+    { "ErrorMessage": "The field Price must be between 0 and 9999.99.", "MemberNames": ["Price"] }
+  ]
+}
+```
+
+ABP's ASP.NET Core exception middleware translates this into an HTTP `400 Bad Request` with the
+`x-validation-error` payload.
+
+## Adding a custom contributor
+
+```csharp
+public class CompanyPolicyValidationContributor : IObjectValidationContributor, ITransientDependency
+{
+    private readonly ICompanyPolicy _policy;
+    public CompanyPolicyValidationContributor(ICompanyPolicy policy) => _policy = policy;
+
+    public Task AddErrorsAsync(ObjectValidationContext context)
+    {
+        if (context.ValidatingObject is CreateBookDto dto && !_policy.IsTitleAllowed(dto.Name))
+        {
+            context.Errors.Add(new ValidationResult(
+                "Title violates corporate policy.",
+                new[] { nameof(CreateBookDto.Name) }));
+        }
+        return Task.CompletedTask;
+    }
+}
+```
+
+Because `AutoAddObjectValidationContributors` runs on registration, no manual `Options.Contributors.Add<...>` call is required — the implementation is discovered through DI.
+
+<Tip>
+`IShouldNormalize` is not part of this module — ABP normalizes only DateTimes through its
+JSON converters. If you need pre-validation transformations (trimming, lower-casing,
+locale-specific currency parsing), put them in a custom `IObjectValidationContributor` that
+runs before the DataAnnotations contributor (`Insert(0, …)`), or do them in a custom
+`ValidationAttribute` whose `IsValid` first normalizes then validates.
+</Tip>

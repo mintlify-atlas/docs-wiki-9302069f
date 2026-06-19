@@ -1,0 +1,223 @@
+---
+title: "Identity HTTP endpoints"
+sidebarTitle: "Identity endpoints"
+description: "Reference for all REST endpoints exposed by the Volo.Abp.Identity.HttpApi module — IdentityUserController, IdentityRoleController, IdentityUserLookupController and the IdentityUserIntegrationController on the integration-api surface."
+icon: "user-shield"
+keywords:
+  - "IdentityUserController"
+  - "IdentityRoleController"
+  - "IdentityUserLookupController"
+  - "IdentityUserIntegrationController"
+  - "/api/identity/users"
+  - "/api/identity/roles"
+  - "/integration-api/identity/users"
+---
+
+The Identity HTTP API surface is implemented by four controllers in [`modules/identity/src/Volo.Abp.Identity.HttpApi/Volo/Abp/Identity/`](https://github.com/abpframework/abp/tree/dev/modules/identity/src/Volo.Abp.Identity.HttpApi/Volo/Abp/Identity). Every controller forwards calls to the corresponding `I*AppService` interface, so the contracts double as ABP dynamic-proxy bindings (`/api/abp/api-definition`).
+
+Common headers/attributes across all controllers:
+
+```csharp
+[RemoteService(Name = IdentityRemoteServiceConsts.RemoteServiceName)]
+[Area(IdentityRemoteServiceConsts.ModuleName)]
+```
+
+`IdentityRemoteServiceConsts.RemoteServiceName = "AbpIdentity"`, `ModuleName = "identity"`. The OpenAPI document group surfaces these as the `AbpIdentity` group.
+
+## `/api/identity/users` (IdentityUserController)
+
+[`IdentityUserController.cs`](https://github.com/abpframework/abp/blob/dev/modules/identity/src/Volo.Abp.Identity.HttpApi/Volo/Abp/Identity/IdentityUserController.cs):
+
+```csharp
+[Route("api/identity/users")]
+public class IdentityUserController : AbpControllerBase, IIdentityUserAppService
+```
+
+| Verb | Path | Method | Returns | Notes |
+| --- | --- | --- | --- | --- |
+| `GET` | `/api/identity/users/{id}` | `GetAsync(Guid id)` | `IdentityUserDto` | Requires `AbpIdentity.Users` permission. |
+| `GET` | `/api/identity/users` | `GetListAsync(GetIdentityUsersInput input)` | `PagedResultDto<IdentityUserDto>` | Filter by `Filter`, `Sorting`, `MaxResultCount`, `SkipCount`, `RoleId`, `OrganizationUnitId`, `UserName`, `EmailAddress`, `Name`, `Surname`, `PhoneNumber`, `IsLockedOut`, `NotActive`, `EmailConfirmed`, `IsExternal`. |
+| `POST` | `/api/identity/users` | `CreateAsync(IdentityUserCreateDto input)` | `IdentityUserDto` | `AbpIdentity.Users.Create`. |
+| `PUT` | `/api/identity/users/{id}` | `UpdateAsync(Guid id, IdentityUserUpdateDto input)` | `IdentityUserDto` | `AbpIdentity.Users.Update`. |
+| `DELETE` | `/api/identity/users/{id}` | `DeleteAsync(Guid id)` | `204 No Content` | `AbpIdentity.Users.Delete`. |
+| `GET` | `/api/identity/users/{id}/roles` | `GetRolesAsync(Guid id)` | `ListResultDto<IdentityRoleDto>` | Roles assigned to the user. |
+| `GET` | `/api/identity/users/assignable-roles` | `GetAssignableRolesAsync()` | `ListResultDto<IdentityRoleDto>` | Roles the current user *may* grant. |
+| `PUT` | `/api/identity/users/{id}/roles` | `UpdateRolesAsync(Guid id, IdentityUserUpdateRolesDto input)` | `204` | `input.RoleNames: string[]`. |
+| `GET` | `/api/identity/users/by-username/{userName}` | `FindByUsernameAsync(string userName)` | `IdentityUserDto?` | Returns `null` when not found. |
+| `GET` | `/api/identity/users/by-email/{email}` | `FindByEmailAsync(string email)` | `IdentityUserDto?` | |
+
+### `IdentityUserCreateDto` (request body)
+
+```csharp
+public class IdentityUserCreateDto : IdentityUserCreateOrUpdateDtoBase
+{
+    public string UserName { get; set; }   // required, max 256
+    public string Password { get; set; }   // required when LockoutEnabled
+}
+```
+
+`IdentityUserCreateOrUpdateDtoBase` carries `Email`, `Name`, `Surname`, `PhoneNumber`, `IsActive`, `LockoutEnabled`, `RoleNames`, `OrganizationUnitIds`, `ExtraProperties`.
+
+### `IdentityUserDto` (response)
+
+Mirrors the [`IdentityUser`](../models/identity-entities.mdx#identityuser) properties except `PasswordHash`, `SecurityStamp`, `NormalizedUserName`, `NormalizedEmail` (all marked `[DisableAuditing]` and *not* exposed). Adds `ConcurrencyStamp` for optimistic concurrency.
+
+## `/api/identity/roles` (IdentityRoleController)
+
+[`IdentityRoleController.cs`](https://github.com/abpframework/abp/blob/dev/modules/identity/src/Volo.Abp.Identity.HttpApi/Volo/Abp/Identity/IdentityRoleController.cs):
+
+```csharp
+[Route("api/identity/roles")]
+public class IdentityRoleController : AbpControllerBase, IIdentityRoleAppService
+```
+
+| Verb | Path | Method | Returns | Permission |
+| --- | --- | --- | --- | --- |
+| `GET` | `/api/identity/roles/all` | `GetAllListAsync()` | `ListResultDto<IdentityRoleDto>` | `AbpIdentity.Roles` |
+| `GET` | `/api/identity/roles` | `GetListAsync(GetIdentityRolesInput input)` | `PagedResultDto<IdentityRoleDto>` | `AbpIdentity.Roles` |
+| `GET` | `/api/identity/roles/{id}` | `GetAsync(Guid id)` | `IdentityRoleDto` | `AbpIdentity.Roles` |
+| `POST` | `/api/identity/roles` | `CreateAsync(IdentityRoleCreateDto input)` | `IdentityRoleDto` | `AbpIdentity.Roles.Create` |
+| `PUT` | `/api/identity/roles/{id}` | `UpdateAsync(Guid id, IdentityRoleUpdateDto input)` | `IdentityRoleDto` | `AbpIdentity.Roles.Update` |
+| `DELETE` | `/api/identity/roles/{id}` | `DeleteAsync(Guid id)` | `204` | `AbpIdentity.Roles.Delete` |
+
+### DTOs
+
+```csharp
+public class IdentityRoleCreateDto
+{
+    public string Name { get; set; }     // required
+    public bool IsDefault { get; set; }
+    public bool IsPublic { get; set; }
+    public ExtraPropertyDictionary ExtraProperties { get; set; }
+}
+
+public class IdentityRoleUpdateDto : IdentityRoleCreateDto
+{
+    public string ConcurrencyStamp { get; set; }
+}
+
+public class IdentityRoleDto : ExtensibleEntityDto<Guid>
+{
+    public string Name { get; set; }
+    public bool IsDefault { get; set; }
+    public bool IsStatic { get; set; }
+    public bool IsPublic { get; set; }
+    public string ConcurrencyStamp { get; set; }
+}
+```
+
+## `/api/identity/users/lookup` (IdentityUserLookupController)
+
+[`IdentityUserLookupController.cs`](https://github.com/abpframework/abp/blob/dev/modules/identity/src/Volo.Abp.Identity.HttpApi/Volo/Abp/Identity/IdentityUserLookupController.cs):
+
+```csharp
+[Route("api/identity/users/lookup")]
+public class IdentityUserLookupController : AbpControllerBase, IIdentityUserLookupAppService
+```
+
+These endpoints return the **minimal** `UserData` projection from `Volo.Abp.Users` — only `Id`, `TenantId`, `UserName`, `Email`, `Name`, `Surname`, `PhoneNumber`, `IsActive`, `EmailConfirmed`, `PhoneNumberConfirmed`. They are unauthenticated by default (callers use them to render @-mentions, autocomplete pickers, etc.) — set `IdentityPermissions.UserLookup` in custom permission providers if you need to lock them down.
+
+| Verb | Path | Method | Returns |
+| --- | --- | --- | --- |
+| `GET` | `/api/identity/users/lookup/{id}` | `FindByIdAsync(Guid id)` | `UserData?` |
+| `GET` | `/api/identity/users/lookup/by-username/{userName}` | `FindByUserNameAsync(string userName)` | `UserData?` |
+| `GET` | `/api/identity/users/lookup/search` | `SearchAsync(UserLookupSearchInputDto input)` | `ListResultDto<UserData>` |
+| `GET` | `/api/identity/users/lookup/count` | `GetCountAsync(UserLookupCountInputDto input)` | `long` |
+
+`UserLookupSearchInputDto` carries `Filter`, `Sorting`, `MaxResultCount`, `SkipCount` (`PagedAndSortedResultRequestDto` shape).
+
+## `/integration-api/identity/users` (IdentityUserIntegrationController)
+
+[`IdentityUserIntegrationController.cs`](https://github.com/abpframework/abp/blob/dev/modules/identity/src/Volo.Abp.Identity.HttpApi/Volo/Abp/Identity/Integration/IdentityUserIntegrationController.cs):
+
+```csharp
+[Route("integration-api/identity/users")]
+public class IdentityUserIntegrationController : AbpControllerBase, IIdentityUserIntegrationService
+```
+
+This is the **integration-api** surface — hidden from the public ApiExplorer when `AbpAspNetCoreMvcOptions.ExposeIntegrationServices = false`. Microservices that need to look up user / role metadata go through these calls *without* the user-facing authentication policy. They are normally exposed *only* on internal cluster network.
+
+| Verb | Path | Method | Returns |
+| --- | --- | --- | --- |
+| `GET` | `/integration-api/identity/users/{id}/role-names` | `GetRoleNamesAsync(Guid id)` | `string[]` |
+| `GET` | `/integration-api/identity/users/{id}` | `FindByIdAsync(Guid id)` | `UserData?` |
+| `GET` | `/integration-api/identity/users/by-username/{userName}` | `FindByUserNameAsync(string userName)` | `UserData?` |
+| `GET` | `/integration-api/identity/users/search` | `SearchAsync(UserLookupSearchInputDto input)` | `ListResultDto<UserData>` |
+| `GET` | `/integration-api/identity/users/search/by-ids` | `SearchByIdsAsync(Guid[] ids)` | `ListResultDto<UserData>` |
+| `GET` | `/integration-api/identity/users/count` | `GetCountAsync(UserLookupCountInputDto input)` | `long` |
+| `GET` | `/integration-api/identity/users/search/roles` | `SearchRoleAsync(RoleLookupSearchInputDto input)` | `ListResultDto<RoleData>` |
+| `GET` | `/integration-api/identity/users/search/roles/by-names` | `SearchRoleByNamesAsync(string[] names)` | `ListResultDto<RoleData>` |
+| `GET` | `/integration-api/identity/users/count/roles` | `GetRoleCountAsync(RoleLookupCountInputDto input)` | `long` |
+
+`RoleData` is the minimal role projection from `Volo.Abp.Users` (`Id`, `TenantId`, `Name`, `IsDefault`, `IsPublic`).
+
+## Permissions
+
+The Identity module declares all permissions in `IdentityPermissions` (constants) and `IdentityPermissionDefinitionProvider`:
+
+```csharp
+public static class IdentityPermissions
+{
+    public const string GroupName = "AbpIdentity";
+
+    public static class Users
+    {
+        public const string Default = GroupName + ".Users";
+        public const string Create  = Default + ".Create";
+        public const string Update  = Default + ".Update";
+        public const string Delete  = Default + ".Delete";
+        public const string ManagePermissions = Default + ".ManagePermissions";
+    }
+
+    public static class Roles
+    {
+        public const string Default = GroupName + ".Roles";
+        public const string Create  = Default + ".Create";
+        public const string Update  = Default + ".Update";
+        public const string Delete  = Default + ".Delete";
+        public const string ManagePermissions = Default + ".ManagePermissions";
+    }
+
+    public static class UserLookup { /* enabled by Pro modules */ }
+}
+```
+
+Granted via [`/api/permission-management/permissions`](./permission-management-endpoints.mdx).
+
+## Versioning
+
+All controllers carry `using Asp.Versioning;` and respect the `api-version` query string when `AbpAspNetCoreMvcOptions.UseApiVersioning = true`. The default major version is `1.0`.
+
+## Error responses
+
+| Status | Body | Cause |
+| --- | --- | --- |
+| `400` | `RemoteServiceErrorResponse` | DTO validation failure (`AbpValidationException`). |
+| `401` | empty | No or invalid bearer token. |
+| `403` | `RemoteServiceErrorResponse` | Missing required permission. |
+| `404` | `RemoteServiceErrorResponse` | `EntityNotFoundException`. |
+| `409` | `RemoteServiceErrorResponse` | `AbpDbConcurrencyException` (stale `ConcurrencyStamp`). |
+| `500` | `RemoteServiceErrorResponse` | Unhandled exception. |
+
+Response envelope:
+
+```json
+{
+  "error": {
+    "code": "Volo.Abp.Identity:UserAlreadyExists",
+    "message": "User 'admin' already exists!",
+    "details": null,
+    "data": { },
+    "validationErrors": [ ]
+  }
+}
+```
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Identity entities" icon="user-shield" href="../models/identity-entities" />
+  <Card title="Account endpoints" icon="lock" href="./account-endpoints" />
+  <Card title="App service conventions" icon="plug" href="./application-services-conventions" />
+  <Card title="Dynamic HTTP API" icon="bolt" href="./dynamic-http-api" />
+</CardGroup>

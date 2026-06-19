@@ -1,0 +1,319 @@
+---
+title: "Angular SPA paired with the single-project backend"
+sidebarTitle: "NoLayer NG"
+description: "Walk through templates/app-nolayers/angular/: the Angular CLI workspace that pairs with the Host / Host.Mongo single-project backend, including environment files and proxy generation."
+---
+
+`templates/app-nolayers/angular/` is the SPA shipped with the [single-project ASP.NET Core template](/templates/app-nolayers-aspnet-core). It is **structurally identical** to the [layered Angular project](/templates/app-angular) — same Angular 21 CLI workspace, same `@abp/ng.*` package list, same standalone bootstrap. The only differences are environmental: it points at `Host` / `Host.Mongo` instead of `HttpApi.Host`, and the default OAuth port is `44300`.
+
+## Folder layout
+
+```
+templates/app-nolayers/angular/
+├── README.md
+├── angular.json
+├── karma.conf.js
+├── package.json
+├── start.ps1
+├── tsconfig.app.json
+├── tsconfig.json
+├── tsconfig.spec.json
+└── src/
+    ├── app/
+    │   ├── app.component.ts
+    │   ├── app.config.ts
+    │   ├── app.routes.ts
+    │   ├── home/
+    │   ├── route.provider.ts
+    │   └── shared/
+    ├── assets/
+    ├── environments/
+    │   ├── environment.ts
+    │   └── environment.prod.ts
+    ├── favicon.ico
+    ├── index.html
+    ├── main.ts
+    ├── polyfills.ts
+    ├── styles.scss
+    └── test.ts
+```
+
+This is byte-for-byte the same as the layered Angular template except in `environments/` (next section).
+
+## Environment files: pointing at the single-project Host
+
+The development URL is what the no-layers `Host` / `Host.Mongo` launchSettings expose by default: `https://localhost:44300`. Compared to the layered Angular template (which points at the `HttpApi.Host` on `:44305`), only the issuer / API URL move:
+
+```ts
+// templates/app-nolayers/angular/src/environments/environment.ts
+import { Environment } from '@abp/ng.core';
+
+const baseUrl = 'http://localhost:4200';
+
+export const environment = {
+  production: false,
+  application: {
+    baseUrl,
+    name: 'MyProjectName',
+    logoUrl: '',
+  },
+  oAuthConfig: {
+    issuer: 'https://localhost:44300/',
+    redirectUri: baseUrl,
+    clientId: 'MyProjectName_App',
+    responseType: 'code',
+    scope: 'offline_access MyProjectName',
+    requireHttps: true,
+  },
+  apis: {
+    default: {
+      url: 'https://localhost:44300',
+      rootNamespace: 'MyCompanyName.MyProjectName',
+    },
+  },
+} as Environment;
+```
+
+The single-project backend serves both the API **and** the OpenIddict server from the same Kestrel host, which is why `issuer` and `apis.default.url` are identical here. In the layered template they would differ when the `AuthServer` is split off.
+
+| Key | Layered (`app/angular`) | No-layers (`app-nolayers/angular`) |
+| --- | --- | --- |
+| `oAuthConfig.issuer` | `https://localhost:44305/` (HttpApi.Host) | `https://localhost:44300/` (Host) |
+| `apis.default.url` | `https://localhost:44305` | `https://localhost:44300` |
+| Backend hosting | API + auth in same host (non-tiered) or separate `AuthServer` (tiered) | Always same host — no tiered variant |
+
+`environment.prod.ts` mirrors the dev file with `production: true`. The CLI replaces both during `abp new` to match the company / project name you typed.
+
+## package.json — same as the layered SPA
+
+The only practical difference from the layered Angular `package.json` is the pinned versions of `@types/node` and `typescript`:
+
+```diff
+- "@types/node": "~20.11.0",
++ "@types/node": "^12.11.1",
+- "typescript": "~5.9.3"
++ "typescript": "~5.9.0"
+```
+
+Everything else — `@abp/ng.core`, `@abp/ng.oauth`, `@abp/ng.identity`, `@abp/ng.tenant-management`, `@abp/ng.theme.lepton-x`, the LeptonX Lite CSS bundles, Angular 21 — is the same. See the [Layered Angular](/templates/app-angular) page for the full list and what each package does.
+
+## Routes and bootstrap
+
+`app.routes.ts`, `app.config.ts`, `app.component.ts` and `route.provider.ts` are byte-identical to their layered siblings. The same lazy routes are registered:
+
+```ts
+// templates/app-nolayers/angular/src/app/app.routes.ts
+export const appRoutes: Routes = [
+  { path: '', pathMatch: 'full',
+    loadChildren: () => import('./home/home.routes').then(m => m.homeRoutes) },
+  { path: 'account',            loadChildren: () => import('@abp/ng.account').then(m => m.createRoutes()) },
+  { path: 'identity',           loadChildren: () => import('@abp/ng.identity').then(m => m.createRoutes()) },
+  { path: 'tenant-management',  loadChildren: () => import('@abp/ng.tenant-management').then(m => m.createRoutes()) },
+  { path: 'setting-management', loadChildren: () => import('@abp/ng.setting-management').then(m => m.createRoutes()) },
+];
+```
+
+```ts
+// templates/app-nolayers/angular/src/app/app.config.ts (excerpt)
+export const appConfig: ApplicationConfig = {
+  providers: [
+    provideRouter(appRoutes),
+    APP_ROUTE_PROVIDER,
+    provideAbpCore(withOptions({ environment, registerLocaleFn: registerLocaleForEsBuild() })),
+    provideThemeLeptonX(),
+    provideSideMenuLayout(),
+    provideAbpOAuth(),
+    provideSettingManagementConfig(),
+    provideAccountConfig(),
+    provideIdentityConfig(),
+    provideTenantManagementConfig(),
+    provideFeatureManagementConfig(),
+    provideAnimations(),
+    provideLogo(withEnvironmentOptions(environment)),
+    provideAbpThemeShared(withValidationBluePrint({ wrongPassword: 'Please choose 1q2w3E*' })),
+  ],
+};
+```
+
+Because the lazy bundles come from the `@abp/ng.*` packages, the SPA exposes the same Identity / TenantManagement / SettingManagement screens regardless of whether the backend is layered or single-project.
+
+## angular.json
+
+The workspace configuration is identical to the layered template — same builder (`@angular/build:application`), same `allowedCommonJsDependencies`, same LeptonX style bundles, same production budgets (`2.5mb` initial, `4kb` per component style). See [Layered NG → angular.json](/templates/app-angular#angularjson) for the annotated excerpt.
+
+## Proxy generation
+
+The proxy generation workflow is identical to the layered template. The only practical change is the URL you point the CLI at:
+
+```bash
+# Start the backend (single project)
+cd ../aspnet-core/MyCompanyName.MyProjectName.Host
+dotnet run
+
+# Generate the TypeScript client
+cd ../../angular
+abp generate-proxy -t ng -u https://localhost:44300
+```
+
+The output lands in `src/app/proxy/`, picked up by the `@proxy` path alias defined in `tsconfig.json`. See [`abp generate-proxy`](/tooling/cli/generate-proxy) for every flag.
+
+## How it pairs with the backend
+
+```mermaid
+flowchart LR
+    NG["Angular SPA<br/>:4200"] -- "OAuth PKCE" --> Host["Host (single project)<br/>:44300"]
+    NG -- "fetch /api/* with Bearer" --> Host
+    Host --> Module["MyProjectNameModule"]
+    Module --> Provider{{"EF Core SqlServer<br/>— or —<br/>MongoDB"}}
+    NG -. "@proxy generated by abp generate-proxy" .- Host
+```
+
+Compared to the layered diagram, the `HttpApi.Host` and `AuthServer` nodes have merged into a single `Host` project, but everything on the Angular side is unchanged.
+
+## Choosing between the two Angular templates
+
+You almost never need to make this decision explicitly — it follows from the `-t` flag passed to `abp new`:
+
+| You ran | You get this Angular project |
+| --- | --- |
+| `abp new Acme.BookStore -u angular` | `templates/app/angular/` (layered) |
+| `abp new Acme.BookStore -t app-nolayers -u angular` | `templates/app-nolayers/angular/` |
+
+The Angular code is so close that you can swap one for the other after the fact: change the `oAuthConfig.issuer` / `apis.default.url`, re-run `abp generate-proxy`, and the SPA will talk to whichever backend you point it at.
+
+## Differences from the layered Angular template at a glance
+
+| File / area | Layered (`app/angular`) | No-layers (`app-nolayers/angular`) |
+| --- | --- | --- |
+| `package.json` deps | identical `@abp/ng.*` set | identical |
+| `package.json` devDeps | `@types/node` ~20, TS ~5.9.3 | `@types/node` ^12, TS ~5.9.0 |
+| `angular.json` | same builder + styles | same |
+| `app.routes.ts` | identical | identical |
+| `app.config.ts` | identical | identical |
+| `route.provider.ts` | identical | identical |
+| `home/*` | identical | identical |
+| `environment.ts` issuer | `https://localhost:44305/` | `https://localhost:44300/` |
+| `environment.ts` API URL | `https://localhost:44305` | `https://localhost:44300` |
+| Tied to | layered `HttpApi.Host` or `AuthServer` | single-project `Host` / `Host.Mongo` |
+
+Everything else — index.html, main.ts, styles.scss, polyfills.ts, karma config, eslint config, tsconfig — is byte-for-byte the same.
+
+## Why the SPA is reused unchanged
+
+ABP's HTTP boundary is identical regardless of whether the backend uses layered or single-project organisation. The Angular library set (`@abp/ng.*`) talks to that boundary through:
+
+- `@abp/ng.core`'s typed HTTP client (`RestService`)
+- `@abp/ng.oauth`'s OpenIddict PKCE flow
+- The `IConfigurationAppService` endpoint that every ABP host exposes (`/api/abp/application-configuration`)
+
+None of those touch the backend's internal structure, which is why the same SPA works on both. The differences come down to **defaults** (ports and base URLs), not to architecture.
+
+## Customising the SPA per backend
+
+Common changes after you generate the no-layers SPA:
+
+| Change | Where to make it |
+| --- | --- |
+| API on a different port | `src/environments/environment.ts` → `oAuthConfig.issuer` and `apis.default.url`. |
+| API on a different host | Same file. Update `redirectUri` if you also moved the SPA. |
+| Production build pointing at staging | `src/environments/environment.prod.ts`. Picked up automatically by `angular.json`'s `fileReplacements`. |
+| Custom application name in the title bar | `environment.application.name` (used by `@abp/ng.theme.shared`). |
+| Add a logo | Put a file under `src/assets/` and set `environment.application.logoUrl` to its URL. |
+| New menu entry | Edit `src/app/route.provider.ts` and add a `RoutesService.add(...)` block. |
+| Bring in a generated proxy | Run `abp generate-proxy -t ng -u <backend-url>`; files land under `src/app/proxy/`. |
+
+## Generating proxies against the no-layers backend
+
+The `Host` project exposes the same `abp/api-definition` endpoint as the layered `HttpApi.Host`, so the workflow is identical:
+
+```bash
+# Start backend
+cd ../aspnet-core/MyCompanyName.MyProjectName.Host
+dotnet run
+
+# In another shell, generate the TypeScript client
+cd ../../angular
+abp generate-proxy -t ng -u https://localhost:44300
+```
+
+The output structure under `src/app/proxy/` is also identical — it is determined by the `apis.default.rootNamespace` setting (`MyCompanyName.MyProjectName`), which both templates use the same way.
+
+| Output folder | What's in it |
+| --- | --- |
+| `src/app/proxy/index.ts` | Re-exports every generated symbol so consumers can `import { X } from '@proxy';`. |
+| `src/app/proxy/<module-name>/` | DTO interfaces + `*Service` classes for each app service. |
+| `src/app/proxy/<module-name>/models.ts` | Enums and value-object shapes. |
+
+After generation, components import them like in the layered SPA:
+
+```ts
+import { BookService, BookDto } from '@proxy/books';
+```
+
+## Mapping the SPA to the backend variant
+
+The single-project backend ships in multiple flavours; the SPA still works for every one of them because the only thing it cares about is the HTTP boundary:
+
+| Backend project | OAuth issuer | The Angular SPA expects |
+| --- | --- | --- |
+| `MyCompanyName.MyProjectName.Host` (SQL) | `https://localhost:44300/` | works out of the box |
+| `MyCompanyName.MyProjectName.Host.Mongo` | `https://localhost:44300/` | works out of the box |
+| `MyCompanyName.MyProjectName.Blazor.WebAssembly.Server` | uses its own port matrix | needs `environment.ts` updates if you choose to keep the Angular SPA next to a Blazor host |
+
+In the last row you would typically not use the Angular SPA at all — pick one UI per app.
+
+## `angular.json` budgets and CommonJS exceptions
+
+The workspace defines a strict production budget set so that LeptonX-bundled themes don't accidentally cross the 2.5 MB initial-payload line:
+
+```jsonc
+"configurations": {
+  "production": {
+    "budgets": [
+      { "type": "initial", "maximumWarning": "2mb", "maximumError": "2.5mb" },
+      { "type": "anyComponentStyle", "maximumWarning": "2kb", "maximumError": "4kb" }
+    ],
+    "fileReplacements": [
+      { "replace": "src/environments/environment.ts", "with": "src/environments/environment.prod.ts" }
+    ],
+    "outputHashing": "all"
+  }
+}
+```
+
+Plus the two CommonJS allow-list entries — `chart.js` and `js-sha256` — that LeptonX uses internally and would otherwise trigger a build warning under the modern `@angular/build:application` builder.
+
+## See also (additional)
+
+- [`abp install-libs`](/tooling/cli/install-libs) — the backend's wwwroot restore step; doesn't affect the SPA but runs in the same `abp new` invocation.
+
+## End-to-end picture
+
+```mermaid
+flowchart LR
+    subgraph SPA ["Angular SPA (templates/app-nolayers/angular)"]
+        Boot[main.ts → bootstrapApplication]
+        Cfg[app.config.ts → @abp/ng.* providers]
+        Routes[app.routes.ts → lazy bundles]
+        Env[environments/environment.ts]
+        Proxy["src/app/proxy/<br/>(generated by abp generate-proxy)"]
+    end
+
+    SPA -- OAuth PKCE --> Host
+    SPA -- /api/* with Bearer --> Host
+    SPA -- /api/abp/application-configuration --> Host
+
+    subgraph Backend ["templates/app-nolayers/aspnet-core/Host (or Host.Mongo)"]
+        Host[Single AbpModule] --> Module["[DependsOn] every Volo.Abp.* used"]
+        Module --> Provider{{"EF Core / MongoDB"}}
+    end
+```
+
+## See also
+
+- [Layered NG](/templates/app-angular) — the project this one is forked from; same components, different default ports.
+- [NoLayer ASP.NET Core](/templates/app-nolayers-aspnet-core) — `Host` / `Host.Mongo` projects the SPA targets.
+- [Single-Layer overview](/templates/app-nolayers-overview) — why the no-layers backend exists.
+- [`abp generate-proxy`](/tooling/cli/generate-proxy) — populates `src/app/proxy/`.
+- [`abp new`](/tooling/cli/new-command) — the `-t app-nolayers -u angular` combination that produces this project.
+- [`abp install-libs`](/tooling/cli/install-libs) — the backend's wwwroot restore step; doesn't affect the SPA but runs in the same `abp new` invocation.

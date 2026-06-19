@@ -1,0 +1,460 @@
+---
+title: "Options & Static Definitions — PreConfigure and Cached Lookups"
+sidebarTitle: "Options"
+description: "PreConfigureActionList, AbpOptionsFactory, AbpDynamicOptionsManager, AbpUnnamedOptionsManager, and the IStaticDefinitionCache pattern."
+---
+
+## Purpose
+
+ABP keeps the standard `Microsoft.Extensions.Options` shape but layers two extensions on top:
+
+1. **`PreConfigure<TOptions>(...)`** — a configuration hook that runs **before** any
+   `Configure<TOptions>` call, allowing a module to influence a later module's options at
+   *registration* time rather than at instantiation time. This is what lets generic libraries
+   like `Volo.Abp.AutoMapper` ship sensible defaults that consumer modules can refine.
+2. **Custom options managers** — `AbpOptionsFactory<T>`, `AbpUnnamedOptionsManager<T>`,
+   `AbpDynamicOptionsManager<T>` — to plug into validation, deadlock-free unnamed access, and
+   per-tenant dynamic overrides.
+
+The orthogonal subsystem `Volo.Abp.StaticDefinitions` provides a generic, lazy-initialised
+cache (`IStaticDefinitionCache<TKey, TValue>`) used by every "static definition table" in the
+framework — permissions, settings, features, BLOB containers.
+
+All sources live in
+[`framework/src/Volo.Abp.Core/Volo/Abp/Options/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.Core/Volo/Abp/Options) and
+[`framework/src/Volo.Abp.Core/Volo/Abp/StaticDefinitions/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.Core/Volo/Abp/StaticDefinitions),
+with the `IServiceCollection` extensions in
+[`Microsoft/Extensions/DependencyInjection/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.Core/Microsoft/Extensions/DependencyInjection).
+
+## Type inventory
+
+### Options namespace
+
+| Type | File | Role |
+| --- | --- | --- |
+| `PreConfigureActionList<TOptions>` | `Volo/Abp/Options/PreConfigureActionList.cs` | `List<Action<TOptions>>` plus a `Configure(options)` runner and a `Configure()` factory that instantiates `TOptions`. |
+| `AbpOptionsFactory<TOptions>` | `Volo/Abp/Options/AbpOptionsFactory.cs` | Drop-in alternative to MS `OptionsFactory<>` with hooks for validation. |
+| `AbpUnnamedOptionsManager<TOptions>` | `Volo/Abp/Options/AbpUnnamedOptionsManager.cs` | Non-locking `IOptions<T>` impl — prevents deadlocks when the configurator itself resolves another `IOptions<T>`. |
+| `AbpDynamicOptionsManager<TOptions>` | `Volo/Abp/Options/AbpDynamicOptionsManager.cs` | Abstract base for "options that can be overridden at runtime per scope / tenant". |
+| `PreConfigure<TOptions>` ext methods | `Microsoft/Extensions/DependencyInjection/ServiceCollectionPreConfigureExtensions.cs` | The public `PreConfigure<TOptions>` / `ExecutePreConfiguredActions<TOptions>` API. |
+| `AddAbpOptions<TOptions>` ext | `Microsoft/.../ServiceCollectionOptionsExtensions.cs` | Plugs `AbpUnnamedOptionsManager` in as `IOptions<TOptions>`. |
+| `AddAbpDynamicOptions<TOptions, TManager>` ext | `Microsoft/.../ServiceCollectionDynamicOptionsManagerExtensions.cs` | Replaces the standard `IOptions<TOptions>` and `IOptionsSnapshot<TOptions>` scopes with a `TManager`. |
+
+### StaticDefinitions namespace
+
+| Type | File | Role |
+| --- | --- | --- |
+| `IStaticDefinitionCache<TKey, TValue>` | `Volo/Abp/StaticDefinitions/IStaticDefinitionCache.cs` | `GetOrCreateAsync(factory)`, `ClearAsync()`. |
+| `StaticDefinitionCache<TKey, TValue>` | `Volo/Abp/StaticDefinitions/StaticDefinitionCache.cs` | Lazy initialisation using `LazyThreadSafetyMode.ExecutionAndPublication`. |
+
+## The `PreConfigure<TOptions>` pattern
+
+The ordinary `IServiceCollection.Configure<TOptions>` registers an
+`IConfigureOptions<TOptions>` that runs **only when the options instance is built**. That's too
+late for modules that want to influence another module's *registration logic* — e.g. a tenant
+module wants to register an extra `IConventionalRegistrar` before the consuming module reads
+its option list.
+
+ABP's solution is to keep a per-options-type action list in an `ObjectAccessor`:
+
+```csharp Microsoft/Extensions/DependencyInjection/ServiceCollectionPreConfigureExtensions.cs
+public static IServiceCollection PreConfigure<TOptions>(this IServiceCollection services,
+    Action<TOptions> optionsAction)
+{
+    services.GetPreConfigureActions<TOptions>().Add(optionsAction);
+    return services;
+}
+
+public static TOptions ExecutePreConfiguredActions<TOptions>(this IServiceCollection services)
+    where TOptions : new()
+{
+    return services.ExecutePreConfiguredActions(new TOptions());
+}
+
+public static TOptions ExecutePreConfiguredActions<TOptions>(this IServiceCollection services, TOptions options)
+{
+    services.GetPreConfigureActions<TOptions>().Configure(options);
+    return options;
+}
+
+public static PreConfigureActionList<TOptions> GetPreConfigureActions<TOptions>(this IServiceCollection services)
+{
+    var actionList = services.GetSingletonInstanceOrNull<IObjectAccessor<PreConfigureActionList<TOptions>>>()?.Value;
+    if (actionList == null)
+    {
+        actionList = new PreConfigureActionList<TOptions>();
+        services.AddObjectAccessor(actionList);
+    }
+    return actionList;
+}
+```
+
+```csharp Volo/Abp/Options/PreConfigureActionList.cs
+public class PreConfigureActionList<TOptions> : List<Action<TOptions>>
+{
+    public void Configure(TOptions options)
+    {
+        foreach (var action in this) action(options);
+    }
+
+    public TOptions Configure()
+    {
+        var options = Activator.CreateInstance<TOptions>();
+        Configure(options);
+        return options;
+    }
+}
+```
+
+The data structure is intentionally trivial — a typed list of delegates. The contract is what
+matters:
+
+- **Producer side** (a module that consumes pre-configured input): calls
+  `services.ExecutePreConfiguredActions<MyOptions>()` in its `ConfigureServices`. The returned
+  fully-populated `MyOptions` is then used to drive further registration logic.
+- **Consumer side** (a module that wants to inject defaults early): calls
+  `PreConfigure<MyOptions>(o => o.Foo = "bar")` — usually from inside
+  `IPreConfigureServices.PreConfigureServices(...)` so it runs in the first phase of the
+  bootstrap.
+
+### Where `PreConfigure` plugs into modules
+
+`AbpModule` exposes a typed shortcut:
+
+```csharp Volo/Abp/Modularity/AbpModule.cs
+protected void PreConfigure<TOptions>(Action<TOptions> configureOptions) where TOptions : class
+    => ServiceConfigurationContext.Services.PreConfigure(configureOptions);
+```
+
+The complete options API on `AbpModule`:
+
+| Method | Underlying call | When to use |
+| --- | --- | --- |
+| `Configure<TOptions>(Action<TOptions>)` | `Services.Configure(...)` | Standard registration; runs when `IOptions<TOptions>` is resolved. |
+| `Configure<TOptions>(string name, Action<TOptions>)` | `Services.Configure(name, ...)` | Named options. |
+| `Configure<TOptions>(IConfiguration)` | `Services.Configure<TOptions>(config)` | Binds from configuration. |
+| `Configure<TOptions>(IConfiguration, Action<BinderOptions>)` | overload | Same with binder tuning. |
+| `PreConfigure<TOptions>(Action<TOptions>)` | `Services.PreConfigure(...)` | Influence the instance another module will assemble. |
+| `PostConfigure<TOptions>(Action<TOptions>)` | `Services.PostConfigure(...)` | MS post-configure — runs after all `Configure` callbacks. |
+| `PostConfigureAll<TOptions>(Action<TOptions>)` | `Services.PostConfigureAll(...)` | Same, for every named instance. |
+
+The three orthogonal "configuration phases" then read:
+
+| Phase | Method on module | When | Typical use |
+| --- | --- | --- | --- |
+| Pre | `IPreConfigureServices.PreConfigureServices` | Before any module's `ConfigureServices` | Add `PreConfigure<X>` actions, register conventional registrars. |
+| Main | `IAbpModule.ConfigureServices` | After conventional registration of own assemblies | Add own services, call `Configure<X>` on own options. |
+| Post | `IPostConfigureServices.PostConfigureServices` | After every module's `ConfigureServices` | Final adjustments based on what the rest of the graph contributed. |
+
+## `AbpOptionsFactory<TOptions>`
+
+```csharp Volo/Abp/Options/AbpOptionsFactory.cs
+public class AbpOptionsFactory<TOptions> : IOptionsFactory<TOptions> where TOptions : class, new()
+{
+    public AbpOptionsFactory(
+        IEnumerable<IConfigureOptions<TOptions>> setups,
+        IEnumerable<IPostConfigureOptions<TOptions>> postConfigures) ...
+
+    public AbpOptionsFactory(
+        IEnumerable<IConfigureOptions<TOptions>> setups,
+        IEnumerable<IPostConfigureOptions<TOptions>> postConfigures,
+        IEnumerable<IValidateOptions<TOptions>> validations) ...
+
+    public virtual TOptions Create(string name)
+    {
+        var options = CreateInstance(name);
+        ConfigureOptions(name, options);
+        PostConfigureOptions(name, options);
+        ValidateOptions(name, options);
+        return options;
+    }
+}
+```
+
+This is an early-shipped variant of `OptionsFactory<>` (see comment in source pointing at
+[`aspnet/Options#258`](https://github.com/aspnet/Options/pull/258)). It supports
+`IValidateOptions<TOptions>` and exposes `protected virtual` hooks (`CreateInstance`,
+`ConfigureOptions`, `PostConfigureOptions`, `ValidateOptions`) so derived factories can
+short-circuit any step.
+
+## `AbpUnnamedOptionsManager<TOptions>`
+
+The MS `UnnamedOptionsManager<TOptions>` uses a lock inside its lazy-init path. That lock can
+deadlock if a `Configure<TOptions>` callback itself resolves *another* `IOptions<T>` whose
+factory is still on the stack. ABP's replacement removes the lock:
+
+```csharp Volo/Abp/Options/AbpUnnamedOptionsManager.cs
+public class AbpUnnamedOptionsManager<TOptions> : IOptions<TOptions> where TOptions : class
+{
+    private readonly IOptionsFactory<TOptions> _factory;
+    private TOptions? _value;
+
+    public TOptions Value
+    {
+        get
+        {
+            if (_value is { } value) return value;
+            _value = _factory.Create(Microsoft.Extensions.Options.Options.DefaultName);
+            return _value;
+        }
+    }
+}
+```
+
+Wire it in with the extension:
+
+```csharp Microsoft/Extensions/DependencyInjection/ServiceCollectionOptionsExtensions.cs
+public static OptionsBuilder<TOptions> AddAbpOptions<TOptions>(this IServiceCollection services)
+    where TOptions : class
+{
+    services.TryAddSingleton<IOptions<TOptions>, AbpUnnamedOptionsManager<TOptions>>();
+    return services.AddOptions<TOptions>();
+}
+```
+
+<Warning>
+The lock is there for a reason — only swap to `AbpUnnamedOptionsManager` when you actually have
+the deadlock risk. The XML comment in `AbpUnnamedOptionsManager.cs` is explicit:
+
+> This Options manager is similar to Microsoft UnnamedOptionsManager but without the locking
+> mechanism. Prevent deadlocks when accessing options in multiple threads.
+
+Default initialisation is not atomic-safe; concurrent callers may both invoke `_factory.Create`
+once. For options whose factory is cheap (and idempotent), that is acceptable.
+</Warning>
+
+## `AbpDynamicOptionsManager<T>`
+
+```csharp Volo/Abp/Options/AbpDynamicOptionsManager.cs
+public abstract class AbpDynamicOptionsManager<T> : OptionsManager<T> where T : class
+{
+    protected AbpDynamicOptionsManager(IOptionsFactory<T> factory) : base(factory) {}
+
+    public Task SetAsync() => SetAsync(Microsoft.Extensions.Options.Options.DefaultName);
+
+    public virtual Task SetAsync(string name) => OverrideOptionsAsync(name, base.Get(name));
+
+    protected abstract Task OverrideOptionsAsync(string name, T options);
+}
+```
+
+Derived classes implement `OverrideOptionsAsync`, typically reading per-tenant or per-user
+overrides from a setting store and mutating the supplied `options` instance:
+
+```csharp
+public class MyDynamicOptionsManager : AbpDynamicOptionsManager<MyOptions>
+{
+    private readonly ISettingProvider _settings;
+    public MyDynamicOptionsManager(IOptionsFactory<MyOptions> factory, ISettingProvider settings)
+        : base(factory) { _settings = settings; }
+
+    protected override async Task OverrideOptionsAsync(string name, MyOptions options)
+    {
+        options.MaxSize = await _settings.GetAsync<int>("MyOptions.MaxSize");
+    }
+}
+```
+
+Plug it in with:
+
+```csharp Microsoft/Extensions/DependencyInjection/ServiceCollectionDynamicOptionsManagerExtensions.cs
+public static IServiceCollection AddAbpDynamicOptions<TOptions, TManager>(this IServiceCollection services)
+    where TOptions : class
+    where TManager : AbpDynamicOptionsManager<TOptions>
+{
+    services.Replace(ServiceDescriptor.Scoped(typeof(IOptions<TOptions>),         typeof(TManager)));
+    services.Replace(ServiceDescriptor.Scoped(typeof(IOptionsSnapshot<TOptions>), typeof(TManager)));
+    return services;
+}
+```
+
+Both `IOptions<TOptions>` and `IOptionsSnapshot<TOptions>` resolve to the same scoped
+manager, so handlers using either signature see the per-scope override.
+
+## Pre/Configure/Post flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant App as AbpApplicationBase.ConfigureServices
+    participant ModA as Module A (IPreConfigureServices)
+    participant ModB as Module B (Configure&lt;X&gt;)
+    participant ModC as Module C (IPostConfigureServices)
+    participant SC as IServiceCollection
+    participant Opts as IOptions&lt;X&gt; resolution
+
+    App->>ModA: PreConfigureServices(context)
+    ModA->>SC: services.PreConfigure&lt;X&gt;(o => o.Defaults = ...)
+    App->>ModB: ConfigureServices(context)
+    ModB->>SC: services.AddAbpOptions&lt;X&gt;()  // optional
+    ModB->>SC: services.Configure&lt;X&gt;(o => o.User = ...)
+    App->>ModC: PostConfigureServices(context)
+    ModC->>SC: services.PostConfigure&lt;X&gt;(o => o.Validate())
+    Note over App,SC: ServiceProvider built
+    Opts->>SC: GetRequiredService&lt;IOptions&lt;X&gt;&gt;()
+    SC->>Opts: AbpOptionsFactory.Create("")
+    Opts->>Opts: PreConfigure list (if applied at build time)
+    Opts->>Opts: Configure callbacks (ModB)
+    Opts->>Opts: PostConfigure callbacks (ModC)
+```
+
+Note that `PreConfigure` does **not** auto-apply at `IOptions<T>` resolution time. The
+consuming module must explicitly call `services.ExecutePreConfiguredActions<X>()` (or
+`actions.Configure(options)`) where it wants the pre-configured snapshot — typically very
+early in its own `ConfigureServices`.
+
+## `StaticDefinitionCache<TKey, TValue>`
+
+ABP has many tables that are populated once per process from many sources:
+
+- Permission definitions (`IPermissionDefinitionManager`)
+- Setting definitions (`ISettingDefinitionManager`)
+- Feature definitions (`IFeatureDefinitionManager`)
+- Background-job arg validators, BLOB container definitions, claim destinations, …
+
+Every one of those wraps an instance of `StaticDefinitionCache<TKey, TValue>` — typically with
+`TKey` being a discriminator like `"Permissions"` or `"Settings"` (just to namespace caches in
+generic containers) and `TValue` being the immutable definition snapshot.
+
+```csharp Volo/Abp/StaticDefinitions/IStaticDefinitionCache.cs
+public interface IStaticDefinitionCache<TKey, TValue>
+{
+    Task<TValue> GetOrCreateAsync(Func<Task<TValue>> factory);
+    Task ClearAsync();
+}
+```
+
+```csharp Volo/Abp/StaticDefinitions/StaticDefinitionCache.cs
+public class StaticDefinitionCache<TKey, TValue> : IStaticDefinitionCache<TKey, TValue>
+{
+    private Lazy<Task<TValue>>? _lazy;
+
+    public virtual async Task<TValue> GetOrCreateAsync(Func<Task<TValue>> factory)
+    {
+        var lazy = _lazy;
+        if (lazy != null) return await lazy.Value;
+
+        var newLazy = new Lazy<Task<TValue>>(factory, LazyThreadSafetyMode.ExecutionAndPublication);
+        lazy = Interlocked.CompareExchange(ref _lazy, newLazy, null) ?? newLazy;
+        return await lazy.Value;
+    }
+
+    public virtual Task ClearAsync()
+    {
+        Interlocked.Exchange(ref _lazy, null);
+        return Task.CompletedTask;
+    }
+}
+```
+
+Properties of this implementation:
+
+- **Lazy + thread-safe**: `LazyThreadSafetyMode.ExecutionAndPublication` guarantees the factory
+  runs once even under concurrent first-callers.
+- **Lock-free fast path**: a non-null `_lazy` is read without any synchronisation; the only
+  contention point is the `Interlocked.CompareExchange` at first publication.
+- **Clearable**: `ClearAsync` (`Interlocked.Exchange` to null) is what makes ABP definition
+  managers reloadable at runtime — important for hot-reloading permission/setting tables when
+  modules are added/removed.
+
+The framework registers the open-generic singleton in `InternalServiceCollectionExtensions`:
+
+```csharp Volo/Abp/Internal/InternalServiceCollectionExtensions.cs
+services.AddSingleton(typeof(IStaticDefinitionCache<,>), typeof(StaticDefinitionCache<,>));
+```
+
+So any subsystem can inject `IStaticDefinitionCache<MyKey, MyValue>` and get its own
+process-singleton cache.
+
+## Practical recipes
+
+### Inject defaults that a later module can override
+
+```csharp
+// Library module — runs early as IPreConfigureServices.
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    PreConfigure<AbpAutoMapperOptions>(options =>
+    {
+        options.AddMaps<MyLibraryModule>();
+    });
+}
+```
+
+### Apply pre-configured input inside a consumer module
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    var snapshot = context.Services.ExecutePreConfiguredActions<AbpAutoMapperOptions>();
+    foreach (var map in snapshot.Maps)
+    {
+        // register MapperProfiles, etc.
+    }
+}
+```
+
+### Make options validate at build time
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    context.Services.AddAbpOptions<MyOptions>()
+        .Validate(o => o.Timeout > TimeSpan.Zero, "Timeout must be positive");
+}
+```
+
+`AbpOptionsFactory` runs `IValidateOptions<T>` inside `Create` and throws
+`OptionsValidationException` on failure — exactly the same contract as MS's factory.
+
+### Per-tenant dynamic overrides
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    context.Services.AddAbpDynamicOptions<MyOptions, MyDynamicOptionsManager>();
+}
+```
+
+Now `IOptionsSnapshot<MyOptions>.Value` will reflect the current tenant's overrides each scope.
+
+### Use the static-definition cache for a custom registry
+
+```csharp
+public class MyDefinitionStore : ITransientDependency
+{
+    private readonly IStaticDefinitionCache<string, MyTable> _cache;
+    private readonly IEnumerable<IMyDefinitionProvider> _providers;
+
+    public MyDefinitionStore(IStaticDefinitionCache<string, MyTable> cache,
+                             IEnumerable<IMyDefinitionProvider> providers)
+        => (_cache, _providers) = (cache, providers);
+
+    public Task<MyTable> GetAsync()
+        => _cache.GetOrCreateAsync(BuildAsync);
+
+    private async Task<MyTable> BuildAsync()
+    {
+        var t = new MyTable();
+        foreach (var p in _providers) await p.DefineAsync(t);
+        return t;
+    }
+}
+```
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Modularity" icon="cubes" href="./modularity">
+    Where IPreConfigureServices and IPostConfigureServices fire from.
+  </Card>
+  <Card title="Dependency Injection" icon="syringe" href="./dependency-injection">
+    ObjectAccessor — the storage primitive behind PreConfigureActionList.
+  </Card>
+  <Card title="Reflection" icon="magnifying-glass" href="./reflection-and-collections">
+    SimpleStateChecking — patterns built on top of options.
+  </Card>
+  <Card title="Threading & Async" icon="microchip" href="./threading-and-async">
+    Lazy / Interlocked semantics that drive the static-definition cache.
+  </Card>
+</CardGroup>

@@ -1,0 +1,271 @@
+---
+title: "ABP Background Jobs Database MongoDB Integration Reference"
+sidebarTitle: "BGJobs Mongo"
+description: "Reference for Volo.Abp.BackgroundJobs.MongoDB — Mongo DbContext, collection mapping and the MongoDB IBackgroundJobRepository implementation."
+---
+
+The **`Volo.Abp.BackgroundJobs.MongoDB`** package is the MongoDB counterpart to the [EF Core integration](./background-jobs-ef-core.mdx) for the [Background Jobs Database Store](./background-jobs-domain.mdx). It persists every `BackgroundJobRecord` aggregate as a document in the `AbpBackgroundJobs` collection.
+
+It depends on `AbpBackgroundJobsDomainModule` (the entity + store) and `AbpMongoDbModule` (the MongoDB integration package).
+
+## Module: `AbpBackgroundJobsMongoDbModule`
+
+```csharp
+[DependsOn(
+    typeof(AbpBackgroundJobsDomainModule),
+    typeof(AbpMongoDbModule)
+    )]
+public class AbpBackgroundJobsMongoDbModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMongoDbContext<BackgroundJobsMongoDbContext>(options =>
+        {
+            options.AddRepository<BackgroundJobRecord, MongoBackgroundJobRepository>();
+        });
+    }
+}
+```
+
+`AddMongoDbContext` registers `BackgroundJobsMongoDbContext` with the MongoDB integration. `AddRepository<BackgroundJobRecord, MongoBackgroundJobRepository>()` binds the Mongo implementation so `BackgroundJobStore` resolves it transparently.
+
+Reference the module from your host's MongoDB layer:
+
+```csharp
+[DependsOn(
+    typeof(AbpBackgroundJobsMongoDbModule),
+    typeof(MyAppDomainModule)
+)]
+public class MyAppMongoDbModule : AbpModule { }
+```
+
+## Multi-tenancy is disabled
+
+The context and the interface both carry `[IgnoreMultiTenancy]` so the standard tenant filter does not attach a `TenantId` predicate to background job queries:
+
+```csharp
+[IgnoreMultiTenancy]
+[ConnectionStringName(AbpBackgroundJobsDbProperties.ConnectionStringName)]
+public class BackgroundJobsMongoDbContext : AbpMongoDbContext, IBackgroundJobsMongoDbContext
+```
+
+Background jobs are host-wide infrastructure; the `ApplicationName` field scopes work to a particular deployment.
+
+## Connection string
+
+`[ConnectionStringName(AbpBackgroundJobsDbProperties.ConnectionStringName)]` resolves the `"AbpBackgroundJobs"` connection string, falling back to `Default`:
+
+```json
+{
+  "ConnectionStrings": {
+    "Default": "mongodb://localhost:27017/MyApp",
+    "AbpBackgroundJobs": "mongodb://localhost:27017/MyAppJobs"
+  }
+}
+```
+
+## `IBackgroundJobsMongoDbContext`
+
+```csharp
+[IgnoreMultiTenancy]
+[ConnectionStringName(AbpBackgroundJobsDbProperties.ConnectionStringName)]
+public interface IBackgroundJobsMongoDbContext : IAbpMongoDbContext
+{
+    IMongoCollection<BackgroundJobRecord> BackgroundJobs { get; }
+}
+```
+
+Implementing this interface from your host context lets the Mongo repository operate against it through `[ReplaceDbContext]`.
+
+## `BackgroundJobsMongoDbContext`
+
+```csharp
+[IgnoreMultiTenancy]
+[ConnectionStringName(AbpBackgroundJobsDbProperties.ConnectionStringName)]
+public class BackgroundJobsMongoDbContext
+    : AbpMongoDbContext, IBackgroundJobsMongoDbContext
+{
+    public IMongoCollection<BackgroundJobRecord> BackgroundJobs { get; set; }
+
+    protected override void CreateModel(IMongoModelBuilder modelBuilder)
+    {
+        base.CreateModel(modelBuilder);
+
+        modelBuilder.ConfigureBackgroundJobs();
+    }
+}
+```
+
+`AbpMongoDbContext` materialises the `IMongoCollection<T>` property at startup using the configured collection name.
+
+## Collection mapping
+
+```csharp
+public static class BackgroundJobsMongoDbContextExtensions
+{
+    public static void ConfigureBackgroundJobs(this IMongoModelBuilder builder)
+    {
+        Check.NotNull(builder, nameof(builder));
+
+        builder.Entity<BackgroundJobRecord>(b =>
+        {
+            b.CollectionName = AbpBackgroundJobsDbProperties.DbTablePrefix + "BackgroundJobs";
+        });
+    }
+}
+```
+
+### Generated collection
+
+| Collection | Document shape | Notes |
+| --- | --- | --- |
+| `AbpBackgroundJobs` | `_id`, `ApplicationName`, `JobName`, `JobArgs`, `TryCount`, `CreationTime`, `NextTryTime`, `LastTryTime`, `IsAbandoned`, `Priority`, `ConcurrencyStamp`, `ExtraProperties` | One document per scheduled job. |
+
+The schema mirrors the [`BackgroundJobRecord`](./background-jobs-domain.mdx#backgroundjobrecord) aggregate one-for-one. There is no nested document layout — Mongo stores it as a flat document.
+
+### Indexes
+
+The integration does not create indexes automatically. Add a compound index that matches the waiting-list query to keep `GetWaitingListAsync` fast under load:
+
+```csharp
+public override async Task OnApplicationInitializationAsync(
+    ApplicationInitializationContext context)
+{
+    var dbContext = context.ServiceProvider
+        .GetRequiredService<IBackgroundJobsMongoDbContext>();
+
+    var keys = Builders<BackgroundJobRecord>.IndexKeys
+        .Ascending(x => x.IsAbandoned)
+        .Ascending(x => x.NextTryTime)
+        .Ascending(x => x.ApplicationName);
+
+    await dbContext.BackgroundJobs.Indexes
+        .CreateOneAsync(new CreateIndexModel<BackgroundJobRecord>(keys));
+}
+```
+
+## Repository: `MongoBackgroundJobRepository`
+
+```csharp
+public class MongoBackgroundJobRepository
+    : MongoDbRepository<IBackgroundJobsMongoDbContext, BackgroundJobRecord, Guid>,
+      IBackgroundJobRepository
+{
+    protected IClock Clock { get; }
+
+    public MongoBackgroundJobRepository(
+        IMongoDbContextProvider<IBackgroundJobsMongoDbContext> dbContextProvider,
+        IClock clock)
+        : base(dbContextProvider)
+    {
+        Clock = clock;
+    }
+
+    public virtual async Task<List<BackgroundJobRecord>> GetWaitingListAsync(
+        [CanBeNull] string applicationName, int maxResultCount,
+        CancellationToken cancellationToken = default)
+    {
+        return await (await GetWaitingListQuery(applicationName, maxResultCount, cancellationToken))
+            .ToListAsync(GetCancellationToken(cancellationToken));
+    }
+
+    protected virtual async Task<IQueryable<BackgroundJobRecord>> GetWaitingListQuery(
+        [CanBeNull] string applicationName, int maxResultCount,
+        CancellationToken cancellationToken = default)
+    {
+        var now = Clock.Now;
+        return (await GetQueryableAsync(cancellationToken))
+            .Where(t => t.ApplicationName == applicationName)
+            .Where(t => !t.IsAbandoned && t.NextTryTime <= now)
+            .OrderByDescending(t => t.Priority)
+            .ThenBy(t => t.TryCount)
+            .ThenBy(t => t.NextTryTime)
+            .Take(maxResultCount);
+    }
+}
+```
+
+| Component | Notes |
+| --- | --- |
+| `IClock` | Provides the cutoff time so the waiting-list query is testable. |
+| `GetQueryableAsync(cancellationToken)` | Returns an `IMongoQueryable<T>` for LINQ-style filters. |
+| `GetWaitingListQuery` | Mirrors the EF Core implementation byte-for-byte so behaviour is identical across providers. |
+
+## Replacing the context
+
+To merge the collection into your application's host context:
+
+```csharp
+[ReplaceDbContext(typeof(IBackgroundJobsMongoDbContext))]
+[ConnectionStringName("Default")]
+public class MyAppMongoDbContext
+    : AbpMongoDbContext, IBackgroundJobsMongoDbContext
+{
+    public IMongoCollection<BackgroundJobRecord> BackgroundJobs { get; set; }
+
+    protected override void CreateModel(IMongoModelBuilder modelBuilder)
+    {
+        base.CreateModel(modelBuilder);
+
+        modelBuilder.ConfigureBackgroundJobs();
+        // ... your other entities ...
+    }
+}
+```
+
+`MongoBackgroundJobRepository` will resolve `IBackgroundJobsMongoDbContext` and end up operating against `MyAppMongoDbContext` thanks to `[ReplaceDbContext]`.
+
+## Testing
+
+The repository ships an integration test suite (`Volo.Abp.BackgroundJobs.MongoDB.Tests`) that spins up an in-process MongoDB instance via `Mongo2Go` and exercises the repository against the shared `BackgroundJobRepository_Tests` test base in `Volo.Abp.BackgroundJobs.TestBase`. The same approach can be used to test downstream customizations:
+
+```csharp
+public class BackgroundJobRepositoryTests
+    : BackgroundJobRepository_Tests<AbpBackgroundJobsMongoDbTestModule>
+{
+}
+```
+
+## Operations & retention
+
+`BackgroundJobWorker` deletes each job after it completes successfully (via `IBackgroundJobStore.DeleteAsync`). Abandoned jobs (`IsAbandoned == true`) remain in the collection so they can be inspected. A periodic worker is a good place to prune them:
+
+```csharp
+public class CleanupAbandonedJobsWorker : AsyncPeriodicBackgroundWorkerBase
+{
+    public CleanupAbandonedJobsWorker(
+        AbpAsyncTimer timer, IServiceScopeFactory serviceScopeFactory)
+        : base(timer, serviceScopeFactory)
+    {
+        Timer.Period = (int)TimeSpan.FromDays(1).TotalMilliseconds;
+    }
+
+    protected override async Task DoWorkAsync(PeriodicBackgroundWorkerContext context)
+    {
+        var repo = context.ServiceProvider.GetRequiredService<IBackgroundJobRepository>();
+        var clock = context.ServiceProvider.GetRequiredService<IClock>();
+        var cutoff = clock.Now.AddDays(-7);
+
+        var queryable = await repo.GetQueryableAsync();
+        var toDelete = queryable
+            .Where(j => j.IsAbandoned && (j.LastTryTime ?? j.CreationTime) < cutoff)
+            .ToList();
+
+        foreach (var job in toDelete)
+        {
+            await repo.DeleteAsync(job.Id);
+        }
+    }
+}
+```
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Domain layer" icon="boxes-stacked" href="./background-jobs-domain.mdx">
+    `BackgroundJobRecord`, `IBackgroundJobRepository`, `BackgroundJobStore`.
+  </Card>
+  <Card title="EF Core integration" icon="database" href="./background-jobs-ef-core.mdx">
+    Equivalent integration for relational databases.
+  </Card>
+</CardGroup>

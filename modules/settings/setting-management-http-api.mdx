@@ -1,0 +1,304 @@
+---
+title: "Volo.Abp.SettingManagement.HttpApi"
+sidebarTitle: "HTTP API"
+description: "MVC controllers that expose the email and time-zone setting app services at /api/setting-management to browsers, SPAs, and dynamic proxies."
+---
+
+## What this package provides
+
+`Volo.Abp.SettingManagement.HttpApi` is the thin ASP.NET Core MVC layer that re-exposes the two
+opinionated app services from the
+[Application module](/modules/settings/setting-management-application) over HTTP:
+
+- `EmailSettingsController` → `IEmailSettingsAppService`
+- `TimeZoneSettingsController` → `ITimeZoneSettingsAppService`
+
+Both controllers are pure pass-throughs — every action delegates to the injected app service, so
+the route table here *is* the public REST contract.
+
+## Module class
+
+```csharp Volo/Abp/SettingManagement/AbpSettingManagementHttpApiModule.cs
+[DependsOn(
+    typeof(AbpSettingManagementApplicationContractsModule),
+    typeof(AbpAspNetCoreMvcModule)
+)]
+public class AbpSettingManagementHttpApiModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<IMvcBuilder>(mvcBuilder =>
+        {
+            mvcBuilder.AddApplicationPartIfNotExists(typeof(AbpSettingManagementHttpApiModule).Assembly);
+        });
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Resources
+                .Get<AbpSettingManagementResource>()
+                .AddBaseTypes(typeof(AbpUiResource));
+        });
+    }
+}
+```
+
+`AddApplicationPartIfNotExists` is what lets MVC discover the controllers when the assembly is
+loaded as a transitive NuGet dependency, and the localization wire-up folds `AbpUiResource` into
+`AbpSettingManagementResource` so model-validation messages look like the rest of the UI.
+
+## Common conventions
+
+Both controllers use the constants from `SettingManagementRemoteServiceConsts`:
+
+```csharp
+[RemoteService(Name = SettingManagementRemoteServiceConsts.RemoteServiceName)] // "AbpSettingManagement"
+[Area(SettingManagementRemoteServiceConsts.ModuleName)]                         // "abpSettingManagement"
+```
+
+`RemoteServiceName` becomes the Swagger group and the dynamic proxy module name.
+
+## `EmailSettingsController`
+
+Routes are rooted at `/api/setting-management/emailing`.
+
+```csharp Volo/Abp/SettingManagement/EmailSettingsController.cs
+[RemoteService(Name = SettingManagementRemoteServiceConsts.RemoteServiceName)]
+[Area(SettingManagementRemoteServiceConsts.ModuleName)]
+[Route("api/setting-management/emailing")]
+public class EmailSettingsController : AbpControllerBase, IEmailSettingsAppService
+{
+    private readonly IEmailSettingsAppService _emailSettingsAppService;
+
+    public EmailSettingsController(IEmailSettingsAppService emailSettingsAppService)
+    {
+        _emailSettingsAppService = emailSettingsAppService;
+    }
+
+    [HttpGet]
+    public Task<EmailSettingsDto> GetAsync()
+        => _emailSettingsAppService.GetAsync();
+
+    [HttpPost]
+    public Task UpdateAsync(UpdateEmailSettingsDto input)
+        => _emailSettingsAppService.UpdateAsync(input);
+
+    [HttpPost("send-test-email")]
+    public Task SendTestEmailAsync(SendTestEmailInput input)
+        => _emailSettingsAppService.SendTestEmailAsync(input);
+}
+```
+
+### Endpoint reference
+
+| Verb | Route | App service method | Permission |
+| --- | --- | --- | --- |
+| GET | `/api/setting-management/emailing` | `GetAsync` | `SettingManagement.Emailing` |
+| POST | `/api/setting-management/emailing` | `UpdateAsync` | `SettingManagement.Emailing` |
+| POST | `/api/setting-management/emailing/send-test-email` | `SendTestEmailAsync` | `SettingManagement.Emailing.Test` |
+
+A typical save round-trip:
+
+```http
+POST /api/setting-management/emailing HTTP/1.1
+Content-Type: application/json
+
+{
+  "smtpHost": "smtp.contoso.com",
+  "smtpPort": 587,
+  "smtpUserName": "no-reply@contoso.com",
+  "smtpPassword": "",
+  "smtpDomain": "",
+  "smtpEnableSsl": true,
+  "smtpUseDefaultCredentials": false,
+  "defaultFromAddress": "no-reply@contoso.com",
+  "defaultFromDisplayName": "Contoso"
+}
+```
+
+An empty `smtpPassword` means *don't touch the stored value* — the app service explicitly skips it
+when the field is whitespace, so the editor can submit the form without re-entering it.
+
+Sending a test email:
+
+```http
+POST /api/setting-management/emailing/send-test-email HTTP/1.1
+Content-Type: application/json
+
+{
+  "senderEmailAddress": "no-reply@contoso.com",
+  "targetEmailAddress":  "admin@contoso.com",
+  "subject": "ABP test",
+  "body": "Hello from the SettingManagement module"
+}
+```
+
+The action requires the `SettingManagement.Emailing.Test` permission *and* the configured
+`SettingManagementFeatures.Enable` / `AllowChangingEmailSettings` features to be on for the current
+tenant (the gates live in the app service, not the controller).
+
+## `TimeZoneSettingsController`
+
+Routes are rooted at `/api/setting-management/timezone`.
+
+```csharp Volo/Abp/SettingManagement/TimeZoneSettingsController.cs
+[RemoteService(Name = SettingManagementRemoteServiceConsts.RemoteServiceName)]
+[Area(SettingManagementRemoteServiceConsts.ModuleName)]
+[Route("api/setting-management/timezone")]
+public class TimeZoneSettingsController : AbpControllerBase, ITimeZoneSettingsAppService
+{
+    private readonly ITimeZoneSettingsAppService _timeZoneSettingsAppService;
+
+    public TimeZoneSettingsController(ITimeZoneSettingsAppService timeZoneSettingsAppService)
+    {
+        _timeZoneSettingsAppService = timeZoneSettingsAppService;
+    }
+
+    [HttpGet]
+    public Task<string> GetAsync()
+        => _timeZoneSettingsAppService.GetAsync();
+
+    [HttpGet]
+    [Route("timezones")]
+    public Task<List<NameValue>> GetTimezonesAsync()
+        => _timeZoneSettingsAppService.GetTimezonesAsync();
+
+    [HttpPost]
+    public Task UpdateAsync(string timezone)
+        => _timeZoneSettingsAppService.UpdateAsync(timezone);
+}
+```
+
+### Endpoint reference
+
+| Verb | Route | App service method | Permission |
+| --- | --- | --- | --- |
+| GET | `/api/setting-management/timezone` | `GetAsync` | `SettingManagement.TimeZone` |
+| GET | `/api/setting-management/timezone/timezones` | `GetTimezonesAsync` | `SettingManagement.TimeZone` |
+| POST | `/api/setting-management/timezone` | `UpdateAsync` | `SettingManagement.TimeZone` |
+
+`GET /timezones` returns a list of IANA names with `Name = "Default time zone"` as the *first*
+entry mapped to the magic value `"Unspecified"`. Posting that value tells the app service to clear
+the override (deleting the row from `AbpSettings`):
+
+```csharp
+public virtual async Task UpdateAsync(string timezone)
+{
+    if (timezone.Equals(UnspecifiedTimeZone, StringComparison.OrdinalIgnoreCase))
+    {
+        timezone = null;
+    }
+
+    if (CurrentTenant.GetMultiTenancySide() == MultiTenancySides.Host)
+    {
+        await SettingManager.SetGlobalAsync(TimingSettingNames.TimeZone, timezone);
+    }
+    else
+    {
+        await SettingManager.SetForCurrentTenantAsync(TimingSettingNames.TimeZone, timezone);
+    }
+}
+```
+
+## Authorization
+
+Neither controller carries a permission attribute of its own — the gates live on the app service
+implementations:
+
+```csharp
+[Authorize(SettingManagementPermissions.Emailing)]
+public class EmailSettingsAppService : SettingManagementAppServiceBase, IEmailSettingsAppService { … }
+
+[Authorize(SettingManagementPermissions.TimeZone)]
+public class TimeZoneSettingsAppService : SettingManagementAppServiceBase, ITimeZoneSettingsAppService { … }
+```
+
+That keeps authorization consistent whether the app service is invoked over HTTP **or** in-process
+(other ABP modules call them via DI without going through MVC).
+
+## Consuming the controllers
+
+Three first-class consumers exist:
+
+- **`Volo.Abp.SettingManagement.HttpApi.Client`** — the dynamic C# proxy package. Adding it to a
+  client project gives you typed `IEmailSettingsAppService` / `ITimeZoneSettingsAppService`
+  proxies that speak the routes above.
+- **JavaScript / TypeScript proxies** — generated from the abp.io application configuration
+  endpoint.
+- **The Web (MVC) and Blazor settings menus** in `Volo.Abp.SettingManagement.Web` /
+  `Volo.Abp.SettingManagement.Blazor`, which call the same interfaces.
+
+## Wiring it into an ASP.NET Core host
+
+Add the HTTP API module to your host's module dependency graph:
+
+```csharp
+[DependsOn(
+    typeof(AbpSettingManagementHttpApiModule),
+    typeof(AbpSettingManagementApplicationModule),     // implementation
+    typeof(AbpSettingManagementEntityFrameworkCoreModule)
+)]
+public class MyHostModule : AbpModule
+{
+}
+```
+
+The controllers register themselves via `AddApplicationPartIfNotExists`. Routes are picked up by
+ASP.NET Core's conventional routing — there is no extra `MapControllers()` glue beyond the
+standard ABP host wiring.
+
+### Swagger grouping
+
+Because both controllers carry `[RemoteService(Name = "AbpSettingManagement")]`, Swagger groups
+their endpoints under a single tag. Multi-document hosts often expose this tag as its own document
+so SaaS admins can integrate the email + timezone editors without scrolling through the rest of
+the API surface.
+
+## Error model
+
+The controllers propagate the standard ABP error envelope:
+
+| HTTP status | Cause |
+| --- | --- |
+| 401 | Caller is anonymous |
+| 403 | Caller lacks `SettingManagement.Emailing` / `SettingManagement.TimeZone` |
+| 400 | Validation error on `UpdateEmailSettingsDto` (e.g. `SmtpPort` outside `1..65535`) |
+| 403 | The current tenant has `SettingManagement.Enable` or `AllowChangingEmailSettings` off |
+
+`SendTestEmailAsync` also returns a `UserFriendlyException` ("MailSendingFailed") rendered as
+plain HTTP 403/500 with the localized message — useful for showing inline form errors next to the
+"Send test email" button in the UI.
+
+## Client proxies
+
+The companion package `Volo.Abp.SettingManagement.HttpApi.Client` registers dynamic
+`IEmailSettingsAppService` / `ITimeZoneSettingsAppService` implementations backed by
+`IHttpClientFactory` and `AbpRemoteServiceOptions`. Adding it to a microservice or a Blazor
+WebAssembly project gives you the same typed interfaces as the in-process server:
+
+```csharp
+[DependsOn(typeof(AbpSettingManagementHttpApiClientModule))]
+public class MyMicroserviceModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpRemoteServiceOptions>(options =>
+        {
+            options.RemoteServices["AbpSettingManagement"] =
+                new RemoteServiceConfiguration("https://admin.contoso.com/");
+        });
+    }
+}
+```
+
+The remote service name `"AbpSettingManagement"` matches the `RemoteServiceName` constant the
+controllers declare, so the client knows which base URL to use without any further wiring.
+
+## Where to go next
+
+- App service & DTOs: [`Application`](/modules/settings/setting-management-application)
+- Persistence: [`EntityFrameworkCore`](/modules/settings/setting-management-ef-core) ·
+  [`MongoDB`](/modules/settings/setting-management-mongodb)
+- Domain internals: [`Volo.Abp.SettingManagement.Domain`](/modules/settings/setting-management-domain)

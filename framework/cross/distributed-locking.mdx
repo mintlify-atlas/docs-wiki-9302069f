@@ -1,0 +1,382 @@
+---
+title: "Volo.Abp.DistributedLocking"
+sidebarTitle: "Distributed Locking"
+description: "A minimal IAbpDistributedLock contract with three pluggable implementations — an in-process fallback, the Medallion.Threading bridge for SQL/Redis/Azure, and a Dapr binding."
+---
+
+## Purpose
+
+`Volo.Abp.DistributedLocking` defines a tiny `IAbpDistributedLock` contract — try to acquire a
+named lock, return a disposable handle, release on disposal — and three implementations:
+
+| Package | Implementation | Backend | When to pick |
+| --- | --- | --- | --- |
+| `Volo.Abp.DistributedLocking.Abstractions` | `LocalAbpDistributedLock` | Process-local `KeyedLock` (an async-aware reentrant primitive). | Single-instance deployments; tests. |
+| `Volo.Abp.DistributedLocking` | `MedallionAbpDistributedLock` | `Medallion.Threading.IDistributedLockProvider` (SQL Server, PostgreSQL, MySQL, Redis, ZooKeeper, Azure Blob, FileSystem). | Multi-instance production. Choose the provider's NuGet that matches your infra. |
+| `Volo.Abp.DistributedLocking.Dapr` | `DaprAbpDistributedLock` | Dapr's distributed-lock building block. | Dapr sidecar-based deployments. |
+| `Volo.Abp.DistributedLocking.Abstractions` | `NullAbpDistributedLock` | No-op. | Useful when you want lock-shaped code paths but no actual locking (tests, single-tenant CLI tools). |
+
+The contract is intentionally minimal: a lock has a **name**, an optional **timeout**, and a
+**cancellation token**. Anything richer (renewal, fencing tokens, fairness) is provider-specific
+and reachable through the underlying handle.
+
+## Abstractions
+
+### `IAbpDistributedLock`
+
+```csharp framework/src/Volo.Abp.DistributedLocking.Abstractions/Volo/Abp/DistributedLocking/IAbpDistributedLock.cs
+public interface IAbpDistributedLock
+{
+    /// <summary>
+    /// Tries to acquire a named lock.
+    /// Returns a disposable object to release the lock.
+    /// It is suggested to use this method within a using block.
+    /// Returns null if the lock could not be handled.
+    /// </summary>
+    Task<IAbpDistributedLockHandle?> TryAcquireAsync(
+        string name,
+        TimeSpan timeout = default,
+        CancellationToken cancellationToken = default
+    );
+}
+```
+
+### `IAbpDistributedLockHandle`
+
+```csharp framework/src/Volo.Abp.DistributedLocking.Abstractions/Volo/Abp/DistributedLocking/IAbpDistributedLockHandle.cs
+public interface IAbpDistributedLockHandle : IAsyncDisposable { }
+```
+
+The handle is `IAsyncDisposable` so providers that need to release locks over the network
+(Redis, SQL, Dapr) can do so without forcing `.GetAwaiter().GetResult()` in a `Dispose()`.
+
+### Options — `AbpDistributedLockOptions`
+
+```csharp framework/src/Volo.Abp.DistributedLocking.Abstractions/Volo/Abp/DistributedLocking/AbpDistributedLockOptions.cs
+public class AbpDistributedLockOptions
+{
+    /// <summary>
+    /// DistributedLock key prefix.
+    /// </summary>
+    public string KeyPrefix  { get; set; }
+
+    public AbpDistributedLockOptions()
+    {
+        KeyPrefix = "";
+    }
+}
+```
+
+The only option is a key prefix — applied by `DistributedLockKeyNormalizer` before every
+acquisition so apps sharing a backend (e.g. one SQL server) cannot collide:
+
+```csharp framework/src/Volo.Abp.DistributedLocking.Abstractions/Volo/Abp/DistributedLocking/DistributedLockKeyNormalizer.cs
+public class DistributedLockKeyNormalizer : IDistributedLockKeyNormalizer, ITransientDependency
+{
+    protected AbpDistributedLockOptions Options { get; }
+
+    public DistributedLockKeyNormalizer(IOptions<AbpDistributedLockOptions> options)
+    {
+        Options = options.Value;
+    }
+
+    public virtual string NormalizeKey(string name)
+    {
+        return $"{Options.KeyPrefix}{name}";
+    }
+}
+```
+
+## `LocalAbpDistributedLock` — the in-process fallback
+
+`Volo.Abp.DistributedLocking.Abstractions` registers this implementation as
+`ISingletonDependency` so the contract is **always satisfiable** even without a provider package:
+
+```csharp framework/src/Volo.Abp.DistributedLocking.Abstractions/Volo/Abp/DistributedLocking/LocalAbpDistributedLock.cs
+public class LocalAbpDistributedLock : IAbpDistributedLock, ISingletonDependency
+{
+    protected IDistributedLockKeyNormalizer DistributedLockKeyNormalizer { get; }
+
+    public LocalAbpDistributedLock(IDistributedLockKeyNormalizer distributedLockKeyNormalizer)
+    {
+        DistributedLockKeyNormalizer = distributedLockKeyNormalizer;
+    }
+
+    public async Task<IAbpDistributedLockHandle?> TryAcquireAsync(
+        string name,
+        TimeSpan timeout = default,
+        CancellationToken cancellationToken = default)
+    {
+        Check.NotNullOrWhiteSpace(name, nameof(name));
+        var key = DistributedLockKeyNormalizer.NormalizeKey(name);
+        var disposable = await KeyedLock.TryLockAsync(key, timeout, cancellationToken);
+        if (disposable == null)
+        {
+            return null;
+        }
+        return new LocalAbpDistributedLockHandle(disposable);
+    }
+}
+```
+
+```csharp framework/src/Volo.Abp.DistributedLocking.Abstractions/Volo/Abp/DistributedLocking/LocalAbpDistributedLockHandle.cs
+public class LocalAbpDistributedLockHandle : IAbpDistributedLockHandle
+{
+    private readonly IDisposable _disposable;
+    public LocalAbpDistributedLockHandle(IDisposable disposable) { _disposable = disposable; }
+    public ValueTask DisposeAsync() { _disposable.Dispose(); return default; }
+}
+```
+
+`KeyedLock.TryLockAsync` from `Volo.Abp.Threading` is a per-key `SemaphoreSlim` pool — fast, but
+limited to one process. Two app instances behind a load balancer will each acquire their own
+"lock" simultaneously, so this is **not** safe for multi-instance deployments.
+
+### Null implementation
+
+```csharp framework/src/Volo.Abp.DistributedLocking.Abstractions/Volo/Abp/DistributedLocking/NullAbpDistributedLock.cs
+public class NullAbpDistributedLock : IAbpDistributedLock
+{
+    public Task<IAbpDistributedLockHandle?> TryAcquireAsync(string name,
+        TimeSpan timeout = default, CancellationToken cancellationToken = default)
+    {
+        return Task.FromResult<IAbpDistributedLockHandle?>(
+            new LocalAbpDistributedLockHandle(NullDisposable.Instance));
+    }
+}
+```
+
+Not registered by default — opt in explicitly when you want every `TryAcquireAsync` to succeed
+immediately (e.g. tests that should never block).
+
+## `MedallionAbpDistributedLock` — production default
+
+The `Volo.Abp.DistributedLocking` package depends on
+[Medallion.Threading](https://github.com/madelson/DistributedLock) (`Medallion.Threading.IDistributedLockProvider`).
+The implementation replaces `LocalAbpDistributedLock` via `[Dependency(ReplaceServices = true)]`:
+
+```csharp framework/src/Volo.Abp.DistributedLocking/Volo/Abp/DistributedLocking/MedallionAbpDistributedLock.cs
+[Dependency(ReplaceServices = true)]
+public class MedallionAbpDistributedLock : IAbpDistributedLock, ITransientDependency
+{
+    protected IDistributedLockProvider DistributedLockProvider { get; }
+    protected ICancellationTokenProvider CancellationTokenProvider { get; }
+    protected IDistributedLockKeyNormalizer DistributedLockKeyNormalizer { get; }
+
+    public MedallionAbpDistributedLock(
+        IDistributedLockProvider distributedLockProvider,
+        ICancellationTokenProvider cancellationTokenProvider,
+        IDistributedLockKeyNormalizer distributedLockKeyNormalizer)
+    { ... }
+
+    public async Task<IAbpDistributedLockHandle?> TryAcquireAsync(
+        string name,
+        TimeSpan timeout = default,
+        CancellationToken cancellationToken = default)
+    {
+        Check.NotNullOrWhiteSpace(name, nameof(name));
+        var key = DistributedLockKeyNormalizer.NormalizeKey(name);
+
+        CancellationTokenProvider.FallbackToProvider(cancellationToken);
+
+        var handle = await DistributedLockProvider.TryAcquireLockAsync(
+            key,
+            timeout,
+            CancellationTokenProvider.FallbackToProvider(cancellationToken)
+        );
+
+        if (handle == null) return null;
+        return new MedallionAbpDistributedLockHandle(handle);
+    }
+}
+```
+
+```csharp framework/src/Volo.Abp.DistributedLocking/Volo/Abp/DistributedLocking/MedallionAbpDistributedLockHandle.cs
+public class MedallionAbpDistributedLockHandle : IAbpDistributedLockHandle
+{
+    public IDistributedSynchronizationHandle Handle { get; }
+    public MedallionAbpDistributedLockHandle(IDistributedSynchronizationHandle handle) { ... }
+    public ValueTask DisposeAsync() => Handle.DisposeAsync();
+}
+```
+
+The Handle property is **public** on purpose — the
+`AbpDistributedLockHandleExtensions.ToDistributedSynchronizationHandle()` extension exposes it,
+so advanced callers can use Medallion's APIs (renew, fork tokens, …):
+
+```csharp framework/src/Volo.Abp.DistributedLocking/Volo/Abp/DistributedLocking/AbpDistributedLockHandleExtensions.cs
+public static IDistributedSynchronizationHandle ToDistributedSynchronizationHandle(
+    this IAbpDistributedLockHandle handle)
+{
+    return handle.As<MedallionAbpDistributedLockHandle>().Handle;
+}
+```
+
+### Picking a Medallion provider
+
+`Volo.Abp.DistributedLocking` does not bundle a backend — you must register one
+`IDistributedLockProvider`. Examples:
+
+```csharp
+// Redis (StackExchange.Redis)
+using Medallion.Threading.Redis;
+
+[DependsOn(typeof(AbpDistributedLockingModule))]
+public class MyHostModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var connectionString = context.Services.GetConfiguration()["Redis:Configuration"];
+        var redis = ConnectionMultiplexer.Connect(connectionString!);
+
+        context.Services.AddSingleton<IDistributedLockProvider>(
+            _ => new RedisDistributedSynchronizationProvider(redis.GetDatabase()));
+    }
+}
+```
+
+```csharp
+// SQL Server
+using Medallion.Threading.SqlServer;
+
+context.Services.AddSingleton<IDistributedLockProvider>(
+    _ => new SqlDistributedSynchronizationProvider(connectionString));
+```
+
+```csharp
+// PostgreSQL — advisory locks; works across pgBouncer in session mode
+using Medallion.Threading.Postgres;
+
+context.Services.AddSingleton<IDistributedLockProvider>(
+    _ => new PostgresDistributedSynchronizationProvider(connectionString));
+```
+
+## `DaprAbpDistributedLock` — Dapr building block
+
+`Volo.Abp.DistributedLocking.Dapr` swaps the default with a `DaprClient.Lock`-backed
+implementation:
+
+```csharp framework/src/Volo.Abp.DistributedLocking.Dapr/Volo/Abp/DistributedLocking/Dapr/DaprAbpDistributedLock.cs
+[Dependency(ReplaceServices = true)]
+public class DaprAbpDistributedLock : IAbpDistributedLock, ITransientDependency
+{
+    protected IAbpDaprClientFactory DaprClientFactory { get; }
+    protected AbpDistributedLockDaprOptions DistributedLockDaprOptions { get; }
+    protected IDistributedLockKeyNormalizer DistributedLockKeyNormalizer { get; }
+
+    public async Task<IAbpDistributedLockHandle?> TryAcquireAsync(
+        string name, TimeSpan timeout = default, CancellationToken cancellationToken = default)
+    {
+        name = DistributedLockKeyNormalizer.NormalizeKey(name);
+
+        var daprClient = await DaprClientFactory.CreateAsync();
+        var lockResponse = await daprClient.Lock(
+            DistributedLockDaprOptions.StoreName,
+            name,
+            DistributedLockDaprOptions.Owner ?? Guid.NewGuid().ToString(),
+            (int)DistributedLockDaprOptions.DefaultExpirationTimeout.TotalSeconds,
+            cancellationToken);
+
+        if (lockResponse == null || !lockResponse.Success) return null;
+        return new DaprAbpDistributedLockHandle(lockResponse);
+    }
+}
+```
+
+```csharp framework/src/Volo.Abp.DistributedLocking.Dapr/Volo/Abp/DistributedLocking/Dapr/AbpDistributedLockDaprOptions.cs
+public class AbpDistributedLockDaprOptions
+{
+    public string StoreName { get; set; } = default!;
+    public string? Owner { get; set; }
+    public TimeSpan DefaultExpirationTimeout { get; set; }
+
+    public AbpDistributedLockDaprOptions()
+    {
+        DefaultExpirationTimeout = TimeSpan.FromMinutes(2);
+    }
+}
+```
+
+| Option | Effect |
+| --- | --- |
+| `StoreName` | The Dapr `lockstore` component name (e.g. `redis-lock`). **Required**. |
+| `Owner` | Identifier used by Dapr to track lock ownership. When `null`, ABP passes a fresh `Guid` per call — meaning the same logical caller cannot "re-enter" the lock. Set to a stable string per pod/process if you need ownership semantics. |
+| `DefaultExpirationTimeout` | Server-side TTL on the lock — protects against crashed callers. Default 2 minutes. |
+
+The Dapr `TryLockResponse` returns `Success = false` if the lock is currently held; the handle's
+`DisposeAsync` calls back into Dapr to release.
+
+## Pipeline summary
+
+```mermaid
+flowchart TB
+    Caller["Caller<br/>TryAcquireAsync(\"my-job\", 5s)"]
+    Caller --> Norm["DistributedLockKeyNormalizer.NormalizeKey<br/>=> {Prefix}my-job"]
+    Norm -->|"LocalAbpDistributedLock"| KL[KeyedLock.TryLockAsync]
+    Norm -->|"MedallionAbpDistributedLock"| Med[IDistributedLockProvider.TryAcquireLockAsync]
+    Norm -->|"DaprAbpDistributedLock"| Dapr[DaprClient.Lock]
+    KL --> Handle1[LocalAbpDistributedLockHandle]
+    Med --> Handle2[MedallionAbpDistributedLockHandle]
+    Dapr --> Handle3[DaprAbpDistributedLockHandle]
+```
+
+## Usage
+
+```csharp
+public class ScheduledRollupJob : IAsyncBackgroundJob<RollupJobArgs>, ITransientDependency
+{
+    private readonly IAbpDistributedLock _lock;
+    private readonly IRepository<Aggregate> _repo;
+
+    public ScheduledRollupJob(IAbpDistributedLock @lock, IRepository<Aggregate> repo)
+    {
+        _lock = @lock; _repo = repo;
+    }
+
+    public async Task ExecuteAsync(RollupJobArgs args)
+    {
+        await using var handle = await _lock.TryAcquireAsync(
+            name:    $"rollup:{args.TenantId}",
+            timeout: TimeSpan.FromSeconds(0));
+
+        if (handle is null)
+        {
+            // another node holds the lock — skip this run
+            return;
+        }
+
+        var rows = await _repo.GetListAsync(x => x.TenantId == args.TenantId);
+        // … do exclusive work …
+    }
+}
+```
+
+Important properties of this contract:
+
+- **`TryAcquireAsync` never throws on "already held"** — it returns `null`. Use `null` as the
+  signal to back off. (`AcquireAsync` is not part of the contract — if you need a blocking
+  wait, pass a positive `timeout`.)
+- **Always `await using`.** A synchronous `using` block compiles, but for Medallion and Dapr
+  handles the actual release goes over the network; only `DisposeAsync` waits for it.
+- **The handle is not `null`-safe**. Check the result explicitly before calling
+  `await using` patterns that don't tolerate `null`:
+
+  ```csharp
+  var handle = await _lock.TryAcquireAsync("k");
+  if (handle is null) return;
+  await using (handle) { … }
+  ```
+
+<Tip>
+A common bug: registering both `MedallionAbpDistributedLock` (via referencing
+`Volo.Abp.DistributedLocking`) **and** `DaprAbpDistributedLock` (via
+`Volo.Abp.DistributedLocking.Dapr`) in the same host. Both carry
+`[Dependency(ReplaceServices = true)]`; only the last one registered wins, which is
+order-dependent. Pick exactly one in production.
+</Tip>
+
+<Info>
+The `Volo.Abp.DistributedLocking` package `DependsOn(typeof(AbpDistributedLockingAbstractionsModule), typeof(AbpThreadingModule))` and contains *only* the Medallion implementation — it does not pull
+any Medallion provider. Add the provider NuGet you need (`Medallion.Threading.Redis`,
+`Medallion.Threading.SqlServer`, …) and register its `IDistributedLockProvider` yourself.
+</Info>

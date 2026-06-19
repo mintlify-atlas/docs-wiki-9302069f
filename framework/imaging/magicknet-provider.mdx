@@ -1,0 +1,339 @@
+---
+title: "Magick.NET Provider — ImageMagick Resize and Compress"
+sidebarTitle: "MagickNet"
+description: "How Volo.Abp.Imaging.MagickNet wraps ImageMagick (Magick.NET) to ship a full IImageResizerContributor with seven resize modes plus IImageCompressorContributor with optimal and lossless tuning."
+---
+
+## Overview
+
+`Volo.Abp.Imaging.MagickNet` plugs the
+[Magick.NET](https://github.com/dlemstra/Magick.NET) wrapper around ImageMagick
+into ABP's [imaging abstractions](/framework/imaging/imaging-abstractions). It
+is the most feature-rich provider: full coverage of
+`ImageResizeMode.{None,Stretch,Pad,BoxPad,Max,Min,Crop}`, six MIME types, plus
+ImageMagick's `ImageOptimizer` for compression.
+
+| File | Role |
+| --- | --- |
+| `AbpImagingMagickNetModule.cs` | `AbpModule` depending on `AbpImagingAbstractionsModule`. |
+| `MagickNetCompressOptions.cs` | `OptimalCompression`, `IgnoreUnsupportedFormats`, `Lossless`. |
+| `MagickImageResizerContributor.cs` | Full `IImageResizerContributor` with all seven resize modes. |
+| `MagickImageCompressorContributor.cs` | `IImageCompressorContributor` using `ImageOptimizer`. |
+
+## `AbpImagingMagickNetModule`
+
+```csharp
+[DependsOn(typeof(AbpImagingAbstractionsModule))]
+public class AbpImagingMagickNetModule : AbpModule
+{
+}
+```
+
+Empty — registrations come from `ITransientDependency` on the contributors.
+
+## `MagickNetCompressOptions`
+
+```csharp
+public class MagickNetCompressOptions
+{
+    public bool OptimalCompression       { get; set; }
+    public bool IgnoreUnsupportedFormats { get; set; }
+    public bool Lossless                 { get; set; }
+}
+```
+
+| Property | Default | Mapped to |
+| --- | --- | --- |
+| `OptimalCompression` | `false` | `ImageOptimizer.OptimalCompression`. Trades CPU for smaller output. |
+| `IgnoreUnsupportedFormats` | `false` | `ImageOptimizer.IgnoreUnsupportedFormats`. If `false`, an unsupported file causes an exception; if `true`, it is silently skipped. |
+| `Lossless` | `false` | Selects between `ImageOptimizer.LosslessCompress` (when `true`) and `Compress` (when `false`). |
+
+Typical production setup:
+
+```csharp
+Configure<MagickNetCompressOptions>(o =>
+{
+    o.OptimalCompression       = true;
+    o.IgnoreUnsupportedFormats = true;
+    o.Lossless                 = false;    // accept lossy gains for JPEG
+});
+```
+
+## `MagickImageCompressorContributor`
+
+### Supported MIME types
+
+```csharp
+protected virtual bool CanCompress(string? mimeType)
+{
+    return mimeType switch {
+        MimeTypes.Image.Jpeg => true,
+        MimeTypes.Image.Png  => true,
+        MimeTypes.Image.Gif  => true,
+        _ => false
+    };
+}
+```
+
+Note that WebP is **not** in the list — `ImageOptimizer` does not handle WebP.
+If your pipeline includes WebP, layer the
+[ImageSharp compressor](/framework/imaging/imagesharp-provider) on top.
+
+### Compression pipeline
+
+```csharp
+public MagickImageCompressorContributor(IOptions<MagickNetCompressOptions> options)
+{
+    Options = options.Value;
+    Optimizer = new ImageOptimizer
+    {
+        OptimalCompression       = Options.OptimalCompression,
+        IgnoreUnsupportedFormats = Options.IgnoreUnsupportedFormats
+    };
+}
+```
+
+The `ImageOptimizer` instance is built once per request (the contributor is
+transient) and reused for both stream and byte-array overloads:
+
+```csharp
+public virtual async Task<ImageCompressResult<Stream>> TryCompressAsync(
+    Stream stream, string? mimeType = null,
+    CancellationToken cancellationToken = default)
+{
+    if (!string.IsNullOrWhiteSpace(mimeType) && !CanCompress(mimeType))
+        return new ImageCompressResult<Stream>(stream, ImageProcessState.Unsupported);
+
+    var memoryStream = await stream.CreateMemoryStreamAsync(cancellationToken: cancellationToken);
+
+    if (!Optimizer.IsSupported(memoryStream))
+        return new ImageCompressResult<Stream>(stream, ImageProcessState.Unsupported);
+
+    if (Compress(memoryStream))
+        return new ImageCompressResult<Stream>(memoryStream, ImageProcessState.Done);
+
+    memoryStream.Dispose();
+    return new ImageCompressResult<Stream>(stream, ImageProcessState.Canceled);
+}
+
+protected virtual bool Compress(Stream stream)
+{
+    return Options.Lossless
+        ? Optimizer.LosslessCompress(stream)
+        : Optimizer.Compress(stream);
+}
+```
+
+* **`Optimizer.IsSupported(stream)`** double-checks format detection: even if
+  the MIME passed the first gate, ImageOptimizer may still refuse the file. In
+  that case the contributor returns `Unsupported` and the orchestrator tries
+  the next contributor.
+* **Return value of `Compress`/`LosslessCompress`** — Magick.NET returns
+  `false` when no improvement was achievable; the contributor maps that to
+  `ImageProcessState.Canceled` and disposes the working memory stream so the
+  caller still has its original input.
+
+## `MagickImageResizerContributor`
+
+### Supported MIME types
+
+```csharp
+protected virtual bool CanResize(string mimeType)
+{
+    return mimeType.ToLowerInvariant() switch {
+        MimeTypes.Image.Jpeg => true,
+        MimeTypes.Image.Png  => true,
+        MimeTypes.Image.Gif  => true,
+        MimeTypes.Image.Bmp  => true,
+        MimeTypes.Image.Tiff => true,
+        MimeTypes.Image.Webp => true,
+        _ => false
+    };
+}
+```
+
+Plus a `MagickFormat`-based check used when the caller did not pass a MIME and
+ImageMagick had to detect it:
+
+```csharp
+protected virtual bool CanResize(MagickFormat format)
+{
+    return format switch {
+        MagickFormat.Jpeg => true,
+        MagickFormat.Png  => true,
+        MagickFormat.Gif  => true,
+        MagickFormat.Bmp  => true,
+        MagickFormat.Tiff => true,
+        MagickFormat.WebP => true,
+        _ => false
+    };
+}
+```
+
+All six common web formats are supported for resize.
+
+### Resize-mode dispatch
+
+```csharp
+protected virtual void ApplyResizeMode(MagickImage image, ImageResizeArgs resizeArgs)
+{
+    switch (resizeArgs.Mode)
+    {
+        case ImageResizeMode.None:    ResizeModeNone(image, resizeArgs); break;
+        case ImageResizeMode.Stretch: ResizeStretch(image, resizeArgs);  break;
+        case ImageResizeMode.Pad:     ResizePad(image, resizeArgs);      break;
+        case ImageResizeMode.BoxPad:  ResizeBoxPad(image, resizeArgs);   break;
+        case ImageResizeMode.Max:     ResizeMax(image, resizeArgs);      break;
+        case ImageResizeMode.Min:     ResizeMin(image, resizeArgs);      break;
+        case ImageResizeMode.Crop:    ResizeCrop(image, resizeArgs);     break;
+        default:
+            throw new NotSupportedException("Resize mode " + resizeArgs.Mode + "is not supported!");
+    }
+}
+```
+
+Each mode has its own protected `virtual` implementation so subclasses can
+override individual modes without rewriting the whole pipeline. The mode
+semantics match the [abstractions documentation](/framework/imaging/imaging-abstractions#resize-modes).
+
+### Aspect-ratio derivation
+
+Magick.NET fills missing dimensions from the source aspect:
+
+```csharp
+protected virtual uint GetTargetHeight(ImageResizeArgs resizeArgs,
+                                       uint min, uint sourceWidth, uint sourceHeight)
+{
+    if (resizeArgs.Height == 0 && resizeArgs.Width > 0)
+    {
+        return (uint) Math.Max(min, Math.Round(sourceHeight * resizeArgs.Width / (float)sourceWidth));
+    }
+    return resizeArgs.Height;
+}
+
+protected virtual uint GetTargetWidth(ImageResizeArgs resizeArgs,
+                                      uint min, uint sourceWidth, uint sourceHeight)
+{
+    if (resizeArgs.Width == 0 && resizeArgs.Height > 0)
+    {
+        return (uint) Math.Max(min, Math.Round(sourceWidth * resizeArgs.Height / (float)sourceHeight));
+    }
+    return resizeArgs.Width;
+}
+```
+
+So `ImageResizeArgs(width: 800)` with a 4000×3000 source returns 800×600 —
+unlike the [SkiaSharp contributor](/framework/imaging/skiasharp-provider), which
+needs both dimensions.
+
+### Sample mode implementations
+
+`Stretch`:
+
+```csharp
+protected virtual void ResizeStretch(IMagickImage image, ImageResizeArgs resizeArgs)
+{
+    var sourceWidth  = image.Width;
+    var sourceHeight = image.Height;
+
+    image.Resize(
+        new MagickGeometry(
+            GetTargetWidth (resizeArgs, Min, sourceWidth, sourceHeight),
+            GetTargetHeight(resizeArgs, Min, sourceWidth, sourceHeight))
+        {
+            IgnoreAspectRatio = true
+        });
+}
+```
+
+`Crop`:
+
+```csharp
+protected virtual void ResizeCrop(MagickImage image, ImageResizeArgs resizeArgs)
+{
+    var sourceWidth  = image.Width;
+    var sourceHeight = image.Height;
+
+    var targetWidth  = GetTargetWidth (resizeArgs, Min, sourceWidth, sourceHeight);
+    var targetHeight = GetTargetHeight(resizeArgs, Min, sourceWidth, sourceHeight);
+
+    image.Extent(targetWidth, targetHeight, Gravity.Center, MagickColors.Transparent);
+    image.Crop(
+        new MagickGeometry(targetWidth, targetHeight) { IgnoreAspectRatio = true },
+        Gravity.Center);
+}
+```
+
+`Pad` uses centred extent with transparent fill after a percentage-based
+calculation that preserves aspect ratio:
+
+```csharp
+var percentHeight = CalculatePercent(sourceHeight, targetHeight);
+var percentWidth  = CalculatePercent(sourceWidth,  targetWidth);
+
+if (percentHeight < percentWidth)
+    newWidth  = (uint)Math.Round(sourceWidth  * percentHeight);
+else
+    newHeight = (uint)Math.Round(sourceHeight * percentWidth);
+
+image.Resize(newWidth, newHeight);
+image.Extent(targetWidth, targetHeight, Gravity.Center, MagickColors.Transparent);
+```
+
+These are the closest 1:1 match to ABP's abstraction modes among the three
+providers — Magick.NET is the safe choice when you need predictable mode
+behaviour.
+
+## Native dependency
+
+Magick.NET ships ImageMagick's native binary. Typical NuGet package names are
+`Magick.NET-Q8-AnyCPU` (8-bit quantum) or `Magick.NET-Q16-AnyCPU` (16-bit
+quantum, sufficient for HDR/medical). Linux containers may need
+`libgomp1` and `libfontconfig1`. The package self-loads the right `runtimes/*`
+binary at runtime.
+
+If you see `DllNotFoundException: Magick.NET-Q*-x64.Native` at startup, this
+is the cause.
+
+## Wiring example
+
+```csharp
+[DependsOn(
+    typeof(AbpImagingAbstractionsModule),
+    typeof(AbpImagingMagickNetModule))]
+public class MyModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<ImageResizeOptions>(o => o.DefaultResizeMode = ImageResizeMode.Crop);
+
+        Configure<MagickNetCompressOptions>(o =>
+        {
+            o.OptimalCompression       = true;
+            o.IgnoreUnsupportedFormats = true;
+        });
+    }
+}
+```
+
+Both contributors are now active — `IImageResizer.ResizeAsync` honours the
+mode argument with proper aspect-ratio handling, and `IImageCompressor.CompressAsync`
+calls `ImageOptimizer.Compress` (or `LosslessCompress` if you flipped the
+option).
+
+## Choosing Magick.NET
+
+| Use Magick.NET when | Avoid Magick.NET when |
+| --- | --- |
+| You need every `ImageResizeMode` to do what its name says. | You can't ship native binaries (e.g. AOT WebAssembly). |
+| Your input includes GIF, BMP or TIFF. | You already depend on ImageSharp for compression and want a single library. |
+| You want `OptimalCompression` and lossless toggles built-in. | You need WebP compression (only resize, not compress, is supported). |
+
+## Related pages
+
+* [Imaging abstractions](/framework/imaging/imaging-abstractions) — interfaces
+  and mode semantics this provider implements faithfully.
+* [ImageSharp provider](/framework/imaging/imagesharp-provider) — managed
+  alternative with WebP compression.
+* [SkiaSharp provider](/framework/imaging/skiasharp-provider) — fastest
+  resize-only alternative.

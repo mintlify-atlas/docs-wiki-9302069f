@@ -1,0 +1,289 @@
+---
+title: "CMS Kit entities"
+sidebarTitle: "CMS Kit entities"
+description: "Reference for the Volo.CmsKit.Domain aggregate roots and child entities — Page, Comment, Tag, EntityTag, UserReaction, Rating, MediaDescriptor, MenuItem, GlobalResource, UserMarkedItem and CmsUser."
+icon: "newspaper"
+keywords:
+  - "CMS Kit"
+  - "Page entity"
+  - "Comment entity"
+  - "Tag entity"
+  - "EntityTag"
+  - "UserReaction"
+  - "Rating entity"
+  - "MediaDescriptor"
+  - "MenuItem"
+  - "CmsUser"
+---
+
+The **CMS Kit** module (`Volo.CmsKit`) bundles a set of reusable content-management aggregates that any ABP module can opt into via *entity-type definitions* (a string-keyed registry that decides which entities can be commented on, tagged, rated, reacted to, etc.).
+
+This page documents every domain aggregate / child entity in [`modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/`](https://github.com/abpframework/abp/tree/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit). Blog and BlogPost are documented on the [Blogging entities](./blogging-entities.mdx) page.
+
+## Aggregate overview
+
+```mermaid
+flowchart LR
+    Page
+    Tag[Tag] -- 1..* --> ET[EntityTag]
+    Comment[Comment] -- 0..1 --> Comment
+    UserReaction
+    Rating
+    MediaDescriptor
+    MenuItem -- 0..1 --> MenuItem
+    GlobalResource
+    UserMarkedItem
+    CmsUser
+```
+
+The recurring pattern is `EntityType` (string) + `EntityId` (string). CMS Kit is *polymorphic*: by registering a `CommentEntityTypeDefinition("Article")` an `Article` aggregate in another module immediately becomes commentable, taggable, rateable, etc.
+
+## `Page`
+
+[`Pages/Page.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/Pages/Page.cs):
+
+```csharp
+public class Page : FullAuditedAggregateRoot<Guid>, IMultiTenant, IHasEntityVersion
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `TenantId` | `Guid?` | |
+| `Title` | `string` | Required. |
+| `Slug` | `string` | Unique per tenant (enforced by `PageManager`). |
+| `Content` | `string` | HTML / Markdown body. |
+| `Script` | `string` | Inline JS rendered at the bottom of the page (sanitised). |
+| `Style` | `string` | Inline CSS. |
+| `IsHomePage` | `bool` | At most one homepage per tenant (`MultipleHomePageException` otherwise). |
+| `EntityVersion` | `int` | |
+| `LayoutName` | `string` | Razor layout used to render the page. |
+| `Status` | `PageStatus` (`Draft`, `Published`, `WaitingForReview`) | |
+
+Behavioural setters: `SetTitle`, `SetContent`, `SetScript`, `SetStyle`, `SetLayoutName`, `SetStatus`. `PageSlugAlreadyExistsException` is thrown when the manager detects a slug collision.
+
+## `Comment`
+
+[`Comments/Comment.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/Comments/Comment.cs):
+
+```csharp
+public class Comment : AggregateRoot<Guid>, IHasCreationTime, IMustHaveCreator, IMultiTenant
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `TenantId` | `Guid?` | |
+| `EntityType` | `string` | Registered through `ICommentEntityTypeDefinitionStore`. `EntityNotCommentableException` if not. |
+| `EntityId` | `string` | The id of the underlying record (string form so heterogeneous keys work). |
+| `Text` | `string` | Body. |
+| `RepliedCommentId` | `Guid?` | Self-referencing thread parent. |
+| `CreatorId` | `Guid` | Required (`IMustHaveCreator`). |
+| `CreationTime` | `DateTime` | |
+| `Url` | `string` | Page URL where the comment was posted — used for notification deeplinks. |
+| `IdempotencyToken` | `string` | Prevents duplicate posts. |
+| `IsApproved` | `bool?` | `null` = waiting, `true` = approved, `false` = rejected. |
+
+Behavioural methods:
+
+| Method | Effect |
+| --- | --- |
+| `SetText(string text)` | Mutates the comment body. |
+| `Approve()` | Sets `IsApproved = true`. |
+| `Reject()` | Sets `IsApproved = false`. |
+| `WaitForApproval()` | Resets `IsApproved` to `null`. |
+
+## `Tag` / `EntityTag`
+
+[`Tags/Tag.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/Tags/Tag.cs):
+
+```csharp
+public class Tag : FullAuditedAggregateRoot<Guid>, IMultiTenant
+{
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual string EntityType { get; protected set; }
+    public virtual string Name { get; protected set; }
+}
+```
+
+`EntityTag` (`Volo.CmsKit.Tags.EntityTag`) is the many-to-many bridge between a tag and the tagged entity:
+
+```csharp
+public class EntityTag : Entity, IMultiTenant
+{
+    public virtual Guid TagId { get; set; }
+    public virtual string EntityId { get; set; }
+    public virtual Guid? TenantId { get; set; }
+}
+```
+
+`TagAlreadyExistException` is thrown by `TagManager.CreateAsync` when `(EntityType, Name)` already exists for the tenant. `PopularTag` is a read DTO (not persisted) returned from `ITagRepository.GetPopularTagsAsync`.
+
+## `UserReaction`
+
+[`Reactions/UserReaction.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/Reactions/UserReaction.cs):
+
+```csharp
+public class UserReaction : BasicAggregateRoot<Guid>, IHasCreationTime, IMustHaveCreator, IMultiTenant
+{
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual string EntityType { get; protected set; }
+    public virtual string EntityId { get; protected set; }
+    public virtual string ReactionName { get; protected set; }
+    public virtual Guid CreatorId { get; set; }
+    public virtual DateTime CreationTime { get; set; }
+}
+```
+
+`ReactionName` is the icon key registered through `ReactionDefinition.Create("ThumbsUp", "👍")` etc. `EntityCantHaveReactionException` enforces opt-in via `ReactionEntityTypeDefinition`.
+
+## `Rating`
+
+[`Ratings/Rating.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/Ratings/Rating.cs):
+
+```csharp
+public class Rating : BasicAggregateRoot<Guid>, IHasCreationTime, IMustHaveCreator
+{
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual string EntityType { get; protected set; }
+    public virtual string EntityId { get; protected set; }
+    public virtual short StarCount { get; protected set; }
+    public virtual Guid CreatorId { get; set; }
+    public virtual DateTime CreationTime { get; set; }
+}
+```
+
+`SetStarCount(short)` validates `1 ≤ value ≤ 5`. `EntityCantHaveRatingException` is thrown when the entity type is not registered with `RatingEntityTypeDefinition`.
+
+## `MediaDescriptor`
+
+[`MediaDescriptors/MediaDescriptor.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/MediaDescriptors/MediaDescriptor.cs):
+
+```csharp
+public class MediaDescriptor : FullAuditedAggregateRoot<Guid>, IMultiTenant
+{
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual string EntityType { get; protected set; }
+    public virtual string Name { get; protected set; }
+    public virtual string MimeType { get; protected set; }
+    public virtual long Size { get; protected set; }
+}
+```
+
+`MediaDescriptor` is **metadata only** — the actual bytes are stored through an `IBlobContainer` selected by the registered [`MediaContainer`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/MediaDescriptors/MediaContainer.cs) class. `EntityCantHaveMediaException` enforces registration via `MediaDescriptorDefinition`.
+
+## `MenuItem`
+
+[`Menus/MenuItem.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/Menus/MenuItem.cs):
+
+```csharp
+public class MenuItem : AuditedAggregateRoot<Guid>, IMultiTenant
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `ParentId` | `Guid?` | Tree structure. |
+| `DisplayName` | `string` | |
+| `IsActive` | `bool` | |
+| `Url` | `string` | External URL. Mutually exclusive with `PageId`. |
+| `Icon` / `Target` / `ElementId` / `CssClass` | `string` | UI hints. |
+| `Order` | `int` | Sibling ordering. |
+| `PageId` | `Guid?` | If set, the menu item links to a CMS Page. |
+| `TenantId` | `Guid?` | |
+| `RequiredPermissionName` | `string` | Item is hidden when the permission is not granted. |
+
+`PageChangedHandler` keeps `Url` in sync when the linked page's slug changes.
+
+## `GlobalResource`
+
+[`GlobalResources/GlobalResource.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/GlobalResources/GlobalResource.cs):
+
+```csharp
+public class GlobalResource : AuditedAggregateRoot<Guid>, IMultiTenant
+{
+    public virtual string Name { get; private set; }
+    public virtual string Value { get; private set; }
+    public virtual Guid? TenantId { get; protected set; }
+}
+```
+
+Stores inline CSS/JS snippets injected into every CMS page header / footer. Names are usually `"global-styles"` and `"global-scripts"`. `SetValue(string value)` updates the body while leaving the `Name` immutable.
+
+## `UserMarkedItem`
+
+[`MarkedItems/UserMarkedItem.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/MarkedItems/UserMarkedItem.cs):
+
+```csharp
+public class UserMarkedItem : BasicAggregateRoot<Guid>, IHasCreationTime, IMustHaveCreator, IMultiTenant
+{
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual Guid CreatorId { get; set; }
+    public virtual DateTime CreationTime { get; set; }
+    public virtual string EntityId { get; protected set; }
+    public virtual string EntityType { get; protected set; }
+}
+```
+
+Bookmarks/favourites. The marker type is registered through `MarkedItemEntityTypeDefinition`. `EntityCannotBeMarkedException` is thrown when the type is not registered.
+
+## `CmsUser`
+
+[`Users/CmsUser.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/Users/CmsUser.cs):
+
+```csharp
+public class CmsUser : AggregateRoot<Guid>, IUser, IUpdateUserData
+{
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual string UserName { get; protected set; }
+    public virtual string Email { get; protected set; }
+    public virtual string Name { get; set; }
+    public virtual string Surname { get; set; }
+    public virtual bool IsActive { get; set; }
+    public virtual bool EmailConfirmed { get; protected set; }
+    public virtual string PhoneNumber { get; protected set; }
+    public virtual bool PhoneNumberConfirmed { get; protected set; }
+
+    public virtual bool Update(IUserData user);
+}
+```
+
+CMS Kit keeps its own *projection* of user data so the module can be deployed independently of `Volo.Abp.Identity`. `CmsUserSynchronizer` subscribes to `IdentityUserCreatedEto` / `Updated` / `Deleted` integration events and keeps the row up to date.
+
+## Entity-type definition stores
+
+For each polymorphic feature there is a corresponding store that lists *which* entity types support it:
+
+| Feature | Definition class | Default store |
+| --- | --- | --- |
+| Comments | `CommentEntityTypeDefinition` (via `Volo.CmsKit.Comments`) | `DefaultCommentEntityTypeDefinitionStore` |
+| Tags | `TagEntityTypeDefiniton` | `DefaultTagDefinitionStore` |
+| Reactions | `ReactionEntityTypeDefinition` | `DefaultReactionDefinitionStore` |
+| Ratings | `RatingEntityTypeDefinition` | `DefaultRatingEntityTypeDefinitionStore` |
+| Media descriptors | `MediaDescriptorDefinition` | `DefaultMediaDescriptorDefinitionStore` |
+| Marked items | `MarkedItemEntityTypeDefinition` | `DefaultMarkedItemDefinitionStore` |
+
+Definitions are registered through `CmsKit*Options.EntityTypes.Add(...)` in a module's `ConfigureServices` (see `CmsKitTagOptions`, `CmsKitReactionOptions`, `CmsKitRatingOptions`, `CmsKitMediaOptions`, `CmsKitMarkedItemOptions`).
+
+## EF Core mapping (selected tables)
+
+| Class | SQL table |
+| --- | --- |
+| `Page` | `CmsPages` |
+| `Comment` | `CmsComments` |
+| `Tag` | `CmsTags` |
+| `EntityTag` | `CmsEntityTags` |
+| `UserReaction` | `CmsUserReactions` |
+| `Rating` | `CmsRatings` |
+| `MediaDescriptor` | `CmsMediaDescriptors` |
+| `MenuItem` | `CmsMenuItems` |
+| `GlobalResource` | `CmsGlobalResources` |
+| `UserMarkedItem` | `CmsUserMarkedItems` |
+| `CmsUser` | `CmsUsers` |
+
+Table prefixes come from [`AbpCmsKitDbProperties`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Domain/Volo/CmsKit/AbpCmsKitDbProperties.cs).
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Blogging entities (Blog/BlogPost)" icon="signs-post" href="./blogging-entities" />
+  <Card title="CMS Kit endpoints" icon="plug" href="../api/cms-kit-endpoints" />
+  <Card title="Entities & aggregates" icon="cube" href="./entities-and-aggregates" />
+</CardGroup>

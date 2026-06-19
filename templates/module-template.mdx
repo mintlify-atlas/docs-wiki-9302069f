@@ -1,0 +1,429 @@
+---
+title: "Pluggable module template under templates/module"
+sidebarTitle: "Module Tmpl"
+description: "Walk through templates/module/aspnet-core: the 15 src projects (Domain, Application, HttpApi, EF Core, Mongo, Web, Blazor) plus the 8 host projects (HttpApi.Host, AuthServer, Web.Unified, Blazor variants) that produce a re-distributable ABP module."
+---
+
+`templates/module/` is the source template behind `abp new Acme.IssueTracking -t module`. Where the [layered template](/templates/app-layered-overview) builds an **application**, this one builds a **module** — a NuGet-distributable package that can be plugged into any ABP application by adding a `[DependsOn(typeof(IssueTrackingDomainModule))]` reference.
+
+The folder corresponds to `ModuleTemplate` inside `Volo.Abp.Cli.ProjectBuilding`, and like the app templates it has two halves:
+
+| Subfolder | Contents |
+| --- | --- |
+| `templates/module/aspnet-core/` | 15 source projects + 8 host projects + 6 test projects |
+| `templates/module/angular/` | npm workspace containing a publishable Angular library + a dev host |
+
+## Top-level layout (aspnet-core)
+
+```
+templates/module/aspnet-core/
+├── MyCompanyName.MyProjectName.slnx
+├── NuGet.Config
+├── README.md
+├── common.props                   # AbpProjectType=module
+├── src/                           # 15 projects you publish
+├── host/                          #  8 projects for local development
+└── test/                          #  6 projects
+```
+
+The `slnx` file is the largest of any template — 29 projects across the three folders. The CLI keeps all of them in the unpacked output so module authors can verify every consumer (MVC, Blazor, WASM, tiered) before publishing.
+
+```xml
+<!-- templates/module/aspnet-core/MyCompanyName.MyProjectName.slnx (excerpt) -->
+<Solution>
+  <Folder Name="/host/">
+    <Project Path="host/MyCompanyName.MyProjectName.AuthServer/..." />
+    <Project Path="host/MyCompanyName.MyProjectName.Blazor.Host/..." />
+    <Project Path="host/MyCompanyName.MyProjectName.Blazor.Host.Client/..." />
+    <Project Path="host/MyCompanyName.MyProjectName.Blazor.Server.Host/..." />
+    <Project Path="host/MyCompanyName.MyProjectName.Host.Shared/..." />
+    <Project Path="host/MyCompanyName.MyProjectName.HttpApi.Host/..." />
+    <Project Path="host/MyCompanyName.MyProjectName.Web.Host/..." />
+    <Project Path="host/MyCompanyName.MyProjectName.Web.Unified/..." />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/MyCompanyName.MyProjectName.Application/..." />
+    <Project Path="src/MyCompanyName.MyProjectName.Application.Contracts/..." />
+    <Project Path="src/MyCompanyName.MyProjectName.Blazor/..." />
+    <Project Path="src/MyCompanyName.MyProjectName.Blazor.Server/..." />
+    <Project Path="src/MyCompanyName.MyProjectName.Blazor.WebAssembly/..." />
+    <Project Path="src/MyCompanyName.MyProjectName.Blazor.WebAssembly.Bundling/..." />
+    <Project Path="src/MyCompanyName.MyProjectName.Domain/..." />
+    <Project Path="src/MyCompanyName.MyProjectName.Domain.Shared/..." />
+    <Project Path="src/MyCompanyName.MyProjectName.EntityFrameworkCore/..." />
+    <Project Path="src/MyCompanyName.MyProjectName.HttpApi/..." />
+    <Project Path="src/MyCompanyName.MyProjectName.HttpApi.Client/..." />
+    <Project Path="src/MyCompanyName.MyProjectName.Installer/..." />
+    <Project Path="src/MyCompanyName.MyProjectName.MongoDB/..." />
+    <Project Path="src/MyCompanyName.MyProjectName.Web/..." />
+  </Folder>
+  <Folder Name="/test/">
+    <!-- 6 test projects -->
+  </Folder>
+</Solution>
+```
+
+## src/ folder — the published projects
+
+These 14 projects are what you ship to NuGet. Each one has a tiny `.abppkg` companion that tags its role for the [ABP Studio](https://abp.io/docs/latest/studio) tooling:
+
+| Project | `.abppkg` role | What it contributes |
+| --- | --- | --- |
+| `Domain.Shared` | `lib.domain.shared` | Constants, enums, localization JSON, validation attributes |
+| `Domain` | `lib.domain` | Aggregates, repositories, domain services, settings |
+| `Application.Contracts` | `lib.application.contracts` | DTOs, app service interfaces, permission definitions |
+| `Application` | `lib.application` | App service implementations, AutoMapper profiles |
+| `EntityFrameworkCore` | `lib.entityFrameworkCore` | `IXxxDbContext`, `EfCoreRepository` impls, model extensions |
+| `MongoDB` | `lib.mongoDb` | Mongo collection registrations + repositories |
+| `HttpApi` | `lib.httpApi` | ABP MVC controllers |
+| `HttpApi.Client` | `lib.httpApi.client` | Module-aware `AddXxxHttpApiClient` extensions |
+| `Web` | `lib.web` | Razor Pages + bundling for MVC consumers |
+| `Blazor` | `lib.blazor` | Shared Blazor components |
+| `Blazor.Server` | `lib.blazor.server` | Server-specific component registration |
+| `Blazor.WebAssembly` | `lib.blazor.webAssembly` | WASM-specific component registration |
+| `Blazor.WebAssembly.Bundling` | `lib.blazor.webAssembly.bundling` | Embeds the WASM JS/CSS into NuGet content files |
+| `Installer` | `lib.installer` | The wizard that runs when a consumer adds the module via `abp add-module` |
+
+```jsonc
+// templates/module/aspnet-core/src/MyCompanyName.MyProjectName.Domain/MyCompanyName.MyProjectName.Domain.abppkg
+{
+  "role": "lib.domain"
+}
+```
+
+`abp list-templates` / `abp add-module` read these files to decide which project to wire into the consumer solution at each layer.
+
+### Sample csproj — `Domain`
+
+The published modules have **minimal** dependencies; they only reference the framework projects they truly need so consumers can adopt them piecemeal:
+
+```xml
+<!-- templates/module/aspnet-core/src/MyCompanyName.MyProjectName.Domain/MyCompanyName.MyProjectName.Domain.csproj -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\common.props" />
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Ddd.Domain\..." />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Domain.Shared\..." />
+  </ItemGroup>
+</Project>
+```
+
+And its module class:
+
+```csharp
+// templates/module/aspnet-core/src/MyCompanyName.MyProjectName.Domain/MyProjectNameDomainModule.cs
+[DependsOn(
+    typeof(AbpDddDomainModule),
+    typeof(MyProjectNameDomainSharedModule)
+)]
+public class MyProjectNameDomainModule : AbpModule { }
+```
+
+Compare with the layered template's `Domain` — there the module class would pull every other ABP module (Identity, OpenIddict, …). Here it depends only on `AbpDddDomainModule` because a module shouldn't decide which other modules its consumer uses.
+
+### Persistence adapters
+
+The template ships both EF Core **and** Mongo adapters so the consumer can pick:
+
+```xml
+<!-- templates/module/aspnet-core/src/MyCompanyName.MyProjectName.EntityFrameworkCore/MyCompanyName.MyProjectName.EntityFrameworkCore.csproj -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\common.props" />
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.EntityFrameworkCore\..." />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Domain\..." />
+  </ItemGroup>
+</Project>
+```
+
+```xml
+<!-- templates/module/aspnet-core/src/MyCompanyName.MyProjectName.MongoDB/MyCompanyName.MyProjectName.MongoDB.csproj -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\common.props" />
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.MongoDB\..." />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Domain\..." />
+  </ItemGroup>
+</Project>
+```
+
+Notice the EF Core adapter references **plain** `Volo.Abp.EntityFrameworkCore` (not `*.SqlServer`) — that's how the module stays provider-agnostic and lets the consumer pick the database vendor.
+
+### `HttpApi`
+
+```csharp
+// templates/module/aspnet-core/src/MyCompanyName.MyProjectName.HttpApi/MyProjectNameHttpApiModule.cs
+[DependsOn(
+    typeof(MyProjectNameApplicationContractsModule),
+    typeof(AbpAspNetCoreMvcModule)
+)]
+public class MyProjectNameHttpApiModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<IMvcBuilder>(mvcBuilder =>
+        {
+            mvcBuilder.AddApplicationPartIfNotExists(typeof(MyProjectNameHttpApiModule).Assembly);
+        });
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Resources
+                .Get<MyProjectNameResource>()
+                .AddBaseTypes(typeof(AbpUiResource));
+        });
+    }
+}
+```
+
+`AddApplicationPartIfNotExists` makes the module's controllers visible to the consumer's MVC pipeline — that's how `abp add-module` automatically exposes the API once you depend on the module.
+
+## host/ folder — for local development only
+
+The eight host projects under `host/` are **not** published. They exist so module authors can run / debug the module before shipping:
+
+| Host project | Purpose |
+| --- | --- |
+| `MyProjectName.HttpApi.Host` | Stand-alone REST host with Swagger UI; default debug target |
+| `MyProjectName.AuthServer` | OpenIddict server for tiered debugging |
+| `MyProjectName.Web.Host` | MVC consumer (tiered) calling the HTTP API |
+| `MyProjectName.Web.Unified` | MVC consumer (non-tiered) consuming Application directly |
+| `MyProjectName.Blazor.Host` | Blazor WebAssembly host |
+| `MyProjectName.Blazor.Host.Client` | Component library for `Blazor.Host` |
+| `MyProjectName.Blazor.Server.Host` | Blazor Server consumer |
+| `MyProjectName.Host.Shared` | Common code (CORS, JWT options) shared by every host |
+
+### HttpApi.Host
+
+The `HttpApi.Host` references every persistence and module side-project so the dev experience covers a "fully loaded" consumer:
+
+```xml
+<!-- templates/module/aspnet-core/host/MyCompanyName.MyProjectName.HttpApi.Host/MyCompanyName.MyProjectName.HttpApi.Host.csproj (excerpt) -->
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <Import Project="..\..\common.props" />
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UserSecretsId>MyCompanyName.MyProjectName-c2d31439-b723-48e2-b061-5ebd7aeb6010</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Serilog.AspNetCore" Version="9.0.0" />
+    <PackageReference Include="Duende.IdentityModel" Version="7.1.0" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.2" />
+    <PackageReference Include="Microsoft.AspNetCore.DataProtection.StackExchangeRedis" Version="10.0.2" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Caching.StackExchangeRedis\..." />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.EntityFrameworkCore.SqlServer\..." />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- references back to src/ projects -->
+    <ProjectReference Include="..\..\src\MyCompanyName.MyProjectName.HttpApi\..." />
+    <ProjectReference Include="..\..\src\MyCompanyName.MyProjectName.Application\..." />
+    <ProjectReference Include="..\..\src\MyCompanyName.MyProjectName.EntityFrameworkCore\..." />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Host.Shared\..." />
+  </ItemGroup>
+</Project>
+```
+
+`Program.cs` is the standard ABP host bootstrap:
+
+```csharp
+// templates/module/aspnet-core/host/MyCompanyName.MyProjectName.HttpApi.Host/Program.cs
+Log.Information("Starting web host.");
+var builder = WebApplication.CreateBuilder(args);
+builder.Host.AddAppSettingsSecretsJson()
+    .UseAutofac()
+    .UseSerilog();
+await builder.AddApplicationAsync<MyProjectNameHttpApiHostModule>();
+var app = builder.Build();
+await app.InitializeApplicationAsync();
+await app.RunAsync();
+```
+
+### Dockerfile
+
+Unlike the open-source layered template, the module template **does** ship a Dockerfile for `HttpApi.Host`:
+
+```dockerfile
+# templates/module/aspnet-core/host/MyCompanyName.MyProjectName.HttpApi.Host/Dockerfile
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS base
+WORKDIR /app
+EXPOSE 80
+ENV ASPNETCORE_URLS=http://+:80
+
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+WORKDIR /src
+COPY . .
+WORKDIR /src/templates/service/host/MyCompanyName.MyProjectName.HttpApi.Host
+RUN dotnet restore -nowarn:msb3202,nu1503
+RUN dotnet build --no-restore -c Release -o /app
+
+FROM build AS publish
+RUN dotnet publish --no-restore -c Release -o /app
+
+FROM base AS final
+WORKDIR /app
+COPY --from=publish /app .
+ENTRYPOINT ["dotnet", "MyCompanyName.MyProjectName.HttpApi.Host.dll"]
+```
+
+## test/ folder
+
+```
+templates/module/aspnet-core/test/
+├── MyCompanyName.MyProjectName.Application.Tests
+├── MyCompanyName.MyProjectName.Domain.Tests
+├── MyCompanyName.MyProjectName.EntityFrameworkCore.Tests
+├── MyCompanyName.MyProjectName.MongoDB.Tests
+├── MyCompanyName.MyProjectName.HttpApi.Client.ConsoleTestApp
+└── MyCompanyName.MyProjectName.TestBase
+```
+
+Same shape as the layered template — `TestBase` ships the xUnit + in-memory test fixture and every other test project hangs off it.
+
+## Module dependency graph
+
+```mermaid
+flowchart TB
+    DomS[Domain.Shared]
+    Dom[Domain]
+    AppC[Application.Contracts]
+    App[Application]
+    EFC[EntityFrameworkCore]
+    Mongo[MongoDB]
+    Api[HttpApi]
+    ApiC[HttpApi.Client]
+    Web[Web]
+    Blazor[Blazor]
+    BlazorS[Blazor.Server]
+    BlazorW[Blazor.WebAssembly]
+    Installer[Installer]
+
+    HostApi[host/HttpApi.Host]
+    HostWeb[host/Web.Host]
+    HostUni[host/Web.Unified]
+    HostAuth[host/AuthServer]
+    HostBlazor[host/Blazor.Host]
+    HostShared[host/Host.Shared]
+
+    Dom --> DomS
+    AppC --> DomS
+    App --> Dom
+    App --> AppC
+    EFC --> Dom
+    Mongo --> Dom
+    Api --> AppC
+    ApiC --> AppC
+    Web --> AppC
+    Blazor --> AppC
+    BlazorS --> Blazor
+    BlazorW --> Blazor
+
+    HostApi --> Api
+    HostApi --> App
+    HostApi --> EFC
+    HostApi --> HostShared
+    HostWeb --> ApiC
+    HostWeb --> Web
+    HostWeb --> HostShared
+    HostUni --> Web
+    HostUni --> App
+    HostUni --> EFC
+    HostAuth --> EFC
+    HostBlazor --> BlazorW
+    HostBlazor --> ApiC
+```
+
+Read from the graph:
+
+- `src/` projects form a clean DAG with no dependency on `host/`.
+- `host/` projects are leaves — they exist purely to assemble published projects into runnable apps.
+- The Blazor side has its own three-tier split (`Blazor` shared + Server / WebAssembly specialisations).
+
+## `--no-ui` mode
+
+`abp new MyCompany.MyModule -t module --no-ui` drops `Web`, `Blazor*` and the matching hosts. You're left with `Domain.Shared`, `Domain`, `Application.Contracts`, `Application`, `EntityFrameworkCore`, `MongoDB`, `HttpApi`, `HttpApi.Client`, `Installer` and the `HttpApi.Host` dev host — useful for back-end-only modules.
+
+## Angular half
+
+`templates/module/angular/` is a npm workspace with two projects:
+
+```
+templates/module/angular/
+├── README.md
+├── angular.json
+├── package.json
+├── tsconfig.json
+├── tsconfig.prod.json
+└── projects/
+    ├── my-project-name/     # the publishable Angular library (@my-company-name/my-project-name)
+    └── dev-app/             # a dev host similar to the layered angular project
+```
+
+The npm scripts wire the library symlink + dev host together:
+
+```json
+// templates/module/angular/package.json (excerpt)
+{
+  "scripts": {
+    "ng": "ng",
+    "start": "ng serve dev-app --open",
+    "build": "ng build my-project-name --configuration production",
+    "build:app": "npm run symlink:copy -- --no-watch && ng build dev-app --configuration production",
+    "symlink:copy": "npm run build && symlink dist --angular --packages @my-company-name/my-project-name --configuration production",
+    "test": "ng test",
+    "lint": "ng lint"
+  }
+}
+```
+
+`dev-app`'s routes mirror those of the layered Angular template, but add a lazy route that loads the library:
+
+```ts
+// templates/module/angular/projects/dev-app/src/app/app.routes.ts (excerpt)
+{
+  path: 'my-project-name',
+  loadChildren: () =>
+    import('@my-company-name/my-project-name').then(m => m.myProjectNameRoutes),
+}
+```
+
+That entry is what proves the publishable Angular library exports the routing API the consumer will use.
+
+## Token replacements
+
+| Source name | Replaced with |
+| --- | --- |
+| `MyCompanyName.MyProjectName` | Full module name (e.g. `Acme.IssueTracking`) |
+| `MyProjectName` | Short name (`IssueTracking`) |
+| `MyCompanyName` | Company segment (`Acme`) |
+| `my-company-name` | Kebab company |
+| `my-project-name` | Kebab module name (used in the Angular package name and routes) |
+
+## See also
+
+- [Layered app overview](/templates/app-layered-overview) — the application template this module gets dropped into.
+- [`abp add-module`](/tooling/cli/add-module-and-package) — installs a published module into an app.
+- [`abp list-templates`](/tooling/cli/list-templates-and-modules) — discovers modules from the local cache.
+- [`abp new`](/tooling/cli/new-command) — the `-t module` / `--no-ui` flags.
+- [Modularity model](/overview/modularity-model) — runtime behaviour of `[DependsOn]`.

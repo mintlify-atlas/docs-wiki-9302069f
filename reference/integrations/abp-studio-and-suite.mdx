@@ -1,0 +1,262 @@
+---
+title: "ABP Studio & Suite integration"
+sidebarTitle: "Studio/Suite"
+description: "How abpframework/abp integrates with ABP Studio (analyser hooks, AbpStudioDetector telemetry, source-code/ solution) and ABP Suite (SuiteCommand in the CLI, install/update/remove via dotnet tool)."
+---
+
+**ABP Studio** is the IDE-style desktop application; **ABP Suite** is the commercial code-generation tool. Both are managed *outside* this repo, but the open-source `abpframework/abp` codebase contains explicit hooks for them — analyser flags, telemetry detectors, a `source-code/` solution, and the CLI's `SuiteCommand`.
+
+This page documents every Studio/Suite touchpoint inside the repo.
+
+## What lives in the repo
+
+| Touchpoint | Path | Used by |
+| --- | --- | --- |
+| `AbpStudioAnalyzeHelper` | `framework/src/Volo.Abp.Core/Volo/Abp/Studio/AbpStudioAnalyzeHelper.cs` | Studio's static analyser. |
+| `AbpStudioDetector` | `framework/src/Volo.Abp.Core/Volo/Abp/Internal/Telemetry/EnvironmentInspection/Detectors/AbpStudioDetector.cs` | ABP CLI telemetry. |
+| `source-code/` | repo root | Studio's "Open source code" feature. |
+| `studio/source-codes/` | repo root | Module-by-module source-code copies. |
+| `SuiteCommand` | `framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/Commands/SuiteCommand.cs` | ABP CLI. |
+| `.abppkg` / `.abppkg.analyze.json` | every module's `.csproj` folder | Studio's dependency graph. |
+
+## `AbpStudioAnalyzeHelper`
+
+A single static toggle the framework reads when generating its in-memory graph of `IAbpModule`s:
+
+```csharp framework/src/Volo.Abp.Core/Volo/Abp/Studio/AbpStudioAnalyzeHelper.cs
+namespace Volo.Abp.Studio;
+
+public static class AbpStudioAnalyzeHelper
+{
+    public static bool IsInAnalyzeMode { get; set; }
+}
+```
+
+When `IsInAnalyzeMode` is `true`, ABP framework startup paths *avoid side effects* that would normally happen in `OnApplicationInitialization` (e.g. data-seed contributors), so Studio can boot an application's module graph just to enumerate modules and dependencies without touching the database.
+
+Studio sets this flag programmatically before invoking `AbpApplicationFactory.Create<…>`, then reads:
+
+- `IAbpApplication.Modules` for the module list,
+- the per-module `IAbpModule.GetDependedTypes()` for edges,
+- the `.abppkg` content files for the user-facing display data.
+
+## `AbpStudioDetector` (telemetry)
+
+The CLI optionally reports environment information when uploading anonymous usage data. The Studio detector inspects local paths:
+
+```csharp framework/src/Volo.Abp.Core/Volo/Abp/Internal/Telemetry/EnvironmentInspection/Detectors/AbpStudioDetector.cs (excerpt)
+internal sealed class AbpStudioDetector : SoftwareDetector
+{
+    public override string Name => "Abp Studio";
+    private const string AbpStudioVersionExtensionName =
+        "Volo.Abp.Studio.Extensions.StandardSolutionTemplates";
+
+    public override Task<SoftwareInfo?> DetectAsync()
+    {
+        try
+        {
+            var uiTheme = GetAbpStudioUiTheme();
+            var version = GetAbpStudioVersion();
+            return Task.FromResult<SoftwareInfo?>(
+                new SoftwareInfo(Name, version, uiTheme, SoftwareType.AbpStudio));
+        }
+        catch { return Task.FromResult<SoftwareInfo?>(null); }
+    }
+
+    private string? GetAbpStudioUiTheme()
+    {
+        var ideStateJsonPath = Path.Combine(TelemetryPaths.Studio, "ui", "ide-state.json");
+        if (!File.Exists(ideStateJsonPath)) return null;
+        using var fs = new FileStream(ideStateJsonPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var doc = JsonDocument.Parse(fs, new JsonDocumentOptions { AllowTrailingCommas = true });
+        return doc.RootElement.TryGetProperty("theme", out var themeElement)
+            ? themeElement.GetString() : null;
+    }
+
+    private string? GetAbpStudioVersion()
+    {
+        var extensionsFilePath = Path.Combine(TelemetryPaths.Studio, "extensions.json");
+        if (!File.Exists(extensionsFilePath)) return null;
+        // …reads the version of the "StandardSolutionTemplates" extension
+    }
+}
+```
+
+Two files it looks at:
+
+| File | Where (effectively `%LOCALAPPDATA%\Volo\AbpStudio` on Windows) | Read |
+| --- | --- | --- |
+| `ui/ide-state.json` | Studio's UI prefs | the `theme` property. |
+| `extensions.json` | Studio's installed-extension list | the version of `Volo.Abp.Studio.Extensions.StandardSolutionTemplates`. |
+
+If Studio isn't installed, both probes return null and `SoftwareInfo` is reported as "not detected" — a non-issue.
+
+This whole machinery exists because the same CLI binary ships to dev machines whether or not Studio is installed, and the CLI wants to disambiguate version-related questions.
+
+## `.abppkg` files
+
+Every framework / module `.csproj` folder contains an `.abppkg` (the **ABP package descriptor**) and often an `.abppkg.analyze.json` (extra static-analysis hints). Both are packed into the produced `.nupkg` under `content/`:
+
+```xml common.props (relevant items)
+<ItemGroup Condition="'$(UsingMicrosoftNETSdkWeb)' != 'true' AND '$(UsingMicrosoftNETSdkRazor)' != 'true'">
+  <None Remove="*.abppkg.analyze.json" />
+  <Content Include="*.abppkg.analyze.json">
+    <Pack>true</Pack>
+    <PackagePath>content\</PackagePath>
+  </Content>
+</ItemGroup>
+<ItemGroup>
+  <None Remove="*.abppkg" />
+  <Content Include="*.abppkg">
+    <Pack>true</Pack>
+    <PackagePath>content\</PackagePath>
+  </Content>
+</ItemGroup>
+```
+
+When Studio scans a NuGet package, it pulls `content/*.abppkg` to render module metadata: which modules this package contains, which modules it depends on, what category it belongs to in Studio's UI.
+
+The `templates/app/aspnet-core/common.props` adds a guard that **stops downstream apps** from re-packing those upstream `.abppkg` files — they only belong in the originating package:
+
+```xml templates/app/aspnet-core/common.props
+<ItemGroup>
+  <Content Remove="$(UserProfile)\.nuget\packages\*\*\contentFiles\any\*\*.abppkg*" />
+</ItemGroup>
+```
+
+## `source-code/` and `studio/source-codes/`
+
+Two parallel trees of "source-only" modules:
+
+```text source-code/
+SourceCodes.slnx
+Volo.Abp.Account.SourceCode/
+Volo.Abp.AuditLogging.SourceCode/
+Volo.Abp.BackgroundJobs.SourceCode/
+Volo.Abp.BasicTheme.SourceCode/
+Volo.Abp.BlobStoring.Database.SourceCode/
+Volo.Abp.FeatureManagement.SourceCode/
+Volo.Abp.Identity.SourceCode/
+Volo.Abp.IdentityServer.SourceCode/
+Volo.Abp.OpenIddict.SourceCode/
+…
+```
+
+```text studio/source-codes/
+Volo.Abp.Account.SourceCode/
+… (same list)
+```
+
+Each `*.SourceCode` folder is a standalone csproj that bundles the source of the corresponding module into a single project so Studio can drop it into a generated solution as **"editable source"** instead of a NuGet reference. The maintainer flow is:
+
+1. The full-release build (`build/build-all-release.ps1`) iterates `../source-code` along with everything else.
+2. The release pipeline (`deploy/2-nuget-pack.ps1`) packs the source-code projects too.
+3. Studio downloads the source-code variant when the user clicks "Replace module with source code".
+
+The two locations exist because of evolving Studio versions: `source-code/` is the legacy layout; `studio/source-codes/` is the new shape used by recent Studio builds.
+
+## `SuiteCommand` — CLI entrypoint for Suite
+
+ABP Suite is distributed as a dotnet global tool (`Volo.Abp.Suite`). The CLI provides install/update/remove/launch wrappers:
+
+```csharp framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/Commands/SuiteCommand.cs (excerpt)
+public class SuiteCommand : IConsoleCommand, ITransientDependency
+{
+    public const string Name = "suite";
+    private const string SuitePackageName = "Volo.Abp.Suite";
+    private int _abpSuitePort = 3000;
+
+    public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+    {
+#if !DEBUG
+        var loginInfo = await _authService.GetLoginInfoAsync();
+        if (string.IsNullOrEmpty(loginInfo?.Organization))
+            throw new CliUsageException("Please login with your account.");
+#endif
+
+        var operationType = NamespaceHelper.NormalizeNamespace(commandLineArgs.Target);
+        var preview = commandLineArgs.Options.ContainsKey(Options.Preview.Short)
+                   || commandLineArgs.Options.ContainsKey(Options.Preview.Long);
+        var version = commandLineArgs.Options.GetOrNull(Options.Version.Short, Options.Version.Long);
+        var currentSuiteVersionAsString = GetCurrentSuiteVersion();
+
+        switch (operationType)
+        {
+            case "":
+            case null:
+                await InstallSuiteIfNotInstalledAsync(currentSuiteVersionAsString);
+                // …then launches Suite on _abpSuitePort
+                break;
+            case "install":
+                CmdHelper.RunCmd($"dotnet tool install {SuitePackageName}{versionOption} --add-source {nugetIndexUrl} -g");
+                break;
+            case "update":
+                CmdHelper.RunCmd($"dotnet tool update {SuitePackageName}{versionOption} --add-source {nugetIndexUrl} -g");
+                break;
+            case "remove":
+                CmdHelper.RunCmd("dotnet tool uninstall " + SuitePackageName + " -g");
+                break;
+            // …
+        }
+    }
+}
+```
+
+| Sub-command | Effect |
+| --- | --- |
+| `abp suite` | If Suite isn't installed, install it; then launch it on `localhost:3000`. |
+| `abp suite install` | `dotnet tool install Volo.Abp.Suite --add-source <abp.io feed> -g`. |
+| `abp suite update`  | `dotnet tool update Volo.Abp.Suite --add-source <abp.io feed> -g`. |
+| `abp suite remove`  | `dotnet tool uninstall Volo.Abp.Suite -g`. |
+
+The CLI's help text:
+
+```text
+install   (install ABP Suite as a dotnet global tool)
+update    (update ABP Suite to the latest)
+remove    (uninstall ABP Suite)
+```
+
+(taken straight from `SuiteCommand.GenerateHelpText`).
+
+A few notable behaviours:
+
+1. **Authentication** — Suite is commercial. The `#if !DEBUG` block forces the operator to be logged in (via `abp login`) before any subcommand runs.
+2. **Source feed** — `_nuGetIndexUrlService.GetAsync(…)` returns the licensed feed URL (commercial). Install commands `--add-source` it explicitly.
+3. **Port** — Suite ships its own ASP.NET Core host; the CLI launches it on `3000`. The port can be overridden by Suite itself.
+4. **Login check via `AuthService`** — that's the same auth used by `abp account-login` for the abp.io endpoints.
+
+```mermaid
+flowchart LR
+  A[abp suite] --> B[AuthService.GetLoginInfoAsync]
+  B -- "Organization set" --> C{Is Suite installed?}
+  B -- "no org" --> X[Login required error]
+  C -- "no" --> D[InstallSuiteIfNotInstalledAsync<br/>dotnet tool install]
+  C -- "yes" --> E[Launch Suite on :3000]
+  D --> E
+```
+
+## Studio vs Suite — quick disambiguation
+
+| Concern | ABP Studio | ABP Suite |
+| --- | --- | --- |
+| Form factor | Standalone desktop app (Electron-style). | A dotnet global tool that boots a local web app. |
+| Lifecycle | Installed via Studio's own installer; updated by Studio. | Installed/updated by `abp suite install/update`. |
+| Used for | Solution explorer, module graph, kubernetes-aware run config, AI-assisted helpers. | Entity/CRUD code generation on top of an existing solution. |
+| Reads `.abppkg` | Yes — to render dependency graphs. | Indirectly, via templates. |
+| Sets `AbpStudioAnalyzeHelper.IsInAnalyzeMode` | Yes — when scanning modules. | No. |
+
+## Practical guidance
+
+1. **Don't hand-edit `.abppkg`** in your own modules unless you know what Studio expects. The CLI's `abp new-module` generates them correctly.
+2. **`AbpStudioAnalyzeHelper.IsInAnalyzeMode`** is for Studio to set; application code shouldn't depend on it. But contributing modules **should** be safe under analyse mode: avoid throwing in `ConfigureServices` for "expected" missing config (use defaults instead).
+3. **CLI Suite commands need login**. Set up `abp login` against a valid abp.io organisation before scripting `abp suite install` in CI.
+4. **`source-code/` and `studio/source-codes/`** are stable from the consumer's POV — Studio decides which one to use based on its own version.
+
+## Related references
+
+- [Module Options](/reference/config/abp-module-options) — `AbpCliOptions` (registers `SuiteCommand`).
+- [AI Rules](/reference/config/ai-rules) — Suite is the closest analogue to a "first-party MCP server" in ABP today.
+- [Sln Layout](/reference/build/solution-and-csproj-layout) — where `source-code/` and `studio/` live.
+- [Publish](/reference/build/nuget-and-npm-publishing) — how the source-code projects are packed alongside everything else.
+- [Build CI](/reference/build/build-pipelines) — release builds iterate `source-code/`.

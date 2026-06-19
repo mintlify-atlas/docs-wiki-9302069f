@@ -1,0 +1,347 @@
+---
+title: "@abp/ng.components — Reusable Angular Widgets"
+sidebarTitle: "NG Components"
+description: "Tour of the @abp/ng.components library — its six secondary entry points (page, tree, extensible, dynamic-form, lookup, chart.js) and the standalone components they ship."
+---
+
+`@abp/ng.components` is the ABP Angular widget library — the standalone components that sit one
+abstraction level above raw HTML/Bootstrap and one below feature modules like `@abp/ng.identity`.
+Whenever you see `<abp-page>`, `<abp-extensible-table>`, `<abp-tree>` or `<abp-dynamic-form>` in
+template code, it lives here.
+
+Unlike a normal Angular library, `@abp/ng.components` does **not** ship a single barrel
+`public-api.ts`. Its
+[root barrel](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/components/src/public-api.ts)
+is intentionally empty:
+
+```ts packages/components/src/public-api.ts
+/*
+ * Public API Surface of components
+ */
+
+export {};
+```
+
+Everything is published as **secondary entry points** so consumers tree-shake unused parts. Each
+sub-folder under `packages/components/` has its own
+[`ng-package.json`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/components/page/ng-package.json):
+
+```text
+packages/components/
+├── chart.js/         → @abp/ng.components/chart.js
+├── dynamic-form/     → @abp/ng.components/dynamic-form
+├── extensible/       → @abp/ng.components/extensible
+├── lookup/           → @abp/ng.components/lookup
+├── page/             → @abp/ng.components/page
+└── tree/             → @abp/ng.components/tree
+```
+
+## Entry-point summary
+
+| Entry point | Exported building blocks | Used by |
+| --- | --- | --- |
+| `@abp/ng.components/page` | `<abp-page>`, `<abp-page-title-container>`, `<abp-page-breadcrumb-container>`, `<abp-page-toolbar-container>`, `PagePartDirective` | Almost every feature page (`UsersComponent`, `RolesComponent`, `TenantsComponent`, …). |
+| `@abp/ng.components/tree` | `<abp-tree>`, `TreeNodeTemplateDirective`, `ExpandedIconTemplateDirective`, `DISABLE_TREE_STYLE_LOADING_TOKEN`, `TreeModule` | Identity → Organization Units, permission group sidebar, any hierarchical UI. |
+| `@abp/ng.components/extensible` | `<abp-extensible-table>`, `<abp-extensible-form>`, `<abp-extensible-form-prop>`, `<abp-page-toolbar>`, `<abp-grid-actions>`, `<abp-multi-select>`, `<abp-extensible-date-time-picker>` plus the **`ExtensionsService`** that drives entity props / actions / form props contributors | Every CRUD page in `@abp/ng.identity`, `@abp/ng.tenant-management`, etc. |
+| `@abp/ng.components/dynamic-form` | `<abp-dynamic-form>`, `DynamicFormService`, `FormFieldConfig` types, dynamic field/group/array components | Feature management modal, custom JSON-driven forms. |
+| `@abp/ng.components/lookup` | `<abp-lookup-search>` | Foreign-key picker inside extensible forms (typeahead + paged dropdown). |
+| `@abp/ng.components/chart.js` | `<abp-chart>`, `ChartComponent`, `ChartModule`, widget helpers | Dashboard widgets, statistics tabs. |
+
+## `page` — `<abp-page>` and its containers
+
+Source —
+[`packages/components/page/src/page.component.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/components/page/src/page.component.ts):
+
+```ts components/page/src/page.component.ts
+@Component({
+  selector: 'abp-page',
+  templateUrl: './page.component.html',
+  encapsulation: ViewEncapsulation.None,
+  imports: [BreadcrumbComponent, PageToolbarComponent, PagePartDirective],
+})
+export class PageComponent {
+  @Input() title?: string;
+
+  toolbarVisible = false;
+  _toolbarData: any;
+  @Input() set toolbar(val: any) {
+    this._toolbarData = val;
+    this.toolbarVisible = true;
+  }
+
+  @Input() breadcrumb = true;
+
+  pageParts = {
+    title: PageParts.title,
+    breadcrumb: PageParts.breadcrumb,
+    toolbar: PageParts.toolbar,
+  };
+
+  @ContentChild(PageTitleContainerComponent) customTitle?: PageTitleContainerComponent;
+  @ContentChild(PageBreadcrumbContainerComponent) customBreadcrumb?: PageBreadcrumbContainerComponent;
+  @ContentChild(PageToolbarContainerComponent) customToolbar?: PageToolbarContainerComponent;
+}
+```
+
+The container components are content-projection slots that let you override any one piece without
+losing the others:
+
+```ts components/page/src/page-parts.component.ts
+export enum PageParts {
+  title = 'PageTitleContainerComponent',
+  breadcrumb = 'PageBreadcrumbContainerComponent',
+  toolbar = 'PageToolbarContainerComponent',
+}
+
+@Component({ selector: 'abp-page-title-container', template: `<ng-content></ng-content>` })
+export class PageTitleContainerComponent {}
+
+@Component({ selector: 'abp-page-breadcrumb-container', template: `<ng-content></ng-content>` })
+export class PageBreadcrumbContainerComponent {}
+
+@Component({ selector: 'abp-page-toolbar-container', template: `<ng-content></ng-content>` })
+export class PageToolbarContainerComponent {}
+```
+
+Typical use inside a feature page:
+
+```html
+<abp-page [title]="'AbpIdentity::Roles' | abpLocalization" [toolbar]="actionList">
+  <abp-page-toolbar-container>
+    <button class="btn btn-primary" (click)="add()">{{ 'AbpUi::NewRole' | abpLocalization }}</button>
+  </abp-page-toolbar-container>
+
+  <abp-extensible-table [recordsTotal]="total" [data]="rows" />
+</abp-page>
+```
+
+## `extensible` — table, form, and toolbar contributors
+
+This is the most heavily-used entry point. Its public surface
+([`extensible/src/public-api.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/components/extensible/src/public-api.ts))
+exports:
+
+```ts components/extensible/src/public-api.ts (excerpt)
+export * from './lib/components/date-time-picker/extensible-date-time-picker.component';
+export * from './lib/components/extensible-form/extensible-form-prop.component';
+export * from './lib/components/extensible-form/extensible-form.component';
+export * from './lib/components/extensible-table/extensible-table.component';
+export * from './lib/components/grid-actions/grid-actions.component';
+export * from './lib/components/page-toolbar/page-toolbar.component';
+export * from './lib/components/multi-select';
+export * from './lib/constants/extra-properties';
+export * from './lib/directives/prop-data.directive';
+export * from './lib/enums/props.enum';
+export * from './lib/enums/components';
+export {
+  ActionCallback, ActionList, ActionPredicate, ReadonlyActionData as ActionData,
+} from './lib/models/actions';
+export {
+  EntityAction, EntityActionContributorCallback, EntityActionList,
+  EntityActionOptions, EntityActions, EntityActionsFactory,
+} from './lib/models/entity-actions';
+export {
+  EntityProp, EntityPropContributorCallback, EntityPropList,
+  EntityPropOptions, EntityProps, EntityPropsFactory,
+} from './lib/models/entity-props';
+export {
+  CreateFormPropContributorCallback, CreateFormPropsFactory,
+  EditFormPropContributorCallback, EditFormPropsFactory, FormProp, FormPropData,
+  // ...
+} from './lib/models/form-props';
+```
+
+### `<abp-page-toolbar>`
+
+The toolbar is the "+" button row that sits above every CRUD list. It accepts a list of action
+contributors:
+
+```ts components/extensible/src/lib/components/page-toolbar/page-toolbar.component.ts
+@Component({
+  exportAs: 'abpPageToolbar',
+  selector: 'abp-page-toolbar',
+  imports: [CreateInjectorPipe, PermissionDirective, LocalizationPipe, NgClass, NgComponentOutlet],
+  templateUrl: './page-toolbar.component.html',
+  providers: [{ provide: EXTENSIONS_ACTION_TYPE, useValue: 'toolbarActions' }],
+  changeDetection: ChangeDetectionStrategy.OnPush,
+})
+export class PageToolbarComponent<R = any>
+  extends AbstractActionsComponent<ToolbarActionList<R>>
+  implements HasCreateInjectorPipe<R>
+{
+  readonly injector: Injector;
+  defaultBtnClass = 'btn btn-sm btn-primary';
+  // ...
+}
+```
+
+Provide `'toolbarActions'` and `'entityActions'` contributors via the feature module's options
+(see [Identity](/frontend/angular/identity)) and they show up here automatically.
+
+### `<abp-extensible-table>` and `<abp-extensible-form>`
+
+Both read from a registry called **`ExtensionsService`** (also in this entry point). The feature
+module's `provideXyzConfig({ entityActionContributors, entityPropContributors, ... })` writes into
+that registry at startup, and these two components render whatever is there.
+
+The contributor types tell the story:
+
+| Type | What it appends |
+| --- | --- |
+| `EntityActionContributorCallback<R>` | Rows in the row-level dropdown ("Edit", "Permissions", "Delete", …) |
+| `ToolbarActionContributorCallback<R>` | Buttons in the page header. |
+| `EntityPropContributorCallback<R>` | Columns in the list. |
+| `CreateFormPropContributorCallback` / `EditFormPropContributorCallback` | Fields in the create/edit modal. |
+
+The runtime types (`EntityProps`, `EntityPropsFactory`, etc.) are *typed lists* that let
+contributors call `props.addByIndex(...)`, `props.addTail(...)`, `props.dropByValue(...)` — so
+your customisation slots into a specific place without copying the whole array.
+
+## `tree` — `<abp-tree>`
+
+```ts components/tree/src/lib/components/tree.component.ts
+@Component({
+  selector: 'abp-tree',
+  templateUrl: 'tree.component.html',
+  styleUrls: ['tree.component.scss'],
+  encapsulation: ViewEncapsulation.None,
+  imports: [
+    NgbDropdown, NgbDropdownMenu, NgbDropdownToggle,
+    NzTreeComponent, NzNoAnimationDirective, NgTemplateOutlet,
+  ],
+})
+export class TreeComponent implements OnInit { /* ... */ }
+```
+
+The component wraps `ng-zorro-antd/tree` and adds:
+
+- ABP-flavoured drop semantics through `DropEvent = NzFormatEmitEvent & { pos: number }`.
+- A node-context dropdown using `@ng-bootstrap`'s `NgbDropdown`.
+- The `TreeNodeTemplateDirective` (`*abpTreeNodeTemplate`) and `ExpandedIconTemplateDirective`
+  (`*abpExpandedIconTemplate`) hooks for custom labels and icons.
+- Lazy CSS loading via `LazyLoadService` and the `DISABLE_TREE_STYLE_LOADING_TOKEN` opt-out:
+
+```ts components/tree/src/lib/disable-tree-style-loading.token.ts
+export const DISABLE_TREE_STYLE_LOADING_TOKEN = new InjectionToken<boolean>(
+  'DISABLE_TREE_STYLE_LOADING_TOKEN',
+);
+```
+
+There's also a thin `TreeModule` for code paths that still need NgModule wiring, even though the
+components are standalone:
+
+```ts components/tree/src/lib/tree.module.ts
+@NgModule({
+  imports: [TreeComponent, TreeNodeTemplateDirective, ExpandedIconTemplateDirective],
+  exports: [TreeComponent, TreeNodeTemplateDirective, ExpandedIconTemplateDirective],
+  declarations: [],
+})
+export class TreeModule {}
+```
+
+## `dynamic-form` — JSON-driven forms
+
+The dynamic form takes a `FormFieldConfig[]` description and renders a reactive form against it:
+
+```ts components/dynamic-form/src/dynamic-form.component.ts
+@Component({
+  selector: 'abp-dynamic-form',
+  templateUrl: './dynamic-form.component.html',
+  styleUrls: ['./dynamic-form.component.scss'],
+  host: { class: 'abp-dynamic-form' },
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  exportAs: 'abpDynamicForm',
+  imports: [
+    CommonModule, DynamicFormFieldComponent, DynamicFormGroupComponent,
+    DynamicFormArrayComponent, ReactiveFormsModule, DynamicFieldHostComponent,
+  ],
+})
+export class DynamicFormComponent implements OnInit {
+  fields = input<FormFieldConfig[]>([]);
+  values = input<Record<string, any>>();
+  submitButtonText = input<string>('Submit');
+  submitInProgress = input<boolean>(false);
+  // ...
+}
+```
+
+Sub-pieces in the same entry point:
+
+| Component / service | Role |
+| --- | --- |
+| `DynamicFormFieldComponent` | Renders one field — input, select, checkbox, etc. |
+| `DynamicFormGroupComponent` | A nested group inside the form. |
+| `DynamicFormArrayComponent` | A repeatable list (think `FormArray`). |
+| `DynamicFieldHostComponent` | Host for custom field components registered via DI. |
+| `DynamicFormService` | Builds the `FormGroup` from a `FormFieldConfig[]`. |
+| `ConditionalAction` | The "show-if / hide-if" rule type. |
+| `FormFieldConfig` | The descriptor type. |
+
+Feature management uses this entry point to render its boolean / dropdown / text feature editors
+based on the server's `FeatureGroupDto`.
+
+## `lookup` — `<abp-lookup-search>`
+
+```ts components/lookup/src/public-api.ts
+export * from './lib/lookup-search.component';
+```
+
+`<abp-lookup-search>` is the typeahead-style foreign-key picker used inside extensible forms for
+`enum:lookup` properties. It calls a server-side lookup endpoint, paginates results, and emits the
+selected value back through the form control.
+
+## `chart.js` — `<abp-chart>`
+
+```ts components/chart.js/src/chart.component.ts (signature)
+@Component({ selector: 'abp-chart', /* ... */ })
+export class ChartComponent { /* type, data, options inputs */ }
+```
+
+This entry point depends on `chart.js` peer-installed by the host. It is used by dashboard widgets
+in the commercial templates; nothing in `@abp/ng.identity` / `@abp/ng.account` etc. uses it.
+
+## Picking the right import
+
+Always import from the *most specific* entry point — this keeps the bundle small and avoids
+pulling in `chart.js` or `ng-zorro-antd/tree` just to render an extensible table.
+
+```ts
+// ✅ correct — each from its own secondary entry point
+import { PageComponent } from '@abp/ng.components/page';
+import { ExtensibleTableComponent, PageToolbarComponent } from '@abp/ng.components/extensible';
+import { TreeComponent } from '@abp/ng.components/tree';
+import { DynamicFormComponent } from '@abp/ng.components/dynamic-form';
+
+// ❌ wrong — the root barrel is empty; this won't compile
+import { PageComponent } from '@abp/ng.components';
+```
+
+## Relationship to the other libraries
+
+```mermaid
+graph LR
+  COMP["@abp/ng.components"]
+  CORE["@abp/ng.core"]
+  TS["@abp/ng.theme.shared"]
+  ID["@abp/ng.identity"]
+  TM["@abp/ng.tenant-management"]
+  AC["@abp/ng.account"]
+
+  COMP --> CORE
+  COMP --> TS
+  ID --> COMP
+  TM --> COMP
+  AC --> COMP
+```
+
+The library is themed by *the host's theme*, not by itself — its components use the Bootstrap
+classes (`btn btn-primary`, `form-control`, `table table-striped`) that `@abp/ng.theme.basic` and
+`@abp/ng.theme.lepton-x` both honour. So you can swap the application's theme without touching any
+`<abp-page>` markup.
+
+## Testing
+
+Each entry point has Jest specs colocated with the components (for example
+[`extensible/src/tests/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/components/extensible/src/tests)).
+The companion `testing/` folder is empty here — unlike `@abp/ng.core`, this library does not ship
+re-usable testing utilities; consumers mock the contributor tokens directly in their own specs.

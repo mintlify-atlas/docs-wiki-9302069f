@@ -1,0 +1,333 @@
+---
+title: "Identity for MAUI Blazor — Hybrid Mobile/Desktop Composition"
+sidebarTitle: "Identity for MAUI Blazor"
+description: "How the Volo.Abp.Identity.Blazor UI is hosted inside a .NET MAUI Blazor Hybrid client through the MAUI bundling, theming, and HTTP-client-with-IdentityModel modules — and what a Volo.Abp.Identity.MauiBlazor shim would look like."
+---
+
+## Status of this package
+
+<Warning>
+The open-source ABP repository at the time of writing **does not ship a dedicated
+`Volo.Abp.Identity.MauiBlazor` project**. The MAUI Blazor Hybrid story is composed at the
+solution level from the existing `Volo.Abp.Identity.Blazor` UI assembly plus the framework's
+MAUI-specific modules. This page documents that composition pattern and the public types you
+would consume to host the Identity UI inside a `.NET MAUI Blazor Hybrid` client.
+</Warning>
+
+If your starter template happens to contain a `Volo.Abp.Identity.MauiBlazor` shim, it will
+be a *one-file* module identical in structure to
+[`AbpIdentityBlazorWebAssemblyModule`](/modules/identity/identity-blazor-webassembly):
+
+```csharp
+[DependsOn(
+    typeof(AbpIdentityBlazorModule),
+    typeof(AbpPermissionManagementBlazorMauiModule),
+    typeof(AbpIdentityHttpApiClientModule)
+)]
+public class AbpIdentityMauiBlazorModule : AbpModule
+{
+}
+```
+
+The rest of this page covers the **MAUI-specific framework pieces** that make that
+composition work: the bundling module, the theming module, and the HTTP client that
+exchanges tokens via `IdentityModel`.
+
+## Composition stack
+
+```
+┌───────────────────────────────────────────────────────────────┐
+│   MyMobile.MauiBlazor (Microsoft.NET.Sdk.Razor + MAUI)         │
+├───────────────────────────────────────────────────────────────┤
+│ AbpIdentityBlazorModule                  ← shared UI (pages)   │
+│ Volo.Abp.AspNetCore.Components.MauiBlazor.Theming ← layout     │
+│ Volo.Abp.AspNetCore.Components.MauiBlazor.Bundling ← bundle    │
+│ Volo.Abp.Http.Client.IdentityModel.MauiBlazor ← token handler  │
+│ Volo.Abp.Identity.HttpApi.Client         ← static proxies      │
+│ Volo.Abp.PermissionManagement.HttpApi.Client                   │
+└───────────────────────────────────────────────────────────────┘
+```
+
+Every type that powers a row in this diagram is described below.
+
+## Public surface
+
+| Type | Source | Role |
+| --- | --- | --- |
+| `AbpAspNetCoreComponentsMauiBlazorModule` | `framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor/` | Base MAUI Blazor module: registers a `BlazorWebView`-friendly DI scope. |
+| `AbpAspNetCoreComponentsMauiBlazorThemingModule` | `framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor.Theming/` | Theming layout + router for MAUI Blazor. |
+| `AbpAspNetCoreComponentsMauiBlazorBundlingModule` | `framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor.Bundling/` | Embeds CSS/JS bundles into the `wwwroot` of the MAUI app. |
+| `AbpAspNetCoreComponentsMauiBlazorThemingBundlingModule` | `framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor.Theming.Bundling/` | Adds the theme's bundles on top of the previous one. |
+| `AbpHttpClientIdentityModelMauiBlazorModule` | `framework/src/Volo.Abp.Http.Client.IdentityModel.MauiBlazor/` | Adds an `IAccessTokenProvider`-aware delegating handler so every HTTP request carries the user's bearer token. |
+| `AbpIdentityBlazorModule` | `modules/identity/src/Volo.Abp.Identity.Blazor/` | The shared UI: pages, components, menu contributor, object mapping. |
+| `AbpIdentityHttpApiClientModule` | `modules/identity/src/Volo.Abp.Identity.HttpApi.Client/` | Static client proxies for every Identity app service. |
+| `IdentityMenuNames` | `modules/identity/src/Volo.Abp.Identity.Blazor/IdentityMenuNames.cs` | `Users`/`Roles`/`GroupName` constants. |
+| `AbpIdentityWebMainMenuContributor` | `modules/identity/src/Volo.Abp.Identity.Blazor/` | Contributes the *Administration ➜ Identity Management* menu group. |
+
+## How a MAUI Blazor host plugs the Identity UI in
+
+<Steps>
+  <Step title="MAUI startup module">
+    Your `MyMobile.MauiBlazor.csproj` references `Volo.Abp.AspNetCore.Components.MauiBlazor`
+    and declares a startup module with `[DependsOn]`:
+
+    ```csharp
+    [DependsOn(
+        typeof(AbpAspNetCoreComponentsMauiBlazorThemingBundlingModule),
+        typeof(AbpHttpClientIdentityModelMauiBlazorModule),
+        typeof(AbpAutofacModule),
+        typeof(AbpIdentityBlazorModule),
+        typeof(AbpIdentityHttpApiClientModule),
+        typeof(AbpPermissionManagementHttpApiClientModule)
+    )]
+    public class MyMobileBlazorModule : AbpModule
+    {
+        public override void ConfigureServices(ServiceConfigurationContext context)
+        {
+            var hostEnvironment = context.Services
+                .GetSingletonInstance<IWebAssemblyHostEnvironment>();
+
+            Configure<AbpRemoteServiceOptions>(options =>
+            {
+                options.RemoteServices.Default = new RemoteServiceConfiguration(
+                    hostEnvironment.BaseAddress);
+            });
+
+            ConfigureAuthentication(context);
+        }
+    }
+    ```
+  </Step>
+  <Step title="Router discovery">
+    `AbpIdentityBlazorModule.ConfigureServices` adds its own assembly to
+    `AbpRouterOptions.AdditionalAssemblies` — the themed MAUI router picks it up and
+    surfaces `UserManagement.razor` (`/identity/users`) and `RoleManagement.razor`
+    (`/identity/roles`).
+  </Step>
+  <Step title="Menu and localization">
+    The same module registers `AbpIdentityWebMainMenuContributor` and a base type on the
+    `IdentityResource` localization resource, so the menu items and translations work
+    identically to a Blazor Server or WebAssembly host.
+  </Step>
+  <Step title="HTTP transport">
+    `AbpHttpClientIdentityModelMauiBlazorModule` plugs an `IdentityModel`-based token
+    handler into the `HttpClient` factory. Every static client proxy created by
+    `AbpIdentityHttpApiClientModule` (e.g. `IIdentityUserAppService` ➜
+    `POST /api/identity/users`) automatically gets an `Authorization: Bearer …` header.
+  </Step>
+</Steps>
+
+## The shared Blazor module
+
+```csharp modules/identity/src/Volo.Abp.Identity.Blazor/AbpIdentityBlazorModule.cs
+[DependsOn(
+    typeof(AbpIdentityApplicationContractsModule),
+    typeof(AbpMapperlyModule),
+    typeof(AbpPermissionManagementBlazorModule),
+    typeof(AbpBlazoriseUIModule)
+    )]
+public class AbpIdentityBlazorModule : AbpModule
+{
+    private static readonly OneTimeRunner OneTimeRunner = new OneTimeRunner();
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMapperlyObjectMapper<AbpIdentityBlazorModule>();
+
+        Configure<AbpNavigationOptions>(options =>
+        {
+            options.MenuContributors.Add(new AbpIdentityWebMainMenuContributor());
+        });
+
+        Configure<AbpRouterOptions>(options =>
+        {
+            options.AdditionalAssemblies.Add(typeof(AbpIdentityBlazorModule).Assembly);
+        });
+
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Resources
+                .Get<IdentityResource>()
+                .AddBaseTypes(
+                    typeof(AbpUiResource)
+                );
+        });
+    }
+}
+```
+
+Why this matters in a MAUI Blazor host:
+
+- **Blazorise UI** is a runtime dependency. Your MAUI app must include a Blazorise theme
+  provider (Bootstrap 5, MudBlazor, Ant Design, …) — the same one used by the parent web
+  application — otherwise the user/role grids render without styles.
+- **Router options** push the assembly containing `@page` directives onto the
+  MAUI themed router's discovery list.
+- **Menu contributor** plugs into `StandardMenus.Main`. Most MAUI Blazor templates show a
+  side drawer that binds to that same menu, so the *Identity Management* node appears
+  out of the box.
+
+## Why a dedicated MauiBlazor shim is *optional*
+
+Looking at the WebAssembly variant tells you why a hypothetical
+`Volo.Abp.Identity.MauiBlazor` shim is small enough to be inlined into the host module:
+
+```csharp modules/identity/src/Volo.Abp.Identity.Blazor.WebAssembly/AbpIdentityBlazorWebAssemblyModule.cs
+[DependsOn(
+    typeof(AbpIdentityBlazorModule),
+    typeof(AbpPermissionManagementBlazorWebAssemblyModule),
+    typeof(AbpIdentityHttpApiClientModule)
+)]
+public class AbpIdentityBlazorWebAssemblyModule : AbpModule
+{
+}
+```
+
+If the OSS solution had a MAUI sibling, it would substitute
+`AbpPermissionManagementBlazorMauiModule` for the WebAssembly variant (or fall back to
+`AbpPermissionManagementHttpApiClientModule`) and add `AbpHttpClientIdentityModelMauiBlazorModule`.
+Because both substitutions are trivial, MAUI hosts typically just `[DependsOn]` those
+modules directly.
+
+## Token plumbing
+
+The hybrid client has to acquire an OpenID Connect token (typically via `IdentityModel.OidcClient`)
+and persist it through `IAccessTokenProvider`. ABP's MAUI HTTP-client module does the rest:
+
+| Type | File | Role |
+| --- | --- | --- |
+| `AbpHttpClientIdentityModelMauiBlazorModule` | `Volo.Abp.Http.Client.IdentityModel.MauiBlazor/` | Configures the HTTP client to attach the cached token. |
+| `IAccessTokenProvider` (consumed) | framework `Volo.Abp.IdentityModel` | Caches & refreshes the OIDC token. |
+| `RemoteServiceConfiguration` (consumed) | `Volo.Abp.Http` | Where the *BaseUrl* of your API host is configured. |
+
+## Menu names
+
+When you want to suppress a node on a mobile screen (often *Roles* is hidden from
+end-user devices), branch on `IdentityMenuNames`:
+
+```csharp modules/identity/src/Volo.Abp.Identity.Blazor/IdentityMenuNames.cs
+namespace Volo.Abp.Identity.Blazor;
+
+public class IdentityMenuNames
+{
+    public const string GroupName = "AbpIdentity";
+
+    public const string Roles = GroupName + ".Roles";
+    public const string Users = GroupName + ".Users";
+}
+```
+
+```csharp
+public class MauiMenuTrimmer : IMenuContributor
+{
+    public Task ConfigureMenuAsync(MenuConfigurationContext context)
+    {
+        if (context.Menu.Name == StandardMenus.Main)
+        {
+            // Hide role management from end-user mobile devices
+            var admin = context.Menu.GetAdministration()
+                                    .GetMenuItemOrNull(IdentityMenuNames.GroupName);
+            admin?.RemoveMenuItem(IdentityMenuNames.Roles);
+        }
+        return Task.CompletedTask;
+    }
+}
+```
+
+## Pages reused from `Volo.Abp.Identity.Blazor`
+
+| Route | Razor | Code-behind |
+| --- | --- | --- |
+| `/identity/users` | `Pages/Identity/UserManagement.razor` | `UserManagement.razor.cs` |
+| `/identity/roles` | `Pages/Identity/RoleManagement.razor` | `RoleManagement.razor.cs` |
+
+Both inherit from `AbpCrudPageBase<...>` and consume static client proxies
+(`IIdentityUserAppService`, `IIdentityRoleAppService`), so swapping the transport between
+in-proc (Blazor Server), browser HTTP (WebAssembly), and native HTTP (MAUI) requires
+**zero code changes** in the razor pages themselves.
+
+## Extensible properties
+
+The shared module wires extensible properties to the Razor forms in `PostConfigureServices`:
+
+```csharp modules/identity/src/Volo.Abp.Identity.Blazor/AbpIdentityBlazorModule.cs
+public override void PostConfigureServices(ServiceConfigurationContext context)
+{
+    OneTimeRunner.Run(() =>
+    {
+        ModuleExtensionConfigurationHelper
+            .ApplyEntityConfigurationToUi(
+                IdentityModuleExtensionConsts.ModuleName,
+                IdentityModuleExtensionConsts.EntityNames.Role,
+                createFormTypes: new[] { typeof(IdentityRoleCreateDto) },
+                editFormTypes: new[] { typeof(IdentityRoleUpdateDto) }
+            );
+
+        ModuleExtensionConfigurationHelper
+            .ApplyEntityConfigurationToUi(
+                IdentityModuleExtensionConsts.ModuleName,
+                IdentityModuleExtensionConsts.EntityNames.User,
+                createFormTypes: new[] { typeof(IdentityUserCreateDto) },
+                editFormTypes: new[] { typeof(IdentityUserUpdateDto) }
+            );
+    });
+}
+```
+
+`OneTimeRunner.Run(...)` guarantees the configuration is applied exactly once even if the
+host re-creates the DI container during MAUI's hot-reload cycle.
+
+## Bundling on MAUI
+
+MAUI Blazor Hybrid loads CSS/JS via the `BlazorWebView`'s embedded `wwwroot`. The bundling
+modules in `framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor.Bundling/` and
+`framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor.Theming.Bundling/` produce
+*virtual file* contributors so the same bundle definitions used by your web host produce
+files served from the MAUI WebView.
+
+## Lifecycle quirks
+
+<AccordionGroup>
+  <Accordion title="DI scope per BlazorWebView">
+    A MAUI Blazor app may instantiate multiple `BlazorWebView`s (one per page in a
+    multi-window app). ABP's `AbpAspNetCoreComponentsMauiBlazorModule` provides a scope
+    factory so each WebView gets a sane DI scope without leaking application services.
+  </Accordion>
+  <Accordion title="Hot reload">
+    The `OneTimeRunner` pattern in `PostConfigureServices` ensures extra-property
+    configuration is not duplicated when the framework reconfigures services after a hot
+    reload.
+  </Accordion>
+  <Accordion title="Native platform startup">
+    The MAUI host still runs the ABP module lifecycle (`OnPreApplicationInitializationAsync`,
+    `OnApplicationInitializationAsync`, `OnPostApplicationInitializationAsync`) but the
+    initialization context is a MAUI `IServiceProvider` rather than an ASP.NET Core one.
+  </Accordion>
+</AccordionGroup>
+
+## Extending the UI from a MAUI host
+
+1. **Override a razor page.** Put your own `MyUserManagement.razor` at
+   `/identity/users` — Blazor route precedence picks the host's assembly over the module's.
+2. **Hide / re-order menu items.** Register an `IMenuContributor` that mutates
+   `IdentityMenuNames.GroupName`.
+3. **Tweak permissions client-side.** The permission store is fed by the HTTP API client,
+   so `AuthorizeView` reflects what the server says — to surface a feature only on mobile,
+   gate it on `DeviceInfo.Current.Platform` instead.
+
+## Related types & namespaces
+
+- `Volo.Abp.Identity.Blazor` — the shared UI assembly (reused unchanged).
+- `Volo.Abp.AspNetCore.Components.MauiBlazor[.Theming|.Bundling]` — MAUI hosting layer.
+- `Volo.Abp.Http.Client.IdentityModel.MauiBlazor` — token-aware HTTP client.
+- `Volo.Abp.Identity.HttpApi.Client` — static client proxies.
+- `Volo.Abp.PermissionManagement.HttpApi.Client` — permission proxies.
+
+## Takeaways
+
+<Card title="No shim, no problem" icon="mobile-screen-button">
+Even without a dedicated `Volo.Abp.Identity.MauiBlazor` project, you can host the full
+Identity UI inside a `.NET MAUI Blazor Hybrid` client by composing five existing modules.
+The composition is identical to the WebAssembly story — same shared UI, same client
+proxies — only the *transport* and *token plumbing* swap to MAUI-specific equivalents.
+</Card>

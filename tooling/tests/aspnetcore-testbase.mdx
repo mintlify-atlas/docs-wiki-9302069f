@@ -1,0 +1,483 @@
+---
+title: "Volo.Abp.AspNetCore.TestBase — In-Process Test Server for ABP Apps"
+sidebarTitle: "Web TestBase"
+description: "AbpWebApplicationFactoryIntegratedTest<TProgram>, the deprecated AbpAspNetCoreIntegratedTestBase, TestServer wiring, the AspNetCoreTestProxyHttpClientFactory that re-routes dynamic client proxies through TestServer, and request-authentication helpers."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.TestBase` extends the headless
+[`Volo.Abp.TestBase`](/tooling/tests/testbase) with an in-process
+`Microsoft.AspNetCore.TestHost.TestServer`. The result: tests resolve `HttpClient` and call
+real controllers — including `ABP`-rendered Swagger, dynamic API endpoints, anti-forgery
+filters, and the auth middleware — without opening a socket.
+
+Three integration bases ship in the package; pick by the host model your `Program.cs` uses:
+
+| Base | Status | Host model |
+| --- | --- | --- |
+| `AbpWebApplicationFactoryIntegratedTest<TProgram>` | **Recommended** | `WebApplication.CreateBuilder` (top-level statements). |
+| `AbpAspNetCoreIntegratedTestBase<TStartupModule>` | `[Obsolete]` | Generic Host + `Startup<TModule>`. |
+| `AbpAspNetCoreAsyncIntegratedTestBase<TModule>` | `[Obsolete]` | `WebApplication` with async init. |
+
+All three configure ABP's `ITestServerAccessor` so the
+`AspNetCoreTestProxyHttpClientFactory` can route ABP dynamic-client-proxy calls back
+through the same `TestServer` — which is what makes
+`IRemoteCallApi<TIdentityUserAppService>` work in a unit test.
+
+<Info>
+  Module declaration:
+  [`Volo/Abp/AspNetCore/TestBase/AbpAspNetCoreTestBaseModule.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.TestBase/Volo/Abp/AspNetCore/TestBase/AbpAspNetCoreTestBaseModule.cs).
+  It depends on `AbpHttpClientModule`, `AbpAspNetCoreModule`, `AbpTestBaseModule`, and
+  `AbpAutofacModule` — Autofac is **mandatory** in test mode because
+  many ABP interceptors are registered against it.
+</Info>
+
+```csharp Volo/Abp/AspNetCore/TestBase/AbpAspNetCoreTestBaseModule.cs
+[DependsOn(typeof(AbpHttpClientModule))]
+[DependsOn(typeof(AbpAspNetCoreModule))]
+[DependsOn(typeof(AbpTestBaseModule))]
+[DependsOn(typeof(AbpAutofacModule))]
+public class AbpAspNetCoreTestBaseModule : AbpModule
+{
+}
+```
+
+## `AbpWebApplicationFactoryIntegratedTest<TProgram>` (recommended)
+
+This is a thin subclass of ASP.NET Core's `WebApplicationFactory<TProgram>` — so xUnit's
+`IClassFixture` pattern, `AllowAutoRedirect`, and `Server.CreateClient()` all behave
+exactly as they do in vanilla ASP.NET Core, with ABP's `ITestServerAccessor` and dynamic
+proxies pre-wired.
+
+```csharp Volo/Abp/AspNetCore/TestBase/AbpWebApplicationFactoryIntegratedTest.cs
+public abstract class AbpWebApplicationFactoryIntegratedTest<TProgram>
+    : WebApplicationFactory<TProgram>
+    where TProgram : class
+{
+    protected HttpClient Client { get; set; }
+    protected IServiceProvider ServiceProvider => Services;
+
+    protected AbpWebApplicationFactoryIntegratedTest()
+    {
+        Client = CreateClient(new WebApplicationFactoryClientOptions
+        {
+            AllowAutoRedirect = false
+        });
+        ServiceProvider.GetRequiredService<ITestServerAccessor>().Server = Server;
+    }
+
+    protected override IHost CreateHost(IHostBuilder builder)
+    {
+        builder
+            .AddAppSettingsSecretsJson()
+            .ConfigureServices(ConfigureServices);
+        return base.CreateHost(builder);
+    }
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        builder.ConfigureAppConfiguration((hostingContext, config) =>
+        {
+            hostingContext.HostingEnvironment.EnvironmentName = "Production";
+        });
+        base.ConfigureWebHost(builder);
+    }
+
+    protected virtual void ConfigureServices(IServiceCollection services) { }
+    // GetService / GetRequiredService / GetUrl<TController> ...
+}
+```
+
+A few details that look unremarkable but matter:
+
+- **`AllowAutoRedirect = false`.** Lets tests assert on `302 Found` from the OpenIddict
+  flows, anti-forgery redirects, or `LoginRequired` filters without the client silently
+  following them.
+- **`EnvironmentName = "Production"`.** Disables Razor runtime compilation and forces real
+  bundling, which catches static-content bugs in CI. Override
+  `ConfigureWebHost` if your test relies on Development behaviour.
+- **`AddAppSettingsSecretsJson()`.** A small ABP extension that probes for
+  `appsettings.secrets.json` next to the test assembly so secrets used by integration
+  tests stay out of source control.
+
+### Minimal usage
+
+```csharp
+public class HomeControllerTests
+    : AbpWebApplicationFactoryIntegratedTest<Program>
+{
+    [Fact]
+    public async Task Get_Home_Returns_Index()
+    {
+        var html = await Client.GetStringAsync("/");
+        html.ShouldContain("<title>");
+    }
+}
+```
+
+`Program` is the top-level class from the host project — make it `public` (the ASP.NET Core
+testing guidance) by adding `public partial class Program { }` at the bottom of `Program.cs`.
+
+### Bypassing service registrations
+
+`AbpWebApplicationFactoryIntegratedTest` exposes the standard
+`WebApplicationFactory<T>.WithWebHostBuilder` extension point. Use it to inject fakes:
+
+```csharp
+public class WithFakeClock : AbpWebApplicationFactoryIntegratedTest<Program>
+{
+    protected override void ConfigureServices(IServiceCollection services)
+    {
+        services.Replace(ServiceDescriptor.Singleton<IClock, FakeClock>());
+    }
+}
+```
+
+`Replace` runs **after** ABP modules have registered their services, so this is your last
+chance to swap implementations before the provider is built.
+
+## `AbpAspNetCoreIntegratedTestBase<TStartupModule>` (legacy)
+
+Kept for projects that still use a generic-host startup. Marked `[Obsolete]` — but the
+implementation is instructive because it shows ABP's original hand-rolled `TestServer`
+wiring.
+
+```csharp Volo/Abp/AspNetCore/TestBase/AbpAspNetCoreIntegratedTestBase.cs
+[Obsolete("Use AbpWebApplicationFactoryIntegratedTest instead.")]
+public abstract class AbpAspNetCoreIntegratedTestBase<TStartupModule>
+    : AbpTestBaseWithServiceProvider, IDisposable
+    where TStartupModule : class
+{
+    protected TestServer Server { get; }
+    protected HttpClient Client { get; }
+    private readonly IHost _host;
+
+    protected AbpAspNetCoreIntegratedTestBase()
+    {
+        var builder = CreateHostBuilder();
+        _host = builder.Build();
+        _host.Start();
+
+        Server = _host.GetTestServer();
+        Client = _host.GetTestClient();
+
+        ServiceProvider = Server.Services;
+        ServiceProvider.GetRequiredService<ITestServerAccessor>().Server = Server;
+    }
+
+    protected virtual IHostBuilder CreateHostBuilder()
+    {
+        return Host.CreateDefaultBuilder()
+            .AddAppSettingsSecretsJson()
+            .ConfigureWebHostDefaults(webBuilder =>
+            {
+                if (typeof(TStartupModule).IsAssignableTo<IAbpModule>())
+                {
+                    webBuilder.UseStartup<TestStartup<TStartupModule>>();
+                }
+                else
+                {
+                    webBuilder.UseStartup<TStartupModule>();
+                }
+                webBuilder.UseAbpTestServer();
+            })
+            .UseAutofac()
+            .ConfigureServices(ConfigureServices);
+    }
+    // ...
+}
+```
+
+The `TStartupModule` generic parameter is overloaded: it can be either an `IAbpModule` (in
+which case `TestStartup<TModule>` wraps it) **or** an old-style ASP.NET Core `Startup`
+class. The `if (typeof(TStartupModule).IsAssignableTo<IAbpModule>())` branch decides.
+
+### `TestStartup<TStartupModule>` — the synchronous bridge
+
+```csharp Volo/Abp/AspNetCore/TestBase/TestStartup.cs
+internal class TestStartup<TStartupModule>
+{
+    public void ConfigureServices(IServiceCollection services)
+    {
+        AsyncHelper.RunSync(() => services.AddApplicationAsync(typeof(TStartupModule)));
+    }
+
+    public void Configure(IApplicationBuilder app)
+    {
+        AsyncHelper.RunSync(app.InitializeApplicationAsync);
+    }
+}
+```
+
+It's intentionally tiny — `Host.CreateDefaultBuilder()` calls `ConfigureServices` and
+`Configure` on a startup class, so `TestStartup` is the bridge that lets a plain
+`IAbpModule` participate in that contract.
+
+### `AbpAspNetCoreAsyncIntegratedTestBase<TModule>`
+
+The async sibling builds a `WebApplication` directly so it can `await`
+`AddApplicationAsync` and `InitializeApplicationAsync`:
+
+```csharp Volo/Abp/AspNetCore/TestBase/AbpAspNetCoreAsyncIntegratedTestBase.cs
+public virtual async Task InitializeAsync()
+{
+    var builder = WebApplication.CreateBuilder();
+    builder.Host.ConfigureServices(services =>
+    {
+        services.AddSingleton<IHostLifetime, TestNoopHostLifetime>();
+        services.AddSingleton<IServer, TestServer>();
+    })
+    .UseAutofac();
+
+    await builder.Services.AddApplicationAsync<TModule>(options =>
+    {
+        options.Services.ReplaceConfiguration(builder.Configuration);
+    });
+
+    await ConfigureServicesAsync(builder.Services);
+    WebApplication = builder.Build();
+    await WebApplication.InitializeApplicationAsync();
+    await WebApplication.StartAsync();
+
+    Server = WebApplication.Services.GetRequiredService<IHost>().GetTestServer();
+    Client = Server.CreateClient();
+
+    ServiceProvider = Server.Services;
+    ServiceProvider.GetRequiredService<ITestServerAccessor>().Server = Server;
+}
+```
+
+The two singleton registrations — `IHostLifetime → TestNoopHostLifetime` and
+`IServer → TestServer` — are the core of the in-process server.
+
+## TestServer wiring — `UseAbpTestServer` and the noop lifetime
+
+The legacy host builder wires `TestServer` via this extension:
+
+```csharp Volo/Abp/AspNetCore/TestBase/WebHostBuilderExtensions.cs
+public static IWebHostBuilder UseAbpTestServer(this IWebHostBuilder builder)
+{
+    return builder.ConfigureServices(services =>
+    {
+        services.AddScoped<IHostLifetime, AbpNoopHostLifetime>();
+        services.AddScoped<IServer, TestServer>();
+    });
+}
+```
+
+`AbpNoopHostLifetime` (and its `TestNoopHostLifetime` twin for the async variant) is
+literally two `return Task.CompletedTask` calls. It exists because the default
+`ConsoleLifetime` would block on `Ctrl-C` — fatal in a test runner.
+
+```csharp Volo/Abp/AspNetCore/TestBase/AbpNoopHostLifetime.cs
+public class AbpNoopHostLifetime : IHostLifetime
+{
+    public Task StopAsync(CancellationToken cancellationToken)       => Task.CompletedTask;
+    public Task WaitForStartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+```
+
+## `ITestServerAccessor` — the bridge for dynamic client proxies
+
+ABP's HTTP API client proxies normally resolve `IProxyHttpClientFactory.Create()` and dial
+the configured remote service. In a test that would mean a real network round-trip.
+`AspNetCoreTestProxyHttpClientFactory` overrides the registration and pulls the client off
+the in-process `TestServer` instead.
+
+```csharp Volo/Abp/AspNetCore/TestBase/ITestServerAccessor.cs
+public interface ITestServerAccessor
+{
+    TestServer Server { get; set; }
+}
+```
+
+```csharp Volo/Abp/AspNetCore/TestBase/TestServerAccessor.cs
+public class TestServerAccessor : ITestServerAccessor, ISingletonDependency
+{
+    public TestServer Server { get; set; } = default!;
+}
+```
+
+```csharp Volo/Abp/AspNetCore/TestBase/DynamicProxying/AspNetCoreTestProxyHttpClientFactory.cs
+[Dependency(ReplaceServices = true)]
+public class AspNetCoreTestProxyHttpClientFactory : IProxyHttpClientFactory, ITransientDependency
+{
+    private readonly ITestServerAccessor _testServerAccessor;
+
+    public AspNetCoreTestProxyHttpClientFactory(ITestServerAccessor testServerAccessor)
+        => _testServerAccessor = testServerAccessor;
+
+    public HttpClient Create()           => _testServerAccessor.Server.CreateClient();
+    public HttpClient Create(string name) => Create();
+}
+```
+
+Every integration base sets `_testServerAccessor.Server` in its constructor, so
+the moment the fixture is constructed the dynamic proxy stack is "armed". Resolve
+`IIdentityUserAppService` and ABP's client proxy will issue an HTTP call against the
+in-process server — same wire format, same auth, same DTO serialization, no socket.
+
+## `HttpClient` creation
+
+There are two ways to get a client and they don't behave identically:
+
+| Source | Cookies | Anti-forgery | Auth |
+| --- | --- | --- | --- |
+| `Client` (factory-created) | Honoured per fixture | Stripped unless you re-add | Anonymous unless `[Authorize]` redirects you. |
+| `Server.CreateClient()` | Fresh handler each call | Stripped | Anonymous. |
+| `Factory.CreateDefaultClient(new AuthenticationHandler())` | As you configure | Honoured | Yours. |
+
+For most tests `Client` is fine. When you need an authenticated client, either run the
+login flow against the `/Account/Login` endpoint and reuse the cookie, or compose a custom
+`DelegatingHandler` that injects a bearer token:
+
+```csharp
+public class FakeAuthHandler : DelegatingHandler
+{
+    private readonly string _userId;
+    public FakeAuthHandler(string userId) => _userId = userId;
+
+    protected override Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        request.Headers.Add("X-Test-User", _userId);
+        return base.SendAsync(request, cancellationToken);
+    }
+}
+
+// in the fixture
+protected HttpClient CreateClientAs(string userId) =>
+    CreateDefaultClient(new FakeAuthHandler(userId) { InnerHandler = Server.CreateHandler() });
+```
+
+In ABP's own integration suites the `ICurrentUser` is faked in
+`ConfigureServices(IServiceCollection)` instead — much simpler than threading auth headers.
+
+## `GetUrl<TController>` — string-typed URL builder
+
+Every base ships the same three overloads. They build a URL from a controller type by
+stripping the `Controller` / `AppService` / `IntegrationService` postfix:
+
+```csharp
+protected virtual string GetUrl<TController>()
+    => "/" + typeof(TController).Name.RemovePostFix(
+        "Controller", "AppService", "ApplicationService",
+        "IntService", "IntegrationService", "Service");
+
+protected virtual string GetUrl<TController>(string actionName)
+    => GetUrl<TController>() + "/" + actionName;
+
+protected virtual string GetUrl<TController>(string actionName, object queryStringParamsAsAnonymousObject)
+{
+    var url = GetUrl<TController>(actionName);
+    var dictionary = new RouteValueDictionary(queryStringParamsAsAnonymousObject);
+    if (dictionary.Any())
+    {
+        url += "?" + dictionary.Select(d => $"{d.Key}={d.Value}").JoinAsString("&");
+    }
+    return url;
+}
+```
+
+In practice you rarely call them — dynamic API conventions produce predictable URLs and
+you can just hit `Client.GetAsync("/api/app/book")`. They exist because legacy ABP-MVC
+controllers used the `Controller` postfix as part of the route.
+
+## `WebApplicationBuilderExtensions.RunAbpModuleAsync`
+
+Not a test base, but ships in the same package. Tests that need to spin up a full
+WebApplication (as opposed to using `WebApplicationFactory`) use this one-liner:
+
+```csharp Volo/Abp/AspNetCore/TestBase/WebApplicationBuilderExtensions.cs
+public async static Task RunAbpModuleAsync<TModule>(
+    this WebApplicationBuilder builder,
+    Action<AbpApplicationCreationOptions>? optionsAction = null,
+    string? applicationName = null)
+    where TModule : IAbpModule
+{
+    applicationName = applicationName ?? typeof(TModule).Assembly.GetName()?.Name;
+    if (!applicationName.IsNullOrWhiteSpace())
+    {
+        builder.Environment.ApplicationName = applicationName;
+    }
+
+    builder.Host.UseAutofac();
+    await builder.AddApplicationAsync<TModule>(optionsAction);
+    var app = builder.Build();
+    await app.InitializeApplicationAsync();
+    await app.RunAsync();
+}
+```
+
+The reason `Environment.ApplicationName` is overridden is subtle: ASP.NET Core MVC scans
+the *application* assembly for `ApplicationParts`. If the test host assembly is the one
+the framework picks up, your controllers won't be discovered. Pinning the application name
+to the module's assembly forces MVC to scan the right one.
+
+## `GetWebProjectContentRootPathHelper` — finding the web project on disk
+
+Razor / MVC tests sometimes need to point `WebRoot` at the actual web project so
+`wwwroot/` and embedded views resolve. The helper walks up from `Directory.GetCurrentDirectory()`
+until it finds a `.csproj` matching the supplied name.
+
+```csharp Volo/Abp/AspNetCore/TestBase/WebProjectPatchHelper.cs
+public static string Get(string webProjectName)
+{
+    var currentDirectory = new DirectoryInfo(Directory.GetCurrentDirectory());
+
+    while (currentDirectory != null && Directory.GetParent(currentDirectory.FullName) != null)
+    {
+        currentDirectory = Directory.GetParent(currentDirectory.FullName);
+        if (currentDirectory == null) continue;
+
+        var files = currentDirectory.GetFiles(webProjectName, SearchOption.AllDirectories);
+        if (files.Length > 0)
+        {
+            return files[0].DirectoryName!;
+        }
+    }
+
+    throw new AbpException($"Web project({webProjectName}) not found!");
+}
+```
+
+Usage from a fixture:
+
+```csharp
+protected override void ConfigureWebHost(IWebHostBuilder builder)
+{
+    builder.UseContentRoot(
+        GetWebProjectContentRootPathHelper.Get("MyApp.Web.csproj"));
+    base.ConfigureWebHost(builder);
+}
+```
+
+## Choosing between bases — a cheat sheet
+
+<CardGroup cols={2}>
+  <Card title="Top-level Program.cs" icon="rocket">
+    Use `AbpWebApplicationFactoryIntegratedTest<Program>`. The recommended path.
+  </Card>
+  <Card title="Generic Host + Startup module" icon="server">
+    Use `AbpAspNetCoreIntegratedTestBase<TModule>`. Marked obsolete but still works.
+  </Card>
+  <Card title="WebApplication with async init" icon="bolt">
+    Use `AbpAspNetCoreAsyncIntegratedTestBase<TModule>`. Also obsolete; prefer migrating to
+    the factory variant when possible.
+  </Card>
+  <Card title="No HTTP needed" icon="cube">
+    Drop to plain [`AbpIntegratedTest<TModule>`](/tooling/tests/testbase) — faster, no test
+    server overhead.
+  </Card>
+</CardGroup>
+
+## Related
+
+- [TestBase](/tooling/tests/testbase) — the headless base every web fixture derives from.
+- [Performance Test Harness](/tooling/tests/perf-test-harness) — the JMeter-driven
+  WithAbp / WithoutAbp comparison.
+- [HTTP Client](/framework/http/http-client) — `IProxyHttpClientFactory` and the dynamic
+  proxy machinery the test factory replaces.
+- [Application Startup flow](/flows/application-startup) — what
+  `InitializeApplicationAsync` actually does.

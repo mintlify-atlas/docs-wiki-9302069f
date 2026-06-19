@@ -1,0 +1,386 @@
+---
+title: "Program.cs — booting the abp tool"
+sidebarTitle: "Program.cs"
+description: "What runs between `dotnet tool run abp` and ExecuteAsync: Serilog setup, AbpApplicationFactory.Create<AbpCliModule>, the AbpAutofac wiring, and CliService.RunAsync — including the daily latest-version check and update-channel detection."
+---
+
+`Program.cs` is the only piece of code in the `Volo.Abp.Cli` host project. It is deliberately
+thin: it sets up logging, builds an Abp application around `AbpCliModule`, hands control to
+`CliService.RunAsync`, and tears down. This page walks the file line by line and follows the
+control flow into `CliService` so you can pinpoint where any given side effect (banner,
+update check, telemetry, error log) comes from.
+
+| Aspect | Value |
+| --- | --- |
+| Entry assembly | `framework/src/Volo.Abp.Cli/` |
+| File | `framework/src/Volo.Abp.Cli/Volo/Abp/Cli/Program.cs` |
+| Root module | `Volo.Abp.Cli.AbpCliModule` |
+| DI container | `Volo.Abp.Autofac.AbpAutofacModule` |
+| Logger | `Serilog` with both file + console sinks |
+| Dispatch | `Volo.Abp.Cli.CliService.RunAsync(string[])` |
+
+## The full `Main` method
+
+```csharp
+// framework/src/Volo.Abp.Cli/Volo/Abp/Cli/Program.cs
+private static async Task Main(string[] args)
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+
+    var loggerOutputTemplate = "{Message:lj}{NewLine}{Exception}";
+    var config = new LoggerConfiguration()
+        .MinimumLevel.Information()
+        .MinimumLevel.Override("Microsoft", LogEventLevel.Warning)
+        .MinimumLevel.Override("Volo.Abp", LogEventLevel.Warning)
+        .MinimumLevel.Override("System.Net.Http.HttpClient", LogEventLevel.Warning)
+        .MinimumLevel.Override("Volo.Abp.IdentityModel", LogEventLevel.Information)
+#if DEBUG
+        .MinimumLevel.Override("Volo.Abp.Cli", LogEventLevel.Debug)
+#else
+        .MinimumLevel.Override("Volo.Abp.Cli", LogEventLevel.Information)
+#endif
+        .Enrich.FromLogContext();
+
+    if (args.Length > 0 && args[0].Equals("mcp", StringComparison.OrdinalIgnoreCase))
+    {
+        Log.Logger = config
+            .WriteTo.File(Path.Combine(CliPaths.Log, "abp-cli-mcp-logs.txt"),
+                outputTemplate: loggerOutputTemplate)
+            .CreateLogger();
+    }
+    else
+    {
+        Log.Logger = config
+            .WriteTo.File(Path.Combine(CliPaths.Log, "abp-cli-logs.txt"),
+                outputTemplate: loggerOutputTemplate)
+            .WriteTo.Console(theme: AnsiConsoleTheme.Sixteen,
+                outputTemplate: loggerOutputTemplate)
+            .CreateLogger();
+    }
+
+    using (var application = AbpApplicationFactory.Create<AbpCliModule>(
+        options =>
+        {
+            options.UseAutofac();
+            options.Services.AddLogging(c => c.AddSerilog());
+        }))
+    {
+        application.Initialize();
+
+        await application.ServiceProvider
+            .GetRequiredService<CliService>()
+            .RunAsync(args);
+
+        application.Shutdown();
+
+        Log.CloseAndFlush();
+    }
+}
+```
+
+Five things happen, in order.
+
+## Step 1 — UTF-8 console
+
+`Console.OutputEncoding = System.Text.Encoding.UTF8;` is set unconditionally. The CLI emits
+project names, file paths and templated text that contains non-ASCII characters (notably the
+Lepton X theme directory names and the localized messages in `Resources/`), so the host
+forces UTF-8 to avoid garbled output on Windows code-page-default terminals.
+
+## Step 2 — Serilog configuration
+
+The CLI uses Serilog (not the default ASP.NET Core logger) so it can log to both a rolling
+file and a coloured console sink at the same time. The configuration is identical in both
+arms except for the `mcp` branch:
+
+| Level / source | Threshold |
+| --- | --- |
+| Default | `Information` |
+| `Microsoft` | `Warning` |
+| `Volo.Abp` | `Warning` |
+| `System.Net.Http.HttpClient` | `Warning` |
+| `Volo.Abp.IdentityModel` | `Information` |
+| `Volo.Abp.Cli` (DEBUG build) | `Debug` |
+| `Volo.Abp.Cli` (RELEASE build) | `Information` |
+
+The output template is `"{Message:lj}{NewLine}{Exception}"` — a flat, log-format-agnostic
+template that keeps console output looking like regular tool output rather than structured
+log lines.
+
+### The `mcp` branch
+
+If the first positional argument is `mcp` (case-insensitive), the console sink is **omitted**
+entirely. This is critical: the MCP transport multiplexes JSON-RPC over stdout, so any extra
+text written to stdout would corrupt the protocol. The file sink is redirected to
+`abp-cli-mcp-logs.txt` so MCP-mode telemetry doesn't pollute the regular `abp-cli-logs.txt`.
+
+### Log file location — `CliPaths.Log`
+
+`CliPaths.Log` resolves to a per-user directory underneath the user profile. Both file paths
+live there; both sinks use the same `loggerOutputTemplate`. Errors thrown later in the
+pipeline end up in those files via `Logger.LogException`.
+
+## Step 3 — Building the Abp application
+
+```csharp
+using (var application = AbpApplicationFactory.Create<AbpCliModule>(
+    options =>
+    {
+        options.UseAutofac();
+        options.Services.AddLogging(c => c.AddSerilog());
+    }))
+```
+
+This is the same `AbpApplicationFactory.Create<TStartupModule>` that an ASP.NET Core ABP host
+uses. The startup module is `AbpCliModule` which only depends on `AbpCliCoreModule` and
+`AbpAutofacModule`:
+
+```csharp
+// framework/src/Volo.Abp.Cli/Volo/Abp/Cli/AbpCliModule.cs
+[DependsOn(
+    typeof(AbpCliCoreModule),
+    typeof(AbpAutofacModule)
+)]
+public class AbpCliModule : AbpModule
+{
+}
+```
+
+Two things are passed via options:
+
+- `options.UseAutofac()` — replaces the default Microsoft DI implementation with Autofac so
+  that ABP's `IConventionalRegistrar` discovery and property-injection rules work uniformly
+  across the CLI.
+- `options.Services.AddLogging(c => c.AddSerilog())` — wires the `ILogger<T>` factory to the
+  Serilog `Log.Logger` that was just configured.
+
+`AbpCliCoreModule` (the dependency chain pulled in by `AbpCliModule`) then registers every
+command, every service-proxy generator, the HTTP clients and the telemetry pipeline. See
+[CLI Overview](/tooling/cli/cli-overview) for the full registration table.
+
+## Step 4 — Dispatching to `CliService`
+
+```csharp
+application.Initialize();
+
+await application.ServiceProvider
+    .GetRequiredService<CliService>()
+    .RunAsync(args);
+```
+
+`CliService` is registered as `ITransientDependency` and resolved straight from the root
+service provider. It receives the original `string[] args` unchanged. The full work happens
+inside `RunAsync`.
+
+### `CliService.RunAsync` — banner, version check, dispatch
+
+```csharp
+public async Task RunAsync(string[] args)
+{
+    var commandLineArgs = CommandLineArgumentParser.Parse(args);
+    var currentCliVersion = await CliVersionService.GetCurrentCliVersionAsync();
+
+    var isMcpCommand = commandLineArgs.IsMcpCommand();
+
+    // Don't print banner for MCP command to avoid corrupting stdout JSON-RPC stream
+    if (!isMcpCommand)
+    {
+        Logger.LogInformation($"ABP CLI {currentCliVersion}");
+    }
+
+#if !DEBUG
+    // Skip version check for MCP command to avoid corrupting stdout JSON-RPC stream
+    if (!isMcpCommand && !commandLineArgs.Options.ContainsKey("skip-cli-version-check"))
+    {
+        await CheckCliVersionAsync(currentCliVersion);
+    }
+#endif
+
+    try
+    {
+        await using var _ = _telemetryService.TrackActivityAsync(
+            ActivityNameConsts.AbpCliRun);
+        if (commandLineArgs.IsCommand("prompt"))
+        {
+            await RunPromptAsync();
+        }
+        else if (commandLineArgs.IsCommand("batch"))
+        {
+            await RunBatchAsync(commandLineArgs);
+        }
+        else
+        {
+            await RunInternalAsync(commandLineArgs);
+        }
+    }
+    catch (CliUsageException usageException)
+    {
+        if (commandLineArgs.IsMcpCommand())
+        {
+            _mcpLogger.Error(McpLogSource, usageException.Message);
+        }
+        else
+        {
+            Logger.LogWarning(usageException.Message);
+        }
+        Environment.ExitCode = 1;
+    }
+    catch (Exception ex)
+    {
+        await _telemetryService.AddErrorActivityAsync(ex.Message);
+        if (commandLineArgs.IsMcpCommand())
+        {
+            _mcpLogger.Error(McpLogSource, "Fatal error", ex);
+        }
+        else
+        {
+            Logger.LogException(ex);
+        }
+        throw;
+    }
+    finally
+    {
+        await _telemetryService.AddActivityAsync(ActivityNameConsts.AbpCliExit);
+    }
+}
+```
+
+In order:
+
+1. `ICommandLineArgumentParser.Parse(args)` turns the raw `argv` into a `CommandLineArgs`
+   structure (`Command`, `Target`, `Options`).
+2. `CliVersionService.GetCurrentCliVersionAsync()` reads the tool's own version from the
+   assembly metadata.
+3. Banner: `"ABP CLI {version}"` is logged unless the invocation is the MCP server.
+4. Optional version check (see next section).
+5. The dispatch arm runs either `RunPromptAsync()`, `RunBatchAsync(args)`, or the default
+   `RunInternalAsync(args)` — which is the path that ends in
+   `CommandSelector.Select(...) → IConsoleCommand.ExecuteAsync(...)`.
+
+## Step 5 — `CheckCliVersionAsync`
+
+The version check runs **only in release builds**, **only when the verb is not `mcp`**, and
+**only when no `--skip-cli-version-check` flag was passed**. Inside the check:
+
+| Step | Source | Effect |
+| --- | --- | --- |
+| `IsLatestVersionCheckExpiredAsync` | `MemoryService` reads/writes `CliConsts.MemoryKeys.LatestCliVersionCheckDate` | Throttles to one check per day. |
+| `GetUpdateChannel(currentCliVersion)` | inspects `SemanticVersion.IsPrerelease` and `Release` | Classifies the running tool as `Stable`, `Prerelease`, `Nightly` or `Development`. |
+| `GetLatestVersion(channel)` | `PackageVersionCheckerService` | Queries NuGet for the matching latest version (with `includeReleaseCandidates` / `includeNightly` toggled per channel). |
+| `ShouldLogNewVersionInfo` | compares `latestVersionInfo.Version > currentCliVersion` | Decides whether to nag. |
+| `LogNewVersionInfo` | `Logger.LogWarning` | Prints a multi-line "newer version available" block with the exact `dotnet tool update / uninstall + install` command pair. |
+
+### Channel classification
+
+```csharp
+private UpdateChannel GetUpdateChannel(SemanticVersion currentCliVersion)
+{
+    if (!currentCliVersion.IsPrerelease)
+    {
+        return UpdateChannel.Stable;
+    }
+
+    if (currentCliVersion.Release.Contains("preview"))
+    {
+        return UpdateChannel.Nightly;
+    }
+
+    if (currentCliVersion.Release.Contains("dev"))
+    {
+        return UpdateChannel.Development;
+    }
+
+    return UpdateChannel.Prerelease;
+}
+```
+
+| Running version | Channel | NuGet query |
+| --- | --- | --- |
+| `9.3.4` | `Stable` | `GetLatestVersionOrNullAsync("Volo.Abp.Cli")` |
+| `9.4.0-rc.1` | `Prerelease` | `GetLatestVersionOrNullAsync("Volo.Abp.Cli", includeReleaseCandidates: true)` |
+| `10.0.0-preview.42` | `Nightly` | `GetLatestVersionOrNullAsync("Volo.Abp.Cli", includeNightly: true)` |
+| `10.0.0-dev.7` | `Development` | not queried — returns `default` |
+
+### Update command rendering
+
+`LogNewVersionInfo` chooses the right `dotnet tool` invocation:
+
+| Channel | Logged update command |
+| --- | --- |
+| `Stable` | `dotnet tool update -g Volo.Abp.Cli` |
+| `Prerelease` | `dotnet tool update -g Volo.Abp.Cli --version {latestVersion}` |
+| `Nightly` / `Development` | `dotnet tool uninstall -g Volo.Abp.Cli` followed by `dotnet tool install -g Volo.Abp.Cli --add-source https://www.myget.org/F/abp-nightly/api/v3/index.json --version {latestVersion}` |
+
+`-g` becomes `--tool-path {toolPath}` when the assembly was not installed as a global tool —
+detected by checking whether the assembly location matches
+`%USERPROFILE%\.dotnet\tools\` (Windows) or `%HOME%/.dotnet/tools/` (Unix) inside
+`IsGlobalTool`.
+
+<Note>
+If you want to suppress the daily version check (CI builds, container images), pass
+`--skip-cli-version-check` to any verb. The same path is taken automatically when running
+`abp mcp` since chatty stdout would corrupt the JSON-RPC stream.
+</Note>
+
+## Step 6 — `RunInternalAsync` and command resolution
+
+For everything except `prompt` and `batch`, dispatch lands here:
+
+```csharp
+private async Task RunInternalAsync(CommandLineArgs commandLineArgs)
+{
+    var commandType = CommandSelector.Select(commandLineArgs);
+
+    using (var scope = ServiceScopeFactory.CreateScope())
+    {
+        var command = (IConsoleCommand)scope.ServiceProvider.GetRequiredService(commandType);
+        await command.ExecuteAsync(commandLineArgs);
+    }
+}
+```
+
+The scoped resolution is important: it means commands like `NewCommand` and `BuildCommand`
+get fresh scoped collaborators per invocation, which matters when `RunBatchAsync` loops
+through dozens of lines from a `commands.txt` file.
+
+## Step 7 — Telemetry envelope
+
+`CliService.RunAsync` wraps the entire command body in two telemetry activities (both
+no-ops if `ITelemetryService` was replaced with `NullTelemetryService`):
+
+| Activity | When | Constant |
+| --- | --- | --- |
+| `AbpCliRun` | `await using` around the dispatch try/catch | `ActivityNameConsts.AbpCliRun` |
+| `AbpCliExit` | unconditionally in the `finally` block | `ActivityNameConsts.AbpCliExit` |
+
+Errors are additionally reported via `_telemetryService.AddErrorActivityAsync(ex.Message)`
+in the outer catch.
+
+## Step 8 — Shutdown
+
+```csharp
+application.Shutdown();
+Log.CloseAndFlush();
+```
+
+`application.Shutdown()` runs every `OnApplicationShutdown` hook in dependency order — most
+notably the `MemoryService` flush that persists the last-checked timestamp used by the
+version check throttle. `Log.CloseAndFlush()` then drains the Serilog sinks so the on-disk
+log file is complete before the process exits.
+
+## Failure surface
+
+If `Program.Main` itself throws (i.e. before the application can shut down cleanly), the
+`using` block disposes the application and Serilog flushes via its own finalizer. The
+common failure points are:
+
+| Symptom | Cause |
+| --- | --- |
+| `PlatformNotSupportedException` on first run | `Console.OutputEncoding = UTF8` fails on some legacy hosts; usually safe to ignore — log file still works. |
+| `IOException: cannot lock log file` | Another `abp` process is already running and holds the file sink. |
+| `AbpInitializationException` | One of the dependency modules of `AbpCliCoreModule` failed to load — typically a missing `Volo.Abp.*` assembly in the install. |
+
+## Where to go next
+
+- [CLI Overview](/tooling/cli/cli-overview) — the command catalog and `CommandSelector` rules.
+- [`abp new`](/tooling/cli/new-command) — the most-invoked command and its template pipeline.

@@ -1,0 +1,303 @@
+---
+title: "Volo.Abp.PermissionManagement.EntityFrameworkCore"
+sidebarTitle: "EF Core"
+description: "EF Core DbContext, model conventions, and repository implementations that persist permission grants and definition records to a relational store."
+---
+
+## What this package provides
+
+`Volo.Abp.PermissionManagement.EntityFrameworkCore` is the EF Core persistence backend for the
+[domain layer](/modules/permissions/permission-management-domain). It contributes:
+
+- `PermissionManagementDbContext` (+ the `IPermissionManagementDbContext` slice interface)
+- `ModelBuilder.ConfigurePermissionManagement()` — opt-in conventions any host `DbContext` can call
+- EF Core repository implementations of every contract declared by the Domain module
+- A `DependsOn(AbpEntityFrameworkCoreModule)` module that wires the lot
+
+It does **not** ship any migrations of its own — those live in the host's startup project. The
+table prefix and schema are controlled by `AbpPermissionManagementDbProperties` (default
+`Abp` prefix, no schema).
+
+## Module class
+
+```csharp Volo/Abp/PermissionManagement/EntityFrameworkCore/AbpPermissionManagementEntityFrameworkCoreModule.cs
+[DependsOn(typeof(AbpPermissionManagementDomainModule))]
+[DependsOn(typeof(AbpEntityFrameworkCoreModule))]
+public class AbpPermissionManagementEntityFrameworkCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<PermissionManagementDbContext>(options =>
+        {
+            options.AddDefaultRepositories<IPermissionManagementDbContext>();
+
+            options.AddRepository<PermissionGroupDefinitionRecord,
+                EfCorePermissionGroupDefinitionRecordRepository>();
+            options.AddRepository<PermissionDefinitionRecord,
+                EfCorePermissionDefinitionRecordRepository>();
+            options.AddRepository<PermissionGrant,
+                EfCorePermissionGrantRepository>();
+            options.AddRepository<ResourcePermissionGrant,
+                EfCoreResourcePermissionGrantRepository>();
+        });
+    }
+}
+```
+
+Two things to call out:
+
+1. `AddDefaultRepositories<IPermissionManagementDbContext>()` registers a generic
+   `IRepository<TEntity>` for every aggregate exposed by the slice interface.
+2. The explicit `AddRepository<…>()` calls override the `IPermissionGrantRepository` (and friends)
+   defaults so the **specific** interfaces from the Domain layer resolve to the custom EF Core
+   implementations below.
+
+## `PermissionManagementDbContext`
+
+```csharp Volo/Abp/PermissionManagement/EntityFrameworkCore/PermissionManagementDbContext.cs
+[ConnectionStringName(AbpPermissionManagementDbProperties.ConnectionStringName)]
+public class PermissionManagementDbContext
+    : AbpDbContext<PermissionManagementDbContext>, IPermissionManagementDbContext
+{
+    public DbSet<PermissionGroupDefinitionRecord> PermissionGroups { get; set; }
+    public DbSet<PermissionDefinitionRecord> Permissions { get; set; }
+    public DbSet<PermissionGrant> PermissionGrants { get; set; }
+    public DbSet<ResourcePermissionGrant> ResourcePermissionGrants { get; set; }
+
+    public PermissionManagementDbContext(DbContextOptions<PermissionManagementDbContext> options)
+        : base(options) { }
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+        builder.ConfigurePermissionManagement();
+    }
+}
+```
+
+`[ConnectionStringName]` lets the host route this module to its own connection string via
+`AbpDbConnectionOptions` — the default value is `"AbpPermissionManagement"`. The slice
+`IPermissionManagementDbContext` interface lets repository implementations resolve a DbContext
+without knowing whether they're in a per-module DbContext or a consolidated app DbContext.
+
+### Embedding tables in your existing DbContext
+
+Most ABP applications **don't** instantiate `PermissionManagementDbContext` directly — they replace
+it with a single, app-wide DbContext, then call `ConfigurePermissionManagement()` from inside
+`OnModelCreating`:
+
+```csharp
+[ReplaceDbContext(typeof(IPermissionManagementDbContext))]
+public class MyAppDbContext : AbpDbContext<MyAppDbContext>, IPermissionManagementDbContext
+{
+    public DbSet<PermissionGroupDefinitionRecord> PermissionGroups { get; set; }
+    public DbSet<PermissionDefinitionRecord> Permissions { get; set; }
+    public DbSet<PermissionGrant> PermissionGrants { get; set; }
+    public DbSet<ResourcePermissionGrant> ResourcePermissionGrants { get; set; }
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+        builder.ConfigurePermissionManagement();
+    }
+}
+```
+
+`[ReplaceDbContext]` keeps the repositories happy: they resolve `IPermissionManagementDbContext`
+and get back your application DbContext.
+
+## Model conventions
+
+`ConfigurePermissionManagement` applies the table mappings, length constraints, and indices for
+every aggregate. The heart of it:
+
+```csharp Volo/Abp/PermissionManagement/EntityFrameworkCore/AbpPermissionManagementDbContextModelBuilderExtensions.cs
+public static void ConfigurePermissionManagement(this ModelBuilder builder)
+{
+    builder.Entity<PermissionGrant>(b =>
+    {
+        b.ToTable(AbpPermissionManagementDbProperties.DbTablePrefix + "PermissionGrants",
+            AbpPermissionManagementDbProperties.DbSchema);
+
+        b.ConfigureByConvention();
+
+        b.Property(x => x.Name).HasMaxLength(PermissionDefinitionRecordConsts.MaxNameLength).IsRequired();
+        b.Property(x => x.ProviderName).HasMaxLength(PermissionGrantConsts.MaxProviderNameLength).IsRequired();
+        b.Property(x => x.ProviderKey).HasMaxLength(PermissionGrantConsts.MaxProviderKeyLength).IsRequired();
+
+        b.HasIndex(x => new { x.TenantId, x.Name, x.ProviderName, x.ProviderKey }).IsUnique();
+
+        b.ApplyObjectExtensionMappings();
+    });
+
+    builder.Entity<ResourcePermissionGrant>(b =>
+    {
+        b.ToTable(AbpPermissionManagementDbProperties.DbTablePrefix + "ResourcePermissionGrants",
+            AbpPermissionManagementDbProperties.DbSchema);
+        b.ConfigureByConvention();
+        b.Property(x => x.Name).HasMaxLength(PermissionDefinitionRecordConsts.MaxNameLength).IsRequired();
+        b.Property(x => x.ResourceName).HasMaxLength(PermissionGrantConsts.MaxResourceNameLength).IsRequired();
+        b.Property(x => x.ResourceKey).HasMaxLength(PermissionGrantConsts.MaxResourceKeyLength).IsRequired();
+        b.Property(x => x.ProviderName).HasMaxLength(PermissionGrantConsts.MaxProviderNameLength).IsRequired();
+        b.Property(x => x.ProviderKey).HasMaxLength(PermissionGrantConsts.MaxProviderKeyLength).IsRequired();
+
+        b.HasIndex(x => new { x.TenantId, x.Name, x.ResourceName, x.ResourceKey, x.ProviderName, x.ProviderKey })
+            .IsUnique();
+
+        b.ApplyObjectExtensionMappings();
+    });
+
+    if (builder.IsHostDatabase())
+    {
+        builder.Entity<PermissionGroupDefinitionRecord>(b =>
+        {
+            b.ToTable(AbpPermissionManagementDbProperties.DbTablePrefix + "PermissionGroups",
+                AbpPermissionManagementDbProperties.DbSchema);
+            // …name/displayname constraints + unique(Name) index
+        });
+
+        builder.Entity<PermissionDefinitionRecord>(b =>
+        {
+            b.ToTable(AbpPermissionManagementDbProperties.DbTablePrefix + "Permissions",
+                AbpPermissionManagementDbProperties.DbSchema);
+            // …unique(ResourceName, Name) + index(GroupName)
+        });
+    }
+
+    builder.TryConfigureObjectExtensions<PermissionManagementDbContext>();
+}
+```
+
+### Tables
+
+| Table | Aggregate | Unique index |
+| --- | --- | --- |
+| `AbpPermissionGrants` | `PermissionGrant` | `(TenantId, Name, ProviderName, ProviderKey)` |
+| `AbpResourcePermissionGrants` | `ResourcePermissionGrant` | `(TenantId, Name, ResourceName, ResourceKey, ProviderName, ProviderKey)` |
+| `AbpPermissionGroups` (host only) | `PermissionGroupDefinitionRecord` | `(Name)` |
+| `AbpPermissions` (host only) | `PermissionDefinitionRecord` | `(ResourceName, Name)` |
+
+<Note>
+The two definition tables are guarded by `builder.IsHostDatabase()`. In a separated host/tenant
+schema setup the dynamic permission **definition** records only live on the host database — tenants
+inherit them — while every tenant has its own copy of the **grant** tables.
+</Note>
+
+The `ApplyObjectExtensionMappings()` calls turn on ABP's object extension system so application
+code can add columns via `ObjectExtensionManager` without subclassing the records.
+
+## Repositories
+
+| Interface | Implementation |
+| --- | --- |
+| `IPermissionGrantRepository` | `EfCorePermissionGrantRepository` |
+| `IResourcePermissionGrantRepository` | `EfCoreResourcePermissionGrantRepository` |
+| `IPermissionDefinitionRecordRepository` | `EfCorePermissionDefinitionRecordRepository` |
+| `IPermissionGroupDefinitionRecordRepository` | `EfCorePermissionGroupDefinitionRecordRepository` |
+
+### `EfCorePermissionGrantRepository`
+
+```csharp Volo/Abp/PermissionManagement/EntityFrameworkCore/EfCorePermissionGrantRepository.cs
+public class EfCorePermissionGrantRepository :
+    EfCoreRepository<IPermissionManagementDbContext, PermissionGrant, Guid>,
+    IPermissionGrantRepository
+{
+    public virtual async Task<PermissionGrant> FindAsync(
+        string name, string providerName, string providerKey,
+        CancellationToken cancellationToken = default)
+    {
+        return await (await GetDbSetAsync())
+            .OrderBy(x => x.Id)
+            .FirstOrDefaultAsync(s =>
+                s.Name == name &&
+                s.ProviderName == providerName &&
+                s.ProviderKey == providerKey,
+                GetCancellationToken(cancellationToken));
+    }
+
+    public virtual async Task<List<PermissionGrant>> GetListAsync(
+        string providerName, string providerKey,
+        CancellationToken cancellationToken = default)
+    {
+        return await (await GetDbSetAsync())
+            .Where(s => s.ProviderName == providerName && s.ProviderKey == providerKey)
+            .ToListAsync(GetCancellationToken(cancellationToken));
+    }
+
+    public virtual async Task<List<PermissionGrant>> GetListAsync(
+        string[] names, string providerName, string providerKey,
+        CancellationToken cancellationToken = default)
+    {
+        return await (await GetDbSetAsync())
+            .Where(s =>
+                names.Contains(s.Name) &&
+                s.ProviderName == providerName &&
+                s.ProviderKey == providerKey)
+            .ToListAsync(GetCancellationToken(cancellationToken));
+    }
+}
+```
+
+The `(names, providerName, providerKey)` overload is the hot path: `PermissionManagementProvider`
+calls it under `DisableTracking()` to bulk-check a whole list of permissions for one role/user in a
+single round-trip.
+
+### Definition-record repositories
+
+`EfCorePermissionDefinitionRecordRepository` and `EfCorePermissionGroupDefinitionRecordRepository`
+implement `IPermissionDefinitionRecordRepository` / `IPermissionGroupDefinitionRecordRepository`
+and back the dynamic permission store. `PermissionDynamicInitializer` calls them from the
+domain module's `OnApplicationInitializationAsync` to upsert static permission definitions into
+`AbpPermissions` / `AbpPermissionGroups`.
+
+## Migration story
+
+Hosts that follow the ABP startup templates already include
+`PermissionManagementDbContext` as part of their consolidated `*MigrationsDbContext` so the
+relevant tables show up in `dotnet ef migrations add` runs:
+
+```csharp
+public class MyAppMigrationsDbContext : AbpDbContext<MyAppMigrationsDbContext>
+{
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+        builder.ConfigurePermissionManagement();
+        // …other modules
+    }
+}
+```
+
+## Connection-string isolation
+
+The `[ConnectionStringName("AbpPermissionManagement")]` attribute lets a host park permission
+storage on a separate database from its business tables:
+
+```csharp
+Configure<AbpDbConnectionOptions>(options =>
+{
+    options.ConnectionStrings["AbpPermissionManagement"] =
+        "Server=auth-db;Database=AbpPermissions;User=…";
+});
+```
+
+When the named entry is absent, ABP falls back to the `Default` connection string.
+
+## Why a slice interface
+
+`IPermissionManagementDbContext` is the slice interface — repositories take
+`IDbContextProvider<IPermissionManagementDbContext>` rather than the concrete type. That gives the
+host two extra knobs:
+
+1. **`[ReplaceDbContext]`** can swap in a consolidated app DbContext at startup without rewriting
+   the repository implementations.
+2. **Database isolation per tenant** still works, because resolving the slice goes through the
+   standard `IDbContextProvider`, which honours `IConnectionStringResolver` (and therefore the
+   per-tenant connection-string overrides ABP's tenant management module ships).
+
+## Where to go next
+
+- MongoDB equivalent: [`Volo.Abp.PermissionManagement.MongoDB`](/modules/permissions/permission-management-mongodb)
+- Domain contracts: [`Volo.Abp.PermissionManagement.Domain`](/modules/permissions/permission-management-domain)
+- App / HTTP layers: [`Application`](/modules/permissions/permission-management-application) ·
+  [`HTTP API`](/modules/permissions/permission-management-http-api)

@@ -1,0 +1,314 @@
+---
+title: "Account Module — Overview"
+sidebarTitle: "Account (overview)"
+description: "Tour of Volo.Abp.Account — the registration / login / forgot-password / profile-management module that sits on top of Volo.Abp.Identity and ships in MVC, Razor Pages, Blazor, and OpenIddict flavours."
+---
+
+## What the Account module does
+
+`Volo.Abp.Account.*` is the **end-user-facing** half of ABP's identity stack. While
+`Volo.Abp.Identity.*` is concerned with admin screens (managing users, roles, OUs,
+claim types, security logs), the Account module owns the screens **every signed-in or
+signing-in user** interacts with:
+
+- **Registration** — `RegisterDto` ➜ `IAccountAppService.RegisterAsync` ➜ `IdentityUser`.
+- **Password reset** — request a token via email, redeem it.
+- **Login / logout** — MVC Razor Pages (`Login.cshtml`, `Logout.cshtml`) plus
+  `/api/account/login` REST endpoint.
+- **My profile** — name, email, phone, change-password, plus the extensible
+  *Profile Management Page* contributor system.
+- **Dynamic-claims refresh** — `IDynamicClaimsAppService.RefreshAsync` for `Refresh
+  permissions / claims` buttons.
+
+The module **never** owns user data directly: it always delegates to
+`Volo.Abp.Identity` (`IdentityUserManager`, `IdentitySecurityLogManager`,
+`IdentityDynamicClaimsPrincipalContributorCache`) and to MS Identity
+(`SignInManager<IdentityUser>`).
+
+Source root: [`modules/account/src/`](https://github.com/abpframework/abp/tree/dev/modules/account/src).
+
+## Packages at a glance
+
+| Package | Role | Page |
+| --- | --- | --- |
+| `Volo.Abp.Account.Application` | App services implementing the contracts. | [Application](/modules/account/account-application) |
+| `Volo.Abp.Account.Application.Contracts` | DTOs and `I*AppService` interfaces. | [Application.Contracts](/modules/account/account-application-contracts) |
+| `Volo.Abp.Account.HttpApi` | MVC controllers wrapping the app services. | [HttpApi](/modules/account/account-http-api) |
+| `Volo.Abp.Account.HttpApi.Client` | Static client proxies for remote consumption. | [HttpApi.Client](/modules/account/account-http-api-client) |
+| `Volo.Abp.Account.Web` | Razor Pages UI + profile-management framework. | [Web](/modules/account/account-web) |
+| `Volo.Abp.Account.Web.OpenIddict` | OpenIddict-aware overrides on top of `Web`. | [Web.OpenIddict](/modules/account/account-web-openiddict) |
+| `Volo.Abp.Account.Blazor` | Blazor `account/manage-profile` page. | [Blazor](/modules/account/account-blazor) |
+| `Volo.Abp.Account.Installer` | NuGet bootstrap helper (not covered here). | — |
+
+## Module dependency graph
+
+```
+                  AbpAccountApplicationContractsModule
+                            ▲
+       ┌────────────────────┼──────────────────────────────────────┐
+       │                    │                                      │
+AbpAccountHttpApiClientModule   AbpAccountHttpApiModule    AbpAccountBlazorModule
+                                          ▲
+                                          │
+                          AbpAccountApplicationModule
+                                          ▲
+                                          │
+                              AbpAccountWebModule
+                                          ▲
+                                          │
+                       AbpAccountWebOpenIddictModule
+```
+
+Every box transitively depends on `AbpIdentityModule*` (Application, HttpApi, AspNetCore)
+and `Volo.Abp.Mapperly` for object mapping.
+
+## End-to-end request flows
+
+### Register
+
+<Steps>
+  <Step title="POST /api/account/register">
+    `AccountController.RegisterAsync` ([HttpApi](/modules/account/account-http-api))
+    forwards to `IAccountAppService.RegisterAsync`.
+  </Step>
+  <Step title="AccountAppService.RegisterAsync">
+    Checks the `Abp.Account.IsSelfRegistrationEnabled` setting; calls
+    `IdentityUserManager.CreateAsync(user, password)`; sets the email; calls
+    `UserManager.AddDefaultRolesAsync`. Returns an `IdentityUserDto`.
+  </Step>
+  <Step title="Razor Pages variant">
+    `RegisterModel.OnPostAsync` ([Web](/modules/account/account-web)) does the same
+    thing and signs the new user in via `SignInManager<IdentityUser>.SignInAsync`.
+  </Step>
+</Steps>
+
+### Password reset
+
+<Steps>
+  <Step title="User enters email">
+    `ForgotPasswordModel.OnPostAsync` calls
+    `IAccountAppService.SendPasswordResetCodeAsync(SendPasswordResetCodeDto)`.
+  </Step>
+  <Step title="AccountEmailer renders the link">
+    `AccountEmailer.SendPasswordResetLinkAsync` resolves the *PasswordReset* URL via
+    `IAppUrlProvider`, appends `userId`, `tenantId`, `resetToken`, `returnUrl`,
+    `returnUrlHash`, renders the `AccountEmailTemplates.PasswordResetLink` Razor
+    template, and sends it with `IEmailSender`.
+  </Step>
+  <Step title="User clicks the link">
+    `ResetPasswordModel.OnGetAsync` calls
+    `IAccountAppService.VerifyPasswordResetTokenAsync` to validate the token before
+    showing the form.
+  </Step>
+  <Step title="Submit new password">
+    `ResetPasswordModel.OnPostAsync` calls
+    `IAccountAppService.ResetPasswordAsync` which delegates to
+    `IdentityUserManager.ResetPasswordAsync` and writes an
+    `IdentitySecurityLog` row with `Action = ChangePassword`.
+  </Step>
+</Steps>
+
+### Login (MVC)
+
+<Steps>
+  <Step title="POST /api/account/login or Login.cshtml">
+    Either the JSON endpoint (`AccountController.Login`) or the Razor Page
+    (`LoginModel.OnPostAsync`) calls
+    `SignInManager<IdentityUser>.PasswordSignInAsync`.
+  </Step>
+  <Step title="Pre-checks">
+    Both paths check `Abp.Account.EnableLocalLogin` and consult any registered
+    `IExternalLoginProvider` instances (e.g. LDAP).
+  </Step>
+  <Step title="Security log">
+    On success / failure the page writes an `IdentitySecurityLog` via
+    `IdentitySecurityLogManager`.
+  </Step>
+  <Step title="Dynamic claims refresh">
+    The page invalidates the user's `IdentityDynamicClaimsPrincipalContributorCache`
+    entry so newly-changed roles / permissions are seen on the very next request.
+  </Step>
+</Steps>
+
+## Settings exposed to clients
+
+```csharp modules/account/src/Volo.Abp.Account.Application.Contracts/Volo/Abp/Account/Settings/AccountSettingNames.cs
+public class AccountSettingNames
+{
+    public const string IsSelfRegistrationEnabled = "Abp.Account.IsSelfRegistrationEnabled";
+
+    public const string EnableLocalLogin = "Abp.Account.EnableLocalLogin";
+}
+```
+
+Both settings are `isVisibleToClients: true` so the SPA / Blazor host can read them
+without an extra round trip:
+
+```csharp modules/account/src/Volo.Abp.Account.Application/Volo/Abp/Account/Settings/AccountSettingDefinitionProvider.cs
+context.Add(
+    new SettingDefinition(
+        AccountSettingNames.IsSelfRegistrationEnabled,
+        "true",
+        L("DisplayName:Abp.Account.IsSelfRegistrationEnabled"),
+        L("Description:Abp.Account.IsSelfRegistrationEnabled"), isVisibleToClients: true)
+);
+```
+
+## Email templates
+
+```csharp modules/account/src/Volo.Abp.Account.Application/Volo/Abp/Account/Emailing/Templates/AccountEmailTemplates.cs
+public static class AccountEmailTemplates
+{
+    public const string PasswordResetLink = "Abp.Account.PasswordResetLink";
+}
+```
+
+Override the template by registering your own `ITemplateDefinitionProvider` and pointing
+the `PasswordResetLink` template at a custom `.cshtml`.
+
+## URL conventions
+
+```csharp modules/account/src/Volo.Abp.Account.Application/Volo/Abp/Account/AccountUrlNames.cs
+public static class AccountUrlNames
+{
+    public const string PasswordReset = "Abp.Account.PasswordReset";
+}
+```
+
+```csharp modules/account/src/Volo.Abp.Account.Application/Volo/Abp/Account/AbpAccountApplicationModule.cs
+Configure<AppUrlOptions>(options =>
+{
+    options.Applications["MVC"].Urls[AccountUrlNames.PasswordReset] = "Account/ResetPassword";
+});
+```
+
+If you host the password-reset confirmation page elsewhere (a SPA route, a MAUI deep-link
+schema, …), override the entry under the relevant application key.
+
+## Remote service identity
+
+```csharp modules/account/src/Volo.Abp.Account.Application.Contracts/Volo/Abp/Account/AccountRemoteServiceConsts.cs
+public static class AccountRemoteServiceConsts
+{
+    public const string RemoteServiceName = "AbpAccount";
+    public const string ModuleName        = "account";
+}
+```
+
+`AccountController`, `ProfileController`, and `DynamicClaimsController` all carry
+`[RemoteService(Name = AccountRemoteServiceConsts.RemoteServiceName)]`, so client proxies
+respect the `RemoteServices.AbpAccount` configuration block independently of your other
+services.
+
+## Profile management — pluggable contributor model
+
+The Razor Pages UI exposes a *Profile* page that is built from contributors:
+
+| Type | File | Role |
+| --- | --- | --- |
+| `ProfileManagementPageOptions` | `Volo.Abp.Account.Web/ProfileManagement/ProfileManagementPageOptions.cs` | `List<IProfileManagementPageContributor>`. |
+| `IProfileManagementPageContributor` | `Volo.Abp.Account.Web/ProfileManagement/IProfileManagementPageContributor.cs` | `ConfigureAsync(ProfileManagementPageCreationContext)`. |
+| `ProfileManagementPageCreationContext` | `Volo.Abp.Account.Web/ProfileManagement/ProfileManagementPageCreationContext.cs` | Lets contributors add `ProfileManagementPageGroup`s. |
+| `ProfileManagementPageGroup` | `Volo.Abp.Account.Web/ProfileManagement/ProfileManagementPageGroup.cs` | Pairs an ID + display name with a `ViewComponent` type. |
+| `AccountProfileManagementPageContributor` | `Volo.Abp.Account.Web/ProfileManagement/AccountProfileManagementPageContributor.cs` | The built-in contributor (Password + PersonalInfo tabs). |
+
+The same model is reused by the Blazor variant, with `ChangePasswordModel` and
+`PersonalInfoModel` driving the two tabs.
+
+## Where to read next
+
+<CardGroup cols={2}>
+  <Card title="Application Contracts" icon="signs-post" href="/modules/account/account-application-contracts">
+    DTOs and `I*AppService` interfaces.
+  </Card>
+  <Card title="Application" icon="microchip" href="/modules/account/account-application">
+    Concrete `AccountAppService`, `ProfileAppService`, `DynamicClaimsAppService` and the
+    email-sending pipeline.
+  </Card>
+  <Card title="HTTP API" icon="route" href="/modules/account/account-http-api">
+    Controllers and routes.
+  </Card>
+  <Card title="HTTP API Client" icon="plug" href="/modules/account/account-http-api-client">
+    Static client proxies for remote consumption.
+  </Card>
+  <Card title="Web (Razor Pages)" icon="window" href="/modules/account/account-web">
+    Login, Register, Forgot-/Reset-Password, Manage page and contributor model.
+  </Card>
+  <Card title="Web.OpenIddict" icon="lock" href="/modules/account/account-web-openiddict">
+    OpenIddict-aware overrides for the Login page.
+  </Card>
+  <Card title="Blazor" icon="bolt" href="/modules/account/account-blazor">
+    `account/manage-profile` page and the `AbpAccountComponentBase`.
+  </Card>
+</CardGroup>
+
+## Dependencies on `Volo.Abp.Identity.*`
+
+Every Account package transitively depends on at least one Identity package:
+
+| Account package | Identity dependency | Why |
+| --- | --- | --- |
+| `Volo.Abp.Account.Application.Contracts` | `Volo.Abp.Identity.Application.Contracts` | `RegisterAsync` returns `IdentityUserDto`; DTO field lengths quoted from `IdentityUserConsts`. |
+| `Volo.Abp.Account.Application` | `Volo.Abp.Identity.Application` | Calls `IdentityUserManager`, `IdentitySecurityLogManager`, `IdentityDynamicClaimsPrincipalContributorCache`. |
+| `Volo.Abp.Account.HttpApi` | `Volo.Abp.Identity.HttpApi` | Adds `AccountResource.AddBaseTypes(AbpUiResource)`. |
+| `Volo.Abp.Account.HttpApi.Client` | (via contracts) | Static client proxies replace the contracts' service registrations. |
+| `Volo.Abp.Account.Web` | `Volo.Abp.Identity.AspNetCore` | Uses `SignInManager<IdentityUser>`, `IdentityConstants.ExternalScheme`. |
+| `Volo.Abp.Account.Web.OpenIddict` | (via `Web`) | Subclasses `LoginModel`. |
+| `Volo.Abp.Account.Blazor` | (via contracts) | Calls `IProfileAppService` only. |
+
+So the Account module **does not introduce its own entity or repository** — it leans
+entirely on Identity for data and on Microsoft Identity for sign-in.
+
+## What a host typically composes
+
+A standard ABP-templated solution wires the Account packages into three logical hosts:
+
+| Host | Modules referenced |
+| --- | --- |
+| API host (back-end) | `Volo.Abp.Account.Application`, `Volo.Abp.Account.HttpApi` |
+| MVC web host (cookie sign-in + Razor Pages) | `Volo.Abp.Account.Web`, `Volo.Abp.Account.Web.OpenIddict` |
+| Blazor / SPA host | `Volo.Abp.Account.HttpApi.Client`, `Volo.Abp.Account.Blazor` |
+
+If you split the API host from the auth host, the auth host (`Web.OpenIddict`) is the
+only place that needs `Volo.Abp.Account.Application`; everywhere else can ship just the
+HTTP client.
+
+## Localization resource
+
+The Account module ships a single `AccountResource` with the name `AbpAccount`. Strings
+used throughout this module:
+
+| Key | Used by |
+| --- | --- |
+| `MyAccount` | User menu entry (`AbpAccountUserMenuContributor`). |
+| `ProfileTab:Password` / `ProfileTab:PersonalInfo` | Profile tabs (`AccountProfileManagementPageContributor`, `AccountManage.razor`). |
+| `PasswordChanged` / `PersonalSettingsSaved` | UI success toasts. |
+| `NewPasswordSameAsOld` / `NewPasswordConfirmFailed` | `ChangePasswordInput.Validate`. |
+| `SelfRegistrationDisabledMessage` | `AccountAppService.CheckSelfRegistrationAsync`. |
+| `Volo.Account:InvalidEmailAddress` | `AccountAppService.GetUserByEmailAsync`. |
+| `PasswordReset` | Subject line in `AccountEmailer.SendPasswordResetLinkAsync`. |
+| `TextTemplate:Abp.Account.PasswordResetLink` | Display name of the email template. |
+| `DisplayName:CurrentPassword` / `DisplayName:NewPassword` / `DisplayName:UserName` / … | Form labels via `[Display(Name="DisplayName:…")]`. |
+
+The resource is registered with `AbpValidationResource` as a base so model-binding error
+messages localize through the framework defaults.
+
+## Security-log actions
+
+Every Account action that mutates credentials writes an `IdentitySecurityLog` entry via
+`IdentitySecurityLogManager`. The common ones surfaced from this module are:
+
+| Action constant | Written by |
+| --- | --- |
+| `IdentitySecurityLogActionConsts.ChangePassword` | `AccountAppService.ResetPasswordAsync`. |
+| `IdentitySecurityLogActionConsts.LoginSucceeded` / `LoginFailed` (from Identity.AspNetCore) | `AccountController.Login` and `LoginModel.OnPostAsync`. |
+| `IdentitySecurityLogActionConsts.Logout` | `LogoutModel` (handled through `SignInManager.SignOutAsync`). |
+
+## Takeaways
+
+<Card title="A thin, idiomatic facade" icon="user-shield">
+The Account module is intentionally *thin*: every interesting action goes through
+`IdentityUserManager` or `SignInManager`. Its value is the conventions it adds —
+settings, email templates, security-log entries, profile-tab contributors, and a
+consistent surface across MVC, Blazor, and the OpenIddict-flavoured login page.
+</Card>

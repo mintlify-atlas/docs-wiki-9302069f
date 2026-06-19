@@ -1,0 +1,775 @@
+---
+title: "Volo.Abp.UI.Navigation"
+sidebarTitle: "UI Navigation"
+description: "Server-side navigation model in ABP — IMenuManager, MenuManager, ApplicationMenu / ApplicationMenuItem, IMenuContributor, MenuConfigurationContext, AbpNavigationOptions, and StandardMenus / DefaultMenuNames."
+---
+
+## What this module solves
+
+Every ABP UI host needs to answer the same question on every request: **"What menu should I render
+for *this* user?"** The answer is non-trivial because:
+
+- Multiple feature modules each want to *contribute* items (identity, tenant management, settings,
+  the application itself, …).
+- Items must be hidden when the user lacks the required permission, feature, or global feature
+  flag.
+- Items must be sorted, grouped, and pruned of empty parents before rendering.
+- The same model must drive MVC partials, Blazor components, and the Angular SPA configuration
+  endpoint.
+
+`Volo.Abp.UI.Navigation` solves this with a **contributor pipeline**: each module implements
+`IMenuContributor`, registers itself via `AbpNavigationOptions`, and the central `MenuManager`
+runs them all to produce a single `ApplicationMenu` ready for the renderer.
+
+```mermaid
+flowchart LR
+    A[IMenuManager.GetMainMenuAsync] --> B(MenuManager)
+    B --> C{Loop AbpNavigationOptions.MenuContributors}
+    C --> D[IMenuContributor 1]
+    C --> E[IMenuContributor 2]
+    C --> F[IMenuContributor N]
+    D --> G(ApplicationMenu)
+    E --> G
+    F --> G
+    G --> H[CheckPermissionsAsync]
+    H --> I[NormalizeMenu / NormalizeMenuGroup]
+    I --> J[ApplicationMenu ready to render]
+```
+
+## Module bootstrap
+
+`AbpUiNavigationModule` registers the embedded files, the navigation localization resource, and
+seeds `AbpNavigationOptions` with the framework's `DefaultMenuContributor`.
+
+```csharp Volo/Abp/Ui/Navigation/AbpUiNavigationModule.cs
+[DependsOn(typeof(AbpUiModule), typeof(AbpAuthorizationModule), typeof(AbpMultiTenancyModule))]
+public class AbpUiNavigationModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.AddEmbedded<AbpUiNavigationModule>();
+        });
+
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Resources
+                .Add<AbpUiNavigationResource>("en")
+                .AddVirtualJson("/Volo/Abp/Ui/Navigation/Localization/Resource");
+        });
+
+        Configure<AbpNavigationOptions>(options =>
+        {
+            options.MenuContributors.Add(new DefaultMenuContributor());
+        });
+    }
+}
+```
+
+| Depends on | Why |
+| --- | --- |
+| `AbpUiModule` | Branding + layout-hook primitives, shared `AbpUiResource`. |
+| `AbpAuthorizationModule` | `MenuConfigurationContext` resolves `IAuthorizationService` to evaluate permission requirements. |
+| `AbpMultiTenancyModule` | Lets contributors switch menus on/off depending on tenant side / host side. |
+
+## `IMenuManager` and `MenuManager`
+
+`IMenuManager` is the **only public entry point** every renderer calls. It returns a fully
+configured, permission-trimmed, normalized `ApplicationMenu`:
+
+```csharp Volo/Abp/Ui/Navigation/IMenuManager.cs
+public interface IMenuManager
+{
+    Task<ApplicationMenu> GetAsync(string name);
+
+    Task<ApplicationMenu> GetMainMenuAsync();
+}
+```
+
+| Method | When to call it |
+| --- | --- |
+| `GetAsync(name)` | You need a specific menu by name — for example `StandardMenus.User` to render the user dropdown. |
+| `GetMainMenuAsync()` | You need the **merged** main menu defined by `AbpNavigationOptions.MainMenuNames` (defaults to a single entry: `StandardMenus.Main`). |
+
+### `MenuManager`'s pipeline, step by step
+
+The default `MenuManager` is registered as `ITransientDependency`. Its implementation is the
+canonical algorithm every renderer relies on:
+
+```csharp Volo/Abp/Ui/Navigation/MenuManager.cs
+public class MenuManager : IMenuManager, ITransientDependency
+{
+    protected AbpNavigationOptions Options { get; }
+    protected IServiceScopeFactory ServiceScopeFactory { get; }
+    protected ISimpleStateCheckerManager<ApplicationMenuItem> SimpleStateCheckerManager { get; }
+
+    // ...
+
+    public Task<ApplicationMenu> GetMainMenuAsync()
+    {
+        return GetAsync(Options.MainMenuNames.ToArray());
+    }
+```
+
+Internally:
+
+```csharp
+protected virtual async Task<ApplicationMenu> GetInternalAsync(string name)
+{
+    var menu = new ApplicationMenu(name);
+
+    using (var scope = ServiceScopeFactory.CreateScope())
+    {
+        using (RequirePermissionsSimpleBatchStateChecker<ApplicationMenuItem>
+            .Use(new RequirePermissionsSimpleBatchStateChecker<ApplicationMenuItem>()))
+        {
+            var context = new MenuConfigurationContext(menu, scope.ServiceProvider);
+
+            foreach (var contributor in Options.MenuContributors)
+            {
+                await contributor.ConfigureMenuAsync(context);
+            }
+
+            await CheckPermissionsAsync(scope.ServiceProvider, menu);
+        }
+    }
+
+    NormalizeMenu(menu);
+    NormalizeMenuGroup(menu);
+
+    return menu;
+}
+```
+
+What that flow does:
+
+1. Open a fresh DI scope so contributors can resolve scoped services (`ICurrentUser`,
+   `IFeatureChecker`, repositories…) without leaking lifetimes.
+2. Install a *batch* `RequirePermissionsSimpleBatchStateChecker` — it collects every permission
+   requirement contributors register and evaluates them all in one round-trip.
+3. Run every contributor in registration order.
+4. Call `CheckPermissionsAsync` which walks the whole tree, gathers items that registered state
+   checkers, asks `ISimpleStateCheckerManager` for a batch yes/no per item, and prunes the
+   forbidden ones.
+5. `NormalizeMenu` removes empty leaf items (items without a URL **and** without children) and
+   sorts each level by `Order`.
+6. `NormalizeMenuGroup` reconciles `ApplicationMenuItem.GroupName` with the menu's declared
+   `Groups` collection (orphan group names are cleared) and orders the groups.
+
+### Merging multiple menus
+
+`MainMenuNames` may contain more than one entry — for example, a host project might compose
+`["Main", "TenantManagement.Main"]`. `MenuManager.MergeMenus` keeps the first menu as the root
+and appends items from the rest:
+
+```csharp
+protected virtual ApplicationMenu MergeMenus(List<ApplicationMenu> menus)
+{
+    Check.NotNullOrEmpty(menus, nameof(menus));
+
+    if (menus.Count == 1)
+    {
+        return menus[0];
+    }
+
+    var firstMenu = menus[0];
+
+    for (int i = 1; i < menus.Count; i++)
+    {
+        var currentMenu = menus[i];
+        foreach (var menuItem in currentMenu.Items)
+        {
+            firstMenu.AddItem(menuItem);
+        }
+    }
+
+    return firstMenu;
+}
+```
+
+The merge happens **before** normalization, so ordering of merged items is honored by the final
+sort pass.
+
+## The data model: `ApplicationMenu`, `ApplicationMenuItem`, `ApplicationMenuGroup`
+
+### `ApplicationMenu`
+
+```csharp Volo/Abp/Ui/Navigation/ApplicationMenu.cs
+public class ApplicationMenu : IHasMenuItems, IHasMenuGroups
+{
+    [NotNull] public string Name { get; }
+    [NotNull] public string DisplayName { get; set; }
+    [NotNull] public ApplicationMenuItemList Items { get; }
+    [NotNull] public ApplicationMenuGroupList Groups { get; }
+    [NotNull] public Dictionary<string, object> CustomData { get; } = new();
+
+    public ApplicationMenu(string name, string? displayName = null) { ... }
+
+    public ApplicationMenu AddItem(ApplicationMenuItem menuItem) { ... }
+    public ApplicationMenu AddGroup(ApplicationMenuGroup group)  { ... }
+    public ApplicationMenu WithCustomData(string key, object value) { ... }
+}
+```
+
+| Property | Description |
+| --- | --- |
+| `Name` | Unique menu name (`"Main"`, `"User"`, `"Shortcut"`, …). Used as the key for `IMenuManager.GetAsync`. |
+| `DisplayName` | Human-readable label; defaults to `Name`. |
+| `Items` | Root-level `ApplicationMenuItem`s. Implements `IHasMenuItems`. |
+| `Groups` | Optional `ApplicationMenuGroup`s referenced by item `GroupName`. Implements `IHasMenuGroups`. |
+| `CustomData` | Free-form bag for renderer-specific data (theme classes, badges, etc.). |
+
+### `ApplicationMenuItem`
+
+```csharp Volo/Abp/Ui/Navigation/ApplicationMenuItem.cs
+public class ApplicationMenuItem : IHasMenuItems, IHasSimpleStateCheckers<ApplicationMenuItem>
+{
+    public const int DefaultOrder = 1000;
+
+    [NotNull] public string Name { get; }
+    [NotNull] public string DisplayName { get; set; }
+    public int Order { get; set; }
+    public string? Url { get; set; }
+    public string? Icon { get; set; }
+    public bool IsLeaf => Items.IsNullOrEmpty();
+    public string? Target { get; set; }
+    public bool IsDisabled { get; set; }
+    [NotNull] public ApplicationMenuItemList Items { get; }
+    [Obsolete("Use RequirePermissions extension method.")]
+    public string? RequiredPermissionName { get; set; }
+    public List<ISimpleStateChecker<ApplicationMenuItem>> StateCheckers { get; }
+    [NotNull] public Dictionary<string, object> CustomData { get; } = new();
+    public string? ElementId { get; set; }
+    public string? CssClass { get; set; }
+    public string? GroupName { get; set; }
+
+    // ...
+}
+```
+
+| Property | Default | Description |
+| --- | --- | --- |
+| `Name` | required | Unique within the parent — used by `GetMenuItem`, `FindMenuItem`, `TryRemoveMenuItem`, …. |
+| `DisplayName` | required | Localized text shown to the user. |
+| `Order` | `1000` | Used by `ApplicationMenuItemList.Normalize` to sort siblings ascending. |
+| `Url` | `null` | Navigation target. Items with no `Url` *and* no children are pruned during normalization. |
+| `Icon` | `null` | Renderer-specific (Font Awesome / Bootstrap Icons / custom). |
+| `Target` | `null` | `"_blank"`, `"_self"`, `"_parent"`, `"_top"`, or a frame name. |
+| `IsDisabled` | `false` | Renders the item as disabled — does not remove it. |
+| `Items` | empty | Children — recursive. |
+| `RequiredPermissionName` | `null` | **Obsolete.** Use `.RequirePermissions(...)` from `Volo.Abp.Authorization`. The manager still honors it for compatibility. |
+| `StateCheckers` | empty | `ISimpleStateChecker<ApplicationMenuItem>` instances — permission, feature, custom predicates. |
+| `CustomData` | empty | Free-form bag (badge counts, component types via `UseComponent<T>()`, …). |
+| `ElementId` | `"MenuItem_" + Name` (dots → underscores) | DOM ID used by tests and theme JS. |
+| `CssClass` | `null` | Extra classes the renderer applies to the item's `<li>` / link. |
+| `GroupName` | `null` | Name of an `ApplicationMenuGroup` to render the item under. Orphan group names are cleared during normalization. |
+
+`ElementId` is automatically derived from `Name` and dots are replaced with underscores so the
+default value is always a valid HTML id:
+
+```csharp
+private string GetDefaultElementId()
+{
+    return "MenuItem_" + Name;
+}
+
+private string? NormalizeElementId(string? elementId)
+{
+    return elementId?.Replace(".", "_");
+}
+```
+
+### `ApplicationMenuGroup`
+
+```csharp Volo/Abp/Ui/Navigation/ApplicationMenuGroup.cs
+public class ApplicationMenuGroup
+{
+    public const int DefaultOrder = 1000;
+
+    [NotNull] public string Name { get; }
+    [NotNull] public string DisplayName { get; set; }
+    public string? ElementId { get; set; }
+    public int Order { get; set; }
+    public string? Icon { get; set; }
+    [NotNull] public Dictionary<string, object> CustomData { get; } = new();
+
+    public ApplicationMenuGroup(string name, string displayName, string? elementId = null,
+                                string? icon = null, int order = DefaultOrder) { ... }
+
+    public ApplicationMenuGroup WithCustomData(string key, object value) { ... }
+}
+```
+
+Groups are *labels above clusters of items inside the same menu* (think a sidebar with
+"Administration", "My Tenants", "Identity" headers). Items reference a group by setting their
+`GroupName` to the group's `Name`. If a group is referenced but not registered, normalization
+clears the orphan `GroupName` rather than crash.
+
+### Lists
+
+Both child collections use specialized list types that know how to normalize themselves:
+
+```csharp Volo/Abp/Ui/Navigation/ApplicationMenuItemList.cs
+public class ApplicationMenuItemList : List<ApplicationMenuItem>
+{
+    public void Normalize()
+    {
+        RemoveEmptyItems();
+        Order();
+    }
+
+    private void RemoveEmptyItems()
+    {
+        RemoveAll(item => item.IsLeaf && item.Url.IsNullOrEmpty());
+    }
+
+    private void Order()
+    {
+        var orderedItems = this.OrderBy(item => item.Order).ToArray();
+        Clear();
+        AddRange(orderedItems);
+    }
+}
+```
+
+```csharp Volo/Abp/Ui/Navigation/ApplicationMenuGroupList.cs
+public class ApplicationMenuGroupList : List<ApplicationMenuGroup>
+{
+    public void Normalize()
+    {
+        var orderedItems = this.OrderBy(item => item.Order).ToArray();
+        Clear();
+        AddRange(orderedItems);
+    }
+}
+```
+
+`RemoveEmptyItems` is the rule that lets parent items disappear when *all* their children have
+been hidden by permission checks — you never end up with a top-level "Administration" parent that
+expands into nothing.
+
+## `IMenuContributor` and `MenuConfigurationContext`
+
+Each module participates in menu construction by implementing a single method:
+
+```csharp Volo/Abp/Ui/Navigation/IMenuContributor.cs
+public interface IMenuContributor
+{
+    Task ConfigureMenuAsync(MenuConfigurationContext context);
+}
+```
+
+The context is the **only** thing the contributor receives. It exposes the in-progress menu, the
+DI scope, the authorization service, and a string-localizer factory:
+
+```csharp Volo/Abp/Ui/Navigation/IMenuConfigurationContext.cs
+public interface IMenuConfigurationContext : IServiceProviderAccessor
+{
+    ApplicationMenu Menu { get; }
+
+    IAuthorizationService AuthorizationService { get; }
+
+    IStringLocalizerFactory StringLocalizerFactory { get; }
+}
+```
+
+```csharp Volo/Abp/Ui/Navigation/MenuConfigurationContext.cs
+public class MenuConfigurationContext : IMenuConfigurationContext
+{
+    public IServiceProvider ServiceProvider { get; }
+    public IAuthorizationService AuthorizationService => _lazyServiceProvider.LazyGetRequiredService<IAuthorizationService>();
+    public IStringLocalizerFactory StringLocalizerFactory => _lazyServiceProvider.LazyGetRequiredService<IStringLocalizerFactory>();
+    public ApplicationMenu Menu { get; }
+
+    public MenuConfigurationContext(ApplicationMenu menu, IServiceProvider serviceProvider)
+    {
+        Menu = menu;
+        ServiceProvider = serviceProvider;
+        _lazyServiceProvider = ServiceProvider.GetRequiredService<IAbpLazyServiceProvider>();
+    }
+
+    public Task<bool> IsGrantedAsync(string policyName)
+        => AuthorizationService.IsGrantedAsync(policyName);
+
+    public IStringLocalizer? GetDefaultLocalizer()
+        => StringLocalizerFactory.CreateDefaultOrNull();
+
+    [NotNull] public IStringLocalizer GetLocalizer<T>()
+        => StringLocalizerFactory.Create<T>();
+
+    [NotNull] public IStringLocalizer GetLocalizer(Type resourceType)
+        => StringLocalizerFactory.Create(resourceType);
+}
+```
+
+| Member | Use |
+| --- | --- |
+| `Menu` | The `ApplicationMenu` being configured (by name). Add items / groups / custom data to it. |
+| `ServiceProvider` | The scoped provider — resolve any service you need without injecting it in the contributor's constructor. |
+| `AuthorizationService` | Lazily resolved; preferred over policy strings on `ApplicationMenuItem` for clarity. |
+| `StringLocalizerFactory` | Build per-resource `IStringLocalizer<T>`s without taking a dependency in your contributor's ctor. |
+| `IsGrantedAsync(policyName)` | Convenience over `AuthorizationService.IsGrantedAsync(...)`. |
+| `GetLocalizer<T>()` / `GetLocalizer(Type)` / `GetDefaultLocalizer()` | Sugar over the localizer factory. |
+
+Because the provider is *scoped to this menu build*, you can resolve `ICurrentUser`,
+`ICurrentTenant`, `IFeatureChecker`, repositories, etc. inside `ConfigureMenuAsync` and trust
+their values are correct for the calling user.
+
+### The framework's `DefaultMenuContributor`
+
+The framework ships exactly one out-of-the-box contributor that adds the **Administration** root
+under the main menu:
+
+```csharp Volo/Abp/Ui/Navigation/DefaultMenuContributor.cs
+public class DefaultMenuContributor : IMenuContributor
+{
+    public virtual Task ConfigureMenuAsync(MenuConfigurationContext context)
+    {
+        Configure(context);
+        return Task.CompletedTask;
+    }
+
+    protected virtual void Configure(MenuConfigurationContext context)
+    {
+        var l = context.GetLocalizer<AbpUiNavigationResource>();
+
+        if (context.Menu.Name == StandardMenus.Main)
+        {
+            context.Menu.AddItem(
+                new ApplicationMenuItem(
+                    DefaultMenuNames.Application.Main.Administration,
+                    l["Menu:Administration"],
+                    icon: "fa fa-wrench"
+                )
+            );
+        }
+    }
+}
+```
+
+Other framework modules (Identity, Tenant Management, Permission Management, Setting Management,
+Audit Logging…) add **their own contributors** that attach items under this Administration root
+using `ApplicationMenuExtensions.GetAdministration()` (see below). That is how every ABP app
+ends up with a uniformly-structured "Administration" submenu without any module knowing about the
+others.
+
+### Writing a contributor — book-store example
+
+```csharp
+public class BookStoreMenuContributor : IMenuContributor
+{
+    public async Task ConfigureMenuAsync(MenuConfigurationContext context)
+    {
+        if (context.Menu.Name != StandardMenus.Main)
+        {
+            return;
+        }
+
+        var l = context.GetLocalizer<BookStoreResource>();
+
+        context.Menu.AddItem(
+            new ApplicationMenuItem(
+                name: "BookStore.Books",
+                displayName: l["Menu:Books"],
+                url: "/books",
+                icon: "fa fa-book",
+                order: 2000
+            ).RequirePermissions("BookStore.Books")     // batch-evaluated, see below
+        );
+
+        // Attach an Authors child to the Administration root
+        var admin = context.Menu.GetAdministration();
+        admin.AddItem(
+            new ApplicationMenuItem(
+                name: "BookStore.Authors",
+                displayName: l["Menu:Authors"],
+                url: "/authors",
+                icon: "fa fa-user-edit",
+                order: 1
+            )
+        );
+    }
+}
+```
+
+Register the contributor in your module:
+
+```csharp
+Configure<AbpNavigationOptions>(options =>
+{
+    options.MenuContributors.Add(new BookStoreMenuContributor());
+});
+```
+
+`RequirePermissions(...)` (from `Volo.Abp.Authorization.Permissions`) appends a
+`RequirePermissionsSimpleStateChecker` to the item's `StateCheckers`. `MenuManager` batches every
+such checker across the whole tree so the entire menu requires only a single permission round
+trip.
+
+## Looking items up and editing other modules' menus
+
+`ApplicationMenuExtensions` provides the fluent helpers contributors use to read, mutate, or
+remove items already added by *previously-run* contributors. Order matters — if you want to
+re-order or hide an item added by Identity, your contributor must run after Identity's.
+
+```csharp Volo/Abp/Ui/Navigation/ApplicationMenuExtensions.cs
+public static class ApplicationMenuExtensions
+{
+    public const string CustomDataComponentKey = "ApplicationMenu.CustomComponent";
+
+    public static ApplicationMenuItem GetAdministration(this ApplicationMenu applicationMenu);
+
+    public static ApplicationMenuItem GetMenuItem(this IHasMenuItems menuWithItems, string menuItemName);
+    public static ApplicationMenuItem? GetMenuItemOrNull(this IHasMenuItems menuWithItems, string menuItemName);
+    public static bool TryRemoveMenuItem(this IHasMenuItems menuWithItems, string menuItemName);
+    public static IHasMenuItems SetSubItemOrder(this IHasMenuItems menuWithItems, string menuItemName, int order);
+
+    public static ApplicationMenuGroup GetMenuGroup(this IHasMenuGroups menuWithGroups, string groupName);
+    public static ApplicationMenuGroup? GetMenuGroupOrNull(this IHasMenuGroups menuWithGroups, string menuGroupName);
+    public static bool TryRemoveMenuGroup(this IHasMenuGroups menuWithGroups, string menuGroupName);
+    public static IHasMenuGroups SetMenuGroupOrder(this IHasMenuGroups menuWithGroups, string menuGroupName, int order);
+
+    public static ApplicationMenuItem UseComponent<TComponent>(this ApplicationMenuItem applicationMenuItem);
+    public static ApplicationMenuItem UseComponent(this ApplicationMenuItem applicationMenuItem, Type componentType);
+    public static Type? GetComponentTypeOrDefault(this ApplicationMenuItem applicationMenuItem);
+}
+```
+
+| Helper | Purpose |
+| --- | --- |
+| `GetAdministration()` | Shortcut to the framework-defined Administration root, identified by `DefaultMenuNames.Application.Main.Administration`. |
+| `GetMenuItem(name)` / `GetMenuItemOrNull(name)` | Find a direct child by name; throws / returns null. |
+| `TryRemoveMenuItem(name)` | Hide an item another module added. |
+| `SetSubItemOrder(name, order)` | Move an existing item to a new ordinal. |
+| `GetMenuGroup` / `GetMenuGroupOrNull` / `TryRemoveMenuGroup` / `SetMenuGroupOrder` | Same operations for groups. |
+| `UseComponent<TComponent>()` | Attach a renderer-specific component type (Blazor `IComponent`, MVC view component) to the item — Blazor's `AbpSideMenu` reads it from `CustomData` to render custom UI in place of the default link. |
+| `GetComponentTypeOrDefault()` | Inverse of `UseComponent`. |
+
+`HasMenuItemsExtensions.FindMenuItem(name)` walks the tree recursively, so you can locate
+deeply-nested items added by other modules:
+
+```csharp Volo/Abp/Ui/Navigation/HasMenuItemsExtensions.cs
+public static ApplicationMenuItem? FindMenuItem(this IHasMenuItems container, string menuItemName)
+{
+    foreach (var menuItem in container.Items)
+    {
+        if (menuItem.Name == menuItemName) return menuItem;
+
+        var subItem = FindMenuItem(menuItem, menuItemName);
+        if (subItem != null) return subItem;
+    }
+
+    return null;
+}
+```
+
+## Options: `AbpNavigationOptions`
+
+`AbpNavigationOptions` is where every module pushes its contributors and where you tune the set
+of menus that `GetMainMenuAsync()` merges:
+
+```csharp Volo/Abp/Ui/Navigation/AbpNavigationOptions.cs
+public class AbpNavigationOptions
+{
+    [NotNull] public List<IMenuContributor> MenuContributors { get; }
+
+    /// <summary>
+    /// Includes the <see cref="StandardMenus.Main"/> by default.
+    /// </summary>
+    public List<string> MainMenuNames { get; }
+
+    public AbpNavigationOptions()
+    {
+        MenuContributors = new List<IMenuContributor>();
+
+        MainMenuNames = new List<string>
+        {
+            StandardMenus.Main
+        };
+    }
+}
+```
+
+| Property | Default | What it controls |
+| --- | --- | --- |
+| `MenuContributors` | empty | Ordered list of `IMenuContributor` instances run by `MenuManager`. **Order is registration order.** |
+| `MainMenuNames` | `[ "Main" ]` | Names of menus merged into the result of `GetMainMenuAsync()`. Push more entries to compose a single top-bar from multiple modules' menus. |
+
+### Standard menu names
+
+```csharp Volo/Abp/Ui/Navigation/StandardMenus.cs
+public static class StandardMenus
+{
+    public const string Main = "Main";
+    public const string User = "User";
+    public const string Shortcut = "Shortcut";
+}
+```
+
+| Constant | Typical renderer |
+| --- | --- |
+| `Main` | Side menu / top navbar. Default value of `MainMenuNames`. |
+| `User` | Per-user dropdown (profile, settings, logout). |
+| `Shortcut` | Quick-action panel surfaces (e.g. floating action button, tenant switcher). |
+
+### Default menu names
+
+```csharp Volo/Abp/Ui/Navigation/DefaultMenuNames.cs
+public static class DefaultMenuNames
+{
+    public static class Application
+    {
+        public static class Main
+        {
+            public const string Administration = "Abp.Application.Main.Administration";
+        }
+    }
+}
+```
+
+The single canonical constant `Abp.Application.Main.Administration` is the name of the root
+"Administration" `ApplicationMenuItem`. Every framework module that adds an admin sub-feature
+looks it up via `ApplicationMenuExtensions.GetAdministration()`.
+
+## Registering a navigation provider end-to-end
+
+A "navigation provider" in ABP is just a module that wires an `IMenuContributor` into
+`AbpNavigationOptions`. Putting all the pieces together for a feature module:
+
+```csharp
+[DependsOn(
+    typeof(AbpUiNavigationModule),
+    typeof(BookStoreApplicationContractsModule)
+)]
+public class BookStoreWebMenuModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpNavigationOptions>(options =>
+        {
+            options.MenuContributors.Add(new BookStoreMenuContributor());
+        });
+
+        // Optional: extend MainMenuNames so a secondary "Sales" menu is merged with Main
+        Configure<AbpNavigationOptions>(options =>
+        {
+            options.MainMenuNames.Add("BookStore.Sales");
+        });
+    }
+}
+
+public class BookStoreMenuContributor : IMenuContributor
+{
+    public async Task ConfigureMenuAsync(MenuConfigurationContext context)
+    {
+        if (context.Menu.Name == StandardMenus.Main)
+        {
+            await ConfigureMainMenuAsync(context);
+        }
+        else if (context.Menu.Name == "BookStore.Sales")
+        {
+            await ConfigureSalesMenuAsync(context);
+        }
+    }
+
+    private async Task ConfigureMainMenuAsync(MenuConfigurationContext context)
+    {
+        var l = context.GetLocalizer<BookStoreResource>();
+
+        // Group: register the group first so item GroupName resolves
+        context.Menu.AddGroup(new ApplicationMenuGroup(
+            name: "BookStore.Catalog",
+            displayName: l["Menu:Catalog"],
+            icon: "fa fa-book",
+            order: 1
+        ));
+
+        context.Menu.AddItem(
+            new ApplicationMenuItem("BookStore.Books", l["Menu:Books"], "/books", icon: "fa fa-book")
+            {
+                GroupName = "BookStore.Catalog",
+                Order = 1
+            }
+            .RequirePermissions("BookStore.Books")
+        );
+
+        context.Menu.AddItem(
+            new ApplicationMenuItem("BookStore.Authors", l["Menu:Authors"], "/authors", icon: "fa fa-user-edit")
+            {
+                GroupName = "BookStore.Catalog",
+                Order = 2
+            }
+            .RequirePermissions("BookStore.Authors")
+        );
+    }
+
+    private async Task ConfigureSalesMenuAsync(MenuConfigurationContext context)
+    {
+        var l = context.GetLocalizer<BookStoreResource>();
+
+        context.Menu.AddItem(
+            new ApplicationMenuItem("BookStore.Orders", l["Menu:Orders"], "/orders", icon: "fa fa-receipt")
+                .RequirePermissions("BookStore.Orders")
+        );
+    }
+}
+```
+
+What happens at runtime when a Razor / Blazor renderer calls `IMenuManager.GetMainMenuAsync()`:
+
+1. `MenuManager` reads `MainMenuNames` → `["Main", "BookStore.Sales"]`.
+2. Builds each menu independently by running every `IMenuContributor` against a `MenuConfigurationContext` scoped to that name.
+3. Merges them (Sales items appended to Main).
+4. Batch-evaluates permission checkers — items the user cannot see are removed.
+5. Normalizes lists (sort by `Order`, drop URL-less leaves, reconcile group names).
+6. Returns a single `ApplicationMenu` the renderer walks recursively.
+
+## Permission and feature gating
+
+The recommended way to gate an item is via the `Volo.Abp.Authorization` and
+`Volo.Abp.Features` packages' `IHasSimpleStateCheckers<ApplicationMenuItem>` extensions:
+
+```csharp
+new ApplicationMenuItem("Identity.Users", l["Menu:Users"], "/identity/users")
+    .RequirePermissions("AbpIdentity.Users")             // hide if missing
+    .RequireFeatures("Identity.UserManagement")          // hide if feature off
+    .RequireAuthenticated();                             // hide for anonymous
+```
+
+The old `RequiredPermissionName` string property still works (the manager translates it on the
+fly) but it is marked `[Obsolete]` on `ApplicationMenuItem`:
+
+```csharp
+[Obsolete("Use RequirePermissions extension method.")]
+public string? RequiredPermissionName { get; set; }
+```
+
+## Quick reference
+
+| Need | Type / member |
+| --- | --- |
+| Get the rendered main menu | `IMenuManager.GetMainMenuAsync()` |
+| Get an arbitrary menu | `IMenuManager.GetAsync("User")` |
+| Register a contributor | `Configure<AbpNavigationOptions>(o => o.MenuContributors.Add(...))` |
+| Add a top-level item | `ApplicationMenu.AddItem(new ApplicationMenuItem(...))` |
+| Add a nested item | `parent.AddItem(new ApplicationMenuItem(...))` |
+| Attach to the Administration root | `context.Menu.GetAdministration().AddItem(...)` |
+| Look up another module's item | `menu.FindMenuItem("Identity.Users")` |
+| Remove another module's item | `menu.TryRemoveMenuItem("Identity.Users")` |
+| Re-order another module's item | `menu.SetSubItemOrder("Identity.Users", 1)` |
+| Group items under a heading | `ApplicationMenuItem.GroupName` + `ApplicationMenu.AddGroup(new ApplicationMenuGroup(...))` |
+| Hide by permission | `.RequirePermissions("MyApp.Books")` |
+| Hide by feature | `.RequireFeatures("Identity.UserManagement")` |
+| Render a custom component | `.UseComponent<MyCustomMenuItem>()` |
+| Stash renderer data | `.WithCustomData("badge", count)` |
+
+## See also
+
+- [UI Module](/aspnetcore/ui/ui-module) — `IBrandingProvider` and `AbpLayoutHookOptions` that
+  every navigation renderer consumes alongside `IMenuManager`.
+- `Volo.Abp.Authorization.Permissions` — `RequirePermissions`, `RequireFeatures`,
+  `RequireAuthenticated`, and the batch `RequirePermissionsSimpleBatchStateChecker` used by
+  `MenuManager` to fan out permission checks.
+- `Volo.Abp.UI.Navigation.Urls` — `IAppUrlProvider` and `AppUrlOptions` for resolving cross-app
+  URLs (login redirect, password reset link, …) the same way menus resolve item URLs.

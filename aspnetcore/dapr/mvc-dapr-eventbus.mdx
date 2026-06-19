@@ -1,0 +1,309 @@
+---
+title: "Volo.Abp.AspNetCore.Mvc.Dapr.EventBus endpoint"
+sidebarTitle: "MVC Dapr Bus"
+description: "AbpAspNetCoreMvcDaprEventBusModule that maps the /api/abp/dapr/event subscribe endpoint, registers TopicAttribute metadata and dispatches into the ABP distributed event bus."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Mvc.Dapr.EventBus` is the **inbound side** of the ABP
+[distributed event bus over Dapr](/framework/distributed-event-bus/dapr). It:
+
+- Maps a single `POST /api/abp/dapr/event` endpoint that Dapr's pub/sub component delivers messages to.
+- Calculates the list of topics the application subscribes to by inspecting every `IDistributedEventHandler<T>` registered with `AbpDistributedEventBusOptions.Handlers`.
+- Attaches the matching `TopicAttribute` metadata to the endpoint so Dapr's `MapSubscribeHandler()` exposes them in the auto-generated subscriptions list.
+- Authenticates the inbound request via [`HttpContext.ValidateDaprAppApiToken()`](/aspnetcore/dapr/mvc-dapr) before dispatching.
+- Recognises the ABP-wrapped envelope (`AbpDaprEventData`) and falls back to raw JSON for events that don't use it.
+
+The module is opt-in: applications that don't depend on it never expose the `/api/abp/dapr/event` endpoint, even if they reference `Volo.Abp.EventBus.Dapr`.
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreMvcDaprModule),
+    typeof(AbpEventBusDaprModule)
+)]
+public class AbpAspNetCoreMvcDaprEventBusModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        PostConfigure<AbpEndpointRouterOptions>(options =>
+        {
+            options.EndpointConfigureActions.Add(endpointContext =>
+            {
+                var topicMetadatas = endpointContext.Endpoints.DataSources.SelectMany(x => x.Endpoints).OfType<RouteEndpoint>()
+                    .Where(e => e.Metadata.GetOrderedMetadata<ITopicMetadata>().Any(t => t.Name != null))
+                    .SelectMany(e => e.Metadata.GetOrderedMetadata<ITopicMetadata>())
+                    .ToList();
+
+                var endpointConventionBuilder = endpointContext.Endpoints.MapPost(
+                    "/api/abp/dapr/event", async httpContext =>
+                    {
+                        await HandleEventAsync(httpContext);
+                    });
+
+                var abpEvents = GetAbpEvents(endpointContext);
+                foreach (var @event in abpEvents.Where(x => !topicMetadatas.Any(t => t.PubsubName == x.PubsubName && t.Name == x.Name)))
+                {
+                    endpointConventionBuilder.WithMetadata(new TopicAttribute(
+                        @event.PubsubName,
+                        @event.Name,
+                        true));
+                }
+
+                endpointContext.Endpoints.MapSubscribeHandler();
+            });
+        });
+    }
+}
+```
+
+The endpoint registration is deferred into `AbpEndpointRouterOptions.EndpointConfigureActions`
+so it runs **after** the application's own `app.UseRouting()` / `app.UseEndpoints(...)`
+pipeline has its `IEndpointRouteBuilder` available. The action:
+
+1. Snapshots existing endpoints that already carry `ITopicMetadata` (controllers with `[Topic(...)]`) so this module never duplicates them.
+2. Maps `POST /api/abp/dapr/event` with the `HandleEventAsync` handler.
+3. Walks every registered ABP distributed event handler and attaches a `TopicAttribute` per (pubsub, event name) pair that isn't already covered by an existing endpoint.
+4. Calls `endpoints.MapSubscribeHandler()` — Dapr's well-known `/dapr/subscribe` endpoint that lists all subscriptions.
+
+## Public surface
+
+| Type | Kind | Role |
+| --- | --- | --- |
+| `AbpAspNetCoreMvcDaprEventBusModule` | module | The only public type — all logic is inside its private statics. |
+
+The rest of this page documents the internal behavior that an application author needs to
+understand to operate or extend it.
+
+## The `/api/abp/dapr/event` handler
+
+```csharp
+private async static Task HandleEventAsync(HttpContext httpContext)
+{
+    var logger = httpContext.RequestServices.GetRequiredService<ILogger<AbpAspNetCoreMvcDaprEventBusModule>>();
+
+    httpContext.ValidateDaprAppApiToken();   // ← token check first
+
+    var daprSerializer = httpContext.RequestServices.GetRequiredService<IDaprSerializer>();
+    var body = (await JsonDocument.ParseAsync(httpContext.Request.Body));
+
+    var pubSubName = body.RootElement.GetProperty("pubsubname").GetString();
+    var topic      = body.RootElement.GetProperty("topic").GetString();
+    var data       = body.RootElement.GetProperty("data").GetRawText();
+
+    if (pubSubName.IsNullOrWhiteSpace() || topic.IsNullOrWhiteSpace() || data.IsNullOrWhiteSpace())
+    {
+        logger.LogError("Invalid Dapr event request.");
+        httpContext.Response.StatusCode = 400;
+        return;
+    }
+
+    var distributedEventBus = httpContext.RequestServices.GetRequiredService<DaprDistributedEventBus>();
+
+    if (IsAbpDaprEventData(data))
+    {
+        var daprEventData = daprSerializer.Deserialize(data, typeof(AbpDaprEventData)).As<AbpDaprEventData>();
+        var eventType = distributedEventBus.GetEventType(daprEventData.Topic);
+        if (eventType != null)
+        {
+            var eventData = daprSerializer.Deserialize(daprEventData.JsonData, eventType);
+            await distributedEventBus.TriggerHandlersAsync(eventType, eventData,
+                daprEventData.MessageId, daprEventData.CorrelationId);
+        }
+    }
+    else
+    {
+        var eventType = distributedEventBus.GetEventType(topic);
+        if (eventType != null)
+        {
+            var eventData = daprSerializer.Deserialize(data, eventType);
+            await distributedEventBus.TriggerHandlersAsync(eventType, eventData);
+        }
+    }
+
+    httpContext.Response.StatusCode = 200;
+}
+```
+
+Step by step:
+
+1. **Authenticate** — `ValidateDaprAppApiToken` throws `AbpAuthorizationException` if the `dapr-api-token` header is missing or wrong (when a token is configured). The exception filter turns it into a 401; Dapr will retry per its backoff policy.
+2. **Parse the Dapr envelope** — the standard cloud-events JSON body Dapr forwards contains `pubsubname`, `topic`, and `data`. A missing field is a 400 and an error log.
+3. **Resolve the bus** — `DaprDistributedEventBus` is the bus implementation. `GetEventType(topic)` maps the topic string to a CLR type using the `[EventName]`-derived lookup table.
+4. **Pick the wire format**:
+    - If the body is an **ABP-flavored envelope** (`AbpDaprEventData`), deserialize the wrapper, deserialize its inner `JsonData` into the resolved CLR type, then dispatch with `MessageId` and `CorrelationId`.
+    - Otherwise treat `data` as the raw event payload, deserialize directly, and dispatch without tracking ids.
+5. **Reply 200** — Dapr treats 200 as ack. Anything else is a retry.
+
+### `IsAbpDaprEventData`
+
+```csharp
+private static bool IsAbpDaprEventData(string data)
+{
+    var document = JsonDocument.Parse(data);
+    var objects = document.RootElement.EnumerateObject().ToList();
+    return objects.Count == 5 &&
+           objects.Any(x => x.Name.Equals("PubSubName",   StringComparison.CurrentCultureIgnoreCase)) &&
+           objects.Any(x => x.Name.Equals("Topic",         StringComparison.CurrentCultureIgnoreCase)) &&
+           objects.Any(x => x.Name.Equals("MessageId",     StringComparison.CurrentCultureIgnoreCase)) &&
+           objects.Any(x => x.Name.Equals("JsonData",      StringComparison.CurrentCultureIgnoreCase)) &&
+           objects.Any(x => x.Name.Equals("CorrelationId", StringComparison.CurrentCultureIgnoreCase));
+}
+```
+
+A structural check: exactly five fields with these names. Avoids carrying a magic version
+header at the cost of an extra JSON parse per event — acceptable because the bulk of the
+work happens after this check.
+
+### Two-step deserialization for ABP envelopes
+
+ABP wraps the user's event payload because it needs to carry `MessageId` and `CorrelationId`
+**before** the recipient knows what CLR type the payload is. The flow is:
+
+1. Outer JSON → `AbpDaprEventData` (POCO with `PubSubName`, `Topic`, `MessageId`, `JsonData`, `CorrelationId`).
+2. Outer `Topic` → CLR type via `GetEventType`.
+3. Inner `JsonData` → instance of the CLR type.
+
+This is symmetrical with what `DaprDistributedEventBus.PublishAsync(...)` produces on the
+outbound side; the two halves of the bus are interchangeable across instances.
+
+## Subscriptions discovery
+
+```csharp
+private List<TopicAttribute> GetAbpEvents(EndpointRouteBuilderContext endpointContext)
+{
+    var subscriptions = new List<TopicAttribute>();
+    var daprEventBusOptions = endpointContext.Endpoints.ServiceProvider
+        .GetRequiredService<IOptions<AbpDaprEventBusOptions>>().Value;
+
+    foreach (var @interface in endpointContext.Endpoints.ServiceProvider
+                 .GetRequiredService<IOptions<AbpDistributedEventBusOptions>>().Value.Handlers
+             .SelectMany(x => x.GetInterfaces()
+                  .Where(i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IDistributedEventHandler<>))))
+    {
+        var eventType = @interface.GetGenericArguments()[0];
+        var eventName = EventNameAttribute.GetNameOrDefault(eventType);
+
+        var subscription = new TopicAttribute(daprEventBusOptions.PubSubName, eventName);
+        subscriptions.Add(subscription);
+    }
+
+    return subscriptions;
+}
+```
+
+| Source | Used for |
+| --- | --- |
+| `AbpDistributedEventBusOptions.Handlers` | CLR types registered to handle events. The module reflects to find every `IDistributedEventHandler<TEvent>` interface they implement. |
+| `EventNameAttribute.GetNameOrDefault(eventType)` | Topic name on the wire (`[EventName("…")]` or the type's full name). |
+| `AbpDaprEventBusOptions.PubSubName` | The Dapr pubsub component name (default `pubsub`) applied to every subscription. |
+
+The subscriptions are attached as `TopicAttribute` metadata on the **single** `/api/abp/dapr/event`
+endpoint via `endpointConventionBuilder.WithMetadata(new TopicAttribute(pubsub, name, true))`.
+The `true` argument enables Dapr's "raw payload" mode, since ABP does its own
+deserialization and does not want Dapr to wrap a cloud-events envelope around the payload.
+
+### Filtering against existing endpoints
+
+Before attaching any metadata, the module collects topics already declared by other
+endpoints (e.g. an MVC controller decorated with `[Topic("pubsub", "MyEvent")]`):
+
+```csharp
+var topicMetadatas = endpointContext.Endpoints.DataSources.SelectMany(x => x.Endpoints).OfType<RouteEndpoint>()
+    .Where(e => e.Metadata.GetOrderedMetadata<ITopicMetadata>().Any(t => t.Name != null))
+    .SelectMany(e => e.Metadata.GetOrderedMetadata<ITopicMetadata>())
+    .ToList();
+
+var abpEvents = GetAbpEvents(endpointContext);
+foreach (var @event in abpEvents.Where(x => !topicMetadatas.Any(t => t.PubsubName == x.PubsubName && t.Name == x.Name)))
+{
+    endpointConventionBuilder.WithMetadata(new TopicAttribute(@event.PubsubName, @event.Name, true));
+}
+```
+
+Without this, an event handled by both an MVC `[Topic]` endpoint **and** an ABP
+`IDistributedEventHandler<T>` would generate duplicate subscriptions, and Dapr would deliver
+each event twice.
+
+## `MapSubscribeHandler()`
+
+```csharp
+endpointContext.Endpoints.MapSubscribeHandler();
+```
+
+This is Dapr's own extension method — it scans every endpoint metadata for `TopicAttribute`
+and maps a `GET /dapr/subscribe` endpoint that returns the subscription list. Dapr's sidecar
+hits that URL on startup to know what to deliver to the app.
+
+So the contract works in two directions:
+
+- **Outbound discovery**: `GET /dapr/subscribe` → JSON list of topics built from the metadata attached above.
+- **Inbound delivery**: `POST /api/abp/dapr/event` → dispatched into the distributed event bus.
+
+## Putting it together
+
+A minimal app that uses Dapr eventing:
+
+```csharp
+[DependsOn(typeof(AbpAspNetCoreMvcDaprEventBusModule))]
+public class MyAppModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpDaprEventBusOptions>(options =>
+        {
+            options.PubSubName = "kafka-pubsub";
+        });
+    }
+}
+
+[EventName("MyApp.Orders.OrderPaid")]
+public class OrderPaidEto { public Guid OrderId { get; set; } }
+
+public class OrderPaidHandler : IDistributedEventHandler<OrderPaidEto>, ITransientDependency
+{
+    public Task HandleEventAsync(OrderPaidEto eventData) { /* … */ return Task.CompletedTask; }
+}
+```
+
+On boot the module:
+
+- Discovers `OrderPaidHandler` because it's registered with ABP DI and implements `IDistributedEventHandler<OrderPaidEto>`.
+- Attaches `TopicAttribute("kafka-pubsub", "MyApp.Orders.OrderPaid", true)` to `/api/abp/dapr/event`.
+- Dapr's `/dapr/subscribe` returns the subscription.
+- When a publisher emits the event, Dapr forwards it to `/api/abp/dapr/event` with the configured app API token; the handler dispatches into the bus; the bus invokes `OrderPaidHandler.HandleEventAsync` per the existing handler resolution rules (unit-of-work, retries, etc.).
+
+## Error semantics
+
+| Stage | Failure | Response code |
+| --- | --- | --- |
+| Token check | Missing/incorrect `dapr-api-token` | 401 (from `AbpAuthorizationException`) |
+| Envelope parse | Missing `pubsubname`, `topic`, or `data` | 400 + log |
+| Topic lookup | `GetEventType(topic)` returns null | 200 (silently dropped) |
+| Payload deserialization | Throws inside `IDaprSerializer.Deserialize` | Propagates → 500 → Dapr retries |
+| Handler exception | Exception inside `TriggerHandlersAsync` | Propagates → 500 → Dapr retries |
+
+The silent drop on unknown topic is intentional: if a `TopicAttribute` is stale or the app
+restarted with a handler removed, returning 500 would cause Dapr to retry forever.
+
+## Lifetime summary
+
+The module exposes no types of its own beyond the module class. All work is performed
+inside the static `HandleEventAsync` and `GetAbpEvents` methods using request-scoped
+services resolved from `httpContext.RequestServices` / `endpointContext.Endpoints.ServiceProvider`:
+
+| Service used | Lifetime | Origin |
+| --- | --- | --- |
+| `IDaprAppApiTokenValidator` | Singleton | [Mvc.Dapr](/aspnetcore/dapr/mvc-dapr) |
+| `IDaprSerializer` | Transient | `Volo.Abp.Dapr` |
+| `DaprDistributedEventBus` | Singleton | `Volo.Abp.EventBus.Dapr` |
+| `IOptions<AbpDaprEventBusOptions>`, `IOptions<AbpDistributedEventBusOptions>` | Singleton | Options framework |
+
+<Tip>
+The endpoint is mounted at a fixed path (`/api/abp/dapr/event`). If your gateway requires a
+different path, host the application on the standard route and rewrite at the gateway —
+overriding the path requires re-mapping the endpoint and re-attaching every `TopicAttribute`
+collected above, which is brittle to do from outside the module.
+</Tip>

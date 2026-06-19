@@ -1,0 +1,355 @@
+---
+title: "Hangfire Jobs — Replacing the Job Manager with Hangfire"
+sidebarTitle: "Hangfire Jobs"
+description: "Reference for Volo.Abp.BackgroundJobs.HangFire and Volo.Abp.HangFire: HangfireBackgroundJobManager, HangfireJobExecutionAdapter<TArgs>, AbpHangfireModule, AbpHangfireOptions, BackgroundJobServer wiring, dashboard authorization, and queue prefixing."
+---
+
+## Purpose
+
+`Volo.Abp.BackgroundJobs.HangFire` plugs Hangfire into ABP's job pipeline by **replacing** `IBackgroundJobManager` with `HangfireBackgroundJobManager`. Instead of writing a `BackgroundJobInfo` row to `IBackgroundJobStore`, `EnqueueAsync<TArgs>` calls Hangfire's `BackgroundJob.Enqueue(...)` (or `Schedule(...)` for delays). The handler still runs through ABP's `IBackgroundJobExecuter` — via the thin `HangfireJobExecutionAdapter<TArgs>` shim — so all the tenant / cancellation / exception-notification behaviour from [Background Jobs Core](./background-jobs-core) is preserved.
+
+The companion `Volo.Abp.HangFire` package owns the lower-level Hangfire bootstrap: it adds the Hangfire services, holds `AbpHangfireOptions` (including queue prefix handling), and constructs / disposes the `BackgroundJobServer` through `AbpHangfireBackgroundJobServer`.
+
+Source paths used throughout this page:
+
+* [`framework/src/Volo.Abp.BackgroundJobs.HangFire/Volo/Abp/BackgroundJobs/Hangfire/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.BackgroundJobs.HangFire/Volo/Abp/BackgroundJobs/Hangfire)
+* [`framework/src/Volo.Abp.HangFire/Volo/Abp/Hangfire/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.HangFire/Volo/Abp/Hangfire)
+
+## Key types
+
+| Type | File | Role |
+| --- | --- | --- |
+| `HangfireBackgroundJobManager` | `BackgroundJobs.HangFire/HangfireBackgroundJobManager.cs` | `IBackgroundJobManager` that delegates to `BackgroundJob.Enqueue/Schedule`. |
+| `HangfireJobExecutionAdapter<TArgs>` | `BackgroundJobs.HangFire/HangfireJobExecutionAdapter.cs` | Hangfire-friendly entry point (`[Queue("{0}")]`) that creates a DI scope + calls ABP's executer. |
+| `AbpBackgroundJobsHangfireModule` | `BackgroundJobs.HangFire/AbpBackgroundJobsHangfireModule.cs` | Brings the two together; nukes the server when job execution is disabled. |
+| `AbpDashboardOptionsProvider` | `BackgroundJobs.HangFire/AbpDashboardOptionsProvider.cs` | Provides `DashboardOptions` whose `DisplayNameFunc` returns the ABP `JobName`. |
+| `AbpHangfireApplicationBuilderExtensions` | `BackgroundJobs.HangFire/.../AbpHangfireApplicationBuilderExtensions.cs` | Adds Hangfire middleware extensions in the same namespace. |
+| `AbpHangfireModule` | `HangFire/AbpHangfireModule.cs` | Calls `services.AddHangfire(...)`, constructs `AbpHangfireBackgroundJobServer`. |
+| `AbpHangfireOptions` | `HangFire/AbpHangfireOptions.cs` | Storage, server options, queue prefix, server factory delegate. |
+| `AbpHangfireOptionsConfiguration` | `HangFire/AbpHangfireOptionsConfiguration.cs` | `IPostConfigureOptions<AbpHangfireOptions>` that sanitises the queue prefix. |
+| `AbpHangfireBackgroundJobServer` | `HangFire/AbpHangfireBackgroundJobServer.cs` | Singleton wrapper around the constructed Hangfire `BackgroundJobServer`. |
+| `AbpHangfireAuthorizationFilter` | `HangFire/AbpHangfireAuthorizationFilter.cs` | `IDashboardAsyncAuthorizationFilter` using `AuthorizationPolicyBuilder`. |
+
+## `HangfireBackgroundJobManager`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class HangfireBackgroundJobManager : IBackgroundJobManager, ITransientDependency
+{
+    public virtual Task<string> EnqueueAsync<TArgs>(TArgs args,
+        BackgroundJobPriority priority = BackgroundJobPriority.Normal,
+        TimeSpan? delay = null)
+    {
+        return Task.FromResult(delay.HasValue
+            ? BackgroundJob.Schedule<HangfireJobExecutionAdapter<TArgs>>(
+                adapter => adapter.ExecuteAsync(GetQueueName(typeof(TArgs)), args, default),
+                delay.Value)
+            : BackgroundJob.Enqueue<HangfireJobExecutionAdapter<TArgs>>(
+                adapter => adapter.ExecuteAsync(GetQueueName(typeof(TArgs)), args, default))
+        );
+    }
+
+    protected virtual string GetQueueName(Type argsType)
+    {
+        var queueAttr = BackgroundJobOptions.Value.GetJob(argsType).JobType.GetCustomAttribute<QueueAttribute>();
+        return queueAttr != null
+            ? HangfireOptions.Value.DefaultQueuePrefix + queueAttr.Queue
+            : HangfireOptions.Value.DefaultQueue;
+    }
+}
+```
+
+Two important facts:
+
+* **`BackgroundJobPriority` is dropped.** Hangfire has no priority concept on `BackgroundJob.Enqueue` — use `[Queue(...)]` on the handler class and configure your `BackgroundJobServerOptions.Queues` to prefer certain queues.
+* **`delay` is honoured** via `BackgroundJob.Schedule(... , delay.Value)`. Hangfire computes the runtime as `DateTime.UtcNow + delay`.
+
+### Queue resolution
+
+```csharp
+[Queue("notifications")]
+public class EmailSendingJob : AsyncBackgroundJob<EmailSendingArgs> { /* ... */ }
+```
+
+If `DefaultQueuePrefix = "abp_"`, the job is enqueued onto `abp_notifications`. Without `[Queue]` the job lands on `AbpHangfireOptions.DefaultQueue` (typically `default`, possibly prefixed by `AbpHangfireOptionsConfiguration`).
+
+## `HangfireJobExecutionAdapter<TArgs>`
+
+```csharp
+public class HangfireJobExecutionAdapter<TArgs>
+{
+    [Queue("{0}")]
+    public async Task ExecuteAsync(string queue, TArgs args, CancellationToken cancellationToken = default)
+    {
+        if (!Options.IsJobExecutionEnabled)
+            throw new AbpException("Background job execution is disabled. ...");
+
+        using (var scope = ServiceScopeFactory.CreateScope())
+        {
+            var jobType = Options.GetJob(typeof(TArgs)).JobType;
+            var context = new JobExecutionContext(scope.ServiceProvider, jobType, args!, cancellationToken);
+            await JobExecuter.ExecuteAsync(context);
+        }
+    }
+}
+```
+
+The `[Queue("{0}")]` attribute reads the **first argument** of the recorded job (the `queue` parameter), letting `HangfireBackgroundJobManager.GetQueueName(...)` pick the queue at enqueue time rather than statically at handler discovery time.
+
+The shim is registered open-generic in `AbpBackgroundJobsHangfireModule.ConfigureServices`:
+
+```csharp
+context.Services.AddTransient(typeof(HangfireJobExecutionAdapter<>));
+```
+
+…and Hangfire's `JobActivator` (configured by `AddHangfire`) resolves the closed generic from ABP's IoC container.
+
+## `AbpBackgroundJobsHangfireModule`
+
+```csharp
+[DependsOn(
+    typeof(AbpBackgroundJobsAbstractionsModule),
+    typeof(AbpHangfireModule))]
+public class AbpBackgroundJobsHangfireModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddTransient(serviceProvider =>
+            serviceProvider.GetRequiredService<AbpDashboardOptionsProvider>().Get());
+    }
+
+    public override void OnPreApplicationInitialization(ApplicationInitializationContext context)
+    {
+        var options = context.ServiceProvider.GetRequiredService<IOptions<AbpBackgroundJobOptions>>().Value;
+        if (!options.IsJobExecutionEnabled)
+        {
+            var hangfireOptions = context.ServiceProvider.GetRequiredService<IOptions<AbpHangfireOptions>>().Value;
+            context.ServiceProvider.GetRequiredService<JobStorage>();
+            hangfireOptions.BackgroundJobServerFactory = _ => null;
+        }
+    }
+}
+```
+
+The `OnPreApplicationInitialization` branch is how *enqueue-only* hosts disable the server. Setting `AbpBackgroundJobOptions.IsJobExecutionEnabled = false` on a web tier silences the worker but still lets that tier *enqueue* (since `BackgroundJob.Enqueue<...>(...)` is just a database write via `JobStorage`).
+
+## `AbpHangfireModule`
+
+```csharp
+[DependsOn(typeof(AbpAuthorizationAbstractionsModule))]
+public class AbpHangfireModule : AbpModule
+{
+    private AbpHangfireBackgroundJobServer? _backgroundJobServer;
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var preActions = context.Services.GetPreConfigureActions<IGlobalConfiguration>();
+        context.Services.AddHangfire(configuration => preActions.Configure(configuration));
+
+        context.Services.AddSingleton(serviceProvider =>
+        {
+            var options = serviceProvider.GetRequiredService<IOptions<AbpHangfireOptions>>().Value;
+            return new AbpHangfireBackgroundJobServer(options.BackgroundJobServerFactory.Invoke(serviceProvider));
+        });
+
+        context.Services.TryAddEnumerable(ServiceDescriptor.Singleton<
+            IPostConfigureOptions<AbpHangfireOptions>, AbpHangfireOptionsConfiguration>());
+    }
+
+    public override void OnApplicationInitialization(ApplicationInitializationContext context)
+        => _backgroundJobServer = context.ServiceProvider.GetRequiredService<AbpHangfireBackgroundJobServer>();
+
+    public override void OnApplicationShutdown(ApplicationShutdownContext context)
+    {
+        _backgroundJobServer?.HangfireJobServer?.SendStop();
+        _backgroundJobServer?.HangfireJobServer?.Dispose();
+    }
+}
+```
+
+The `GetPreConfigureActions<IGlobalConfiguration>()` pattern means any module can register storage / filters before Hangfire boots:
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    PreConfigure<IGlobalConfiguration>(c =>
+    {
+        c.UseSqlServerStorage(configuration.GetConnectionString("Default"));
+    });
+}
+```
+
+## `AbpHangfireOptions`
+
+```csharp
+public class AbpHangfireOptions
+{
+    public string DefaultQueuePrefix         { get; set; } = string.Empty;
+    public int    MaxQueueNameLength         { get; set; } = 50;
+    public string DefaultQueue               { get; set; } = EnqueuedState.DefaultQueue;
+    public BackgroundJobServerOptions? ServerOptions { get; set; }
+    public IEnumerable<IBackgroundProcess>? AdditionalProcesses { get; set; }
+    public JobStorage? Storage { get; set; }
+
+    [NotNull]
+    public Func<IServiceProvider, BackgroundJobServer?> BackgroundJobServerFactory { get; set; }
+        // Defaults to CreateJobServer that resolves Storage, ServerOptions, AdditionalProcesses,
+        // and constructs a Hangfire BackgroundJobServer.
+}
+```
+
+| Property | Default | Notes |
+| --- | --- | --- |
+| `DefaultQueuePrefix` | `""` | Prepended to all queues. `AbpHangfireOptionsConfiguration` lowercases / sanitises and appends `_`. |
+| `MaxQueueNameLength` | `50` | Hangfire's per-storage queue-name limit. Validation throws if a prefixed queue would exceed it. |
+| `DefaultQueue` | `EnqueuedState.DefaultQueue` (`default`) | Queue picked by `HangfireBackgroundJobManager.GetQueueName` when `[Queue]` is absent. |
+| `ServerOptions` | `null` → falls back to `BackgroundJobServerOptions` from DI or a default | When supplied, its `Queues` array is also queue-prefixed by the post-configure hook. |
+| `AdditionalProcesses` | `null` → DI `IEnumerable<IBackgroundProcess>` | Plug-in extra Hangfire pipeline processes. |
+| `Storage` | `null` → DI `JobStorage` | Required either via DI or this property. |
+| `BackgroundJobServerFactory` | `CreateJobServer` (private) | Replace with `_ => null` to disable the server; the module already does that automatically when `IsJobExecutionEnabled = false`. |
+
+### `AbpHangfireOptionsConfiguration` — queue prefix sanitisation
+
+`AbpHangfireOptionsConfiguration` runs after user configuration and:
+
+1. Lowercases the prefix, replaces `.` with `_`, strips characters outside `[a-z0-9_-]`.
+2. Throws if nothing survives sanitisation.
+3. Forces the prefix to end with `_` (via `EnsureEndsWith('_')`).
+4. If `ServerOptions == null`, creates one with `Queues = [prefix + DefaultQueue]` and updates `DefaultQueue` accordingly.
+5. If `ServerOptions != null`, mutates `Queues[i] = prefix + Queues[i]` and chooses the default queue from those that end with `EnqueuedState.DefaultQueue`.
+
+If the result would exceed `MaxQueueNameLength`, the post-configure throws an `AbpException` and tells you to set `DefaultQueuePrefix` manually.
+
+## `AbpHangfireBackgroundJobServer`
+
+```csharp
+public class AbpHangfireBackgroundJobServer
+{
+    public BackgroundJobServer? HangfireJobServer { get; }
+    public AbpHangfireBackgroundJobServer(BackgroundJobServer? hangfireJobServer)
+        => HangfireJobServer = hangfireJobServer;
+}
+```
+
+A simple DI-friendly wrapper so the module can resolve "the one and only" server, send `Stop`, and `Dispose` on shutdown.
+
+## `AbpHangfireAuthorizationFilter`
+
+The Hangfire dashboard is **anonymous by default**. ABP ships an authorisation filter you can use to lock it down:
+
+```csharp
+public class AbpHangfireAuthorizationFilter : IDashboardAsyncAuthorizationFilter
+{
+    public AbpHangfireAuthorizationFilter(
+        bool enableTenant = false,
+        string? requiredPermissionName = null,
+        params string[]? requiredRoleNames);
+
+    public virtual AuthorizationPolicyBuilder PolicyBuilder { get; }
+    public virtual Task<bool> AuthorizeAsync(DashboardContext context);
+}
+```
+
+Internals:
+
+```csharp
+var currentTenant = context.GetHttpContext().RequestServices.GetRequiredService<ICurrentTenant>();
+if (currentTenant.IsAvailable && !_enableTenant) return false;
+
+var auth = context.GetHttpContext().RequestServices.GetRequiredService<IAuthorizationService>();
+return (await auth.AuthorizeAsync(context.GetHttpContext().User, _policyBuilder.Build())).Succeeded;
+```
+
+Usage:
+
+```csharp
+app.UseHangfireDashboard("/hangfire", new DashboardOptions
+{
+    Authorization = new[]
+    {
+        new AbpHangfireAuthorizationFilter(
+            requiredPermissionName: "MyApp.HangfireDashboard",
+            requiredRoleNames: new[] { "admin" })
+    }
+});
+```
+
+By default the filter rejects any request with a *tenant* — passing `enableTenant: true` allows tenant users.
+
+## `AbpDashboardOptionsProvider`
+
+```csharp
+public virtual DashboardOptions Get() => new DashboardOptions
+{
+    DisplayNameFunc = (_, job) =>
+    {
+        var jobName = job.ToString();
+        if (job.Args.Count == 3 && job.Args.Last() is CancellationToken)
+            jobName = AbpBackgroundJobOptions.GetJob(job.Args[1].GetType()).JobName;
+        return jobName;
+    }
+};
+```
+
+Because every ABP-managed job is recorded as a call to `HangfireJobExecutionAdapter<TArgs>.ExecuteAsync(queue, args, ct)`, the provider detects that shape and replaces the unhelpful `HangfireJobExecutionAdapter<MyArgs>.ExecuteAsync` text with the ABP `JobName` from `AbpBackgroundJobOptions`.
+
+The module registers this via `services.AddTransient(sp => sp.GetRequiredService<AbpDashboardOptionsProvider>().Get())` so `DashboardOptions` resolves from DI and you can pass it straight to `UseHangfireDashboard`.
+
+## End-to-end module wiring
+
+```csharp
+[DependsOn(
+    typeof(AbpBackgroundJobsHangfireModule),      // pulls AbpHangfireModule + AbpBackgroundJobsAbstractionsModule
+    typeof(AbpAspNetCoreModule))]
+public class MyWebModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<IGlobalConfiguration>(c =>
+        {
+            c.UseSqlServerStorage(configuration.GetConnectionString("Default"));
+        });
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpHangfireOptions>(o =>
+        {
+            o.DefaultQueuePrefix = "myapp";       // becomes "myapp_"
+            o.ServerOptions = new BackgroundJobServerOptions
+            {
+                WorkerCount = Environment.ProcessorCount * 2,
+                Queues = new[] { "default", "notifications" } // → ["myapp_default","myapp_notifications"]
+            };
+        });
+    }
+
+    public override void OnApplicationInitialization(ApplicationInitializationContext context)
+    {
+        var app = context.GetApplicationBuilder();
+        app.UseHangfireDashboard();
+    }
+}
+```
+
+### `JobsConfigurationContext`
+
+In current sources Hangfire setup is performed entirely through the standard `PreConfigure<IGlobalConfiguration>` + `Configure<AbpHangfireOptions>` paths described above; there is no separate `JobsConfigurationContext` type to interact with. If you're following older guides, every place that mentions `JobsConfigurationContext` corresponds to either a `IGlobalConfiguration` pre-configure action or an `AbpHangfireOptions.ServerOptions` block.
+
+## Configuration cheat-sheet
+
+| Goal | API |
+| --- | --- |
+| Pick storage | `PreConfigure<IGlobalConfiguration>(c => c.UseSqlServerStorage(...))` |
+| Add filters | `PreConfigure<IGlobalConfiguration>(c => c.UseFilter(new MyFilter()))` |
+| Tune worker count / queues | `Configure<AbpHangfireOptions>(o => o.ServerOptions = new BackgroundJobServerOptions { ... })` |
+| Disable server (enqueue-only host) | `Configure<AbpBackgroundJobOptions>(o => o.IsJobExecutionEnabled = false)` |
+| Replace queue prefix | `Configure<AbpHangfireOptions>(o => o.DefaultQueuePrefix = "tenant1")` |
+| Secure dashboard | `app.UseHangfireDashboard("/hangfire", new DashboardOptions { Authorization = [ new AbpHangfireAuthorizationFilter("MyApp.HangfireDashboard") ] })` |
+
+## Related pages
+
+* [Background Jobs Core](./background-jobs-core) — the executer / options surface Hangfire delegates back into.
+* [Hangfire Workers](./hangfire-workers) — using Hangfire's recurring scheduler for background **workers**.
+* [Quartz Jobs](./quartz-jobs) — alternative provider with retry / refire support.
+* [TickerQ Jobs](./tickerq-jobs) — alternative provider that scales to large fan-outs.

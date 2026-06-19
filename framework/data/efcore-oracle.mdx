@@ -1,0 +1,174 @@
+---
+title: "EF Core Oracle provider"
+sidebarTitle: "EF Core – Oracle"
+description: "Volo.Abp.EntityFrameworkCore.Oracle wires Oracle.EntityFrameworkCore into AbpDbContext with UseOracle, sequential GUIDs as binary and an Oracle.ManagedDataAccess-backed connectivity probe."
+---
+
+`Volo.Abp.EntityFrameworkCore.Oracle` adapts Oracle's official EF Core provider (`Oracle.EntityFrameworkCore`) to the ABP module system. For the third-party Devart provider, see [Oracle (Devart)](/framework/data/efcore-oracle-devart).
+
+## Package contents
+
+| File | Purpose |
+| --- | --- |
+| `Volo/Abp/EntityFrameworkCore/Oracle/AbpEntityFrameworkCoreOracleModule.cs` | Module registration; sets sequential-GUID strategy, enables DB-function filters. |
+| `Volo/Abp/EntityFrameworkCore/AbpDbContextConfigurationContextOracleExtensions.cs` | `context.UseOracle(...)`. |
+| `Volo/Abp/EntityFrameworkCore/AbpDbContextOptionsOracleExtensions.cs` | `options.UseOracle(...)` / `options.UseOracle<TDbContext>(...)`. |
+| `Volo/Abp/EntityFrameworkCore/ConnectionStrings/OracleConnectionStringChecker.cs` | `Oracle.ManagedDataAccess.Client`-based `IConnectionStringChecker`. |
+
+## .NET dependencies
+
+| Package | Why |
+| --- | --- |
+| `Oracle.EntityFrameworkCore` | The Oracle EF Core provider. |
+| `Oracle.ManagedDataAccess.Core` (transitive) | Used directly by `OracleConnectionStringChecker`. |
+| `Volo.Abp.EntityFrameworkCore` | Provides `AbpDbContext<>`, options, modeling extensions. |
+
+<Note>This package does not ship a `Microsoft/EntityFrameworkCore/AbpOracleModelBuilderExtensions.cs` helper; only the Devart variant does. `AbpDbContext.TrySetDatabaseProvider` recognises `Database.ProviderName == "Oracle.EntityFrameworkCore"` and maps to `EfCoreDatabaseProvider.Oracle` automatically.</Note>
+
+## `AbpEntityFrameworkCoreOracleModule`
+
+```csharp Volo/Abp/EntityFrameworkCore/Oracle/AbpEntityFrameworkCoreOracleModule.cs
+[DependsOn(typeof(AbpEntityFrameworkCoreModule))]
+public class AbpEntityFrameworkCoreOracleModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpSequentialGuidGeneratorOptions>(options =>
+        {
+            if (options.DefaultSequentialGuidType == null)
+                options.DefaultSequentialGuidType = SequentialGuidType.SequentialAsBinary;
+        });
+
+        Configure<AbpEfCoreGlobalFilterOptions>(options =>
+        {
+            options.UseDbFunction = true;
+        });
+    }
+}
+```
+
+- **`SequentialAsBinary`** — Oracle's `RAW(16)` storage requires byte ordering matching the binary representation; the string strategy would defeat the b-tree locality benefits.
+- **`UseDbFunction = true`** — Oracle supports scalar `FUNCTION` declarations that EF Core can call from `HasQueryFilter`. The migration must include a `CREATE OR REPLACE FUNCTION` for each ABP filter (see `AbpEfCoreDataFilterDbFunctionMethods`).
+
+## `context.UseOracle(...)`
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpDbContextConfigurationContextOracleExtensions.cs
+public static class AbpDbContextConfigurationContextOracleExtensions
+{
+    public static DbContextOptionsBuilder UseOracle(
+       this AbpDbContextConfigurationContext context,
+       Action<OracleDbContextOptionsBuilder>? oracleOptionsAction = null)
+    {
+        if (context.ExistingConnection != null)
+        {
+            return context.DbContextOptions.UseOracle(context.ExistingConnection, optionsBuilder =>
+            {
+                optionsBuilder.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+                oracleOptionsAction?.Invoke(optionsBuilder);
+            });
+        }
+        else
+        {
+            return context.DbContextOptions.UseOracle(context.ConnectionString, optionsBuilder =>
+            {
+                optionsBuilder.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+                oracleOptionsAction?.Invoke(optionsBuilder);
+            });
+        }
+    }
+}
+```
+
+`OracleDbContextOptionsBuilder` lives in `Oracle.EntityFrameworkCore.Infrastructure`. Use it inside `oracleOptionsAction` to set `MigrationsAssembly`, `CommandTimeout`, `UseOracleSQLCompatibility("11")` etc.
+
+## `options.UseOracle(...)`
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpDbContextOptionsOracleExtensions.cs
+public static class AbpDbContextOptionsOracleExtensions
+{
+    public static void UseOracle(
+        this AbpDbContextOptions options,
+        Action<OracleDbContextOptionsBuilder>? oracleOptionsAction = null)
+        => options.Configure(context => context.UseOracle(oracleOptionsAction));
+
+    public static void UseOracle<TDbContext>(
+        this AbpDbContextOptions options,
+        Action<OracleDbContextOptionsBuilder>? oracleOptionsAction = null)
+        where TDbContext : AbpDbContext<TDbContext>
+        => options.Configure<TDbContext>(context => context.UseOracle(oracleOptionsAction));
+}
+```
+
+## Connection-string probe
+
+```csharp Volo/Abp/EntityFrameworkCore/ConnectionStrings/OracleConnectionStringChecker.cs
+[Dependency(ReplaceServices = true)]
+public class OracleConnectionStringChecker : IConnectionStringChecker, ITransientDependency
+{
+    public virtual async Task<AbpConnectionStringCheckResult> CheckAsync(string connectionString)
+    {
+        var result = new AbpConnectionStringCheckResult();
+        try
+        {
+            var connString = new OracleConnectionStringBuilder(connectionString)
+            {
+                ConnectionTimeout = 1
+            };
+
+            await using var conn = new OracleConnection(connString.ConnectionString);
+            await conn.OpenAsync();
+            result.Connected = true;
+            result.DatabaseExists = true;
+
+            await conn.CloseAsync();
+            return result;
+        }
+        catch (Exception)
+        {
+            return result;
+        }
+    }
+}
+```
+
+There is no equivalent to SQL Server's `master` switch trick — Oracle databases are services on a listener, so once you connect the database exists by definition. `Connected` and `DatabaseExists` toggle together.
+
+## Provider quirks
+
+- **Identifier length** — Oracle ≤ 12c capped at 30 characters; 12.2+ allows 128. ABP module entity names plus the schema prefix can exceed 30, so target 12.2 or later or override `MaxLength` of generated identifiers.
+- **Case folding** — unquoted identifiers are uppercased. ABP uses unquoted names by default, so `AbpUsers` lands as `ABPUSERS` in `USER_TABLES`. If you need case-preserved identifiers, override per-entity with `b.ToTable("AbpUsers", schema: null)` *and* quote in your migrations.
+- **GUID columns** — stored as `RAW(16)`. The `SequentialAsBinary` strategy matches the byte ordering used by `SYS_GUID()`.
+- **Sequences** — Oracle does not auto-increment columns. ABP entities with `int` keys need explicit sequences via Fluent API or `HiLoSequenceName`.
+- **`UseDbFunction = true`** — add `CREATE OR REPLACE FUNCTION abp_soft_delete_filter(...)` calls into your migrations alongside the `__EFMigrationsHistory` shape.
+- **Soft-delete dates** — Oracle's `TIMESTAMP(7) WITH TIME ZONE` round-trips losslessly through `AbpDateTimeValueConverter` when `IClock.Kind == DateTimeKind.Utc`.
+
+## Typical wiring
+
+```csharp
+[DependsOn(typeof(AbpEntityFrameworkCoreOracleModule))]
+public class MyAppEntityFrameworkCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<MyAppDbContext>(options =>
+        {
+            options.AddDefaultRepositories(includeAllEntities: true);
+        });
+
+        Configure<AbpDbContextOptions>(options =>
+        {
+            options.UseOracle(b =>
+            {
+                b.MigrationsAssembly("MyApp.Migrations");
+                b.UseOracleSQLCompatibility("19");
+            });
+        });
+    }
+}
+```
+
+## Related pages
+
+- [EF Core](/framework/data/entity-framework-core) — base `AbpDbContext` behaviour.
+- [Oracle (Devart)](/framework/data/efcore-oracle-devart) — third-party connector with different quirks.
+- [Data Module](/framework/data/data-module) — connection-string lookup.

@@ -1,0 +1,320 @@
+---
+title: "Domain.Shared Project"
+description: "The Domain.Shared project in the ABP application template — constants, enums, localization resources, error codes, and module configuration shared across every layer."
+seoTitle: "ABP Domain.Shared Project — Constants, Localization, Errors"
+seoDescription: "Anatomy of MyCompanyName.MyProjectName.Domain.Shared: csproj references, module configuration, embedded localization JSON, multi-tenancy constants, module extension and global feature configurators."
+---
+
+## Purpose
+
+`MyCompanyName.MyProjectName.Domain.Shared` is the **bottom of the dependency graph** for an ABP solution. It is the only project that all other projects — Domain, Application.Contracts, Application, EntityFrameworkCore, MongoDB, HttpApi, HttpApi.Client, HttpApi.Host, Blazor, Web, DbMigrator — reference (directly or transitively). Because of that, it MUST stay light and side‑effect free: only constants, enums, simple DTOs that need to travel across tiers, exception codes, and the localization resource type.
+
+It does **not** reference EF Core, MongoDB, ASP.NET Core, or any infrastructure module. It only references the `*.Domain.Shared` modules of the pre‑installed ABP modules (Identity, OpenIddict, Tenant Management, Feature Management, Permission Management, Setting Management, Background Jobs, Audit Logging).
+
+<Info>
+Treat this project as the **public vocabulary** of your domain. Anything you put here ends up shipped to every UI client (Blazor WebAssembly, MAUI, console tools), so keep it free of behavior and dependencies.
+</Info>
+
+## Project file layout
+
+| Path                                              | Purpose                                                                       |
+| ------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `MyProjectNameDomainSharedModule.cs`              | The ABP module entry point — depends on every `*.Domain.Shared` module.       |
+| `MyProjectNameDomainErrorCodes.cs`                | Constants for business exceptions thrown by the domain.                       |
+| `MyProjectNameGlobalFeatureConfigurator.cs`       | Static one‑time runner to toggle global features of dependent modules.        |
+| `MyProjectNameModuleExtensionConfigurator.cs`     | Static one‑time runner to extend module entities with extra properties.       |
+| `MultiTenancy/MultiTenancyConsts.cs`              | Single switch (`IsEnabled`) that controls multi‑tenancy across the solution.  |
+| `Localization/MyProjectNameResource.cs`           | Marker class with `[LocalizationResourceName("MyProjectName")]`.              |
+| `Localization/MyProjectName/*.json`               | Embedded translation files for 25+ languages.                                 |
+
+## csproj — package & project references
+
+The csproj is intentionally minimal: it pulls in the **shared kernel** of every pre‑installed ABP module.
+
+```xml MyCompanyName.MyProjectName.Domain.Shared.csproj
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+    <GenerateEmbeddedFilesManifest>true</GenerateEmbeddedFilesManifest>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Volo.Abp.Identity.Domain.Shared" />
+    <PackageReference Include="Volo.Abp.BackgroundJobs.Domain.Shared" />
+    <PackageReference Include="Volo.Abp.AuditLogging.Domain.Shared" />
+    <PackageReference Include="Volo.Abp.TenantManagement.Domain.Shared" />
+    <PackageReference Include="Volo.Abp.FeatureManagement.Domain.Shared" />
+    <PackageReference Include="Volo.Abp.PermissionManagement.Domain.Shared" />
+    <PackageReference Include="Volo.Abp.SettingManagement.Domain.Shared" />
+    <PackageReference Include="Volo.Abp.OpenIddict.Domain.Shared" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Localization\MyProjectName\*.json" />
+    <Content Remove="Localization\MyProjectName\*.json" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.FileProviders.Embedded" Version="10.0.2" />
+  </ItemGroup>
+
+</Project>
+```
+
+| Reference                                          | Why it is here                                                       |
+| -------------------------------------------------- | -------------------------------------------------------------------- |
+| `Volo.Abp.Identity.Domain.Shared`                  | User/role constants, role name max length, enums.                    |
+| `Volo.Abp.OpenIddict.Domain.Shared`                | OpenIddict application types, consent types, error codes.            |
+| `Volo.Abp.TenantManagement.Domain.Shared`          | Tenant name max length, default editions, tenant resolve constants. |
+| `Volo.Abp.PermissionManagement.Domain.Shared`      | Permission name length constraints and provider names.               |
+| `Volo.Abp.SettingManagement.Domain.Shared`         | Setting providers and value provider names.                          |
+| `Volo.Abp.FeatureManagement.Domain.Shared`         | Feature value provider names and constants.                          |
+| `Volo.Abp.AuditLogging.Domain.Shared`              | Audit log max field lengths.                                         |
+| `Volo.Abp.BackgroundJobs.Domain.Shared`            | Background job priorities and queue constants.                       |
+| `Microsoft.Extensions.FileProviders.Embedded`      | Required so the embedded localization JSON manifest can be served.   |
+
+<Tip>
+`<GenerateEmbeddedFilesManifest>true</GenerateEmbeddedFilesManifest>` is the line that makes embedded JSON resources discoverable by ABP's `VirtualFileSystem` at runtime. If you remove it, your translations disappear.
+</Tip>
+
+## The `MyProjectNameDomainSharedModule`
+
+```csharp MyProjectNameDomainSharedModule.cs
+[DependsOn(
+    typeof(AbpAuditLoggingDomainSharedModule),
+    typeof(AbpBackgroundJobsDomainSharedModule),
+    typeof(AbpFeatureManagementDomainSharedModule),
+    typeof(AbpIdentityDomainSharedModule),
+    typeof(AbpOpenIddictDomainSharedModule),
+    typeof(AbpPermissionManagementDomainSharedModule),
+    typeof(AbpSettingManagementDomainSharedModule),
+    typeof(AbpTenantManagementDomainSharedModule)
+)]
+public class MyProjectNameDomainSharedModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        MyProjectNameGlobalFeatureConfigurator.Configure();
+        MyProjectNameModuleExtensionConfigurator.Configure();
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.AddEmbedded<MyProjectNameDomainSharedModule>();
+        });
+
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Resources
+                .Add<MyProjectNameResource>("en")
+                .AddBaseTypes(typeof(AbpValidationResource))
+                .AddVirtualJson("/Localization/MyProjectName");
+
+            options.DefaultResourceType = typeof(MyProjectNameResource);
+        });
+
+        Configure<AbpExceptionLocalizationOptions>(options =>
+        {
+            options.MapCodeNamespace("MyProjectName", typeof(MyProjectNameResource));
+        });
+    }
+}
+```
+
+What this module does, step by step:
+
+1. **`PreConfigureServices`** runs the two static configurators (`MyProjectNameGlobalFeatureConfigurator` and `MyProjectNameModuleExtensionConfigurator`). They run inside a `OneTimeRunner` so even if the module is initialized multiple times (e.g. in tests) they execute exactly once.
+2. **`AbpVirtualFileSystemOptions.FileSets.AddEmbedded`** registers the assembly's embedded resources (the localization JSON) under the ABP virtual file system. This is what lets `ReplaceEmbeddedByPhysical` in the host module swap them for live‑editable physical files during development.
+3. **`AbpLocalizationOptions`** registers `MyProjectNameResource` with `"en"` as the default culture, inherits validation messages from `AbpValidationResource`, and points to the `/Localization/MyProjectName` virtual folder.
+4. **`AbpExceptionLocalizationOptions.MapCodeNamespace`** maps the `"MyProjectName"` exception‑code namespace to the resource — used together with `MyProjectNameDomainErrorCodes` so you can throw `BusinessException("MyProjectName:010001")` and get a translated message.
+
+## Domain error codes
+
+```csharp MyProjectNameDomainErrorCodes.cs
+namespace MyCompanyName.MyProjectName;
+
+public static class MyProjectNameDomainErrorCodes
+{
+    /* You can add your business exception error codes here, as constants */
+}
+```
+
+The convention is `"<Namespace>:<Number>"`, e.g. `"MyProjectName:010001"`. When you throw `new BusinessException(MyProjectNameDomainErrorCodes.OrderAlreadyShipped)`, ABP looks up the message in the localization resource registered for the `"MyProjectName"` namespace by the `MapCodeNamespace` call above.
+
+<Note>
+The empty body is intentional — the template ships zero business codes because it has zero business rules. Every entry you add here should have a matching key in `en.json` (and ideally every other culture).
+</Note>
+
+## Global feature configurator
+
+```csharp MyProjectNameGlobalFeatureConfigurator.cs
+public static class MyProjectNameGlobalFeatureConfigurator
+{
+    private static readonly OneTimeRunner OneTimeRunner = new OneTimeRunner();
+
+    public static void Configure()
+    {
+        OneTimeRunner.Run(() =>
+        {
+            /* You can configure (enable/disable) global features of the used modules here.
+             *
+             * YOU CAN SAFELY DELETE THIS CLASS AND REMOVE ITS USAGES IF YOU DON'T NEED IT!
+             */
+        });
+    }
+}
+```
+
+This is the integration point for the **Global Features System** of ABP. It is invoked from `PreConfigureServices` so toggles are applied before any module's `ConfigureServices` reads them.
+
+## Module extension configurator
+
+`MyProjectNameModuleExtensionConfigurator` is split into two parts:
+
+```csharp MyProjectNameModuleExtensionConfigurator.cs (excerpt)
+public static class MyProjectNameModuleExtensionConfigurator
+{
+    private static readonly OneTimeRunner OneTimeRunner = new OneTimeRunner();
+
+    public static void Configure()
+    {
+        OneTimeRunner.Run(() =>
+        {
+            ConfigureExistingProperties();
+            ConfigureExtraProperties();
+        });
+    }
+
+    private static void ConfigureExistingProperties()
+    {
+        // Example: change user and role name max lengths
+        // AbpUserConsts.MaxNameLength = 99;
+        // IdentityRoleConsts.MaxNameLength = 99;
+    }
+
+    private static void ConfigureExtraProperties()
+    {
+        // Example: add a SocialSecurityNumber to IdentityUser
+        // ObjectExtensionManager.Instance.Modules()
+        //   .ConfigureIdentity(identity =>
+        //   {
+        //       identity.ConfigureUser(user =>
+        //       {
+        //           user.AddOrUpdateProperty<string>("SocialSecurityNumber", property =>
+        //           {
+        //               property.Attributes.Add(new RequiredAttribute());
+        //               property.Attributes.Add(new StringLengthAttribute(64) {MinimumLength = 4});
+        //               property.Configuration[IdentityModuleExtensionConsts.ConfigurationNames.AllowUserToEdit] = true;
+        //           });
+        //       });
+        //   });
+    }
+}
+```
+
+- **`ConfigureExistingProperties`** mutates static `*Consts` classes from ABP modules to change validation rules (max lengths, regex patterns). Because they are static fields, the change applies process‑wide and **must** be performed before any module reads them — that's why it lives in `Domain.Shared` and is called in `PreConfigureServices`.
+- **`ConfigureExtraProperties`** registers extra columns/properties on module entities through `ObjectExtensionManager`. If you use EF Core, you'll also need to **map** them in `MyProjectNameEfCoreEntityExtensionMappings` and then add a migration.
+
+## Multi‑tenancy switch
+
+```csharp MultiTenancy/MultiTenancyConsts.cs
+public static class MultiTenancyConsts
+{
+    /* Enable/disable multi-tenancy easily in a single point.
+     * If you will never need to multi-tenancy, you can remove
+     * related modules and code parts, including this file.
+     */
+    public const bool IsEnabled = true;
+}
+```
+
+This single constant is read in:
+
+- `MyProjectNameDomainModule` — to set `AbpMultiTenancyOptions.IsEnabled`.
+- `MyProjectNameHttpApiHostModule` — to conditionally call `app.UseMultiTenancy()`.
+- The various UI host modules.
+
+Flipping it to `false` is the canonical way to make the solution **single‑tenant**.
+
+## Localization
+
+```csharp Localization/MyProjectNameResource.cs
+[LocalizationResourceName("MyProjectName")]
+public class MyProjectNameResource
+{
+}
+```
+
+A marker class — there is no code, only the attribute. It is referenced from:
+
+- App services (`MyProjectNameAppService.LocalizationResource = typeof(MyProjectNameResource);`).
+- Controllers (`MyProjectNameController` does the same).
+- Permission providers (`L(string name)` returns `LocalizableString.Create<MyProjectNameResource>(name)`).
+- Exception code mapping in `MyProjectNameDomainSharedModule`.
+
+### Embedded JSON files
+
+Localization values live next to the resource in `Localization/MyProjectName/*.json`. The template ships these cultures out of the box:
+
+`ar`, `cs`, `de`, `en`, `en-GB`, `es`, `fi`, `fr`, `hi`, `hr`, `hu`, `is`, `it`, `nl`, `pl-PL`, `pt-BR`, `ro-RO`, `ru`, `sk`, `sl`, `sv`, `tr`, `vi`, `zh-Hans`, `zh-Hant`.
+
+A typical file looks like:
+
+```json Localization/MyProjectName/en.json
+{
+  "culture": "en",
+  "texts": {
+    "Menu:Home": "Home",
+    "Welcome": "Welcome",
+    "LongWelcomeMessage": "Welcome to the application. This is a startup project based on the ABP framework. For more information, visit abp.io."
+  }
+}
+```
+
+The csproj item‑group is what wires the JSON into the assembly:
+
+```xml
+<ItemGroup>
+  <EmbeddedResource Include="Localization\MyProjectName\*.json" />
+  <Content Remove="Localization\MyProjectName\*.json" />
+</ItemGroup>
+```
+
+Without `<Content Remove>`, the files would also be copied to the output directory, which is wasteful (the JSON is already embedded).
+
+## Conventions
+
+<CardGroup cols={2}>
+  <Card title="Stay light" icon="feather-pointed">
+    No EF Core, no MongoDB, no MVC, no Newtonsoft. Anything that requires a heavy runtime belongs in `Domain` or higher.
+  </Card>
+  <Card title="No behavior" icon="ban">
+    No service classes, no repository interfaces, no managers. Only constants, enums, lightweight DTOs that must travel across tiers (rare — most DTOs belong in `Application.Contracts`).
+  </Card>
+  <Card title="Stable contracts" icon="lock">
+    Anything you put here becomes part of every client's surface area. Treat additions and renames as breaking changes.
+  </Card>
+  <Card title="One language per file" icon="globe">
+    Don't merge cultures — one JSON file per culture so translators can work in parallel without conflicts.
+  </Card>
+</CardGroup>
+
+## Where it gets referenced
+
+Every other project in the solution depends on `Domain.Shared`, directly or transitively:
+
+```
+Domain.Shared
+   ├── Domain ──────────────► EntityFrameworkCore, MongoDB
+   ├── Application.Contracts ─► HttpApi, HttpApi.Client
+   └── (everything else through one of the above)
+```
+
+This is why it is the safest place for cross‑cutting constants but also the **most expensive** project to change — a rebuild here cascades to the entire solution.

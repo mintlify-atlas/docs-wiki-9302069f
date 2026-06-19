@@ -1,0 +1,209 @@
+---
+title: "Aliyun SMS Provider — AliyunSmsSender"
+sidebarTitle: "SMS Aliyun"
+description: "How Volo.Abp.Sms.Aliyun wires the Alibaba Cloud Dysmsapi 2017-05-25 SDK to ABP's ISmsSender contract, including AbpAliyunSmsOptions binding from configuration."
+---
+
+## Overview
+
+`Volo.Abp.Sms.Aliyun` ships an [`ISmsSender`](/framework/comms/sms-module#ismssender)
+implementation that talks to [Alibaba Cloud Dysmsapi 2017-05-25](https://help.aliyun.com/document_detail/419298.html)
+through the official `AlibabaCloud.SDK.Dysmsapi20170525` NuGet package. Three
+files do the work:
+
+| File | Role |
+| --- | --- |
+| `AbpAliyunSmsOptions.cs` | POCO bound to the `AbpAliyunSms` configuration section. |
+| `AbpSmsAliyunModule.cs` | `AbpModule` that depends on `AbpSmsModule` and binds the options. |
+| `AliyunSmsSender.cs` | `ITransientDependency` that converts `SmsMessage` → `SendSmsRequest`. |
+
+Adding `typeof(AbpSmsAliyunModule)` to a `[DependsOn(...)]` chain replaces the
+[`NullSmsSender`](/framework/comms/sms-module#nullsmssender-the-safe-default) at
+startup with no further code.
+
+## `AbpAliyunSmsOptions`
+
+```csharp
+public class AbpAliyunSmsOptions
+{
+    public string AccessKeySecret { get; set; } = default!;
+    public string AccessKeyId     { get; set; } = default!;
+    public string EndPoint        { get; set; } = default!;
+}
+```
+
+| Property | Purpose | Typical value |
+| --- | --- | --- |
+| `AccessKeyId` | RAM access key ID with `aliyunsmsfullaccess` policy. | `LTAI5tAbCdEf...` |
+| `AccessKeySecret` | RAM access key secret. | (secret string) |
+| `EndPoint` | Regional Dysmsapi endpoint. | `dysmsapi.aliyuncs.com` |
+
+There are **no defaults** — every property is `= default!`. The module's binding
+will leave them `null` if the section is missing, and the SDK will fail when it
+tries to authenticate. Treat all three as required.
+
+## `AbpSmsAliyunModule`
+
+```csharp
+[DependsOn(typeof(AbpSmsModule))]
+public class AbpSmsAliyunModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+
+        Configure<AbpAliyunSmsOptions>(configuration.GetSection("AbpAliyunSms"));
+    }
+}
+```
+
+The module simply binds the `AbpAliyunSms` section of `IConfiguration` into
+`AbpAliyunSmsOptions`. So a typical `appsettings.json` looks like:
+
+```json
+{
+  "AbpAliyunSms": {
+    "AccessKeyId":     "LTAI5tAbCdEf...",
+    "AccessKeySecret": "your-secret",
+    "EndPoint":        "dysmsapi.aliyuncs.com"
+  }
+}
+```
+
+You can still override the binding inside your own module with another
+`Configure<AbpAliyunSmsOptions>(...)` call — for example to pull the credentials
+from a secret store.
+
+## `AliyunSmsSender`
+
+```csharp
+public class AliyunSmsSender : ISmsSender, ITransientDependency
+{
+    protected AbpAliyunSmsOptions Options { get; }
+
+    public AliyunSmsSender(IOptionsMonitor<AbpAliyunSmsOptions> options)
+    {
+        Options = options.CurrentValue;
+    }
+
+    public async Task SendAsync(SmsMessage smsMessage)
+    {
+        var client = CreateClient();
+
+        await client.SendSmsAsync(new AliyunSendSmsRequest
+        {
+            PhoneNumbers  = smsMessage.PhoneNumber,
+            SignName      = smsMessage.Properties.GetOrDefault("SignName")     as string,
+            TemplateCode  = smsMessage.Properties.GetOrDefault("TemplateCode") as string,
+            TemplateParam = smsMessage.Text
+        });
+    }
+
+    protected virtual AliyunClient CreateClient()
+    {
+        return new(new AliyunConfig
+        {
+            AccessKeyId     = Options.AccessKeyId,
+            AccessKeySecret = Options.AccessKeySecret,
+            Endpoint        = Options.EndPoint
+        });
+    }
+}
+```
+
+Three things worth highlighting:
+
+* **`ITransientDependency`** — a fresh sender (and SDK client) per call. Since the
+  Aliyun SDK client is cheap to construct and not thread-safe in all versions,
+  this is the safe lifetime.
+* **`IOptionsMonitor` not `IOptions`** — the sender re-reads `CurrentValue` on
+  every construction, so configuration reloads propagate without a restart.
+* **`CreateClient` is `virtual`** — override it in a subclass to inject custom
+  retry handlers, proxy settings, or to swap to a regional `Endpoint` per
+  request.
+
+### How the message is mapped
+
+| `SmsMessage` field | Aliyun `SendSmsRequest` field |
+| --- | --- |
+| `PhoneNumber` | `PhoneNumbers` |
+| `Text` | `TemplateParam` (the JSON-style argument substitution for the template) |
+| `Properties["SignName"]` | `SignName` (Aliyun signature, e.g. your verified company name) |
+| `Properties["TemplateCode"]` | `TemplateCode` (Aliyun template id, e.g. `SMS_153055065`) |
+
+Aliyun does not accept arbitrary message bodies — every SMS must go through a
+pre-approved template. `Text` therefore carries the **template parameter JSON**,
+not free text. A typical call looks like:
+
+```csharp
+public Task SendOtpAsync(string phoneNumber, string code)
+{
+    var message = new SmsMessage(
+        phoneNumber,
+        text: $"{{\"code\":\"{code}\"}}");          // template params, not message body
+
+    message.Properties["SignName"]     = "MyCompany";
+    message.Properties["TemplateCode"] = "SMS_153055065";
+
+    return _smsSender.SendAsync(message);
+}
+```
+
+If the template registered with Aliyun is `Your verification code is ${code}`,
+the recipient sees `Your verification code is 1234`.
+
+### Property keys are bare strings
+
+Unlike Tencent Cloud, the Aliyun provider does not expose a constants class.
+The keys are literal `"SignName"` and `"TemplateCode"`. If you misspell either,
+the SDK throws on the network call — there is no compile-time check. The
+[Tencent Cloud provider](/framework/comms/sms-tencentcloud) exposes
+`TencentCloudSmsProperties.SignName` and `.TemplateId` constants for the same
+reason; you can wrap Aliyun similarly in your own application:
+
+```csharp
+public static class AliyunSmsProperties
+{
+    public const string SignName     = "SignName";
+    public const string TemplateCode = "TemplateCode";
+}
+```
+
+## Wiring it up
+
+```csharp
+[DependsOn(
+    typeof(AbpSmsModule),
+    typeof(AbpSmsAliyunModule))]
+public class MyModule : AbpModule
+{
+}
+```
+
+Combined with the configuration section above, this is enough to make every
+`ISmsSender.SendAsync(...)` call go through Aliyun. No further service
+registration is required because `AliyunSmsSender` is annotated
+`ITransientDependency`.
+
+## Multi-tenancy considerations
+
+`AbpAliyunSmsOptions` is bound from `IConfiguration` — that is process-wide, not
+tenant-specific. If you need per-tenant credentials, two options exist:
+
+1. **Subclass and inject `ICurrentTenant`** — read the tenant id inside an
+   overridden `CreateClient()` and look up credentials elsewhere (e.g. a
+   `TenantSmsCredentialsAppService` backed by your own store).
+2. **Use ABP's tenant-aware options** — wrap `AbpAliyunSmsOptions` consumption
+   in your own service that re-binds per request.
+
+The shipped sender is intentionally simple — it assumes a single Aliyun account
+serving all tenants.
+
+## Related packages
+
+* [`Volo.Abp.Sms`](/framework/comms/sms-module) — the `ISmsSender` contract and
+  `SmsMessage` payload type.
+* [`Volo.Abp.Sms.TencentCloud`](/framework/comms/sms-tencentcloud) — the sister
+  provider for Tencent Cloud.
+* External: `AlibabaCloud.SDK.Dysmsapi20170525` — the official Aliyun SDK that
+  this package wraps.

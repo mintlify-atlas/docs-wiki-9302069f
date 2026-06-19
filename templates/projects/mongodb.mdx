@@ -1,0 +1,271 @@
+---
+title: "MongoDB Project"
+description: "The MongoDB project provides the AbpMongoDbContext, collection registration, and schema migrator implementation for ABP applications that target MongoDB instead of a relational database."
+seoTitle: "ABP MongoDB Project — MongoDbContext, Collections, Schema Migrator"
+seoDescription: "Inside MyCompanyName.MyProjectName.MongoDB: csproj references, MyProjectNameMongoDbContext, CreateModel, collection registration, MongoDbMyProjectNameDbSchemaMigrator, and unit‑of‑work configuration."
+---
+
+## Purpose
+
+`MyCompanyName.MyProjectName.MongoDB` is the **MongoDB alternative** to the `EntityFrameworkCore` project. It hosts:
+
+- The `MyProjectNameMongoDbContext` that owns the Mongo `IMongoCollection<T>` for every entity.
+- The schema migrator implementation that initializes those collections when the application starts.
+- Module wiring that adds the default repository pattern (`IMongoDbRepository<T, TKey>`) and disables transactional unit‑of‑work behavior by default.
+
+Only **one** of `EntityFrameworkCore` or `MongoDB` should be referenced by the host module — they are mutually exclusive persistence backends.
+
+<Info>
+MongoDB transactions require a replica set and are disabled by default in this template. If your deployment is running a replica set, you can re‑enable transactional behavior in the module.
+</Info>
+
+## Project file layout
+
+| Path                                                  | Purpose                                                                  |
+| ----------------------------------------------------- | ------------------------------------------------------------------------ |
+| `MongoDb/MyProjectNameMongoDbContext.cs`              | `AbpMongoDbContext` with collection declarations and `CreateModel`.      |
+| `MongoDb/MyProjectNameMongoDbModule.cs`               | ABP module — registers the DbContext + unit‑of‑work defaults.            |
+| `MongoDb/MongoDbMyProjectNameDbSchemaMigrator.cs`     | `IMyProjectNameDbSchemaMigrator` implementation for MongoDB.             |
+| `Properties/AssemblyInfo.cs`                          | Standard .NET assembly metadata.                                         |
+
+## csproj — package references
+
+```xml MyCompanyName.MyProjectName.MongoDB.csproj
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Domain\MyCompanyName.MyProjectName.Domain.csproj" />
+    <PackageReference Include="Volo.Abp.PermissionManagement.MongoDB" />
+    <PackageReference Include="Volo.Abp.SettingManagement.MongoDB" />
+    <PackageReference Include="Volo.Abp.Identity.MongoDB" />
+    <PackageReference Include="Volo.Abp.BackgroundJobs.MongoDB" />
+    <PackageReference Include="Volo.Abp.AuditLogging.MongoDB" />
+    <PackageReference Include="Volo.Abp.TenantManagement.MongoDB" />
+    <PackageReference Include="Volo.Abp.FeatureManagement.MongoDB" />
+    <PackageReference Include="Volo.Abp.OpenIddict.MongoDB" />
+  </ItemGroup>
+
+</Project>
+```
+
+| Reference                                          | What it brings                                                         |
+| -------------------------------------------------- | ---------------------------------------------------------------------- |
+| `MyProjectName.Domain`                             | Repository interfaces, entities, settings.                             |
+| `Volo.Abp.Identity.MongoDB`                        | User/role MongoDB repositories + `ConfigureIdentity` BSON mapping.     |
+| `Volo.Abp.OpenIddict.MongoDB`                      | OpenIddict applications, scopes, authorizations, tokens collections.   |
+| `Volo.Abp.PermissionManagement.MongoDB`            | `AbpPermissions`, `AbpPermissionGrants` collections.                   |
+| `Volo.Abp.SettingManagement.MongoDB`               | `AbpSettings` collection.                                              |
+| `Volo.Abp.FeatureManagement.MongoDB`               | `AbpFeatureValues` collection.                                         |
+| `Volo.Abp.BackgroundJobs.MongoDB`                  | `AbpBackgroundJobs` collection.                                        |
+| `Volo.Abp.AuditLogging.MongoDB`                    | `AbpAuditLogs` + `AbpSecurityLogs` collections.                        |
+| `Volo.Abp.TenantManagement.MongoDB`                | `AbpTenants` collection + `ITenantRepository` implementation.          |
+
+Notice there is **no driver pin** — `MongoDB.Driver` is pulled transitively from the ABP MongoDB integration package. There is also no `Microsoft.EntityFrameworkCore.Tools` because Mongo has no migration tooling: collections are created on demand.
+
+## The `MyProjectNameMongoDbContext`
+
+```csharp MongoDb/MyProjectNameMongoDbContext.cs
+[ConnectionStringName("Default")]
+public class MyProjectNameMongoDbContext : AbpMongoDbContext
+{
+    /* Add mongo collections here. Example:
+     * public IMongoCollection<Question> Questions => Collection<Question>();
+     */
+
+    protected override void CreateModel(IMongoModelBuilder modelBuilder)
+    {
+        base.CreateModel(modelBuilder);
+
+        //modelBuilder.Entity<YourEntity>(b =>
+        //{
+        //    //...
+        //});
+    }
+}
+```
+
+Two ABP idioms to point out:
+
+### `[ConnectionStringName("Default")]`
+
+The `ConnectionStrings:Default` value in the host's `appsettings.json` is the MongoDB **URL**, e.g.:
+
+```json
+"ConnectionStrings": {
+  "Default": "mongodb://localhost:27017/MyProjectName"
+}
+```
+
+The `MongoDbMyProjectNameDbSchemaMigrator` parses the URL with `MongoUrl`, uses the database name from the URL (falling back to the connection‑string name if the URL doesn't include one), and instantiates `MongoClient`.
+
+### `Collection<T>()`
+
+Adding a new entity is as simple as a one‑line property:
+
+```csharp
+public IMongoCollection<Book> Books => Collection<Book>();
+```
+
+`Collection<T>()` (implemented by `AbpMongoDbContext`) returns the underlying `IMongoCollection<T>` keyed by the entity's BSON document type. Default repositories registered through `AddDefaultRepositories()` use this internally.
+
+### `CreateModel(modelBuilder)`
+
+This is the place to declare BSON serialization options that aren't covered by attributes — discriminators, ID generators, custom serializers. For most apps it stays empty because the ABP module mappings (called from `base.CreateModel`) handle module entities automatically.
+
+## The `MyProjectNameMongoDbModule`
+
+```csharp MongoDb/MyProjectNameMongoDbModule.cs
+[DependsOn(
+    typeof(MyProjectNameDomainModule),
+    typeof(AbpPermissionManagementMongoDbModule),
+    typeof(AbpSettingManagementMongoDbModule),
+    typeof(AbpIdentityMongoDbModule),
+    typeof(AbpOpenIddictMongoDbModule),
+    typeof(AbpBackgroundJobsMongoDbModule),
+    typeof(AbpAuditLoggingMongoDbModule),
+    typeof(AbpTenantManagementMongoDbModule),
+    typeof(AbpFeatureManagementMongoDbModule)
+)]
+public class MyProjectNameMongoDbModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMongoDbContext<MyProjectNameMongoDbContext>(options =>
+        {
+            options.AddDefaultRepositories();
+        });
+
+        Configure<AbpUnitOfWorkDefaultOptions>(options =>
+        {
+            options.TransactionBehavior = UnitOfWorkTransactionBehavior.Disabled;
+        });
+    }
+}
+```
+
+Two configurations:
+
+1. **`AddMongoDbContext<T>` with `AddDefaultRepositories()`** registers a default `IMongoDbRepository<TEntity, TKey>` for every aggregate root mapped in the DbContext. (Note there is no `includeAllEntities: true` here — the convention for Mongo is to repository aggregates only.)
+2. **`AbpUnitOfWorkDefaultOptions.TransactionBehavior = Disabled`** disables transactional unit of work. Mongo transactions require a replica set; in standalone Mongo (the default for local development) attempting `BeginTransactionAsync` throws. If you run a replica set in production, set this to `Auto` or `Enabled`.
+
+## The schema migrator
+
+```csharp MongoDb/MongoDbMyProjectNameDbSchemaMigrator.cs
+public class MongoDbMyProjectNameDbSchemaMigrator : IMyProjectNameDbSchemaMigrator, ITransientDependency
+{
+    private readonly IServiceProvider _serviceProvider;
+
+    public MongoDbMyProjectNameDbSchemaMigrator(IServiceProvider serviceProvider)
+        => _serviceProvider = serviceProvider;
+
+    public async Task MigrateAsync()
+    {
+        var dbContexts = _serviceProvider.GetServices<IAbpMongoDbContext>();
+        var connectionStringResolver = _serviceProvider.GetRequiredService<IConnectionStringResolver>();
+
+        foreach (var dbContext in dbContexts)
+        {
+            var connectionString =
+                await connectionStringResolver.ResolveAsync(
+                    ConnectionStringNameAttribute.GetConnStringName(dbContext.GetType()));
+            var mongoUrl = new MongoUrl(connectionString);
+            var databaseName = mongoUrl.DatabaseName;
+            var client = new MongoClient(mongoUrl);
+
+            if (databaseName.IsNullOrWhiteSpace())
+            {
+                databaseName = ConnectionStringNameAttribute.GetConnStringName(dbContext.GetType());
+            }
+
+            (dbContext as AbpMongoDbContext)?.InitializeCollections(client.GetDatabase(databaseName));
+        }
+    }
+}
+```
+
+What `MigrateAsync` actually does:
+
+1. Resolves every `IAbpMongoDbContext` registered in DI (the application's plus those from depended modules — although in this template only `MyProjectNameMongoDbContext` is registered).
+2. Asks `IConnectionStringResolver` for the connection string of that DbContext. **This is tenant‑aware** — if the current scope is inside `CurrentTenant.Change(tenantId)`, it picks up the tenant's Mongo URL.
+3. Parses the URL, builds a `MongoClient`, and calls `InitializeCollections` on the DbContext.
+
+`InitializeCollections` ensures every collection declared in the DbContext exists, applies the registered indexes, and discriminator mappings — Mongo's equivalent of "applying migrations".
+
+<Note>
+There is no `_initial_.cs` file — Mongo has no schema to script. The schema migrator is idempotent: running it twice has no effect after the first call has created the collections.
+</Note>
+
+## Adding a new entity
+
+The flow when you add a new aggregate root, e.g. `Book`:
+
+1. Define the entity in **Domain**:
+
+   ```csharp
+   public class Book : AggregateRoot<Guid>, IMultiTenant
+   {
+       public Guid? TenantId { get; set; }
+       public string Name { get; set; }
+       public DateTime PublishDate { get; set; }
+   }
+   ```
+
+2. Declare a repository interface (optional — `IRepository<Book, Guid>` is auto‑registered):
+
+   ```csharp
+   public interface IBookRepository : IRepository<Book, Guid> { }
+   ```
+
+3. Register the collection in `MyProjectNameMongoDbContext`:
+
+   ```csharp
+   public IMongoCollection<Book> Books => Collection<Book>();
+   ```
+
+4. (Optional) configure the BSON mapping in `CreateModel`:
+
+   ```csharp
+   modelBuilder.Entity<Book>(b =>
+   {
+       b.CollectionName = "AppBooks"; // override default
+   });
+   ```
+
+5. Restart the application — `MongoDbMyProjectNameDbSchemaMigrator` creates the collection at startup.
+
+There is no `Add-Migration` step.
+
+## Conventions
+
+<CardGroup cols={2}>
+  <Card title="No transactions by default" icon="ban">
+    The template ships with `TransactionBehavior.Disabled`. Don't rely on cross‑document atomicity unless you enable transactions and run a replica set.
+  </Card>
+  <Card title="Aggregate roots only" icon="diagram-project">
+    Default repositories cover aggregate roots — sub‑entities should be navigated through the root, not queried independently.
+  </Card>
+  <Card title="No `IQueryable` joins" icon="link-slash">
+    MongoDB has no joins. Denormalize related data into the aggregate root or do client‑side composition in the application service.
+  </Card>
+  <Card title="Schema lives in code" icon="code">
+    Collections, indexes, and discriminators are declared in `CreateModel` (or `[BsonDiscriminator]`/`[BsonElement]` attributes), not in scripts.
+  </Card>
+</CardGroup>
+
+## Switching from MongoDB to EF Core (or vice versa)
+
+To swap persistence:
+
+1. Replace the `MyProjectNameMongoDbModule` reference in your host module(s) with `MyProjectNameEntityFrameworkCoreModule`.
+2. Update `appsettings.json` `ConnectionStrings:Default` to the relational DB connection string.
+3. (EF Core only) Run `dotnet ef migrations add Initial` in the EF Core project and apply with the `DbMigrator` host.
+
+Because every application service depends on repository interfaces (defined in `Domain`), not on EF Core or Mongo types, your business code does not change.

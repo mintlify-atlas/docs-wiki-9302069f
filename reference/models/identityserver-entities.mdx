@@ -1,0 +1,228 @@
+---
+title: "Legacy IdentityServer entities"
+sidebarTitle: "IdentityServer (legacy)"
+description: "Reference for the legacy Volo.Abp.IdentityServer aggregate roots — Client, ApiResource, ApiScope, IdentityResource, PersistedGrant and DeviceFlowCodes — kept for backwards compatibility while new applications use OpenIddict."
+icon: "clock-rotate-left"
+keywords:
+  - "Volo.Abp.IdentityServer"
+  - "Client"
+  - "ApiResource"
+  - "ApiScope"
+  - "IdentityResource"
+  - "PersistedGrant"
+  - "DeviceFlowCodes"
+  - "IdentityServer4"
+  - "OpenIddict migration"
+---
+
+<Warning>
+**Volo.Abp.IdentityServer is the legacy OAuth/OIDC server stack** built on top of IdentityServer4 (`IdentityServer4` and `IdentityServer4.AspNetIdentity` NuGet packages). New ABP solutions ship with **OpenIddict** instead. The framework keeps the IdentityServer module for backwards compatibility — existing migrations should not be rolled back, but no new features are accepted against this stack.
+
+For the current OAuth/OIDC server reference see [OpenIddict entities](./openiddict-entities.mdx).
+</Warning>
+
+## Status
+
+| Stack | Module | Status |
+| --- | --- | --- |
+| **OpenIddict** | `Volo.Abp.OpenIddict.*` | **Current.** Used by every new template (`abp new`). Supports OAuth 2.1, OIDC, FAPI, PAR, DPoP. |
+| **IdentityServer** | `Volo.Abp.IdentityServer.*` | **Legacy.** Builds on IdentityServer4 (`Duende.IdentityServer` in commercial Pro). Maintained for v6.x→v9.x upgrade paths but no new features. |
+
+The migration story is documented in the ABP release notes for 7.0 — running solutions kept the schema (`IdentityServer*` tables) while the `Volo.Abp.OpenIddict` tables were added alongside. The data migration is *manual*: clients, scopes, resources are exported from the IdentityServer tables and re-imported into OpenIddict via a data seeder.
+
+The remainder of this page documents the legacy entities so that operators of existing systems have a complete reference.
+
+Sources: [`modules/identityserver/src/Volo.Abp.IdentityServer.Domain/Volo/Abp/IdentityServer/`](https://github.com/abpframework/abp/tree/dev/modules/identityserver/src/Volo.Abp.IdentityServer.Domain/Volo/Abp/IdentityServer).
+
+## Aggregate map
+
+```mermaid
+flowchart LR
+    C[Client] -- 1..* --> CS[ClientSecret]
+    C -- 1..* --> CR[ClientRedirectUri]
+    C -- 1..* --> CG[ClientGrantType]
+    C -- 1..* --> CCO[ClientCorsOrigin]
+    C -- 1..* --> CSC[ClientScope]
+    C -- 1..* --> CP[ClientProperty]
+    C -- 1..* --> CC[ClientClaim]
+    C -- 1..* --> CL[ClientPostLogoutRedirectUri]
+    C -- 1..* --> CI[ClientIdPRestriction]
+    AR[ApiResource] -- 1..* --> ARS[ApiResourceScope]
+    AR -- 1..* --> ARU[ApiResourceClaim]
+    AR -- 1..* --> ARSec[ApiResourceSecret]
+    AR -- 1..* --> ARP[ApiResourceProperty]
+    AS[ApiScope] -- 1..* --> ASC[ApiScopeClaim]
+    AS -- 1..* --> ASP[ApiScopeProperty]
+    IR[IdentityResource] -- 1..* --> IRC[IdentityResourceClaim]
+    IR -- 1..* --> IRP[IdentityResourceProperty]
+    PG[PersistedGrant]
+    DFC[DeviceFlowCodes]
+```
+
+## `Client`
+
+[`Clients/Client.cs`](https://github.com/abpframework/abp/blob/dev/modules/identityserver/src/Volo.Abp.IdentityServer.Domain/Volo/Abp/IdentityServer/Clients/Client.cs):
+
+```csharp
+public class Client : FullAuditedAggregateRoot<Guid>
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `ClientId` / `ClientName` / `Description` | `string` | |
+| `ClientUri` / `LogoUri` | `string` | Homepage + logo for consent screen. |
+| `Enabled` | `bool` (default `true`) | |
+| `ProtocolType` | `string` | Normally `"oidc"`. |
+| `RequireClientSecret` | `bool` | |
+| `RequireConsent` / `AllowRememberConsent` | `bool` / `bool` | |
+| `AlwaysIncludeUserClaimsInIdToken` | `bool` | |
+| `RequirePkce` / `AllowPlainTextPkce` | `bool` / `bool` | |
+| `RequireRequestObject` | `bool` | |
+| `AllowAccessTokensViaBrowser` | `bool` | |
+| `FrontChannelLogoutUri` / `FrontChannelLogoutSessionRequired` | `string` / `bool` | |
+| `BackChannelLogoutUri` / `BackChannelLogoutSessionRequired` | `string` / `bool` | |
+| `AllowOfflineAccess` | `bool` | |
+| `IdentityTokenLifetime` / `AccessTokenLifetime` | `int` | Seconds. |
+| `AllowedIdentityTokenSigningAlgorithms` | `string` | Comma-separated `alg` list. |
+| `AuthorizationCodeLifetime` | `int` | |
+| `AbsoluteRefreshTokenLifetime` / `SlidingRefreshTokenLifetime` | `int` | |
+| `RefreshTokenUsage` / `RefreshTokenExpiration` | `int` enum values | `0=ReUse / 1=OneTimeOnly`, `0=Sliding / 1=Absolute`. |
+| `UpdateAccessTokenClaimsOnRefresh` | `bool` | |
+| `AccessTokenType` | `int` | `0=Jwt, 1=Reference`. |
+| `EnableLocalLogin` / `IncludeJwtId` | `bool` / `bool` | |
+| `AlwaysSendClientClaims` / `ClientClaimsPrefix` | `bool` / `string` | |
+| `PairWiseSubjectSalt` | `string` | |
+| `UserSsoLifetime` / `UserCodeType` | `int?` / `string` | Device flow. |
+| `DeviceCodeLifetime` | `int` | |
+| `AllowedCorsOrigins` collection (`ClientCorsOrigin`) | | |
+
+### Child entities
+
+| Class | Key | Purpose |
+| --- | --- | --- |
+| `ClientSecret` | `(ClientId, Type, Value)` | Hashed secret. |
+| `ClientRedirectUri` | `(ClientId, RedirectUri)` | |
+| `ClientPostLogoutRedirectUri` | `(ClientId, PostLogoutRedirectUri)` | |
+| `ClientGrantType` | `(ClientId, GrantType)` | E.g. `"authorization_code"`, `"client_credentials"`. |
+| `ClientScope` | `(ClientId, Scope)` | Allowed scopes. |
+| `ClientCorsOrigin` | `(ClientId, Origin)` | Cached by `AbpCorsPolicyService`. |
+| `ClientIdPRestriction` | `(ClientId, Provider)` | |
+| `ClientClaim` | `(ClientId, Type, Value)` | |
+| `ClientProperty` | `(ClientId, Key)` | |
+
+## `ApiResource`
+
+[`ApiResources/ApiResource.cs`](https://github.com/abpframework/abp/blob/dev/modules/identityserver/src/Volo.Abp.IdentityServer.Domain/Volo/Abp/IdentityServer/ApiResources/ApiResource.cs):
+
+```csharp
+public class ApiResource : FullAuditedAggregateRoot<Guid>
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `Name` | `string` | Unique. |
+| `DisplayName` / `Description` | `string` | |
+| `Enabled` | `bool` | |
+| `AllowedAccessTokenSigningAlgorithms` | `string` | |
+| `ShowInDiscoveryDocument` | `bool` (default `true`) | |
+| `Secrets` | `List<ApiResourceSecret>` | |
+| `Scopes` | `List<ApiResourceScope>` | |
+| `UserClaims` | `List<ApiResourceClaim>` | |
+| `Properties` | `List<ApiResourceProperty>` | |
+
+Behavioural members: `AddSecret`, `RemoveSecret`, `FindSecret`, `AddScope`, `RemoveScope`, `FindScope`, `AddUserClaim`, `RemoveClaim`, `AddProperty`, `RemoveProperty`.
+
+## `ApiScope`
+
+[`ApiScopes/ApiScope.cs`](https://github.com/abpframework/abp/blob/dev/modules/identityserver/src/Volo.Abp.IdentityServer.Domain/Volo/Abp/IdentityServer/ApiScopes/ApiScope.cs):
+
+```csharp
+public class ApiScope : FullAuditedAggregateRoot<Guid>
+```
+
+| Property | Type |
+| --- | --- |
+| `Enabled` | `bool` |
+| `Name` (unique) / `DisplayName` / `Description` | `string` |
+| `Required` / `Emphasize` / `ShowInDiscoveryDocument` | `bool` |
+| `UserClaims` | `List<ApiScopeClaim>` |
+| `Properties` | `List<ApiScopeProperty>` |
+
+## `IdentityResource`
+
+[`IdentityResources/IdentityResource.cs`](https://github.com/abpframework/abp/blob/dev/modules/identityserver/src/Volo.Abp.IdentityServer.Domain/Volo/Abp/IdentityServer/IdentityResources/IdentityResource.cs):
+
+```csharp
+public class IdentityResource : FullAuditedAggregateRoot<Guid>
+```
+
+| Property | Type |
+| --- | --- |
+| `Name` | `string` (unique) |
+| `DisplayName` / `Description` | `string` |
+| `Enabled` / `Required` / `Emphasize` / `ShowInDiscoveryDocument` | `bool` |
+| `UserClaims` | `List<IdentityResourceClaim>` |
+| `Properties` | `List<IdentityResourceProperty>` |
+
+Standard seed values (`openid`, `profile`, `email`, `phone`, `address`) are written by `IdentityResourceDataSeeder`.
+
+## `PersistedGrant`
+
+[`Grants/PersistedGrant.cs`](https://github.com/abpframework/abp/blob/dev/modules/identityserver/src/Volo.Abp.IdentityServer.Domain/Volo/Abp/IdentityServer/Grants/PersistedGrant.cs):
+
+```csharp
+public class PersistedGrant : AggregateRoot<Guid>
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `Key` | `string` | The grant key (consent, refresh-token, reference-token, user code). |
+| `Type` | `string` | `authorization_code`, `refresh_token`, `reference_token`, `user_consent`, `device_code`, `user_code`. |
+| `SubjectId` / `SessionId` / `ClientId` | `string` | |
+| `Description` | `string` | User-facing label for "remembered grants" UI. |
+| `CreationTime` / `Expiration` / `ConsumedTime` | `DateTime` / `DateTime?` / `DateTime?` | |
+| `Data` | `string` | Serialized grant payload (consent or token meta). |
+
+`PersistedGrantStore` is the IdentityServer4 `IPersistedGrantStore` implementation; `TokenCleanupService` deletes expired rows.
+
+## `DeviceFlowCodes`
+
+[`Devices/DeviceFlowCodes.cs`](https://github.com/abpframework/abp/blob/dev/modules/identityserver/src/Volo.Abp.IdentityServer.Domain/Volo/Abp/IdentityServer/Devices/DeviceFlowCodes.cs):
+
+```csharp
+public class DeviceFlowCodes : CreationAuditedAggregateRoot<Guid>
+```
+
+| Property | Type |
+| --- | --- |
+| `DeviceCode` / `UserCode` | `string` |
+| `SubjectId` / `SessionId` / `ClientId` | `string` |
+| `Description` | `string` |
+| `Expiration` | `DateTime?` |
+| `Data` | `string` |
+
+Backs the [RFC 8628 device authorisation flow](https://datatracker.ietf.org/doc/html/rfc8628).
+
+## EF Core table prefix
+
+All tables are prefixed `IdentityServer` by [`AbpIdentityServerDbProperties`](https://github.com/abpframework/abp/blob/dev/modules/identityserver/src/Volo.Abp.IdentityServer.Domain/Volo/Abp/IdentityServer/AbpIdentityServerDbProperties.cs) — for example `IdentityServerClients`, `IdentityServerApiResources`, `IdentityServerPersistedGrants`. No collision with the OpenIddict tables (`AbpOpenIddict*`) is possible, which is why both schemas can coexist during a migration.
+
+## Migrating to OpenIddict
+
+A practical migration is:
+
+1. Add `Volo.Abp.OpenIddict.EntityFrameworkCore` to the EF Core project and apply the migration that creates the `AbpOpenIddict*` tables.
+2. Write a data seeder that reads `Client`, `ApiScope`, `ApiResource`, `IdentityResource` rows and creates the equivalent `OpenIddictApplication` / `OpenIddictScope` records via `AbpApplicationManager` / `AbpScopeManager`.
+3. Swap the AspNetCore-level wiring: remove `AbpIdentityServerAspNetCoreModule`, add `AbpOpenIddictAspNetCoreModule` (or its Pro counterpart).
+4. Keep the legacy schema until all clients have refreshed their tokens, then drop the `IdentityServer*` tables.
+
+For the new aggregate model see [OpenIddict entities](./openiddict-entities.mdx).
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="OpenIddict entities (current)" icon="key" href="./openiddict-entities" />
+  <Card title="Identity entities" icon="user-shield" href="./identity-entities" />
+  <Card title="Entities & aggregates" icon="cube" href="./entities-and-aggregates" />
+  <Card title="Account endpoints" icon="lock" href="../api/account-endpoints" />
+</CardGroup>

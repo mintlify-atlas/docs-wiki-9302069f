@@ -1,0 +1,298 @@
+---
+title: "@abp/ng.feature-management — Features Modal"
+sidebarTitle: "NG Features"
+description: "The @abp/ng.feature-management library — <abp-feature-management> modal, free-text/select/toggle editors, FreeTextInputDirective and tab integration."
+---
+
+`@abp/ng.feature-management` is the Angular counterpart of ABP's server-side feature system. It
+ships the **Manage Features** modal that opens from per-tenant rows ("Manage Host Features",
+"Manage Tenant Features") and from edition rows in commercial installations.
+
+A *feature* in ABP is a configurable, possibly hierarchical knob — "Maximum file size",
+"Enable email reports", "Default chart palette". Features are defined on the server in
+`FeatureDefinitionProvider`s; this package renders them.
+
+Folder — [`packages/feature-management/src/lib/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/feature-management/src/lib):
+
+```text
+components/                  directives/      enums/
+feature-management.module.ts models/          providers/
+```
+
+Public surface ([`public-api.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/feature-management/src/public-api.ts)):
+
+```ts public-api.ts
+export * from './lib/components';
+export * from './lib/directives';
+export * from './lib/providers';
+export * from './lib/enums/components';
+export * from './lib/feature-management.module';
+export * from './lib/models';
+```
+
+Plus the proxy: `@abp/ng.feature-management/proxy` →
+`FeaturesService`, `FeatureGroupDto`, `FeatureDto`, `UpdateFeatureDto`.
+
+## Module and providers
+
+The NgModule is mostly historical. Source —
+[`feature-management.module.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/feature-management/src/lib/feature-management.module.ts):
+
+```ts feature-management.module.ts
+export const FEATURE_MANAGEMENT_EXPORTS = [
+  FeatureManagementComponent,
+  FreeTextInputDirective,
+  FeatureManagementTabComponent,
+];
+
+/**
+ * @deprecated FeatureManagementModule is deprecated .
+ * @description use `provideFeatureManagementConfig` *function* for config settings.
+ * You can import directives and pipes directly whichs were belongs to FeatureManagementModule
+ * are switched to standalone.
+ */
+@NgModule({
+  imports: [...FEATURE_MANAGEMENT_EXPORTS],
+  exports: [...FEATURE_MANAGEMENT_EXPORTS],
+})
+export class FeatureManagementModule {
+  static forRoot(): ModuleWithProviders<FeatureManagementModule> {
+    return {
+      ngModule: FeatureManagementModule,
+      providers: [provideFeatureManagementConfig()],
+    };
+  }
+}
+```
+
+And the recommended providers function —
+[`providers/feature-management-config.provider.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/feature-management/src/lib/providers):
+
+```ts providers/feature-management-config.provider.ts
+import { makeEnvironmentProviders } from '@angular/core';
+import { FEATURE_MANAGEMENT_SETTINGS_PROVIDERS } from './';
+
+export function provideFeatureManagementConfig() {
+  return makeEnvironmentProviders([FEATURE_MANAGEMENT_SETTINGS_PROVIDERS]);
+}
+```
+
+`FEATURE_MANAGEMENT_SETTINGS_PROVIDERS` (from
+`feature-management-settings.provider.ts`) hooks the feature-management settings entries into
+[`@abp/ng.setting-management`](/frontend/angular/setting-management) so the tab appears in the
+settings shell. It does *not* register routes — the modal is launched from row actions, not from a
+URL.
+
+## `FeatureManagementComponent`
+
+The modal itself. Source —
+[`components/feature-management/feature-management.component.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/feature-management/src/lib/components/feature-management/feature-management.component.ts):
+
+```ts components/feature-management/feature-management.component.ts (excerpt)
+import { ConfigStateService, LocalizationPipe, TrackByService } from '@abp/ng.core';
+import {
+  FeatureDto, FeatureGroupDto, FeaturesService, UpdateFeatureDto,
+} from '@abp/ng.feature-management/proxy';
+import {
+  ButtonComponent, Confirmation, ConfirmationService, LocaleDirection,
+  ModalCloseDirective, ModalComponent, ToasterService,
+} from '@abp/ng.theme.shared';
+import { NgbNavModule } from '@ng-bootstrap/ng-bootstrap';
+
+enum ValueTypes {
+  ToggleStringValueType    = 'ToggleStringValueType',
+  FreeTextStringValueType  = 'FreeTextStringValueType',
+  SelectionStringValueType = 'SelectionStringValueType',
+}
+
+const DEFAULT_PROVIDER_NAME = 'D';
+
+@Component({
+  selector: 'abp-feature-management',
+  templateUrl: './feature-management.component.html',
+  exportAs: 'abpFeatureManagement',
+  imports: [
+    NgTemplateOutlet, ButtonComponent, ModalComponent, LocalizationPipe,
+    FormsModule, NgbNavModule, FreeTextInputDirective, ModalCloseDirective,
+  ],
+})
+export class FeatureManagementComponent
+  implements
+    FeatureManagement.FeatureManagementComponentInputs,
+    FeatureManagement.FeatureManagementComponentOutputs
+{
+  protected readonly track = inject(TrackByService);
+  protected readonly toasterService = inject(ToasterService);
+  protected readonly service = inject(FeaturesService);
+  protected readonly configState = inject(ConfigStateService);
+  protected readonly confirmationService = inject(ConfirmationService);
+  private document = inject(DOCUMENT);
+
+  @Input() providerName!: string;       // 'T' = tenant, 'E' = edition, 'D' = default (host)
+  @Input() providerKey!: string;        // tenant id / edition id / "" for default
+  @Input() visible = false;
+  // ...
+}
+```
+
+### Inputs
+
+| Input | Type | Notes |
+| --- | --- | --- |
+| `providerName` | `string` | `'T'` for a tenant, `'E'` for an edition (commercial), `'D'` (`DEFAULT_PROVIDER_NAME`) for the host default. |
+| `providerKey` | `string` | Identifies the target — tenant id, edition id, or empty for host. |
+| `visible` | `boolean` | Two-way bound. |
+
+### Outputs
+
+| Output | When |
+| --- | --- |
+| `visibleChange` | The modal opens or closes. |
+| `featuresChanged` | Emits after a successful save so the host can refresh per-tenant feature snapshots. |
+
+### Behaviour
+
+1. On open, calls `FeaturesService.get(providerName, providerKey)` → returns
+   `GetFeatureListResultDto` with `groups: FeatureGroupDto[]`.
+2. Each group becomes one `NgbNav` tab.
+3. Each `FeatureDto` is rendered based on its `valueType.name`:
+
+| `valueType.name` | Editor |
+| --- | --- |
+| `ToggleStringValueType` | A boolean switch. |
+| `SelectionStringValueType` | A `<select>` populated from `valueType.itemSource.items`. |
+| `FreeTextStringValueType` | A `<input>` with the `FreeTextInputDirective` applied for validation. |
+
+4. The component tracks a diff: when a value differs from `provider.providerName === 'D'`
+   default, it's considered changed.
+5. On Save, the diff is serialised into `UpdateFeatureDto[]` and sent in a single
+   `FeaturesService.update(providerName, providerKey, { features: [...] })`.
+6. After success, `ConfigStateService.refreshAppState()` is fired so the rest of the application
+   sees the new feature flags immediately.
+
+7. A "Reset to default" button calls `FeaturesService.delete(...)` for the selected group; the
+   confirmation prompt is rendered via `ConfirmationService` from
+   [`@abp/ng.theme.shared`](/frontend/angular/theme-shared).
+
+## `FeatureManagementTabComponent`
+
+A second exported component that lets a host embed feature management inline inside a tabbed UI
+(rather than in a modal). It's used by `@abp/ng.setting-management` to surface the feature editor
+as a Settings tab. Source under
+[`components/feature-management-tab/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/feature-management/src/lib/components/feature-management-tab).
+
+Same inputs/outputs as `FeatureManagementComponent` minus the modal chrome — it just renders the
+nav + group panel directly into its host element.
+
+## `FreeTextInputDirective`
+
+The directive applied to the `FreeTextStringValueType` inputs. It validates the typed value
+against the feature's `valueType.validator` definition (min / max / regex) without forcing every
+feature to use a `ReactiveForm`. The directive name is exported from
+[`directives/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/feature-management/src/lib/directives).
+
+```html (excerpt, inside the modal template)
+<input
+  abpFreeTextInput
+  [feature]="feature"
+  [(ngModel)]="feature.value"
+  class="form-control"
+/>
+```
+
+## Models
+
+Re-exported from `@abp/ng.feature-management/proxy`:
+
+| DTO | Shape |
+| --- | --- |
+| `FeatureDto` | `{ name, displayName, value, provider, description, valueType, depth, parentName }` |
+| `FeatureGroupDto` | `{ name, displayName, features: FeatureDto[] }` |
+| `GetFeatureListResultDto` | `{ groups: FeatureGroupDto[] }` |
+| `UpdateFeatureDto` | `{ name, value }` |
+| `ProviderInfoDto` | `{ providerName, providerKey }` |
+
+The `depth` / `parentName` fields let a feature definition nest under another (parent disabled →
+children disabled), and the modal renders the corresponding indentation.
+
+## Provider key reference
+
+| `providerName` | Meaning |
+| --- | --- |
+| `'D'` | Default — host-level defaults that apply when no override exists. |
+| `'T'` | Tenant — overrides for a single tenant. |
+| `'E'` | Edition — overrides for an edition (commercial multi-edition setups). |
+
+The modal shows a "Defaults" badge next to each unchanged value and an editable input only for the
+ones the user has permission to modify (driven by `FeaturesService.get`'s response).
+
+## Worked example — Tenants page action
+
+`@abp/ng.tenant-management`'s default entity action "Manage Features" opens this modal like so:
+
+```html
+<abp-modal [(visible)]="visibleFeatures">
+  <abp-feature-management
+    [(visible)]="visibleFeatures"
+    [providerName]="'T'"
+    [providerKey]="selectedTenant?.id"
+  ></abp-feature-management>
+</abp-modal>
+```
+
+No further wiring is needed; the modal pulls everything it needs through DI.
+
+## `provideFeatureManagementConfig()` — what it actually does
+
+The call is a no-op for *opening the modal* (the component is standalone). What it sets up is the
+**Settings → Features** tab in `@abp/ng.setting-management`. `FEATURE_MANAGEMENT_SETTINGS_PROVIDERS`
+contributes a `SettingTab` entry that points at `FeatureManagementTabComponent`, so the Settings
+page picks it up automatically. Without this provider, the modal still works — you just won't see
+the inline-tab version on the Settings page.
+
+```ts (typical host bootstrap)
+bootstrapApplication(AppComponent, {
+  providers: [
+    /* core, theme, oauth */
+    provideFeatureManagementConfig(),
+    provideSettingManagementConfig(),
+  ],
+});
+```
+
+## Tokens & extension points
+
+The library has fewer extension points than the others — features are server-driven, so most
+customisation happens server-side. The hooks available client-side are:
+
+| Hook | Use |
+| --- | --- |
+| `ReplaceableComponentsService` key `eFeatureManagementComponents.FeatureManagement` | Swap the whole modal. |
+| `FreeTextInputDirective` | Subclass to add custom validation. |
+| `ConfirmationService` (from `@abp/ng.theme.shared`) | Already pluggable; replace it to change how the "Reset to default" prompt renders. |
+
+## Relationship to settings
+
+```mermaid
+graph LR
+  FM["@abp/ng.feature-management"]
+  SM["@abp/ng.setting-management"]
+  SHARED["@abp/ng.theme.shared"]
+  CORE["@abp/ng.core"]
+
+  FM --> CORE
+  FM --> SHARED
+  FM -. settings tab .-> SM
+```
+
+The arrow into `@abp/ng.setting-management` is dashed because the dependency is one-way at the
+DI level (settings imports feature-management's tab), not at the static import level.
+
+## When to import the modal directly
+
+- Custom CRUD page for a "Project" entity that has its own per-project features → render
+  `<abp-feature-management providerName="PROJECT" [providerKey]="project.id">`.
+- Embedding feature toggles in a settings dashboard → use
+  `<abp-feature-management-tab>` instead.
+- Reading a single feature value at runtime (e.g. "is reporting enabled?") → don't import this
+  package; use `FeatureService.getBoolean$('Reporting.Enabled')` from `@abp/ng.core`.

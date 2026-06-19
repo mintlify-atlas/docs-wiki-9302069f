@@ -1,0 +1,510 @@
+---
+title: "Domain-Driven Design Building Blocks in ABP"
+sidebarTitle: "DDD"
+description: "Entities, AggregateRoot, ValueObject, IRepository, ApplicationService, CrudAppService — sourced from Volo.Abp.Ddd.* and the standard layered template."
+---
+
+ABP encodes the classical Eric-Evans / Vaughn-Vernon layering as four NuGet packages (`Volo.Abp.Ddd.Domain.Shared`, `Volo.Abp.Ddd.Domain`, `Volo.Abp.Ddd.Application.Contracts`, `Volo.Abp.Ddd.Application`) and four project conventions in the standard solution template (`templates/app/aspnet-core/src/MyCompanyName.MyProjectName.{Domain.Shared,Domain,Application.Contracts,Application}`). Every base type below is a real, non-abstract symbol in those packages — no convention is invented by the framework outside of source code on disk.
+
+<Note>
+  Source paths used here:
+  `framework/src/Volo.Abp.Ddd.Domain/Volo/Abp/Domain/` (entities + repositories + services),
+  `framework/src/Volo.Abp.Ddd.Application/Volo/Abp/Application/Services/` (app service bases),
+  `framework/src/Volo.Abp.Ddd.Application.Contracts/Volo/Abp/Application/` (DTOs + interfaces),
+  `framework/src/Volo.Abp.Ddd.Domain.Shared/Volo/Abp/Domain/` (shared abstractions).
+</Note>
+
+## Four-layer convention
+
+Every standard ABP solution carries the same four "DDD" csproj projects and reference graph:
+
+| Project (template)                                 | csproj path                                                                                                              | Depends on                                                                                                          |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| `MyCompanyName.MyProjectName.Domain.Shared`         | `templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Domain.Shared/MyCompanyName.MyProjectName.Domain.Shared.csproj` | `Volo.Abp.*.Domain.Shared` of every module (Identity, Tenant Management, …). No `Volo.Abp.Ddd.*`.                  |
+| `MyCompanyName.MyProjectName.Domain`                | `.../Domain/MyCompanyName.MyProjectName.Domain.csproj`                                                                  | Own `Domain.Shared`, `Volo.Abp.Emailing`, `Volo.Abp.*.Domain` packages for each used module.                       |
+| `MyCompanyName.MyProjectName.Application.Contracts` | `.../Application.Contracts/MyCompanyName.MyProjectName.Application.Contracts.csproj`                                    | Own `Domain.Shared`, `Volo.Abp.*.Application.Contracts` packages.                                                  |
+| `MyCompanyName.MyProjectName.Application`           | `.../Application/MyCompanyName.MyProjectName.Application.csproj`                                                        | Own `Domain`, `Application.Contracts`, `Volo.Abp.*.Application` packages.                                          |
+
+The reference edges (extracted from the actual csproj files):
+
+```mermaid
+flowchart LR
+    DS[Domain.Shared]
+    D[Domain]
+    AC[Application.Contracts]
+    A[Application]
+
+    DS --> D
+    DS --> AC
+    D --> A
+    AC --> A
+```
+
+`Domain.Shared` is intentionally lightweight: enums, error codes, localization resource markers — anything that crosses the wire to the client without depending on EF Core, MongoDB, or anything heavy.
+
+<Tip>
+  The Mongo template (`MyCompanyName.MyProjectName.MongoDB`) and the EF Core template (`MyCompanyName.MyProjectName.EntityFrameworkCore`) are *separate* infrastructure projects that depend on `Domain` to map aggregates. They are not part of the DDD layering — they are persistence adapters.
+</Tip>
+
+## Domain.Shared layer
+
+`framework/src/Volo.Abp.Ddd.Domain.Shared/Volo/Abp/Domain/` contains only `AbpDddDomainSharedModule.cs` (an `AbpModule` that wires localization resources). Real "shared" types live in the project's own `Domain.Shared`:
+
+- Enums (`BookType`, `Currency`).
+- Constants and `Consts` classes (e.g. `MyProjectNameConsts`).
+- Localization resource marker classes (`MyProjectNameResource`).
+- Domain exceptions that cross to the client.
+
+Because `Domain.Shared` is also referenced by `HttpApi.Client`, anything placed here is automatically serializable across the wire.
+
+## Domain layer base types
+
+All in `framework/src/Volo.Abp.Ddd.Domain/Volo/Abp/Domain/`.
+
+### Entity hierarchy
+
+| Type                              | File                                                                            | Role                                                                                       |
+| --------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `IEntity`                         | `Entities/IEntity.cs`                                                            | Composite-key entities. Declares `object?[] GetKeys()`.                                    |
+| `IEntity<TKey>`                   | `Entities/IEntity.cs`                                                            | Single-key entity with `TKey Id`.                                                          |
+| `Entity`                          | `Entities/Entity.cs`                                                             | Abstract base for composite-key entities. Calls `EntityHelper.TrySetTenantId(this)`.       |
+| `Entity<TKey>`                    | `Entities/Entity.cs`                                                             | `Entity` with `virtual TKey Id { get; protected set; }`.                                   |
+| `IAggregateRoot`                  | `Entities/IAggregateRoot.cs`                                                     | Marker, extends `IEntity`.                                                                 |
+| `IAggregateRoot<TKey>`            | `Entities/IAggregateRoot.cs`                                                     | Marker, extends `IEntity<TKey>`.                                                           |
+| `BasicAggregateRoot`              | `Entities/BasicAggregateRoot.cs`                                                 | Base for aggregates without extra-properties. Tracks `IGeneratesDomainEvents` events.      |
+| `BasicAggregateRoot<TKey>`        | `Entities/BasicAggregateRoot.cs`                                                 | Single-key variant.                                                                        |
+| `AggregateRoot`                   | `Entities/AggregateRoot.cs`                                                      | `BasicAggregateRoot` + `IHasExtraProperties` + `IHasConcurrencyStamp`.                     |
+| `AggregateRoot<TKey>`             | `Entities/AggregateRoot.cs`                                                      | Single-key variant.                                                                        |
+| `IGeneratesDomainEvents`          | `Entities/IGeneratesDomainEvents.cs`                                             | Marker for entities raising domain events.                                                 |
+| `DomainEventRecord`               | `Entities/DomainEventRecord.cs`                                                  | `{ object EventData, long EventOrder }`.                                                  |
+| `EntityHelper`                    | `Entities/EntityHelper.cs`                                                       | Reflection-driven helpers (equality, tenant id, key extraction).                           |
+
+The actual `Entity` source (`Entity.cs` lines 7–37):
+
+```csharp
+[Serializable]
+public abstract class Entity : IEntity
+{
+    protected Entity()
+    {
+        EntityHelper.TrySetTenantId(this);
+    }
+
+    public override string ToString() => $"[ENTITY: {GetType().Name}] Keys = {GetKeys().JoinAsString(", ")}";
+
+    public virtual string? GetObjectKey() { ... }
+
+    public abstract object?[] GetKeys();
+
+    public bool EntityEquals(IEntity other) => EntityHelper.EntityEquals(this, other);
+}
+```
+
+And `AggregateRoot.cs` (lines 10–35):
+
+```csharp
+[Serializable]
+public abstract class AggregateRoot : BasicAggregateRoot,
+    IHasExtraProperties,
+    IHasConcurrencyStamp
+{
+    public virtual ExtraPropertyDictionary ExtraProperties { get; protected set; }
+
+    [DisableAuditing]
+    public virtual string ConcurrencyStamp { get; set; }
+
+    protected AggregateRoot()
+    {
+        ConcurrencyStamp = Guid.NewGuid().ToString("N");
+        ExtraProperties = new ExtraPropertyDictionary();
+        this.SetDefaultsForExtraProperties();
+    }
+
+    public virtual IEnumerable<ValidationResult> Validate(ValidationContext validationContext) => ...
+}
+```
+
+### Audit-trail variants
+
+`framework/src/Volo.Abp.Ddd.Domain/Volo/Abp/Domain/Entities/Auditing/`:
+
+| Type                                          | File                                              | Adds                                            |
+| --------------------------------------------- | ------------------------------------------------- | ----------------------------------------------- |
+| `CreationAuditedEntity` / `…<TKey>`           | `CreationAuditedEntity.cs`                         | `CreationTime`, `CreatorId`.                    |
+| `CreationAuditedEntityWithUser` / `…<TKey>`   | `CreationAuditedEntityWithUser.cs`                | + navigation to creator user.                   |
+| `AuditedEntity` / `…<TKey>`                   | `AuditedEntity.cs`                                | + `LastModificationTime`, `LastModifierId`.     |
+| `AuditedEntityWithUser` / `…<TKey>`           | `AuditedEntityWithUser.cs`                        | + navigation to modifier user.                  |
+| `FullAuditedEntity` / `…<TKey>`               | `FullAuditedEntity.cs`                            | + `IsDeleted`, `DeletionTime`, `DeleterId`.     |
+| `FullAuditedEntityWithUser` / `…<TKey>`       | `FullAuditedEntityWithUser.cs`                    | + navigation to deleter user.                   |
+| Equivalent `…AggregateRoot` files             | same folder                                       | Same shape on top of `BasicAggregateRoot`.      |
+
+### Domain services
+
+`framework/src/Volo.Abp.Ddd.Domain/Volo/Abp/Domain/Services/`:
+
+```csharp
+public interface IDomainService : ITransientDependency { }
+```
+
+`DomainService` (`DomainService.cs` lines 12–30) exposes lazy-resolved infrastructure:
+
+| Property            | Resolved service                              |
+| ------------------- | --------------------------------------------- |
+| `Clock`             | `IClock` (`Volo.Abp.Timing`)                  |
+| `GuidGenerator`     | `IGuidGenerator` with `SimpleGuidGenerator` fallback (`Volo.Abp.Guids`) |
+| `LoggerFactory`     | `Microsoft.Extensions.Logging.ILoggerFactory` |
+| `CurrentTenant`     | `ICurrentTenant` (`Volo.Abp.MultiTenancy`)    |
+| `AsyncExecuter`     | `IAsyncQueryableExecuter` (`Volo.Abp.Linq`)   |
+| `Logger`            | Lazy `ILogger` keyed by `GetType().FullName`. |
+
+### Repository abstractions
+
+All under `framework/src/Volo.Abp.Ddd.Domain/Volo/Abp/Domain/Repositories/`:
+
+| Interface                          | File                                | Capabilities                                                                            |
+| ---------------------------------- | ----------------------------------- | --------------------------------------------------------------------------------------- |
+| `IRepository`                      | `IRepository.cs`                    | Top marker — `bool? IsChangeTrackingEnabled`, `string? EntityName`, `string ProviderName`. |
+| `IReadOnlyBasicRepository<T>`      | `IReadOnlyBasicRepository.cs`       | `GetCountAsync`, `GetListAsync`, `GetPagedListAsync`, `FindAsync(id)`, `GetAsync(id)`.   |
+| `IBasicRepository<T>`              | `IBasicRepository.cs`               | + `InsertAsync`, `InsertManyAsync`, `UpdateAsync`, `UpdateManyAsync`, `DeleteAsync`, `DeleteManyAsync`. |
+| `IReadOnlyRepository<T>`           | `IReadOnlyRepository.cs`            | + `IAsyncQueryableExecuter AsyncExecuter`, `WithDetailsAsync`, `GetQueryableAsync`.     |
+| `IRepository<T>`                   | `IRepository.cs`                    | Combines `IReadOnlyRepository<T>` + `IBasicRepository<T>` + `FindAsync(predicate)`/`GetAsync(predicate)`. |
+| `IBasicRepository<T, TKey>`        | `IBasicRepository.cs`               | Adds `Get/Find/Delete(TKey id)` overloads.                                              |
+| `IRepository<T, TKey>`             | `IRepository.cs`                    | Final, typed flavour used by `CrudAppService<TEntity, TEntityDto, TKey>`.               |
+| `RepositoryBase<T>` / `<T,TKey>`   | `RepositoryBase.cs`                 | Abstract base used by EF Core / Mongo / Memory providers.                               |
+| `BasicRepositoryBase<T>` / `<T,TKey>` | `BasicRepositoryBase.cs`         | Abstract base for "basic" providers.                                                    |
+| `RepositoryAsyncExtensions`        | `RepositoryAsyncExtensions.cs`      | Extension wrappers for `IQueryable` LINQ async operators going through `AsyncExecuter`. |
+| `RepositoryExtensions`             | `RepositoryExtensions.cs`           | Sync helpers.                                                                            |
+| `AbpRepositoryConventionalRegistrar` | `AbpRepositoryConventionalRegistrar.cs` | Conventional registration of `Repository<TEntity>` to `IRepository<TEntity>`.        |
+| `RepositoryRegistrarBase`          | `RepositoryRegistrarBase.cs`        | Base used by per-provider registrars.                                                    |
+| `ISupportsExplicitLoading<T>`      | `ISupportsExplicitLoading.cs`       | Optional capability for explicit-load support.                                          |
+| `IEntityChangeTrackingProvider`    | `IEntityChangeTrackingProvider.cs`  | Lets repositories toggle change tracking on/off.                                        |
+| `EntityChangeTrackingProvider`     | `EntityChangeTrackingProvider.cs`   | Default impl using `AsyncLocal` storage.                                                |
+
+### `IRepository<TEntity>` — slice
+
+```csharp
+public interface IRepository<TEntity> : IReadOnlyRepository<TEntity>, IBasicRepository<TEntity>
+    where TEntity : class, IEntity
+{
+    Task<TEntity?> FindAsync(
+        [NotNull] Expression<Func<TEntity, bool>> predicate,
+        bool includeDetails = true,
+        CancellationToken cancellationToken = default);
+
+    Task<TEntity> GetAsync(
+        [NotNull] Expression<Func<TEntity, bool>> predicate,
+        bool includeDetails = true,
+        CancellationToken cancellationToken = default);
+    ...
+}
+```
+
+`includeDetails: true` is the default — calls flow through `IReadOnlyRepository<T>.WithDetailsAsync()` so child collections defined in `AbpDbContext.OnModelCreating` are eager-loaded.
+
+## Application.Contracts layer
+
+`framework/src/Volo.Abp.Ddd.Application.Contracts/Volo/Abp/Application/`:
+
+### Service interface markers
+
+```csharp
+public interface IApplicationService : IRemoteService { }
+```
+
+```csharp
+public interface ICrudAppService<TGetOutputDto, TGetListOutputDto, in TKey, in TGetListInput, in TCreateInput, in TUpdateInput>
+    : IReadOnlyAppService<TGetOutputDto, TGetListOutputDto, TKey, TGetListInput>,
+      ICreateUpdateAppService<TGetOutputDto, TKey, TCreateInput, TUpdateInput>,
+      IDeleteAppService<TKey>
+{ }
+```
+
+And the five collapsing convenience overloads in `ICrudAppService.cs` (single-DTO, paged input, separate update DTO, etc.).
+
+### Composable mini-interfaces
+
+| Interface                               | File                                       | Provides                                |
+| --------------------------------------- | ------------------------------------------ | --------------------------------------- |
+| `IReadOnlyAppService<,,>`               | `Services/IReadOnlyAppService.cs`          | `GetAsync(TKey)`, `GetListAsync(input)` |
+| `ICreateAppService<,,>`                 | `Services/ICreateAppService.cs`            | `CreateAsync(input)`                    |
+| `IUpdateAppService<,,>`                 | `Services/IUpdateAppService.cs`            | `UpdateAsync(TKey, input)`              |
+| `ICreateUpdateAppService<,,,>`          | `Services/ICreateUpdateAppService.cs`      | Combines the two above.                  |
+| `IDeleteAppService<TKey>`               | `Services/IDeleteAppService.cs`            | `DeleteAsync(TKey)`                     |
+
+### DTOs
+
+`Volo.Abp.Application.Dtos` contains 26 small DTOs — every shape used by the CRUD service generics and by paginated remote APIs:
+
+| DTO base class                                     | File                                                  | Adds                                                       |
+| -------------------------------------------------- | ----------------------------------------------------- | ---------------------------------------------------------- |
+| `EntityDto` / `EntityDto<TKey>`                    | `Dtos/EntityDto.cs`                                   | `TKey Id`                                                  |
+| `CreationAuditedEntityDto<TKey>`                   | `Dtos/CreationAuditedEntityDto.cs`                    | + `CreationTime`, `CreatorId`                              |
+| `CreationAuditedEntityWithUserDto<TKey>`           | `Dtos/CreationAuditedEntityWithUserDto.cs`            | + user navigation                                          |
+| `AuditedEntityDto<TKey>`                           | `Dtos/AuditedEntityDto.cs`                            | + `LastModificationTime`, `LastModifierId`                 |
+| `AuditedEntityWithUserDto<TKey>`                   | `Dtos/AuditedEntityWithUserDto.cs`                    | + user navigation                                          |
+| `FullAuditedEntityDto<TKey>`                       | `Dtos/FullAuditedEntityDto.cs`                        | + soft-delete fields                                       |
+| `FullAuditedEntityWithUserDto<TKey>`               | `Dtos/FullAuditedEntityWithUserDto.cs`                | + user navigation                                          |
+| `ExtensibleEntityDto<TKey>` and `Extensible…Dto…`  | `Dtos/ExtensibleEntityDto.cs` (+ 6 more files)        | All variants carry `ExtraProperties`.                      |
+| `LimitedResultRequestDto`                          | `Dtos/LimitedResultRequestDto.cs`                     | `int MaxResultCount` default 10.                           |
+| `PagedResultRequestDto`                            | `Dtos/PagedResultRequestDto.cs`                       | + `int SkipCount`.                                         |
+| `PagedAndSortedResultRequestDto`                   | `Dtos/PagedAndSortedResultRequestDto.cs`              | + `string? Sorting`.                                       |
+| `ListResultDto<T>` / `PagedResultDto<T>`           | `Dtos/ListResultDto.cs`, `Dtos/PagedResultDto.cs`     | Result wrappers (`Items`, `TotalCount`).                   |
+| Marker interfaces                                  | `Dtos/I*.cs` (8 files)                                | Express the same shape as interfaces.                      |
+
+`PagedAndSortedResultRequestDto` is the default `TGetListInput` for `CrudAppService<TEntity, TEntityDto, TKey>` — see `CrudAppService.cs` lines 11–21.
+
+## Application layer
+
+`framework/src/Volo.Abp.Ddd.Application/Volo/Abp/Application/Services/`:
+
+### `ApplicationService` base
+
+`ApplicationService.cs` (header lines 28–48) lists the cross-cutting markers it carries:
+
+```csharp
+public abstract class ApplicationService :
+    IApplicationService,
+    IAvoidDuplicateCrossCuttingConcerns,
+    IValidationEnabled,
+    IUnitOfWorkEnabled,
+    IAuditingEnabled,
+    IGlobalFeatureCheckingEnabled,
+    ITransientDependency
+{
+    public IAbpLazyServiceProvider LazyServiceProvider { get; set; } = default!;
+    [Obsolete("Use LazyServiceProvider instead.")]
+    public IServiceProvider ServiceProvider { get; set; } = default!;
+
+    public static string[] CommonPostfixes { get; set; } = { "AppService", "ApplicationService", "Service" };
+
+    public List<string> AppliedCrossCuttingConcerns { get; } = new();
+
+    protected IUnitOfWorkManager UnitOfWorkManager => LazyServiceProvider.LazyGetRequiredService<IUnitOfWorkManager>();
+    protected IAsyncQueryableExecuter AsyncExecuter => LazyServiceProvider.LazyGetRequiredService<IAsyncQueryableExecuter>();
+    ...
+}
+```
+
+The marker interfaces dictate which interceptors run around your methods:
+
+| Marker                                | What it enables                                                      |
+| ------------------------------------- | -------------------------------------------------------------------- |
+| `IUnitOfWorkEnabled`                  | Automatic UoW scope per public method via the Castle.Core proxy.     |
+| `IAuditingEnabled`                    | Audit log entry per call.                                            |
+| `IValidationEnabled`                  | Method parameter validation through `IObjectValidator`.              |
+| `IGlobalFeatureCheckingEnabled`       | Method skipped if the named global feature is disabled.              |
+| `IAvoidDuplicateCrossCuttingConcerns` | Prevents double-wrapping when a controller already applied them.     |
+
+Lazy-resolved properties (`LazyServiceProvider.LazyGetRequiredService<T>`):
+
+| Property                      | Service                                                                                          |
+| ----------------------------- | ------------------------------------------------------------------------------------------------ |
+| `UnitOfWorkManager`           | `IUnitOfWorkManager` (`Volo.Abp.Uow`)                                                            |
+| `AsyncExecuter`               | `IAsyncQueryableExecuter`                                                                        |
+| `ObjectMapper`                | `IObjectMapper` (default + per-context with `ObjectMapperContext`)                               |
+| `GuidGenerator` / `Clock`     | `IGuidGenerator` / `IClock`                                                                       |
+| `CurrentUser` / `CurrentTenant` | `ICurrentUser` / `ICurrentTenant`                                                              |
+| `AuthorizationService`        | `IAuthorizationService` and `AbpAuthorizationService` wrapper.                                   |
+| `SettingProvider`             | `ISettingProvider`.                                                                              |
+| `FeatureChecker`              | `IFeatureChecker`.                                                                               |
+| `StringLocalizerFactory`      | `IStringLocalizerFactory` (and `L` / `LH` helpers for resource lookups).                         |
+
+### `CrudAppService` ladder
+
+`CrudAppService.cs` defines a six-step generic ladder, each collapsing to the next:
+
+```csharp
+public abstract class CrudAppService<TEntity, TEntityDto, TKey>
+    : CrudAppService<TEntity, TEntityDto, TKey, PagedAndSortedResultRequestDto>
+
+public abstract class CrudAppService<TEntity, TEntityDto, TKey, TGetListInput>
+    : CrudAppService<TEntity, TEntityDto, TKey, TGetListInput, TEntityDto>
+
+public abstract class CrudAppService<TEntity, TEntityDto, TKey, TGetListInput, TCreateInput>
+    : CrudAppService<TEntity, TEntityDto, TKey, TGetListInput, TCreateInput, TCreateInput>
+
+public abstract class CrudAppService<TEntity, TEntityDto, TKey, TGetListInput, TCreateInput, TUpdateInput>
+    : CrudAppService<TEntity, TEntityDto, TEntityDto, TKey, TGetListInput, TCreateInput, TUpdateInput>
+
+public abstract class CrudAppService<TEntity, TGetOutputDto, TGetListOutputDto, TKey, TGetListInput, TCreateInput, TUpdateInput>
+    : AbstractKeyCrudAppService<TEntity, TGetOutputDto, TGetListOutputDto, TKey, TGetListInput, TCreateInput, TUpdateInput>
+{
+    protected new IRepository<TEntity, TKey> Repository { get; }
+
+    protected CrudAppService(IRepository<TEntity, TKey> repository) : base(repository) { Repository = repository; }
+
+    protected override async Task DeleteByIdAsync(TKey id) => await Repository.DeleteAsync(id);
+}
+```
+
+Each level fills in the next type parameter with a sensible default — e.g. `TUpdateInput = TCreateInput` for symmetric write DTOs, `TGetListOutputDto = TEntityDto` for the common case where the list and detail DTOs are identical.
+
+| Service base                       | File                                          | Implements                                                                                |
+| ---------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `ApplicationService`               | `Services/ApplicationService.cs`              | `IApplicationService`, cross-cutting markers.                                             |
+| `ReadOnlyAppService`               | `Services/ReadOnlyAppService.cs`              | Read-only CRUD using `IReadOnlyRepository<T>`.                                            |
+| `AbstractKeyReadOnlyAppService`    | `Services/AbstractKeyReadOnlyAppService.cs`   | Reusable read-only base used by both single-key and composite-key variants.               |
+| `AbstractKeyCrudAppService`        | `Services/AbstractKeyCrudAppService.cs`       | Base for `CrudAppService`, declares the `MapToEntity`/`MapToDto` extension points.        |
+| `CrudAppService`                   | `Services/CrudAppService.cs`                  | The six-level generic ladder above.                                                       |
+
+### Class diagram
+
+```mermaid
+classDiagram
+    class IEntity {
+        <<interface>>
+        +GetKeys() object?[]
+    }
+    class IEntity~TKey~ {
+        <<interface>>
+        +Id TKey
+    }
+    class Entity {
+        <<abstract>>
+        +GetKeys() object?[]
+    }
+    class Entity~TKey~ {
+        <<abstract>>
+        +Id TKey
+    }
+    class IAggregateRoot
+    class IAggregateRoot~TKey~
+    class BasicAggregateRoot
+    class BasicAggregateRoot~TKey~
+    class AggregateRoot {
+        +ExtraProperties ExtraPropertyDictionary
+        +ConcurrencyStamp string
+    }
+    class AggregateRoot~TKey~
+    class IDomainService
+    class DomainService
+
+    class IRepository~T~
+    class IBasicRepository~T~
+    class IReadOnlyRepository~T~
+    class IRepository~T_TKey~
+
+    class IApplicationService
+    class ApplicationService
+    class ReadOnlyAppService
+    class CrudAppService
+
+    IEntity <|-- IEntity~TKey~
+    IEntity <|-- IAggregateRoot
+    IEntity~TKey~ <|-- IAggregateRoot~TKey~
+    IEntity <|.. Entity
+    Entity <|-- Entity~TKey~
+    Entity <|-- BasicAggregateRoot
+    BasicAggregateRoot <|-- BasicAggregateRoot~TKey~
+    BasicAggregateRoot <|-- AggregateRoot
+    AggregateRoot <|-- AggregateRoot~TKey~
+    IAggregateRoot <|.. BasicAggregateRoot
+    IAggregateRoot~TKey~ <|.. BasicAggregateRoot~TKey~
+
+    IDomainService <|.. DomainService
+
+    IBasicRepository~T~ <|-- IRepository~T~
+    IReadOnlyRepository~T~ <|-- IRepository~T~
+    IRepository~T~ <|-- IRepository~T_TKey~
+
+    IApplicationService <|.. ApplicationService
+    ApplicationService <|-- ReadOnlyAppService
+    ApplicationService <|-- CrudAppService
+```
+
+## Value objects
+
+ABP does not (yet) ship a public `ValueObject` base class in `Volo.Abp.Ddd.Domain`; the framework guidance (encoded in `ai-rules/common/ddd-patterns.mdc`) is to either:
+
+1. Implement your own immutable record type, overriding equality, or
+2. Use C# `record` types (which ABP supports as long as they don't carry `[Key]`).
+
+`Volo.Abp.ObjectExtending` (`framework/src/Volo.Abp.ObjectExtending/`) covers the "extra properties" pattern, and `Volo.Abp.Specifications` (`framework/src/Volo.Abp.Specifications/`) supplies a reusable `Specification<T>` base for predicate composition over `IRepository<T>`.
+
+## Domain events
+
+`framework/src/Volo.Abp.Ddd.Domain/Volo/Abp/Domain/Entities/Events/` holds the event subscription contracts (`EntityCreatedEventData<>`, `EntityUpdatedEventData<>`, `EntityDeletedEventData<>`, …). Aggregates expose collected events through `IGeneratesDomainEvents` and the Uow event publisher consumes them at commit time.
+
+`BasicAggregateRoot.AddLocalEvent` (lines 35–39) and `BasicAggregateRoot.AddDistributedEvent` are the canonical methods aggregates call inside their behaviour to publish events:
+
+```csharp
+protected virtual void AddLocalEvent(object eventData)
+{
+    _localEvents ??= new Collection<DomainEventRecord>();
+    _localEvents.Add(new DomainEventRecord(eventData, EventOrderGenerator.GetNext()));
+}
+```
+
+`EventOrderGenerator` (`Volo.Abp.Uow.EventOrderGenerator`) provides a monotonically increasing `long` so the Uow publisher can replay events in deterministic order.
+
+## A real domain module — `MyProjectNameDomainModule`
+
+`templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Domain/MyProjectNameDomainModule.cs`:
+
+```csharp
+[DependsOn(
+    typeof(MyProjectNameDomainSharedModule),
+    typeof(AbpAuditLoggingDomainModule),
+    typeof(AbpBackgroundJobsDomainModule),
+    typeof(AbpFeatureManagementDomainModule),
+    typeof(AbpIdentityDomainModule),
+    typeof(AbpOpenIddictDomainModule),
+    typeof(AbpPermissionManagementDomainOpenIddictModule),
+    typeof(AbpPermissionManagementDomainIdentityModule),
+    typeof(AbpSettingManagementDomainModule),
+    typeof(AbpTenantManagementDomainModule),
+    typeof(AbpEmailingModule)
+)]
+public class MyProjectNameDomainModule : AbpModule { ... }
+```
+
+Eleven domain modules are pulled in by the standard layered template — one per `Volo.Abp.*.Domain` referenced by `MyCompanyName.MyProjectName.Domain.csproj` (see `Domain.csproj` `ProjectReference` block).
+
+## Per-layer cheat sheet
+
+<Accordion title="Domain.Shared">
+  - Place: enums, constants, error codes, localization resource markers.
+  - Import: `Volo.Abp.*.Domain.Shared` only.
+  - Forbidden: EF Core, Mongo, ASP.NET Core, FluentValidation, anything heavy.
+  - Source root: `framework/src/Volo.Abp.Ddd.Domain.Shared/`.
+</Accordion>
+
+<Accordion title="Domain">
+  - Place: aggregates, entities, value objects, domain services, repository interfaces.
+  - Inherit: `AggregateRoot<TKey>` / `Entity<TKey>` / `DomainService` from `Volo.Abp.Ddd.Domain`.
+  - Repositories: declare interfaces here (e.g. `IBookRepository : IRepository<Book, Guid>`); the implementation lives in the EF Core or Mongo project.
+  - Source roots: `framework/src/Volo.Abp.Ddd.Domain/Volo/Abp/Domain/Entities/`, `.../Services/`, `.../Repositories/`.
+</Accordion>
+
+<Accordion title="Application.Contracts">
+  - Place: DTOs, application service interfaces, permission definitions.
+  - Use `EntityDto<TKey>` / `AuditedEntityDto<TKey>` / `ExtensibleAuditedEntityDto<TKey>` from `Volo.Abp.Application.Dtos`.
+  - Use `PagedAndSortedResultRequestDto` / `PagedResultDto<T>` for list endpoints.
+  - Interface contract: `IXxxAppService : IApplicationService` or `ICrudAppService<,,,,,>`.
+  - Source root: `framework/src/Volo.Abp.Ddd.Application.Contracts/`.
+</Accordion>
+
+<Accordion title="Application">
+  - Place: concrete application services.
+  - Inherit: `ApplicationService` / `CrudAppService<TEntity, TEntityDto, TKey, ...>`.
+  - Inject: repositories (`IRepository<TEntity, TKey>`) and domain services.
+  - Configure auto-mapping in your `*AutoMapperProfile` registered via `Volo.Abp.AutoMapper`.
+  - Source root: `framework/src/Volo.Abp.Ddd.Application/Volo/Abp/Application/Services/`.
+</Accordion>
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Architecture" icon="layer-group" href="/overview/architecture">
+    Where DDD sits in the framework stack.
+  </Card>
+  <Card title="Solution layout" icon="diagram-project" href="/overview/layered-solution">
+    The full `templates/app/aspnet-core/src` project list.
+  </Card>
+  <Card title="Modularity" icon="puzzle-piece" href="/overview/modularity-model">
+    `MyProjectNameDomainModule` and `[DependsOn]` plumbing.
+  </Card>
+  <Card title="Multi-tenancy" icon="building" href="/overview/multi-tenancy">
+    `ICurrentTenant` consumed by `DomainService` and `ApplicationService`.
+  </Card>
+</CardGroup>

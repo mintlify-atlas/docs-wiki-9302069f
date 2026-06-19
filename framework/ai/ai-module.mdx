@@ -1,0 +1,505 @@
+---
+title: "AI Module — Workspace Wiring, Kernel and ChatClient Accessors"
+sidebarTitle: "AI Module"
+description: "How Volo.Abp.AI takes pre-configured AbpAIWorkspaceOptions, registers keyed Kernel and IChatClient services per workspace, and exposes them via DefaultKernelAccessor, KernelAccessor<TWorkSpace>, ChatClientAccessor and TypedChatClient<TWorkSpace>."
+---
+
+## Purpose
+
+`Volo.Abp.AI` is the runtime that turns the [AI abstractions](/framework/ai/ai-abstractions)
+into wired-up Semantic Kernel and `Microsoft.Extensions.AI` services. The
+module reads a *pre-configured* options bag of workspaces (each with its own
+`Kernel` builder and `IChatClient` builder), registers each one as a **keyed**
+service against Microsoft.Extensions.DependencyInjection, and exposes them
+through accessor types that resolve the right keyed instance per request.
+
+The shape of the integration:
+
+1. Application module pre-configures `AbpAIWorkspaceOptions.Workspaces` with
+   one or more `WorkspaceConfiguration` entries.
+2. `AbpAIModule.ConfigureServices` walks the dictionary and registers:
+   * A keyed `Kernel` per workspace.
+   * A keyed `IChatClient` per workspace.
+   * The accessor types (`KernelAccessor<>`, `ChatClientAccessor<>`,
+     `TypedChatClient<>`) generically.
+3. Application code injects `IChatClient`, `IKernelAccessor`,
+   `IChatClient<TWorkspace>`, `IChatClientAccessor<TWorkspace>` or
+   `IKernelAccessor<TWorkspace>` and uses them.
+
+## File inventory
+
+| File | Role |
+| --- | --- |
+| `AbpAIModule.cs` | Walks workspaces and registers keyed services + accessors. |
+| `AbpAIWorkspaceOptions.cs` | Pre-configured options holding the workspace dictionary plus service-key helpers. |
+| `WorkspaceConfiguration.cs` | One workspace's name + `KernelConfiguration` + `ChatClientConfiguration`. |
+| `WorkspaceConfigurationDictionary.cs` | `Dictionary<string, WorkspaceConfiguration>` with `Configure<T>(...)` helpers. |
+| `KernelConfiguration.cs` | Holds an `IKernelBuilder` and a `KernelBuilderConfigurerList`. |
+| `KernelBuilderConfigurerList.cs` | `NamedActionList<IKernelBuilder>`. |
+| `ChatClientConfiguration.cs` | Holds a `ChatClientBuilder` and a `BuilderConfigurerList`. |
+| `BuilderConfigurerList.cs` | `NamedActionList<ChatClientBuilder>`. |
+| `DefaultKernelAccessor.cs` | Default-workspace `IKernelAccessor`. |
+| `KernelAccessor.cs` | Generic `KernelAccessor<TWorkSpace>` + `KernelBuilderConfigurerList` partial. |
+| `ChatClientAccessor.cs` | Default + generic `ChatClientAccessor<TWorkSpace>`. |
+| `TypedChatClient.cs` | `DelegatingChatClient` that resolves the keyed client per workspace. |
+
+## `AbpAIModule`
+
+```csharp
+[DependsOn(typeof(AbpAIAbstractionsModule))]
+public class AbpAIModule : AbpModule
+{
+    public const string DefaultWorkspaceName = "Default";
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var options = context.Services.ExecutePreConfiguredActions<AbpAIWorkspaceOptions>();
+
+        context.Services.Configure<AbpAIOptions>(workspaceOptions =>
+        {
+            workspaceOptions.ConfiguredWorkspaceNames.AddIfNotContains(
+                options.Workspaces.Select(x => x.Key)
+            );
+        });
+
+        foreach (var workspaceConfig in options.Workspaces.Values)
+        {
+            ConfigureChatClient(context, workspaceConfig);
+            ConfigureKernel(context, workspaceConfig);
+        }
+
+        context.Services.TryAddTransient(typeof(IChatClient<>),         typeof(TypedChatClient<>));
+        context.Services.TryAddTransient(typeof(IChatClientAccessor<>), typeof(ChatClientAccessor<>));
+        context.Services.TryAddTransient(typeof(IKernelAccessor<>),     typeof(KernelAccessor<>));
+    }
+```
+
+Two important traits:
+
+* **Pre-configured options.** The module calls
+  `ExecutePreConfiguredActions<AbpAIWorkspaceOptions>()`, which means every
+  `PreConfigure<AbpAIWorkspaceOptions>(...)` you've issued in `PreConfigureServices`
+  has already run. The module then iterates the resolved dictionary.
+* **Open-generic registrations.** `TryAddTransient(typeof(IChatClient<>), typeof(TypedChatClient<>))`
+  wires the typed marker for any `TWorkSpace` class — no per-workspace
+  registration needed.
+
+### `ConfigureKernel`
+
+```csharp
+private static void ConfigureKernel(ServiceConfigurationContext context,
+                                    WorkspaceConfiguration workspaceConfig)
+{
+    if (workspaceConfig.Kernel.Builder is null) return;
+
+    foreach (var builderConfigurer in workspaceConfig.Kernel.BuilderConfigurers)
+    {
+        builderConfigurer.Action(workspaceConfig.Kernel.Builder!);
+    }
+
+    context.Services.AddKeyedTransient<Kernel>(
+        AbpAIWorkspaceOptions.GetKernelServiceKeyName(workspaceConfig.Name),
+        (provider, _) => workspaceConfig.Kernel.Builder!.Build());
+
+    if (workspaceConfig.Name == DefaultWorkspaceName)
+    {
+        context.Services.AddTransient<Kernel>(sp =>
+            sp.GetRequiredKeyedService<Kernel>(
+                AbpAIWorkspaceOptions.GetKernelServiceKeyName(workspaceConfig.Name)));
+    }
+
+    if (workspaceConfig.ChatClient?.Builder is null)
+    {
+        context.Services.AddKeyedTransient<IChatClient>(
+            AbpAIWorkspaceOptions.GetChatClientServiceKeyName(workspaceConfig.Name),
+            (sp, _) => sp.GetKeyedService<Kernel>(
+                           AbpAIWorkspaceOptions.GetKernelServiceKeyName(workspaceConfig.Name))?
+                         .GetRequiredService<IChatClient>()
+                       ?? throw new InvalidOperationException(
+                              "Kernel or IChatClient not found with workspace name: " + workspaceConfig.Name));
+    }
+}
+```
+
+Three behaviours:
+
+* **`Kernel.Builder` null ⇒ skip.** A workspace that only configures a chat
+  client never reaches this code path — its `Kernel` is built on-demand later
+  by the chat-client branch.
+* **Default workspace gets a non-keyed registration too.** That is what lets
+  consumers inject the *plain* `Kernel` without `[FromKeyedServices(...)]`.
+* **Chat client from Kernel.** If the workspace did *not* configure a chat
+  client of its own, the chat client is sourced from the `Kernel`'s service
+  collection — the standard SK pattern where you register a chat completion
+  service inside the kernel and access it via `kernel.GetRequiredService<IChatClient>()`.
+
+### `ConfigureChatClient`
+
+```csharp
+private static void ConfigureChatClient(ServiceConfigurationContext context,
+                                        WorkspaceConfiguration workspaceConfig)
+{
+    if (workspaceConfig.ChatClient.Builder is null) return;
+
+    foreach (var builderConfigurer in workspaceConfig.ChatClient.BuilderConfigurers)
+    {
+        builderConfigurer.Action(workspaceConfig.ChatClient.Builder);
+    }
+
+    var serviceName = AbpAIWorkspaceOptions.GetChatClientServiceKeyName(workspaceConfig.Name);
+
+    context.Services.AddKeyedChatClient(
+        serviceName,
+        provider => workspaceConfig.ChatClient.Builder.Build(provider),
+        ServiceLifetime.Transient);
+
+    if (workspaceConfig.Name == DefaultWorkspaceName)
+    {
+        context.Services.AddTransient<IChatClient>(
+            sp => sp.GetRequiredKeyedService<IChatClient>(serviceName));
+    }
+
+    if (workspaceConfig.Kernel.Builder is null)
+    {
+        context.Services.AddKeyedTransient<Kernel>(
+            AbpAIWorkspaceOptions.GetKernelServiceKeyName(workspaceConfig.Name),
+            (sp, _) =>
+            {
+                var chatClient = sp.GetRequiredKeyedService<IChatClient>(serviceName);
+                var builder    = Kernel.CreateBuilder();
+                builder.Services.AddSingleton<IChatClient>(chatClient);
+                return builder.Build();
+            });
+    }
+}
+```
+
+* **`AddKeyedChatClient`** is the `Microsoft.Extensions.AI` extension that wires
+  pipeline behaviours (function calling, telemetry, caching).
+* **`DefaultWorkspaceName` ⇒ non-keyed alias.** Same idea as above for `Kernel`.
+* **Synthetic Kernel fallback.** If the workspace configured only a chat
+  client, the module fabricates a `Kernel` around that client — so resolving
+  `Kernel` from the default workspace always succeeds.
+
+## `AbpAIWorkspaceOptions`
+
+```csharp
+public class AbpAIWorkspaceOptions
+{
+    public const string ChatClientServiceKeyNamePrefix = "Abp.AI.ChatClient_";
+    public const string KernelServiceKeyNamePrefix     = "Abp.AI.Kernel_";
+
+    public WorkspaceConfigurationDictionary Workspaces { get; } = new();
+
+    public static string GetChatClientServiceKeyName(string name) => $"{ChatClientServiceKeyNamePrefix}{name}";
+    public static string GetKernelServiceKeyName(string name)     => $"{KernelServiceKeyNamePrefix}{name}";
+}
+```
+
+Class XML doc spells out the contract:
+
+> Pre-configured options for the AI workspaces. Not used via Options pattern.
+> Use it with 'PreConfigure' method in a Module class.
+
+So you *cannot* `Configure<AbpAIWorkspaceOptions>(...)` — it's a one-shot,
+pre-`ConfigureServices` bag. Workspace registration happens in
+`PreConfigureServices`:
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    PreConfigure<AbpAIWorkspaceOptions>(options =>
+    {
+        options.Workspaces.ConfigureDefault(ws =>
+        {
+            ws.ConfigureKernel(k =>
+            {
+                var builder = Kernel.CreateBuilder();
+                builder.AddOpenAIChatCompletion("gpt-4o", apiKey: "...");
+                k.Builder = builder;
+            });
+        });
+    });
+}
+```
+
+The two key-prefix constants are exposed publicly so callers that need to
+resolve a keyed service manually can compute the key with `GetChatClientServiceKeyName`.
+
+## `WorkspaceConfigurationDictionary`
+
+```csharp
+public class WorkspaceConfigurationDictionary : Dictionary<string, WorkspaceConfiguration>
+{
+    public void Configure<TWorkSpace>(Action<WorkspaceConfiguration>? configureAction = null)
+        where TWorkSpace : class
+        => Configure(WorkspaceNameAttribute.GetWorkspaceName<TWorkSpace>(), configureAction);
+
+    public void Configure(string name, Action<WorkspaceConfiguration>? configureAction = null)
+    {
+        if (!TryGetValue(name, out var configuration))
+        {
+            configuration = new WorkspaceConfiguration(name);
+            this[name]    = configuration;
+        }
+
+        configureAction?.Invoke(configuration);
+    }
+
+    public void ConfigureDefault(Action<WorkspaceConfiguration>? configureAction = null)
+        => Configure(AbpAIModule.DefaultWorkspaceName, configureAction);
+}
+```
+
+Three ergonomic entry points:
+
+| Method | Resolves name from |
+| --- | --- |
+| `Configure(string name, ...)` | Literal string. |
+| `Configure<TWorkSpace>(...)` | `WorkspaceNameAttribute.GetWorkspaceName<TWorkSpace>()`. |
+| `ConfigureDefault(...)` | `AbpAIModule.DefaultWorkspaceName = "Default"`. |
+
+The dictionary returns the same `WorkspaceConfiguration` for a given name
+across calls — you can split configuration over multiple modules and each
+contribution layers on top.
+
+## `WorkspaceConfiguration` / `KernelConfiguration` / `ChatClientConfiguration`
+
+```csharp
+public class WorkspaceConfiguration
+{
+    public string                  Name       { get; }
+    public ChatClientConfiguration ChatClient { get; } = new();
+    public KernelConfiguration     Kernel     { get; } = new();
+
+    public WorkspaceConfiguration(string name) => Name = name;
+
+    public WorkspaceConfiguration ConfigureChatClient(Action<ChatClientConfiguration> configureAction)
+    { configureAction(ChatClient); return this; }
+
+    public WorkspaceConfiguration ConfigureKernel(Action<KernelConfiguration> configureAction)
+    { configureAction(Kernel); return this; }
+}
+```
+
+`KernelConfiguration` and `ChatClientConfiguration` are dual:
+
+```csharp
+public class KernelConfiguration
+{
+    public IKernelBuilder? Builder { get; set; }
+    public KernelBuilderConfigurerList BuilderConfigurers { get; } = new();
+    public void ConfigureBuilder(Action<IKernelBuilder> configureAction)             => BuilderConfigurers.Add(configureAction);
+    public void ConfigureBuilder(string name, Action<IKernelBuilder> configureAction) => BuilderConfigurers.Add(name, configureAction);
+}
+
+public class ChatClientConfiguration
+{
+    public ChatClientBuilder? Builder { get; set; }
+    public BuilderConfigurerList BuilderConfigurers { get; } = new();
+    public void ConfigureBuilder(Action<ChatClientBuilder> configureAction)             => BuilderConfigurers.Add(configureAction);
+    public void ConfigureBuilder(string name, Action<ChatClientBuilder> configureAction) => BuilderConfigurers.Add(name, configureAction);
+}
+```
+
+Each carries a `Builder` (the actual Semantic Kernel / Microsoft.Extensions.AI
+builder you set up) **plus** a `BuilderConfigurers` named-action list. The
+module iterates the action list and applies every configurer in order **after**
+`Builder` was set:
+
+```csharp
+foreach (var builderConfigurer in workspaceConfig.Kernel.BuilderConfigurers)
+{
+    builderConfigurer.Action(workspaceConfig.Kernel.Builder!);
+}
+```
+
+The pattern lets a host module set the `Builder`, while feature modules
+register additional plugins or pipeline behaviours via `ConfigureBuilder(...)`
+without owning the builder itself.
+
+### `BuilderConfigurerList` and `KernelBuilderConfigurerList`
+
+```csharp
+public class BuilderConfigurerList : NamedActionList<ChatClientBuilder>
+{
+}
+
+public class KernelBuilderConfigurerList : NamedActionList<IKernelBuilder>
+{
+}
+```
+
+`NamedActionList<T>` (in `Volo.Abp.Core`) is a list of `(name, Action<T>)`
+pairs that preserves insertion order and allows feature modules to identify
+their contributions by name. Naming a configurer lets a later module override
+it or remove it — for example a test module can swap the production OpenAI
+configurer for a stub.
+
+## Accessors
+
+### `DefaultKernelAccessor`
+
+```csharp
+[ExposeServices(typeof(IKernelAccessor))]
+public class DefaultKernelAccessor : IKernelAccessor, ITransientDependency
+{
+    public Kernel? Kernel { get; }
+
+    public DefaultKernelAccessor(IServiceProvider serviceProvider)
+    {
+        Kernel = serviceProvider.GetKeyedService<Kernel>(
+            AbpAIWorkspaceOptions.GetKernelServiceKeyName(AbpAIModule.DefaultWorkspaceName));
+    }
+}
+```
+
+Replaces `NullKernelAccessor` once `AbpAIModule` is loaded. It resolves the
+keyed `Kernel` for the default workspace at constructor time — the resulting
+instance lives for the request's lifetime.
+
+### `KernelAccessor<TWorkSpace>`
+
+```csharp
+public class KernelAccessor<TWorkSpace> : IKernelAccessor<TWorkSpace>
+    where TWorkSpace : class
+{
+    public Kernel? Kernel { get; }
+
+    public KernelAccessor(IServiceProvider serviceProvider)
+    {
+        Kernel = serviceProvider.GetKeyedService<Kernel>(
+            AbpAIWorkspaceOptions.GetKernelServiceKeyName(
+                WorkspaceNameAttribute.GetWorkspaceName<TWorkSpace>()));
+    }
+}
+```
+
+Note: **no fallback** to the default workspace. If the typed workspace was
+not configured, `Kernel` is `null`. (The chat-client accessor below behaves
+differently — it does fall back.)
+
+### `ChatClientAccessor`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+[ExposeServices(typeof(IChatClientAccessor))]
+public class ChatClientAccessor : IChatClientAccessor, ITransientDependency
+{
+    public IChatClient? ChatClient { get; }
+
+    public ChatClientAccessor(IServiceProvider serviceProvider)
+    {
+        ChatClient = serviceProvider.GetKeyedService<IChatClient>(
+            AbpAIWorkspaceOptions.GetChatClientServiceKeyName(AbpAIModule.DefaultWorkspaceName));
+    }
+}
+
+public class ChatClientAccessor<TWorkSpace> : IChatClientAccessor<TWorkSpace>
+    where TWorkSpace : class
+{
+    public IChatClient? ChatClient { get; }
+
+    public ChatClientAccessor(IServiceProvider serviceProvider)
+    {
+        ChatClient = serviceProvider.GetKeyedService<IChatClient>(
+            AbpAIWorkspaceOptions.GetChatClientServiceKeyName(
+                WorkspaceNameAttribute.GetWorkspaceName<TWorkSpace>()));
+
+        // Fallback to default chat client if not configured for the workspace.
+        if (ChatClient is null)
+        {
+            ChatClient = serviceProvider.GetKeyedService<IChatClient>(
+                AbpAIWorkspaceOptions.GetChatClientServiceKeyName(AbpAIModule.DefaultWorkspaceName));
+        }
+    }
+}
+```
+
+The typed accessor **does** fall back to the default workspace, so business
+code can request `IChatClientAccessor<MyWorkspace>` and still get a value when
+that specific workspace is missing.
+
+### `TypedChatClient`
+
+```csharp
+public class TypedChatClient<TWorkSpace> : DelegatingChatClient, IChatClient<TWorkSpace>
+    where TWorkSpace : class
+{
+    public TypedChatClient(IServiceProvider serviceProvider)
+        : base(
+            serviceProvider.GetKeyedService<IChatClient>(
+                AbpAIWorkspaceOptions.GetChatClientServiceKeyName(
+                    WorkspaceNameAttribute.GetWorkspaceName<TWorkSpace>()))
+            ??
+            serviceProvider.GetRequiredKeyedService<IChatClient>(
+                AbpAIWorkspaceOptions.GetChatClientServiceKeyName(AbpAIModule.DefaultWorkspaceName)))
+    {
+    }
+}
+```
+
+`TypedChatClient<TWorkSpace>` is registered open-generically by `AbpAIModule`.
+It extends `DelegatingChatClient` so every `IChatClient` API call forwards to
+the inner client transparently — the marker interface `IChatClient<TWorkSpace>`
+just lets DI distinguish between two services that would otherwise be
+identical.
+
+Crucially, it uses `GetRequiredKeyedService` for the **default** fallback —
+so if neither the typed nor the default workspace was configured, construction
+throws and the application fails loudly.
+
+## End-to-end wiring example
+
+```csharp
+[WorkspaceName("Customers")]
+public class CustomerSupportWorkspace { }
+
+[DependsOn(typeof(AbpAIModule))]
+public class MyModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<AbpAIWorkspaceOptions>(options =>
+        {
+            options.Workspaces.ConfigureDefault(ws =>
+            {
+                var builder = Kernel.CreateBuilder();
+                builder.AddOpenAIChatCompletion("gpt-4o-mini", apiKey: "...");
+                ws.ConfigureKernel(k => k.Builder = builder);
+            });
+
+            options.Workspaces.Configure<CustomerSupportWorkspace>(ws =>
+            {
+                var builder = Kernel.CreateBuilder();
+                builder.AddOpenAIChatCompletion("gpt-4o", apiKey: "...");
+                ws.ConfigureKernel(k => k.Builder = builder);
+            });
+        });
+    }
+}
+```
+
+Now consumers can do:
+
+```csharp
+public class GeneralChatService : ITransientDependency
+{
+    private readonly IChatClient _chat;
+    public GeneralChatService(IChatClient chat) => _chat = chat;       // Default workspace
+}
+
+public class SupportChatService : ITransientDependency
+{
+    private readonly IChatClient<CustomerSupportWorkspace> _chat;
+    public SupportChatService(IChatClient<CustomerSupportWorkspace> chat) => _chat = chat;
+}
+```
+
+## Related pages
+
+* [AI abstractions](/framework/ai/ai-abstractions) — `IChatClient`,
+  `IChatClientAccessor`, `IKernelAccessor`, `AbpAIOptions`,
+  `WorkspaceNameAttribute`.
+* [Studio integration](/framework/ai/studio-integration) — the
+  `Volo.Abp.Studio` types in `Volo.Abp.Core`.

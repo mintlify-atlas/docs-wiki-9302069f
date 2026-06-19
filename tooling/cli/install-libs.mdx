@@ -1,0 +1,398 @@
+---
+title: "abp install-libs — InstallLibsCommand and the libs.json pipeline"
+sidebarTitle: "install-libs"
+description: "How `abp install-libs` enumerates projects, runs Yarn for MVC / Blazor Server / Angular / React / Vue / Next.js / React-Native, parses abp.resourcemapping.js, and copies node_modules into wwwroot/libs."
+---
+
+`abp install-libs` is the verb that pulls the CSS / JS dependencies needed by an ABP web
+project out of npm and lands them where the application actually serves them from
+(`wwwroot/libs` for MVC / Razor Pages / Blazor Server; the framework's own `node_modules`
+layout for SPA frameworks). It is the step that runs at the end of `abp new` for web
+templates, and the step you run manually after editing `package.json` or
+`abp.resourcemapping.js` to refresh `wwwroot/libs`.
+
+| Aspect | Value |
+| --- | --- |
+| Command name | `install-libs` |
+| Class | `Volo.Abp.Cli.Commands.InstallLibsCommand` |
+| Lifetime | Transient (`ITransientDependency`) |
+| Service | `Volo.Abp.Cli.LIbs.IInstallLibsService` → `InstallLibsService` |
+| Helper | `Volo.Abp.Cli.Utils.NpmHelper` (drives `yarn`) |
+| Mapping config | `abp.resourcemapping.js` parsed via Newtonsoft.Json |
+| Output | `./wwwroot/libs/…` (constant: `InstallLibsService.LibsDirectory`) |
+
+## Options surface
+
+Only one flag exists:
+
+| Flag | Argument | Default | Behaviour |
+| --- | --- | --- | --- |
+| `-wd` / `--working-directory` | `<path>` | current directory | Root directory to scan recursively. |
+
+```csharp
+public static class Options
+{
+    public static class WorkingDirectory
+    {
+        public const string Short = "wd";
+        public const string Long  = "working-directory";
+    }
+}
+```
+
+## Command entry point
+
+The command is a thin wrapper over `InstallLibsService`:
+
+```csharp
+public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+{
+    var workingDirectoryArg = commandLineArgs.Options.GetOrNull(
+        Options.WorkingDirectory.Short, Options.WorkingDirectory.Long);
+
+    var workingDirectory = workingDirectoryArg ?? Directory.GetCurrentDirectory();
+
+    if (!Directory.Exists(workingDirectory))
+    {
+        throw new CliUsageException(
+            "Specified directory does not exist." +
+            Environment.NewLine + Environment.NewLine +
+            GetUsageInfo());
+    }
+
+    await InstallLibsService.InstallLibsAsync(workingDirectory);
+}
+```
+
+A non-existent `-wd` raises `CliUsageException` (exit code `1`). Everything else delegates
+to `InstallLibsService.InstallLibsAsync`.
+
+## The five project flavours
+
+`InstallLibsService.InstallLibsAsync` scans the working directory recursively for **three
+kinds of project markers** and dispatches each to a flavour-specific handler. The relevant
+project list comes from `FindAllProjects(directory)`:
+
+| Marker | Predicate | Where it's used |
+| --- | --- | --- |
+| `*.csproj` (with `package.json` sibling) | Must reference `Microsoft.NET.Sdk.Web`, `Microsoft.NET.Sdk.Razor`, or `Microsoft.NET.Sdk.BlazorWebAssembly` | MVC, Razor Pages, Blazor Server |
+| `angular.json` | File literally named `angular.json` | Angular SPA |
+| `package.json` (no `angular.json`, no `.csproj`) | Dependencies match React Native, React, Vue, or Next.js | JS SPA frameworks |
+
+`InstallLibsService` skips a fixed list of directory roots — these are read from the
+`ExcludeDirectory` list:
+
+```csharp
+private readonly static List<string> ExcludeDirectory = new()
+{
+    "node_modules",
+    ".git",
+    ".idea",
+    "_templates",
+    Path.Combine("bin",  "debug"),
+    Path.Combine("obj", "debug")
+};
+```
+
+Any path containing one of these segments is excluded from the scan.
+
+## The five dispatch arms
+
+```csharp
+foreach (var projectPath in projectPaths)
+{
+    var projectDirectory = Path.GetDirectoryName(projectPath);
+
+    // angular
+    if (projectPath.EndsWith("angular.json"))
+    {
+        NpmHelper.RunYarn(projectDirectory);
+    }
+
+    // MVC or BLAZOR SERVER
+    if (projectPath.EndsWith(".csproj"))
+    {
+        var packageJsonFilePath = Path.Combine(Path.GetDirectoryName(projectPath), "package.json");
+
+        if (!File.Exists(packageJsonFilePath))
+        {
+            continue;
+        }
+
+        NpmHelper.RunYarn(projectDirectory);
+
+        await CleanAndCopyResources(projectDirectory);
+    }
+
+    // JavaScript frameworks (React Native, React, Vue, Next.js)
+    if (projectPath.EndsWith("package.json"))
+    {
+        var frameworkType = DetectFrameworkTypeFromPackageJson(projectPath);
+
+        if (frameworkType != JavaScriptFrameworkType.None)
+        {
+            var frameworkName = frameworkType switch
+            {
+                JavaScriptFrameworkType.ReactNative => "React Native",
+                JavaScriptFrameworkType.React       => "React",
+                JavaScriptFrameworkType.Vue         => "Vue.js",
+                JavaScriptFrameworkType.NextJs      => "Next.js",
+                _                                   => "JavaScript"
+            };
+
+            Logger.LogInformation($"Installing dependencies for {frameworkName} project: {projectDirectory}");
+            NpmHelper.RunYarn(projectDirectory);
+        }
+    }
+}
+```
+
+| Arm | What runs | What gets copied to `wwwroot/libs` |
+| --- | --- | --- |
+| Angular | `yarn install` in the angular project directory | nothing — Angular CLI / Vite handles bundling |
+| MVC / Razor Pages / Blazor Server | `yarn install`, then `CleanAndCopyResources(projectDirectory)` | yes — `abp.resourcemapping.js` is honoured |
+| React Native | `yarn install` in the package.json directory | nothing |
+| React | `yarn install` | nothing |
+| Vue.js | `yarn install` | nothing |
+| Next.js | `yarn install` | nothing |
+
+## Framework detection — `DetectFrameworkTypeFromPackageJson`
+
+The detector parses `package.json` as a JObject, collects every key from `dependencies` and
+`devDependencies` into a case-insensitive `HashSet<string>`, and applies a priority chain:
+
+```csharp
+// Check for React Native first (has priority over React)
+if (dependencies.Contains("react-native")) return JavaScriptFrameworkType.ReactNative;
+if (dependencies.Contains("next"))         return JavaScriptFrameworkType.NextJs;
+if (dependencies.Contains("vue"))          return JavaScriptFrameworkType.Vue;
+if (dependencies.Contains("react"))        return JavaScriptFrameworkType.React;
+return JavaScriptFrameworkType.None;
+```
+
+That priority chain matters: a `package.json` that has both `react` and `react-native` is
+classified as `ReactNative` (because the React Native repo also lists `react` as a peer
+dependency). Likewise, Next.js wins over React when both are present.
+
+If `package.json` cannot be parsed (`ex` is caught), the framework type is reported as
+`None` and the project is skipped.
+
+## Yarn vs npm — `NpmHelper`
+
+The service unconditionally invokes `yarn` (not `npm install`). If `yarn` is missing, the
+helper falls back to running `npm install --legacy-peer-deps` instead — but
+`InstallLibsAsync` exits early with a warning if `yarn` isn't on `PATH` at all:
+
+```csharp
+if (!NpmHelper.IsNpmInstalled())
+{
+    Logger.LogWarning("NPM is not installed, visit https://nodejs.org/en/download/ and install NPM");
+    return;
+}
+```
+
+The check is for **NodeJS / npm** (a working `node` runtime); when present, the helper
+prefers `yarn` if installed and only falls back when needed. This means `abp install-libs`
+will not run inside a stripped-down image that has neither `node` nor `yarn`.
+
+## The `abp.resourcemapping.js` pipeline
+
+`CleanAndCopyResources(fileDirectory)` is what makes `wwwroot/libs/` end up populated. It
+runs only for `.csproj` projects (MVC / Razor Pages / Blazor Server).
+
+### Step 1 — discover mapping files
+
+```csharp
+var mappingFiles = Directory.GetFiles(fileDirectory, "abp.resourcemapping.js",
+    SearchOption.AllDirectories);
+```
+
+Every `abp.resourcemapping.js` underneath the project is merged into a single
+`ResourceMapping` instance that defaults to:
+
+```csharp
+public ResourceMapping()
+{
+    Aliases = new Dictionary<string, string>
+    {
+        {"@node_modules", "./node_modules"},
+        {"@libs",         "./wwwroot/libs"},
+    };
+    Clean    = new List<string>();
+    Mappings = new Dictionary<string, string>();
+}
+```
+
+The seed `Clean` list contains `LibsDirectory` (`./wwwroot/libs`), guaranteeing the libs
+folder is wiped before each run.
+
+### Step 2 — parse JS as JSON
+
+`abp.resourcemapping.js` is a CommonJS-style file:
+
+```js
+module.exports = {
+    aliases: {
+        "@myorg":  "./node_modules/@myorg"
+    },
+    clean: [
+        "./wwwroot/libs"
+    ],
+    mappings: {
+        "@node_modules/bootstrap/dist/**/*": "@libs/bootstrap"
+    }
+};
+```
+
+The service massages it into JSON by stripping `module.exports`, the `=` and the trailing
+`;`, then deserialising with Newtonsoft.Json:
+
+```csharp
+var mapping = Newtonsoft.Json.JsonConvert.DeserializeObject<ResourceMapping>(
+    mappingFileContent
+        .Replace("module.exports", string.Empty)
+        .Replace("=", string.Empty)
+        .Trim()
+        .TrimEnd(';'));
+```
+
+<Note>
+This is why mapping files **must** use double-quoted keys and JSON-compatible values. The
+parser is not a JavaScript engine; the only transformation it does is strip the
+`module.exports = … ;` envelope.
+</Note>
+
+### Step 3 — resolve aliases
+
+`ResourceMapping.ReplaceAliases` rewrites every mapping key and value by substituting each
+known alias. Built-in aliases (`@node_modules` → `./node_modules`, `@libs` → `./wwwroot/libs`)
+are always in scope; user-supplied aliases are merged in via
+`AddIfNotContains(new KeyValuePair<string, string>(...))`.
+
+After alias replacement a mapping like:
+
+```text
+"@node_modules/bootstrap/dist/**/*": "@libs/bootstrap"
+```
+
+becomes:
+
+```text
+"./node_modules/bootstrap/dist/**/*": "./wwwroot/libs/bootstrap"
+```
+
+### Step 4 — wipe `wwwroot/libs` according to `clean`
+
+`CleanDirsAndFiles` walks every glob in the `Clean` list (always at least
+`./wwwroot/libs`) through `Microsoft.Extensions.FileSystemGlobbing.Matcher`, deleting the
+matched files. After the file delete pass it walks the directories under
+`resourceMapping.Clean.First()` bottom-up and removes any empty directory it finds. That
+two-pass approach guarantees a clean `wwwroot/libs/` tree with no orphan empty folders.
+
+### Step 5 — copy files according to `mappings`
+
+`CopyResourcesToLibs` iterates every `(sourceGlob, destinationFolder)` pair, runs the glob
+matcher, and copies each matched file:
+
+```csharp
+foreach (var mapping in resourceMapping.Mappings)
+{
+    var destPath = Path.Combine(fileDirectory, mapping.Value);
+    var files = FindFiles(fileDirectory, mapping.Key);
+
+    foreach (var file in files)
+    {
+        var destFilePath = Path.Combine(destPath, file.Stem);
+        if (File.Exists(destFilePath))
+        {
+            continue;
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(destFilePath));
+        File.Copy(file.Path, destFilePath);
+    }
+}
+```
+
+Notes from the implementation:
+
+- The `Stem` is the portion of the path **after** the last `**` in the glob — the matcher
+  preserves that hierarchy when copying.
+- Existing files at the destination are **not overwritten** (`File.Exists` check). To force
+  a clean copy, list the destination in the `clean` array of the mapping file so it gets
+  wiped before this step runs.
+- Source and destination paths are joined with `fileDirectory` so the mapping file's
+  perspective is the project root, not the CWD.
+
+### Glob support
+
+`FindFiles` is a thin wrapper over `Microsoft.Extensions.FileSystemGlobbing.Matcher`. It
+honours the usual glob primitives — `*`, `**`, character classes — and treats patterns
+prefixed with `!` as excludes:
+
+```csharp
+foreach (var pattern in patterns)
+{
+    if (pattern.StartsWith("!"))
+    {
+        matcher.AddExclude(NormalizeGlob(pattern).TrimStart('!'));
+    }
+    else
+    {
+        matcher.AddInclude(NormalizeGlob(pattern));
+    }
+}
+```
+
+`NormalizeGlob` collapses backslashes to forward slashes so that mapping files written on
+Windows continue to work on macOS / Linux.
+
+## `JavaScriptFrameworkType` — the detector enum
+
+```csharp
+public enum JavaScriptFrameworkType
+{
+    None,
+    ReactNative,
+    React,
+    Vue,
+    NextJs
+}
+```
+
+Anything else (Svelte, SolidJS, plain Node tooling) is `None` and is therefore not touched
+by `install-libs` — useful to remember if you've added a non-ABP web project alongside an
+ABP solution and notice yarn isn't being run for it.
+
+## When `abp new` calls this
+
+`NewCommand.RunInstallLibsForWebTemplateAsync` is the bridge:
+
+```csharp
+var skipInstallLibs = commandLineArgs.Options.ContainsKey(Options.SkipInstallingLibs.Long)
+                   || commandLineArgs.Options.ContainsKey(Options.SkipInstallingLibs.Short);
+if (!skipInstallLibs)
+{
+    await RunInstallLibsForWebTemplateAsync(projectArgs);
+    ConfigureAngularJsonForThemeSelection(projectArgs);
+}
+```
+
+It calls `IInstallLibsService.InstallLibsAsync` directly — i.e. it does not shell out to
+`abp install-libs` again. That means the same DI scope is reused and there's only one yarn
+invocation per project even when generating a multi-project template.
+
+## Failure modes
+
+| Symptom | Cause |
+| --- | --- |
+| `NPM is not installed, visit …` warning, no work done | `NpmHelper.IsNpmInstalled()` returned false. Install Node.js. |
+| `Specified directory does not exist.` `CliUsageException` | `-wd` pointed at a missing path. |
+| Empty `wwwroot/libs/` after run | No matching `abp.resourcemapping.js` was found, or its `mappings` block is empty. |
+| Files from the previous build still present | A mapping was added but the destination was not added to the `clean` array. |
+
+## Where to go next
+
+- [`abp new`](/tooling/cli/new-command) — runs this step automatically unless `--skip-installing-libs`.
+- [`abp bundle`](/tooling/cli/build-and-bundle) — the analogous post-creation step for
+  Blazor WASM that injects `<link>` / `<script>` tags into `index.html`.

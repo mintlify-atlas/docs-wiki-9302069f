@@ -1,0 +1,287 @@
+---
+title: "Volo.Abp.PermissionManagement.MongoDB"
+sidebarTitle: "MongoDB"
+description: "MongoDB collections, model builder, and repository implementations that persist permission grants and definition records to MongoDB."
+---
+
+## What this package provides
+
+`Volo.Abp.PermissionManagement.MongoDB` is the MongoDB persistence backend for the
+[domain layer](/modules/permissions/permission-management-domain). It contains:
+
+- `PermissionManagementMongoDbContext` (+ the slice interface `IPermissionManagementMongoDbContext`)
+- An opt-in `IMongoModelBuilder.ConfigurePermissionManagement()` extension
+- MongoDB implementations of every domain repository
+- A `DependsOn(AbpMongoDbModule)` module that wires the lot
+
+The collection names use the same `Abp` prefix as the EF Core tables, so a host can switch
+between SQL and Mongo without renaming any of its existing resources.
+
+## Module class
+
+```csharp Volo/Abp/PermissionManagement/MongoDb/AbpPermissionManagementMongoDbModule.cs
+[DependsOn(
+    typeof(AbpPermissionManagementDomainModule),
+    typeof(AbpMongoDbModule)
+)]
+public class AbpPermissionManagementMongoDbModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMongoDbContext<PermissionManagementMongoDbContext>(options =>
+        {
+            options.AddDefaultRepositories<IPermissionManagementMongoDbContext>();
+
+            options.AddRepository<PermissionGroupDefinitionRecord,
+                MongoPermissionGroupDefinitionRecordRepository>();
+            options.AddRepository<PermissionDefinitionRecord,
+                MongoPermissionDefinitionRecordRepository>();
+            options.AddRepository<PermissionGrant,
+                MongoPermissionGrantRepository>();
+            options.AddRepository<ResourcePermissionGrant,
+                MongoResourcePermissionGrantRepository>();
+        });
+    }
+}
+```
+
+`AddDefaultRepositories` registers a generic `IRepository<TEntity>` for each aggregate, and the
+four explicit `AddRepository<…>` calls override `IPermissionGrantRepository` (and friends) so the
+specific interfaces resolve to these MongoDB implementations.
+
+## The MongoDB DbContext
+
+```csharp Volo/Abp/PermissionManagement/MongoDb/PermissionManagementMongoDbContext.cs
+[ConnectionStringName(AbpPermissionManagementDbProperties.ConnectionStringName)]
+public class PermissionManagementMongoDbContext
+    : AbpMongoDbContext, IPermissionManagementMongoDbContext
+{
+    public IMongoCollection<PermissionGroupDefinitionRecord> PermissionGroups
+        => Collection<PermissionGroupDefinitionRecord>();
+    public IMongoCollection<PermissionDefinitionRecord> Permissions
+        => Collection<PermissionDefinitionRecord>();
+    public IMongoCollection<PermissionGrant> PermissionGrants
+        => Collection<PermissionGrant>();
+    public IMongoCollection<ResourcePermissionGrant> ResourcePermissionGrants
+        => Collection<ResourcePermissionGrant>();
+
+    protected override void CreateModel(IMongoModelBuilder modelBuilder)
+    {
+        base.CreateModel(modelBuilder);
+        modelBuilder.ConfigurePermissionManagement();
+    }
+}
+```
+
+`[ConnectionStringName]` is `"AbpPermissionManagement"` — the same logical connection string name
+as the EF Core flavour, so a host can wire either implementation through
+`AbpDbConnectionOptions` without touching application code.
+
+### Embedding collections in an existing DbContext
+
+In production hosts you usually replace this DbContext with a consolidated app-wide one and call
+`ConfigurePermissionManagement()` yourself:
+
+```csharp
+[ReplaceDbContext(typeof(IPermissionManagementMongoDbContext))]
+public class MyAppMongoDbContext : AbpMongoDbContext, IPermissionManagementMongoDbContext
+{
+    public IMongoCollection<PermissionGroupDefinitionRecord> PermissionGroups
+        => Collection<PermissionGroupDefinitionRecord>();
+    public IMongoCollection<PermissionDefinitionRecord> Permissions
+        => Collection<PermissionDefinitionRecord>();
+    public IMongoCollection<PermissionGrant> PermissionGrants
+        => Collection<PermissionGrant>();
+    public IMongoCollection<ResourcePermissionGrant> ResourcePermissionGrants
+        => Collection<ResourcePermissionGrant>();
+
+    protected override void CreateModel(IMongoModelBuilder modelBuilder)
+    {
+        base.CreateModel(modelBuilder);
+        modelBuilder.ConfigurePermissionManagement();
+    }
+}
+```
+
+`[ReplaceDbContext]` ensures repositories resolving `IPermissionManagementMongoDbContext` get the
+consolidated DbContext.
+
+## Model conventions
+
+`ConfigurePermissionManagement()` only declares **collection names** — MongoDB doesn't need
+explicit length constraints or column types:
+
+```csharp Volo/Abp/PermissionManagement/MongoDb/AbpPermissionManagementMongoDbContextExtensions.cs
+public static void ConfigurePermissionManagement(this IMongoModelBuilder builder)
+{
+    builder.Entity<PermissionGroupDefinitionRecord>(b =>
+    {
+        b.CollectionName = AbpPermissionManagementDbProperties.DbTablePrefix + "PermissionGroups";
+    });
+
+    builder.Entity<PermissionDefinitionRecord>(b =>
+    {
+        b.CollectionName = AbpPermissionManagementDbProperties.DbTablePrefix + "Permissions";
+    });
+
+    builder.Entity<PermissionGrant>(b =>
+    {
+        b.CollectionName = AbpPermissionManagementDbProperties.DbTablePrefix + "PermissionGrants";
+    });
+
+    builder.Entity<ResourcePermissionGrant>(b =>
+    {
+        b.CollectionName = AbpPermissionManagementDbProperties.DbTablePrefix + "ResourcePermissionGrants";
+    });
+}
+```
+
+### Collections
+
+| Collection | Aggregate |
+| --- | --- |
+| `AbpPermissionGrants` | `PermissionGrant` |
+| `AbpResourcePermissionGrants` | `ResourcePermissionGrant` |
+| `AbpPermissionGroups` | `PermissionGroupDefinitionRecord` |
+| `AbpPermissions` | `PermissionDefinitionRecord` |
+
+<Note>
+The Mongo flavour doesn't have an `IsHostDatabase()` check, so all four collections live in the
+same database. Multi-tenancy isolation is still applied through `IMultiTenant` filtering and the
+`TenantId` field on each `PermissionGrant` document.
+</Note>
+
+You should manually create the supporting indices in production (the EF Core conventions use
+unique composite indices — the equivalent Mongo declarations should match those keys):
+
+```csharp
+await db.GetCollection<PermissionGrant>("AbpPermissionGrants")
+    .Indexes.CreateOneAsync(new CreateIndexModel<PermissionGrant>(
+        Builders<PermissionGrant>.IndexKeys
+            .Ascending(x => x.TenantId)
+            .Ascending(x => x.Name)
+            .Ascending(x => x.ProviderName)
+            .Ascending(x => x.ProviderKey),
+        new CreateIndexOptions { Unique = true }));
+```
+
+## Repositories
+
+| Interface | Implementation |
+| --- | --- |
+| `IPermissionGrantRepository` | `MongoPermissionGrantRepository` |
+| `IResourcePermissionGrantRepository` | `MongoResourcePermissionGrantRepository` |
+| `IPermissionDefinitionRecordRepository` | `MongoPermissionDefinitionRecordRepository` |
+| `IPermissionGroupDefinitionRecordRepository` | `MongoPermissionGroupDefinitionRecordRepository` |
+
+### `MongoPermissionGrantRepository`
+
+```csharp Volo/Abp/PermissionManagement/MongoDb/MongoPermissionGrantRepository.cs
+public class MongoPermissionGrantRepository :
+    MongoDbRepository<IPermissionManagementMongoDbContext, PermissionGrant, Guid>,
+    IPermissionGrantRepository
+{
+    public virtual async Task<PermissionGrant> FindAsync(
+        string name, string providerName, string providerKey,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken = GetCancellationToken(cancellationToken);
+        return await (await GetQueryableAsync(cancellationToken))
+            .OrderBy(x => x.Id)
+            .FirstOrDefaultAsync(s =>
+                s.Name == name &&
+                s.ProviderName == providerName &&
+                s.ProviderKey == providerKey,
+                cancellationToken);
+    }
+
+    public virtual async Task<List<PermissionGrant>> GetListAsync(
+        string providerName, string providerKey,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken = GetCancellationToken(cancellationToken);
+        return await (await GetQueryableAsync(cancellationToken))
+            .Where(s => s.ProviderName == providerName && s.ProviderKey == providerKey)
+            .ToListAsync(cancellationToken);
+    }
+
+    public virtual async Task<List<PermissionGrant>> GetListAsync(
+        string[] names, string providerName, string providerKey,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken = GetCancellationToken(cancellationToken);
+        return await (await GetQueryableAsync(cancellationToken))
+            .Where(s =>
+                names.AsEnumerable().Contains(s.Name) &&
+                s.ProviderName == providerName &&
+                s.ProviderKey == providerKey)
+            .ToListAsync(cancellationToken);
+    }
+}
+```
+
+The interface contract is identical to the EF Core implementation. The bulk-name overload is again
+the hot path used by `PermissionManagementProvider` to look up multiple grants in one query.
+
+### Definition record repositories
+
+`MongoPermissionDefinitionRecordRepository` and `MongoPermissionGroupDefinitionRecordRepository`
+implement the same interfaces as their EF Core siblings. They're the storage layer the
+`PermissionDynamicInitializer` writes through when synchronising static permission definitions to
+the database, and what `DynamicPermissionDefinitionStore` reads on cache-miss.
+
+## Multi-tenancy
+
+The `PermissionGrant` document carries `TenantId` (it's `IMultiTenant`) so ABP's MongoDB data
+filter automatically restricts queries to the current tenant. Grants you make under a tenant
+context never leak to the host or to a sibling tenant.
+
+For the definition collections (`AbpPermissions`, `AbpPermissionGroups`) only the host writes —
+those documents describe code-level definitions and are intentionally tenant-agnostic.
+
+## Wiring it into a host
+
+Add the MongoDB module to your host:
+
+```csharp
+[DependsOn(
+    typeof(AbpPermissionManagementMongoDbModule),
+    typeof(AbpPermissionManagementApplicationModule),
+    typeof(AbpPermissionManagementHttpApiModule)
+)]
+public class MyHostModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpDbConnectionOptions>(options =>
+        {
+            options.ConnectionStrings.Default =
+                "mongodb://localhost:27017/MyApp";
+        });
+    }
+}
+```
+
+The `[ConnectionStringName("AbpPermissionManagement")]` attribute on the DbContext means hosts can
+isolate permission storage on a separate database by setting
+`options.ConnectionStrings["AbpPermissionManagement"] = "..."`.
+
+## Differences from the EF Core flavour
+
+| Concern | EF Core | MongoDB |
+| --- | --- | --- |
+| Definition tables | Guarded by `IsHostDatabase()` (host only) | Always created |
+| Length constraints | Enforced via `HasMaxLength` | None — Mongo strings are unbounded |
+| Indices | Declared in the model builder | Must be created manually |
+| Multi-tenancy data filter | Active via `IMultiTenant` | Active via `IMultiTenant` |
+| Object extensions | `ApplyObjectExtensionMappings()` per entity | Stored inline on the document |
+
+Tenant-only Mongo databases don't need a separate marker — the four collections always exist on
+the database the slice interface points to.
+
+## Where to go next
+
+- EF Core equivalent: [`Volo.Abp.PermissionManagement.EntityFrameworkCore`](/modules/permissions/permission-management-ef-core)
+- Domain contracts: [`Volo.Abp.PermissionManagement.Domain`](/modules/permissions/permission-management-domain)
+- App / HTTP layers: [`Application`](/modules/permissions/permission-management-application) ·
+  [`HTTP API`](/modules/permissions/permission-management-http-api)

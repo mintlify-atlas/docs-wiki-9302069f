@@ -1,0 +1,317 @@
+---
+title: "@abp/ng.setting-management — Settings UI"
+sidebarTitle: "NG Settings"
+description: "The @abp/ng.setting-management library — the /setting-management settings host page, SettingTabsService registry, and tab contribution providers."
+---
+
+`@abp/ng.setting-management` is the *host page* for all settings tabs in an ABP-Angular
+application. It does not own any individual setting screen — instead it exposes a **registry**
+(`SettingTabsService`) into which any other library can contribute a tab.
+
+The shipped tab is **Email settings**, contributed by the `@abp/ng.setting-management/config`
+entry point. `@abp/ng.feature-management` contributes a **Features** tab. Identity / Account
+contribute their own (e.g. Password Lockout). Commercial modules add more (LDAP, SMS, etc.). They
+all surface inside the same `/setting-management` page.
+
+Folder — [`packages/setting-management/src/lib/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/setting-management/src/lib):
+
+```text
+components/
+enums/
+setting-management.module.ts
+setting-management.routes.ts
+setting-management-routing.module.ts
+```
+
+Two entry points:
+
+| Entry point | Exposes |
+| --- | --- |
+| `@abp/ng.setting-management` | `SettingManagementComponent`, `createRoutes()`. |
+| `@abp/ng.setting-management/config` | `provideSettingManagementConfig()`, `SettingTabsService`, `EmailSettingGroupComponent`, `EmailSettingsService` proxy. |
+
+## Routes — `createRoutes()`
+
+Source —
+[`setting-management.routes.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/setting-management/src/lib/setting-management.routes.ts):
+
+```ts setting-management.routes.ts
+export function provideSettingManagement() {
+  return [];
+}
+
+export const createRoutes = (): Routes => [
+  {
+    path: '',
+    component: RouterOutletComponent,
+    canActivate: [authGuard],
+    providers: provideSettingManagement(),
+    children: [
+      {
+        path: '',
+        component: ReplaceableRouteContainerComponent,
+        data: {
+          requiredPolicy: 'AbpAccount.SettingManagement',
+          replaceableComponent: {
+            key: eSettingManagementComponents.SettingManagement,
+            defaultComponent: SettingManagementComponent,
+          } as ReplaceableComponents.RouteData,
+        },
+      },
+    ],
+    title: 'AbpSettingManagement::Settings',
+  },
+];
+```
+
+Unlike the other feature modules, `provideSettingManagement()` returns an empty array — there are
+**no options to configure** the settings host page itself. All extension goes through tab
+contributors instead.
+
+| Path | Component key | Required policy |
+| --- | --- | --- |
+| `/setting-management` | `eSettingManagementComponents.SettingManagement` | `AbpAccount.SettingManagement` |
+
+## `SettingManagementComponent`
+
+The host page. Source —
+[`components/setting-management.component.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/setting-management/src/lib/components/setting-management.component.ts):
+
+```ts components/setting-management.component.ts
+@Component({
+  selector: 'abp-setting-management',
+  templateUrl: './setting-management.component.html',
+  imports: [NgComponentOutlet, PageComponent, LocalizationPipe, PermissionDirective, ForDirective],
+})
+export class SettingManagementComponent implements OnDestroy, OnInit {
+  private settingTabsService = inject(SettingTabsService);
+  private subscription = new Subscription();
+
+  settings: ABP.Tab[] = [];
+  selected!: ABP.Tab;
+
+  trackByFn: TrackByFunction<ABP.Tab> = (_, item) => item.name;
+
+  ngOnInit() {
+    this.subscription.add(
+      this.settingTabsService.visible$.subscribe(settings => {
+        this.settings = settings;
+        if (!this.selected) this.selected = this.settings[0];
+      }),
+    );
+  }
+}
+```
+
+The whole page is roughly:
+
+```text
+<abp-page title="…Settings">
+  <nav class="nav nav-pills nav-stacked">
+    <a *abpFor="settings; let s">{{ s.displayName | abpLocalization }}</a>
+  </nav>
+  <div class="tab-content">
+    <ng-container *ngComponentOutlet="selected.component"></ng-container>
+  </div>
+</abp-page>
+```
+
+So the component is just a tab gutter + an outlet. The actual editors live in the contributing
+packages.
+
+## `SettingTabsService` — the registry
+
+Source —
+[`config/src/lib/services/settings-tabs.service.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/setting-management/config/src/lib/services/settings-tabs.service.ts):
+
+```ts services/settings-tabs.service.ts
+@Injectable({ providedIn: 'root' })
+export class SettingTabsService extends AbstractNavTreeService<ABP.Tab> {}
+```
+
+The class is a one-liner — it inherits all the heavy lifting from `AbstractNavTreeService<T>` in
+`@abp/ng.core`. That base class gives you:
+
+| Member | Purpose |
+| --- | --- |
+| `add(items: T[])` | Adds tabs (with `order` to control sort). |
+| `addByName(name, item)` | Inserts relative to another tab. |
+| `dropByName(name)` | Removes a tab. |
+| `patch(name, patch)` | Updates fields on an existing tab. |
+| `visible$` | Observable of tabs filtered by `requiredPolicy` (via `PermissionService`). |
+| `tree$` | Observable of the unfiltered tree. |
+
+`ABP.Tab` is `{ name, displayName?, requiredPolicy?, component, order? }`. The `component` field
+is an Angular component class — not a route or a string — which is why
+`SettingManagementComponent` can use `NgComponentOutlet` directly.
+
+## `provideSettingManagementConfig()`
+
+Source —
+[`config/src/lib/providers/setting-management-config.provider.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/setting-management/config/src/lib/providers/setting-management-config.provider.ts):
+
+```ts providers/setting-management-config.provider.ts
+export function provideSettingManagementConfig() {
+  return makeEnvironmentProviders([
+    SETTING_MANAGEMENT_ROUTE_PROVIDERS,
+    SETTING_MANAGEMENT_SETTING_TAB_PROVIDERS,
+    SETTING_MANAGEMENT_FEATURES_PROVIDERS,
+    SETTING_MANAGEMENT_VISIBLE_PROVIDERS,
+  ]);
+}
+```
+
+Four sets of providers, each producing a `provideAppInitializer(() => configureXyz())`:
+
+| Provider | What it does on bootstrap |
+| --- | --- |
+| `SETTING_MANAGEMENT_ROUTE_PROVIDERS` | Registers `/setting-management` with `RoutesService` so it shows up in the side menu under "Administration". |
+| `SETTING_MANAGEMENT_SETTING_TAB_PROVIDERS` | Calls `SettingTabsService.add([...])` with the **Email Settings** tab. |
+| `SETTING_MANAGEMENT_FEATURES_PROVIDERS` | Defines feature flags that gate the page (e.g. `SettingManagement.Enable`). |
+| `SETTING_MANAGEMENT_VISIBLE_PROVIDERS` | Wires `visible$` so it filters by `PermissionService.getGrantedPolicy`. |
+
+### Default tab contribution
+
+The email tab registration is short and is the template every contributor copies. Source —
+[`providers/setting-tab.provider.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/setting-management/config/src/lib/providers/setting-tab.provider.ts):
+
+```ts providers/setting-tab.provider.ts
+export const SETTING_MANAGEMENT_SETTING_TAB_PROVIDERS = [
+  provideAppInitializer(() => { configureSettingTabs(); }),
+];
+
+export function configureSettingTabs() {
+  const settingTabs = inject(SettingTabsService);
+  settingTabs.add([
+    {
+      name: eSettingManamagementSettingTabNames.EmailSettingGroup,
+      order: 100,
+      requiredPolicy: 'SettingManagement.Emailing',
+      component: EmailSettingGroupComponent,
+    },
+  ]);
+}
+```
+
+The `requiredPolicy: 'SettingManagement.Emailing'` means the tab is *hidden* (filtered by
+`visible$`) for users who don't hold that permission — they don't see the option at all.
+
+## `EmailSettingGroupComponent`
+
+The single bundled tab. Source —
+[`config/src/lib/components/email-setting-group/email-setting-group.component.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/setting-management/config/src/lib/components/email-setting-group/email-setting-group.component.ts).
+
+The form fields it exposes correspond to the well-known `Abp.Mailing.*` settings on the server:
+
+| Setting key | Form label |
+| --- | --- |
+| `Abp.Mailing.DefaultFromAddress` | From address |
+| `Abp.Mailing.DefaultFromDisplayName` | From display name |
+| `Abp.Mailing.Smtp.Host` | SMTP host |
+| `Abp.Mailing.Smtp.Port` | SMTP port |
+| `Abp.Mailing.Smtp.UserName` | SMTP user name |
+| `Abp.Mailing.Smtp.Password` | SMTP password |
+| `Abp.Mailing.Smtp.EnableSsl` | Enable SSL |
+| `Abp.Mailing.Smtp.UseDefaultCredentials` | Use default credentials |
+| `Abp.Mailing.Smtp.Domain` | SMTP domain |
+
+The component reads them through the proxy `EmailSettingsService` (in
+[`config/src/lib/proxy/email-settings.service.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/setting-management/config/src/lib/proxy)) and submits the form back to the same
+service. A "Send test email" button sends a probe through the saved settings.
+
+## Adding your own tab
+
+A host that wants its own tab does the same thing the framework does:
+
+```ts app.providers.ts
+import { provideAppInitializer, inject } from '@angular/core';
+import { SettingTabsService } from '@abp/ng.setting-management/config';
+import { MyCustomTabComponent } from './my-custom-tab.component';
+
+export const APP_SETTING_TAB_PROVIDERS = [
+  provideAppInitializer(() => {
+    const tabs = inject(SettingTabsService);
+    tabs.add([
+      {
+        name: 'MyApp.CustomSettings',
+        order: 500,
+        requiredPolicy: 'MyApp.Settings.Custom',
+        component: MyCustomTabComponent,
+      },
+    ]);
+  }),
+];
+
+bootstrapApplication(AppComponent, {
+  providers: [
+    /* core, theme, oauth, identity, account, ... */
+    provideSettingManagementConfig(),
+    APP_SETTING_TAB_PROVIDERS,
+  ],
+});
+```
+
+Because `SettingTabsService` is `providedIn: 'root'`, every initializer sees the same instance and
+adds to the same list. The `order` field controls position; permissions filter visibility per
+user.
+
+## `@abp/ng.setting-management/config` exports
+
+```ts (public-api.ts)
+export * from './lib/components/email-setting-group/email-setting-group.component';
+export * from './lib/enums';
+export * from './lib/providers';
+export * from './lib/proxy';
+export * from './lib/services';
+export * from './lib/setting-management-config.module';
+```
+
+| Symbol | Description |
+| --- | --- |
+| `SettingTabsService` | The shared tabs registry. |
+| `EmailSettingGroupComponent` | The shipped Email tab. |
+| `EmailSettingsService` | Proxy client for `/api/setting-management/emailing`. |
+| `provideSettingManagementConfig()` | The top-level providers function. |
+| `eSettingManamagementSettingTabNames` | Reserved tab-name constants. |
+| `eSettingManagementPolicyNames` | Reserved policy-name constants. |
+
+## Routes integration
+
+Source —
+[`config/src/lib/providers/route.provider.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/setting-management/config/src/lib/providers/route.provider.ts) — adds the
+`/setting-management` entry to the framework's left-nav under *Administration*, with the
+`SettingManagement` icon, ordered after Identity / Tenant Management.
+
+## Wiring in a host
+
+```ts main.ts
+import { provideSettingManagementConfig } from '@abp/ng.setting-management/config';
+import { createRoutes as createSettingsRoutes } from '@abp/ng.setting-management';
+
+const routes = [
+  // ...
+  { path: 'setting-management', children: createSettingsRoutes() },
+];
+
+bootstrapApplication(AppComponent, {
+  providers: [
+    /* core, oauth, theme */
+    provideSettingManagementConfig(),
+    provideFeatureManagementConfig(), // adds the "Features" tab
+    provideRouter(routes),
+  ],
+});
+```
+
+That's the complete integration. Visit `/setting-management` and the page renders one tab per
+contributor — Email by default, Features (via feature-management), and any custom tabs you
+registered.
+
+## Design note — why a "registry" instead of contributor tokens?
+
+Identity / Tenant Management use *contributor tokens* (`IDENTITY_ENTITY_PROP_CONTRIBUTORS`,
+`TENANT_MANAGEMENT_TOOLBAR_ACTION_CONTRIBUTORS`, …) merged at route activation. Setting Management
+uses a runtime *service* (`SettingTabsService`) populated at app-init time. The reason: settings
+tabs come from many *unrelated* libraries (one tab per module), each of which already runs an
+app-initializer to register its routes / icons. Reusing the same lifecycle for "register my tab"
+keeps the surface symmetric and avoids requiring a host to assemble a contributor map by hand.

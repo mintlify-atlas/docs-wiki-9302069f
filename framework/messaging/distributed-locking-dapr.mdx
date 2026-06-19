@@ -1,0 +1,260 @@
+---
+title: "Dapr Distributed Locking"
+description: "Back ABP's IAbpDistributedLock with a Dapr distributed lock component via Volo.Abp.DistributedLocking.Dapr."
+sidebarTitle: "Dapr Locking"
+keywords: ["ABP", "Dapr", "distributed lock", "IAbpDistributedLock", "DaprAbpDistributedLock", "AbpDistributedLockDaprOptions"]
+---
+
+`Volo.Abp.DistributedLocking.Dapr` plugs Dapr's [distributed lock building block](https://docs.dapr.io/developing-applications/building-blocks/distributed-lock/distributed-lock-overview/) into the ABP `IAbpDistributedLock` abstraction. Once the module is referenced, every call to `IAbpDistributedLock.TryAcquireAsync` is delegated to a Dapr lock component (Redis, Postgres, …) configured in your Dapr sidecar.
+
+<Info>
+The Dapr distributed lock API is annotated as experimental in the .NET SDK (`DAPR_DISTRIBUTEDLOCK`). This module suppresses that warning internally so consumers do not need to disable it themselves.
+</Info>
+
+## Installation
+
+<Steps>
+  <Step title="Install the package">
+    ```bash
+    dotnet add package Volo.Abp.DistributedLocking.Dapr
+    ```
+  </Step>
+  <Step title="Depend on the module">
+    ```csharp
+    [DependsOn(typeof(AbpDistributedLockingDaprModule))]
+    public class MyModule : AbpModule { }
+    ```
+  </Step>
+  <Step title="Configure the store name">
+    Set the Dapr lock component name your sidecar will use — for example `lockstore` matching a `dapr/components/lockstore.yaml`.
+    ```csharp
+    Configure<AbpDistributedLockDaprOptions>(options =>
+    {
+        options.StoreName = "lockstore";
+    });
+    ```
+  </Step>
+</Steps>
+
+## `AbpDistributedLockingDaprModule`
+
+```csharp
+[DependsOn(
+    typeof(AbpDistributedLockingAbstractionsModule),
+    typeof(AbpDaprModule))]
+public class AbpDistributedLockingDaprModule : AbpModule
+{
+}
+```
+
+The module composes two existing modules:
+
+- `AbpDistributedLockingAbstractionsModule` — defines `IAbpDistributedLock` and `IDistributedLockKeyNormalizer`.
+- `AbpDaprModule` — provides `IAbpDaprClientFactory` and `AbpDaprOptions` (endpoints, API token).
+
+Adding it is enough: the `DaprAbpDistributedLock` class is decorated with `[Dependency(ReplaceServices = true)]`, so it transparently replaces the default `IAbpDistributedLock` registration.
+
+## Configuration
+
+### `AbpDistributedLockDaprOptions`
+
+```csharp
+public class AbpDistributedLockDaprOptions
+{
+    public string StoreName { get; set; } = default!;
+
+    public string? Owner { get; set; }
+
+    public TimeSpan DefaultExpirationTimeout { get; set; }
+
+    public AbpDistributedLockDaprOptions()
+    {
+        DefaultExpirationTimeout = TimeSpan.FromMinutes(2);
+    }
+}
+```
+
+| Property | Required | Default | Mapped to Dapr |
+| --- | --- | --- | --- |
+| `StoreName` | **Yes** | `null` | The `storeName` parameter of `DaprClient.Lock` — must match a Dapr lock component name. |
+| `Owner` | No | `null` → `Guid.NewGuid().ToString()` per call | The Dapr `lockOwner`. Set a stable value (e.g. `Environment.MachineName`) if you need lock ownership to survive restarts; leave `null` to generate a unique owner per acquire (safer for "best effort" leases). |
+| `DefaultExpirationTimeout` | No | 2 minutes | The TTL after which Dapr automatically releases the lock if the holder dies without disposing it. Pushed as `expiryInSeconds`. |
+
+<Warning>
+`StoreName` has no fallback. If it is left at its default `null`/empty value `TryAcquireAsync` will call Dapr with an invalid store name and fail. Always set it explicitly in your module.
+</Warning>
+
+### Dapr lock component (sidecar)
+
+A typical Redis‑backed component file:
+
+```yaml
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: lockstore
+spec:
+  type: lock.redis
+  version: v1
+  metadata:
+    - name: redisHost
+      value: redis:6379
+    - name: redisPassword
+      secretKeyRef:
+        name: redis-secret
+        key:  password
+```
+
+The `metadata.name` (`lockstore`) is the value you must put in `AbpDistributedLockDaprOptions.StoreName`.
+
+## `DaprAbpDistributedLock`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class DaprAbpDistributedLock : IAbpDistributedLock, ITransientDependency
+{
+    protected IAbpDaprClientFactory DaprClientFactory { get; }
+    protected AbpDistributedLockDaprOptions DistributedLockDaprOptions { get; }
+    protected IDistributedLockKeyNormalizer DistributedLockKeyNormalizer { get; }
+
+    public DaprAbpDistributedLock(
+        IAbpDaprClientFactory daprClientFactory,
+        IOptions<AbpDistributedLockDaprOptions> distributedLockDaprOptions,
+        IDistributedLockKeyNormalizer distributedLockKeyNormalizer)
+    {
+        DaprClientFactory = daprClientFactory;
+        DistributedLockKeyNormalizer = distributedLockKeyNormalizer;
+        DistributedLockDaprOptions = distributedLockDaprOptions.Value;
+    }
+
+    public async Task<IAbpDistributedLockHandle?> TryAcquireAsync(
+        string name,
+        TimeSpan timeout = default,
+        CancellationToken cancellationToken = default)
+    {
+        name = DistributedLockKeyNormalizer.NormalizeKey(name);
+
+        var daprClient = await DaprClientFactory.CreateAsync();
+        var lockResponse = await daprClient.Lock(
+            DistributedLockDaprOptions.StoreName,
+            name,
+            DistributedLockDaprOptions.Owner ?? Guid.NewGuid().ToString(),
+            (int)DistributedLockDaprOptions.DefaultExpirationTimeout.TotalSeconds,
+            cancellationToken);
+
+        if (lockResponse == null || !lockResponse.Success)
+        {
+            return null;
+        }
+
+        return new DaprAbpDistributedLockHandle(lockResponse);
+    }
+}
+```
+
+Key behaviors:
+
+- The `name` argument is normalized by `IDistributedLockKeyNormalizer` (applies the ABP prefix, sanitizes characters) before being sent to Dapr — this matches every other `IAbpDistributedLock` implementation.
+- The lock owner defaults to a fresh `Guid` per call when `Options.Owner` is unset, so retries from the same process behave like independent acquires.
+- The expiration timeout is **always** the configured `DefaultExpirationTimeout`. The `timeout` parameter passed to `TryAcquireAsync` (which other ABP lock providers use as a wait timeout) is **not** forwarded to Dapr — Dapr's `Lock` API returns immediately with `Success=false` if the lock is already held.
+
+## `DaprAbpDistributedLockHandle`
+
+```csharp
+public class DaprAbpDistributedLockHandle : IAbpDistributedLockHandle
+{
+    protected TryLockResponse LockResponse { get; }
+
+    public DaprAbpDistributedLockHandle(TryLockResponse lockResponse)
+    {
+        LockResponse = lockResponse;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await LockResponse.DisposeAsync();
+    }
+}
+```
+
+`TryLockResponse.DisposeAsync()` issues the matching Dapr `Unlock` RPC. Returning an `IAsyncDisposable` matches the `await using` pattern that every consumer of `IAbpDistributedLock` already uses.
+
+## Usage
+
+```csharp
+public class CatalogReindexer : ITransientDependency
+{
+    private readonly IAbpDistributedLock _lock;
+
+    public CatalogReindexer(IAbpDistributedLock distributedLock)
+    {
+        _lock = distributedLock;
+    }
+
+    public async Task ReindexAsync(CancellationToken cancellationToken)
+    {
+        await using var handle = await _lock.TryAcquireAsync(
+            name: "catalog-reindex",
+            cancellationToken: cancellationToken);
+
+        if (handle == null)
+        {
+            // Another instance is already running.
+            return;
+        }
+
+        // Critical section.
+        await DoReindexAsync(cancellationToken);
+    }
+}
+```
+
+```mermaid
+flowchart LR
+    Caller -->|TryAcquireAsync name, timeout| Lock[DaprAbpDistributedLock]
+    Lock -->|NormalizeKey| Norm[IDistributedLockKeyNormalizer]
+    Lock -->|CreateAsync| Fac[IAbpDaprClientFactory]
+    Fac --> DC[DaprClient]
+    Lock -->|Lock storeName, key, owner, ttl| DC
+    DC -->|Lock RPC| Sidecar[(Dapr Sidecar)]
+    Sidecar --> Store[(lock.redis / lock.postgres / …)]
+
+    Store -->|Success=true| Lock
+    Lock -->|new DaprAbpDistributedLockHandle| Handle[IAbpDistributedLockHandle]
+    Handle -.->|await using → DisposeAsync| DC
+    DC -->|Unlock RPC| Sidecar
+```
+
+## Behavior compared to other providers
+
+| Concern | Dapr | Redis (`Volo.Abp.DistributedLocking`) |
+| --- | --- | --- |
+| Wait `timeout` parameter | Ignored — returns immediately on contention | Honors `timeout` via retry loop |
+| Lock TTL | `AbpDistributedLockDaprOptions.DefaultExpirationTimeout` | Inferred from `LockTimeout` of the wrapped `DistributedLockProvider` |
+| Owner identity | `Options.Owner` or a per‑call `Guid` | Per‑process random identifier |
+| Underlying store | Anything Dapr supports as a `lock.*` component | Redis only |
+| Replacement service | Auto: `[Dependency(ReplaceServices = true)]` on `DaprAbpDistributedLock` | Auto: replaces the in‑memory default |
+
+<Note>
+Because the `timeout` argument is ignored, callers that need bounded waiting should wrap `TryAcquireAsync` in their own retry loop — for example using ABP's `IRetryStrategy` or a simple `Polly` policy.
+</Note>
+
+## Public API Summary
+
+| Type | Kind | Lifetime | Purpose |
+| --- | --- | --- | --- |
+| `AbpDistributedLockingDaprModule` | Module | — | Composes `AbpDistributedLockingAbstractionsModule` and `AbpDaprModule` |
+| `AbpDistributedLockDaprOptions` | Options | Singleton | `StoreName`, optional `Owner`, `DefaultExpirationTimeout` |
+| `DaprAbpDistributedLock` | Service | Transient (replaces `IAbpDistributedLock`) | Delegates `TryAcquireAsync` to `DaprClient.Lock` |
+| `DaprAbpDistributedLockHandle` | Handle | Per acquire | Wraps Dapr's `TryLockResponse` — disposing it calls `Unlock` |
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Dapr Integration" href="/framework/messaging/dapr-integration">
+    The base module providing `IAbpDaprClientFactory`, options and tokens.
+  </Card>
+  <Card title="RabbitMQ Integration" href="/framework/messaging/rabbitmq-integration">
+    Compare with on‑prem AMQP messaging primitives.
+  </Card>
+</CardGroup>

@@ -1,0 +1,221 @@
+---
+title: "Client Dapr"
+description: "Volo.Abp.Http.Client.Dapr routes every ABP HTTP client proxy request through the local Dapr sidecar via Dapr.InvocationHandler."
+sidebarTitle: "Client Dapr"
+keywords: ["ABP Dapr", "AbpHttpClientDaprModule", "AbpInvocationHandler", "service invocation"]
+---
+
+## Overview
+
+`Volo.Abp.Http.Client.Dapr` is a single-purpose adapter: it inserts Dapr's `InvocationHandler` into the named-`HttpClient` pipeline that ABP's client proxies use, so every outgoing proxy call is routed through the local Dapr sidecar via service invocation.
+
+Concretely, calling `_books.GetAsync(id)` no longer produces:
+
+```
+GET https://book-service.acme.com/api/app/books/123
+```
+
+It produces:
+
+```
+GET http://localhost:3500/v1.0/invoke/book-service/method/api/app/books/123
+```
+
+Dapr handles service discovery, retries, mTLS, observability, and access control — your application code never sees it.
+
+<Info>
+The package is intentionally minimal — Dapr's own `InvocationHandler` does all the heavy lifting. ABP only needs to ensure the handler is added to **every** named `HttpClient` that `AbpHttpClientModule` creates for proxies, and that the handler picks up ABP's `AbpDaprOptions.HttpEndpoint`.
+</Info>
+
+## Module Registration
+
+```csharp
+[DependsOn(
+    typeof(AbpHttpClientModule),
+    typeof(AbpDaprModule)
+)]
+public class AbpHttpClientDaprModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<AbpHttpClientBuilderOptions>(options =>
+        {
+            options.ProxyClientBuildActions.Add((_, clientBuilder) =>
+            {
+                clientBuilder.AddHttpMessageHandler<AbpInvocationHandler>();
+            });
+        });
+    }
+}
+```
+
+Two things to notice:
+
+1. The hook lives in `PreConfigureServices`, not `ConfigureServices`. `AbpHttpClientBuilderOptions` is read by `ServiceCollectionHttpClientProxyExtensions.AddHttpClientFactory` during proxy registration — so the registration has to happen earlier in the bootstrap pipeline.
+2. The action is added to `ProxyClientBuildActions` (i.e. an `Action<string, IHttpClientBuilder>`), so Dapr is wired for *every* proxy regardless of `RemoteServiceConfigurationName`. The `_` discards the remote-service name because Dapr's lookup is via the message URL, not the named-client.
+
+## `AbpInvocationHandler`
+
+```csharp
+public class AbpInvocationHandler : InvocationHandler, ITransientDependency
+{
+    public AbpInvocationHandler(IOptions<AbpDaprOptions> daprOptions)
+    {
+        if (!daprOptions.Value.HttpEndpoint.IsNullOrWhiteSpace())
+        {
+            DaprEndpoint = daprOptions.Value.HttpEndpoint!;
+        }
+    }
+}
+```
+
+`InvocationHandler` is Dapr's own `DelegatingHandler` (from `Dapr.Client`). It rewrites every outgoing request to point at `{DaprEndpoint}/v1.0/invoke/{appId}/method/{originalPath}`.
+
+ABP's subclass adds a single piece of behaviour: if `AbpDaprOptions.HttpEndpoint` is set, the Dapr sidecar URL is taken from there instead of Dapr's default (`DAPR_HTTP_PORT` env var). That lets you run the same image against a sidecar on a non-standard port, or point at a side-car-less proxy in tests.
+
+| Member | Inherited from | Purpose |
+| ------ | -------------- | ------- |
+| `DaprEndpoint` | `Dapr.InvocationHandler` | Base URL of the Dapr sidecar's HTTP API. Defaults to `http://localhost:3500`. |
+| `SendAsync(HttpRequestMessage, CancellationToken)` | `Dapr.InvocationHandler` (override of `DelegatingHandler`) | Rewrites the outgoing URL based on the original `Host` header. |
+| `Dispose` | `DelegatingHandler` | Standard. |
+
+## How the Routing Works
+
+When an ABP client proxy issues a request, `RemoteServiceConfiguration.BaseUrl` determines the host that ends up on the `HttpRequestMessage`. Dapr's `InvocationHandler` reads the request's `Host` (after `UriBuilder` has been applied) as the Dapr **app id** and forwards the call.
+
+So the convention is:
+
+| `RemoteServiceConfiguration.BaseUrl` | Dapr-rewritten URL |
+| ------------------------------------ | ------------------ |
+| `http://book-service` | `http://localhost:3500/v1.0/invoke/book-service/method/api/app/books/123` |
+| `http://book-service/api/app/` | `http://localhost:3500/v1.0/invoke/book-service/method/api/app/books/123` |
+
+i.e. you put the **Dapr app id as the host** in `BaseUrl`, and the rest of the URL is passed through as the method path. There is no DNS lookup — Dapr resolves the app id internally.
+
+## Bootstrap Example
+
+```csharp
+[DependsOn(
+    typeof(AbpHttpClientDaprModule),
+    typeof(BookServiceHttpApiClientModule)
+)]
+public class MyConsumerModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddHttpClientProxies(
+            typeof(BookServiceApplicationContractsModule).Assembly,
+            "BookService");
+    }
+}
+```
+
+`appsettings.json`:
+
+```json
+{
+  "RemoteServices": {
+    "BookService": { "BaseUrl": "http://book-service" }
+  },
+  "Dapr": {
+    "HttpEndpoint": "http://localhost:3500"
+  }
+}
+```
+
+That's all. Resolve `IBookAppService` and call methods exactly as before — Dapr is now in the middle.
+
+## Combining with `IRemoteServiceHttpClientAuthenticator`
+
+Dapr's invocation handler runs after ABP's authentication step (the authenticator mutates `request.Headers` before any `DelegatingHandler` sees the request), so:
+
+- Bearer tokens added by `IdentityModelRemoteServiceHttpClientAuthenticator` / `HttpContextIdentityModelRemoteServiceHttpClientAuthenticator` are preserved.
+- Correlation IDs, tenant IDs, culture, timezone — all already set by `ClientProxyBase.AddHeaders` — are forwarded.
+
+If you want Dapr to attach its own access-control token in addition, configure the `DAPR_API_TOKEN` environment variable (Dapr's `InvocationHandler` handles that automatically).
+
+## Combining with `IRemoteServiceConfigurationProvider`
+
+Because Dapr lookup happens at the `HttpClient` layer (post DNS), multi-tenant URL rewriting still works — `RemoteServiceConfigurationProvider` substitutes `{0}` against the current tenant *before* the request is created. Set a per-tenant Dapr app id like:
+
+```json
+"RemoteServices": {
+    "BookService": { "BaseUrl": "http://book-service-{0}" }
+}
+```
+
+and `acme` tenant's calls route to app id `book-service-acme` while `globex` tenant's calls hit `book-service-globex`.
+
+## When NOT to use this package
+
+- **Direct HTTP to a known DNS name.** If you don't need Dapr's discovery/observability/mTLS, leaving the package out keeps the request path shorter and lets you reuse standard `HttpClient` middleware (Polly, OpenTelemetry exporters, etc.).
+- **gRPC.** This package only wires the *HTTP* invocation handler. For Dapr gRPC service invocation, use Dapr's own `DaprClient.InvokeMethodGrpcAsync`.
+- **Static proxies in Blazor WASM.** Dapr's sidecar is a server-side concept; the WASM browser can't reach `localhost:3500`.
+
+## Layering and Order of Operations
+
+When a proxy call leaves the application, the `HttpClient` message-handler stack looks like this (top item runs first on the way out):
+
+```
+┌────────────────────────────────────────────────────┐
+│ 1. ClientProxyBase.RequestAsync                    │
+│    – builds URL, payload, headers                  │
+│    – invokes IRemoteServiceHttpClientAuthenticator │
+│    – invokes ProxyHttpClientPreSendActions         │
+├────────────────────────────────────────────────────┤
+│ 2. AbpInvocationHandler  (this package)            │
+│    – rewrites Uri → http://{daprEndpoint}/v1.0/... │
+│    – adds DAPR_API_TOKEN header if env-var set     │
+├────────────────────────────────────────────────────┤
+│ 3. Additional DelegatingHandlers                   │
+│    (Polly retry/circuit, OpenTelemetry, …)         │
+├────────────────────────────────────────────────────┤
+│ 4. Primary handler (HttpClientHandler)             │
+└────────────────────────────────────────────────────┘
+```
+
+Because Dapr's handler runs **after** `ClientProxyBase` has produced the request, the request is already fully populated (bearer token, correlation id, tenant id, culture, timezone, version) by the time Dapr rewrites the URL. This is the property that lets a Dapr-fronted call still satisfy ABP's downstream microservice expectations.
+
+## Inspecting the Effective Request
+
+If you need to confirm that Dapr is being addressed correctly, add a logging handler *after* `AbpInvocationHandler`:
+
+```csharp
+PreConfigure<AbpHttpClientBuilderOptions>(options =>
+{
+    options.ProxyClientBuildActions.Add((_, b) =>
+        b.AddHttpMessageHandler(() => new InspectionHandler()));
+});
+
+public class InspectionHandler : DelegatingHandler
+{
+    protected override async Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request, CancellationToken ct)
+    {
+        Console.WriteLine($"→ {request.Method} {request.RequestUri}");
+        return await base.SendAsync(request, ct);
+    }
+}
+```
+
+You should see lines like:
+
+```
+→ GET http://localhost:3500/v1.0/invoke/book-service/method/api/app/books/123
+```
+
+## Local Development Tips
+
+| Symptom | Cause | Fix |
+| ------- | ----- | --- |
+| `HttpRequestException: Connection refused` to `http://localhost:3500` | Sidecar not running | `dapr run --app-id myapp --dapr-http-port 3500 -- dotnet run` |
+| `403 Forbidden` from Dapr | `DAPR_API_TOKEN` mismatch | Ensure the value matches what's set on the sidecar. |
+| Trace context is missing on the downstream side | Dapr strips/replaces tracing headers | Configure Dapr's `tracing` component to use the same exporter as ABP's OpenTelemetry integration. |
+| `404 Not Found` from Dapr | `BaseUrl` host doesn't match a registered app id | Check `dapr list` — the host segment must equal an app-id Dapr knows about. |
+
+## See also
+
+- [HTTP Client](./http-client) — the proxy pipeline that this package extends.
+- [Remote Services](./remote-services) — the source of the `BaseUrl` Dapr uses as the app id.
+- [Client IdentityModel](./http-client-identitymodel) — bearer tokens added by the authenticator survive the Dapr rewrite untouched.
+- Dapr's [service invocation docs](https://docs.dapr.io/developing-applications/building-blocks/service-invocation/).

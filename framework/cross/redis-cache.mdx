@@ -1,0 +1,343 @@
+---
+title: "Volo.Abp.Caching.StackExchangeRedis"
+sidebarTitle: "Redis Cache"
+description: "Replaces the in-process IDistributedCache fallback with a StackExchange.Redis-backed implementation that supports batched GetMany/SetMany/RemoveMany operations."
+---
+
+## Purpose
+
+`Volo.Abp.Caching.StackExchangeRedis` is the production-grade backend for
+[`Volo.Abp.Caching`](./caching). It does three things:
+
+1. Adds the Microsoft `StackExchangeRedisCache` services (`AddStackExchangeRedisCache`).
+2. **Replaces** the registered `IDistributedCache` with `AbpRedisCache`, an `AbpRedisCache`
+   subclass of `RedisCache` that adds the `ICacheSupportsMultipleItems` batch interface using
+   Redis pipelining.
+3. Reads its configuration directly from `IConfiguration` (`Redis:IsEnabled`,
+   `Redis:Configuration`) — there is **no** dedicated `AbpStackExchangeRedisCacheOptions` class;
+   tuning happens through the standard `RedisCacheOptions`.
+
+The package consists of three files:
+
+| File | Role |
+| --- | --- |
+| `AbpCachingStackExchangeRedisModule` | The module — calls `AddStackExchangeRedisCache` and swaps the registered `IDistributedCache`. |
+| `AbpRedisCache` | A `RedisCache` subclass that exposes batched operations via reflection into Microsoft's internals. |
+| `AbpRedisExtensions` | Pipeline helpers (`HashMemberGetMany`, `HashMemberGetManyAsync`). |
+
+## Module wiring
+
+```csharp framework/src/Volo.Abp.Caching.StackExchangeRedis/Volo/Abp/Caching/StackExchangeRedis/AbpCachingStackExchangeRedisModule.cs
+[DependsOn(
+    typeof(AbpCachingModule)
+    )]
+public class AbpCachingStackExchangeRedisModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+
+        var redisEnabled = configuration["Redis:IsEnabled"];
+        if (string.IsNullOrEmpty(redisEnabled) || bool.Parse(redisEnabled))
+        {
+            context.Services.AddStackExchangeRedisCache(options =>
+            {
+                var redisConfiguration = configuration["Redis:Configuration"];
+                if (!redisConfiguration.IsNullOrEmpty())
+                {
+                    options.Configuration = redisConfiguration;
+                }
+            });
+
+            context.Services.Replace(
+                ServiceDescriptor.Singleton<IDistributedCache, AbpRedisCache>());
+        }
+    }
+}
+```
+
+| Config key | Effect |
+| --- | --- |
+| `Redis:IsEnabled` (default: `true` when unset) | When `false`, the module does **nothing** — the in-process `MemoryDistributedCache` from `AbpCachingModule` stays registered. Useful for tests. |
+| `Redis:Configuration` | Connection string passed straight to `RedisCacheOptions.Configuration` (e.g. `localhost:6379,abortConnect=false`). |
+
+Need more control (timeouts, retry policies, channel prefix, …)? Configure
+`RedisCacheOptions` directly **after** the module's `ConfigureServices`:
+
+```csharp
+[DependsOn(typeof(AbpCachingStackExchangeRedisModule))]
+public class MyModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.Configure<RedisCacheOptions>(o =>
+        {
+            o.InstanceName = "BookStore:";   // becomes the Redis-key prefix
+            o.ConfigurationOptions = new ConfigurationOptions
+            {
+                AbortOnConnectFail = false,
+                ConnectTimeout = 2000,
+                SyncTimeout    = 3000,
+            };
+            o.ConfigurationOptions.EndPoints.Add("redis-1.local", 6379);
+        });
+    }
+}
+```
+
+`InstanceName` becomes a Redis-side key prefix (different from ABP's
+`AbpDistributedCacheOptions.KeyPrefix` — see [`framework/cross/caching`](./caching)). The
+`AbpRedisCache` static constructor captures it as an `InstancePrefix` for batch operations.
+
+## `AbpRedisCache`
+
+```csharp framework/src/Volo.Abp.Caching.StackExchangeRedis/Volo/Abp/Caching/StackExchangeRedis/AbpRedisCache.cs
+[DisableConventionalRegistration]
+public class AbpRedisCache : RedisCache, ICacheSupportsMultipleItems
+{
+    protected readonly static string AbsoluteExpirationKey;
+    protected readonly static string SlidingExpirationKey;
+    protected readonly static string DataKey;
+    protected readonly static long NotPresent;
+    protected readonly static RedisValue[] HashMembersAbsoluteExpirationSlidingExpirationData;
+    protected readonly static RedisValue[] HashMembersAbsoluteExpirationSlidingExpiration;
+
+    protected readonly static FieldInfo RedisDatabaseField;
+    protected readonly static MethodInfo ConnectMethod;
+    protected readonly static MethodInfo ConnectAsyncMethod;
+    protected readonly static MethodInfo MapMetadataMethod;
+    protected readonly static MethodInfo GetAbsoluteExpirationMethod;
+    protected readonly static MethodInfo GetExpirationInSecondsMethod;
+    protected readonly static MethodInfo OnRedisErrorMethod;
+    protected readonly static MethodInfo RecycleMethodInfo;
+
+    protected RedisKey InstancePrefix { get; }
+    ...
+}
+```
+
+A few important details:
+
+- `[DisableConventionalRegistration]` opts it out of ABP's auto-registration; the module's
+  `Services.Replace(...)` call is the only place where `AbpRedisCache` is registered, ensuring
+  the existing `RedisCache` singleton is swapped instead of duplicated.
+- **The class reaches into Microsoft's internals via reflection** — `_cache`, `Connect`,
+  `ConnectAsync`, `MapMetadata`, `GetAbsoluteExpiration`, `GetExpirationInSeconds`,
+  `OnRedisError`, `Recycle`. These are private members of `RedisCache`; the static constructor
+  resolves them once at type load.
+- The reused `RedisValue[]` arrays (`HashMembersAbsoluteExpirationSlidingExpirationData` and
+  `HashMembersAbsoluteExpirationSlidingExpiration`) are the field names ABP needs to read from
+  each Redis hash — Microsoft stores each entry as a hash of `absexp`, `sldexp`, `data`.
+
+### Constructor
+
+```csharp framework/src/Volo.Abp.Caching.StackExchangeRedis/Volo/Abp/Caching/StackExchangeRedis/AbpRedisCache.cs
+public AbpRedisCache(IOptions<RedisCacheOptions> optionsAccessor)
+    : base(optionsAccessor)
+{
+    var instanceName = optionsAccessor.Value.InstanceName;
+    if (!string.IsNullOrEmpty(instanceName))
+    {
+        InstancePrefix = (RedisKey)Encoding.UTF8.GetBytes(instanceName);
+    }
+}
+```
+
+The constructor signature is identical to `RedisCache`'s, which is why `Services.Replace` can
+swap the implementation transparently.
+
+### Multi-key implementation
+
+`AbpRedisCache` implements every method of `ICacheSupportsMultipleItems`. The reads/refreshes
+both go through a shared helper that uses pipelining:
+
+```csharp framework/src/Volo.Abp.Caching.StackExchangeRedis/Volo/Abp/Caching/StackExchangeRedis/AbpRedisCache.cs
+public virtual byte[]?[] GetMany(IEnumerable<string> keys)
+{
+    keys = Check.NotNull(keys, nameof(keys));
+    return GetAndRefreshMany(keys, true);
+}
+
+public virtual async Task<byte[]?[]> GetManyAsync(
+    IEnumerable<string> keys, CancellationToken token = default)
+{
+    keys = Check.NotNull(keys, nameof(keys));
+    return await GetAndRefreshManyAsync(keys, true, token);
+}
+```
+
+`GetAndRefreshMany` (paraphrased — full source in the file) issues **one Redis `HGET` per
+key, pipelined**, then materializes `byte[]` payloads using the same `MapMetadata` private
+method the base class uses for the single-key path. Sliding expiration timestamps are
+refreshed at the same time when `getData` is `true`.
+
+The pipelining helper itself lives in `AbpRedisExtensions`:
+
+```csharp framework/src/Volo.Abp.Caching.StackExchangeRedis/Volo/Abp/Caching/StackExchangeRedis/AbpRedisExtensions.cs
+public static RedisValue[][] HashMemberGetMany(
+    this IDatabase cache, RedisKey[] keys, RedisValue[] fields)
+{
+    var tasks = new Task<RedisValue[]>[keys.Length];
+    var results = new RedisValue[keys.Length][];
+
+    for (var i = 0; i < keys.Length; i++)
+    {
+        tasks[i] = cache.HashGetAsync(keys[i], fields);
+    }
+
+    for (var i = 0; i < tasks.Length; i++)
+    {
+        results[i] = cache.Wait(tasks[i]);
+    }
+
+    return results;
+}
+
+public async static Task<RedisValue[][]> HashMemberGetManyAsync(
+    this IDatabase cache, RedisKey[] keys, RedisValue[] fields)
+{
+    var tasks = new Task<RedisValue[]>[keys.Length];
+    for (var i = 0; i < keys.Length; i++)
+        tasks[i] = cache.HashGetAsync(keys[i], fields);
+    return await Task.WhenAll(tasks);
+}
+```
+
+The pattern — start all `HashGetAsync` tasks, then `await Task.WhenAll` — lets the
+`StackExchange.Redis` `IDatabase` multiplexer pack many commands into a single round trip per
+endpoint.
+
+### Set / Refresh / Remove
+
+```csharp framework/src/Volo.Abp.Caching.StackExchangeRedis/Volo/Abp/Caching/StackExchangeRedis/AbpRedisCache.cs
+public virtual void SetMany(IEnumerable<KeyValuePair<string, byte[]>> items,
+    DistributedCacheEntryOptions options)
+{
+    var cache = Connect();
+    try
+    {
+        Task.WaitAll(PipelineSetMany(cache, items, options, out var leases));
+        foreach (var lease in leases) Recycle(lease);
+    }
+    catch (Exception ex) { OnRedisError(ex, cache); throw; }
+}
+
+public virtual async Task SetManyAsync(IEnumerable<KeyValuePair<string, byte[]>> items,
+    DistributedCacheEntryOptions options, CancellationToken token = default)
+{
+    token.ThrowIfCancellationRequested();
+    var cache = await ConnectAsync(token);
+    try
+    {
+        await Task.WhenAll(PipelineSetMany(cache, items, options, out var leases));
+        foreach (var lease in leases) Recycle(lease);
+    }
+    catch (Exception ex) { OnRedisError(ex, cache); throw; }
+}
+```
+
+`PipelineSetMany` builds one `HSET` (with `absexp`, `sldexp`, `data` fields) plus an optional
+`EXPIRE` per key — same shape as the base `RedisCache.SetAsync`. The buffers returned by
+`MemoryPool` are recycled via the inherited `Recycle` method to keep allocation pressure low.
+
+`RemoveMany` / `RemoveManyAsync` issue pipelined `DEL`s. `RefreshMany` / `RefreshManyAsync`
+reuse `GetAndRefreshMany(keys, getData: false)` so the sliding-expiration TTL is reset without
+materializing payloads.
+
+## How the typed cache uses it
+
+`DistributedCache<TCacheItem, TCacheKey>` from `Volo.Abp.Caching` detects the interface at
+runtime:
+
+```csharp framework/src/Volo.Abp.Caching/Volo/Abp/Caching/DistributedCache.cs
+var cacheSupportsMultipleItems = Cache as ICacheSupportsMultipleItems;
+if (cacheSupportsMultipleItems == null)
+{
+    result = GetManyFallback(keyArray, hideErrors, considerUow);
+}
+else
+{
+    ...
+    cachedBytes = cacheSupportsMultipleItems.GetMany(readKeys.Select(NormalizeKey));
+    ...
+}
+```
+
+So `IDistributedCache<BookCacheItem, Guid>.GetManyAsync(keys)` results in a **single pipelined
+round trip** to Redis when `AbpRedisCache` is registered, and degrades to a sequential loop
+otherwise. No code change on the consumer side.
+
+## End-to-end configuration
+
+```jsonc
+// appsettings.json
+{
+  "Redis": {
+    "IsEnabled": true,
+    "Configuration": "redis-1.local:6379,redis-2.local:6379,abortConnect=false,connectTimeout=2000"
+  }
+}
+```
+
+```csharp Program.cs
+public class BookStoreModule : AbpModule
+{
+    public override void OnApplicationInitialization(ApplicationInitializationContext context) { ... }
+}
+
+[DependsOn(
+    typeof(AbpCachingStackExchangeRedisModule),
+    typeof(BookStoreApplicationModule)
+)]
+public class BookStoreHttpApiHostModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpDistributedCacheOptions>(options =>
+        {
+            options.KeyPrefix = "BookStore:";
+        });
+    }
+}
+```
+
+The composed Redis key for tenant `8f1e…` looking up `BookCacheItem 42` becomes:
+
+```
+BookStore:t:8f1e...,c:BookStore.BookCache,k:42
+```
+
+- `BookStore:` from `RedisCacheOptions.InstanceName` (or `AbpDistributedCacheOptions.KeyPrefix`
+  — set whichever you prefer, they layer cleanly).
+- `t:8f1e...,c:BookStore.BookCache,k:42` from `DistributedCacheKeyNormalizer`.
+
+## When to disable
+
+`Redis:IsEnabled = false` is the recommended way to fall back to the in-process cache for
+**unit tests** and developer machines without a Redis instance:
+
+```jsonc
+// appsettings.Testing.json
+{ "Redis": { "IsEnabled": false } }
+```
+
+No code paths change — the `MemoryDistributedCache` registered by `AbpCachingModule` still
+implements `IDistributedCache`, but it does **not** implement `ICacheSupportsMultipleItems`,
+so the typed cache's `GetManyFallback` (sequential loop) takes over. That parity matters: any
+behavior you observe in production with Redis pipelining still behaves identically (just
+slower) on the in-memory cache.
+
+## Limitations
+
+<Info>
+`AbpRedisCache` depends on the private surface of `Microsoft.Extensions.Caching.StackExchangeRedis`
+(`_cache`, `Connect`, `MapMetadata`, …). When upgrading the package, ABP's static constructor
+will throw if any of those members are renamed or removed — pin both packages to compatible
+versions when you upgrade major versions.
+</Info>
+
+<Tip>
+The batched APIs are **per-endpoint**: when using a Redis cluster, `IDatabase.HashGetAsync`
+is automatically routed to the right shard per key, but pipelining only helps within each
+shard. If you batch 1000 keys across 4 shards, you get ~4 round trips, not 1.
+</Tip>

@@ -1,0 +1,378 @@
+---
+title: "Volo.Abp.AspNetCore.Mvc.UI.Bundling for MVC apps"
+sidebarTitle: "MVC Bundling"
+description: "BundleManager, MvcUiBundlerBase, the abp-script-bundle and abp-style-bundle tag helpers, and per-request resource deduplication that wires bundling into ASP.NET MVC."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Mvc.UI.Bundling` is the **MVC adapter** for the framework's bundling
+pipeline. It supplies:
+
+- A concrete [`BundleManager`](#bundlemanager) that maps the abstract `BundlingMode` against `IWebHostEnvironment`.
+- Concrete `IScriptBundler` and `IStyleBundler` implementations that read source files from `WebRootFileProvider` and feed them through the minifier.
+- Tag helpers — `<abp-script-bundle>`, `<abp-style-bundle>`, `<abp-script>`, `<abp-style>` — that render bundles into HTML.
+- Per-request deduplication via [`IWebRequestResources`](#iwebrequestresources).
+- Bootstrap-time global asset emission when `AbpBundlingGlobalAssetsOptions.Enabled` is set.
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreMvcUiBootstrapModule),
+    typeof(AbpAspNetCoreBundlingModule)
+)]
+public class AbpAspNetCoreMvcUiBundlingModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        if (!context.Services.IsDataMigrationEnvironment())
+        {
+            Configure<AbpMvcLibsOptions>(options => { options.CheckLibs = true; });
+        }
+    }
+
+    public async override Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+    {
+        var environment = context.GetEnvironmentOrNull();
+        if (environment != null)
+        {
+            environment.WebRootFileProvider = new CompositeFileProvider(
+                context.GetEnvironment().WebRootFileProvider,
+                context.ServiceProvider.GetRequiredService<IWebContentFileProvider>()
+            );
+        }
+
+        await InitialGlobalAssetsAsync(context);
+    }
+}
+```
+
+Two things happen on startup:
+
+1. **Composite file provider** — the host's `WebRootFileProvider` is wrapped so it can also serve files contributed by other modules via the virtual file system (this is how `/libs/bootstrap/...` is served without copying files at build time).
+2. **`CheckLibs` switch** — sets [`AbpMvcLibsOptions.CheckLibs = true`](/aspnetcore/bundling/bundling-core) so that requests will fail-fast with a friendly error page if `wwwroot/libs` is missing.
+
+## Public surface
+
+| Type | Kind | Lifetime | Role |
+| --- | --- | --- | --- |
+| `BundleManager` | class | Transient | Concrete `BundleManagerBase` for MVC. |
+| `MvcUiBundlerBase` | abstract | — | Reads source from `IWebHostEnvironment.WebRootFileProvider`. |
+| `ScriptBundler` | class | Transient | `IScriptBundler` — wraps each file with `;` newline, no CSS handling. |
+| `StyleBundler` | class | Transient | `IStyleBundler` — rewrites `url(...)` relative paths via `CssRelativePath.Adjust`. |
+| `IWebRequestResources` | interface | — | Per-request emitted-files registry. |
+| `WebRequestResources` | class | Scoped | Path-keyed `Dictionary<string, List<BundleFile>>`. |
+| `AbpScriptBundleTagHelper` | tag helper | Transient | `<abp-script-bundle name="..." defer />`. |
+| `AbpStyleBundleTagHelper` | tag helper | Transient | `<abp-style-bundle name="..." preload />`. |
+| `AbpScriptTagHelper` | tag helper | Transient | `<abp-script src="..." />` — single-file alias. |
+| `AbpStyleTagHelper` | tag helper | Transient | `<abp-style src="..." />` — single-file alias. |
+| `CachedBundleDynamicFileProvider` | class | Singleton | Wraps `IDynamicFileProvider` with an `InMemoryFileInfoCacheItem` per path. |
+| `BundleTagHelperItem` (+ `…FileItem`, `…ContributorTypeItem`) | data | — | DTOs used by the tag helper services. |
+
+## `BundleManager`
+
+```csharp
+public class BundleManager : BundleManagerBase, ITransientDependency
+{
+    protected IWebHostEnvironment HostingEnvironment { get; }
+    protected IWebRequestResources RequestResources { get; }
+
+    public override bool IsBundlingEnabled()
+    {
+        switch (Options.Mode)
+        {
+            case BundlingMode.None: return false;
+            case BundlingMode.Bundle:
+            case BundlingMode.BundleAndMinify: return true;
+            case BundlingMode.Auto: return !HostingEnvironment.IsDevelopment();
+            default: throw new AbpException($"Unhandled {nameof(BundlingMode)}: {Options.Mode}");
+        }
+    }
+
+    protected override bool IsMinficationEnabled()
+    {
+        switch (Options.Mode)
+        {
+            case BundlingMode.None:
+            case BundlingMode.Bundle: return false;
+            case BundlingMode.BundleAndMinify: return true;
+            case BundlingMode.Auto: return !HostingEnvironment.IsDevelopment();
+        }
+        throw new AbpException($"Unhandled {nameof(BundlingMode)}: {Options.Mode}");
+    }
+
+    protected override IFileProvider GetFileProvider() => HostingEnvironment.WebRootFileProvider;
+}
+```
+
+Both overrides of the pipeline hook into [`IWebRequestResources`](#iwebrequestresources):
+
+```csharp
+protected override async Task<List<BundleFile>> GetBundleFilesAsync(List<IBundleContributor> contributors)
+    => RequestResources.TryAdd(await base.GetBundleFilesAsync(contributors));
+
+protected override async Task<List<BundleFile>> GetDynamicResourcesAsync(List<IBundleContributor> contributors)
+    => RequestResources.TryAdd(await base.GetDynamicResourcesAsync(contributors));
+```
+
+The `TryAdd` call **strips files that were already emitted earlier in the same request**, so two `<abp-script-bundle>` tags that share dependencies do not render duplicate `<script>` tags.
+
+## `MvcUiBundlerBase`, `ScriptBundler`, `StyleBundler`
+
+`MvcUiBundlerBase` is a thin specialization of `BundlerBase` that resolves source files from `IWebHostEnvironment.WebRootFileProvider`:
+
+```csharp
+public abstract class MvcUiBundlerBase : BundlerBase
+{
+    protected IWebHostEnvironment WebHostingEnvironment { get; }
+
+    protected override IFileInfo FindFileInfo(string file)
+        => WebHostingEnvironment.WebRootFileProvider.GetFileInfo(file);
+}
+```
+
+`ScriptBundler` wraps each file's content so concatenated scripts don't run into ASI hazards:
+
+```csharp
+public class ScriptBundler : MvcUiBundlerBase, IScriptBundler
+{
+    public override string FileExtension => "js";
+
+    protected override string ProcessBeforeAddingToTheBundle(IBundlerContext context, string filePath, string fileContent)
+        => fileContent.EnsureEndsWith(';') + Environment.NewLine;
+}
+```
+
+`StyleBundler` rewrites every `url(...)` to remain valid when the file moves from `/libs/<pkg>/x.css` to `/wwwroot/__bundles/Global.<hash>.css`:
+
+```csharp
+public class StyleBundler : MvcUiBundlerBase, IStyleBundler
+{
+    public override string FileExtension => "css";
+
+    protected override string ProcessBeforeAddingToTheBundle(IBundlerContext context, string filePath, string fileContent)
+        => CssRelativePath.Adjust(
+            fileContent,
+            GetAbsolutePath(filePath),
+            GetAbsolutePath(context.BundleRelativePath));
+}
+```
+
+## Tag helpers
+
+### `<abp-script-bundle>` and `<abp-style-bundle>`
+
+```csharp
+public abstract class AbpBundleTagHelper<TTagHelper, TService>
+    : AbpTagHelper<TTagHelper, TService>, IBundleTagHelper
+{
+    public string? Name { get; set; }
+    public virtual string? GetNameOrNull() => Name;
+}
+
+[HtmlTargetElement("abp-script-bundle", TagStructure = TagStructure.NormalOrSelfClosing)]
+public class AbpScriptBundleTagHelper : AbpBundleTagHelper<AbpScriptBundleTagHelper, AbpScriptBundleTagHelperService>
+{
+    [HtmlAttributeName("defer")]
+    public bool Defer { get; set; }
+}
+
+[HtmlTargetElement("abp-style-bundle", TagStructure = TagStructure.NormalOrSelfClosing)]
+public class AbpStyleBundleTagHelper : AbpBundleTagHelper<AbpStyleBundleTagHelper, AbpStyleBundleTagHelperService>
+{
+    [HtmlAttributeName("preload")]
+    public bool Preload { get; set; }
+}
+```
+
+Usage:
+
+```cshtml
+<abp-script-bundle name="@StandardBundles.Scripts.Global" />
+<abp-style-bundle name="@StandardBundles.Styles.Global" preload="true" />
+```
+
+The bundle name is looked up in `AbpBundlingOptions.{Script,Style}Bundles`. If it does not
+exist, a child element can supply ad-hoc files:
+
+```cshtml
+<abp-script-bundle name="MyPageBundle">
+    <abp-script src="/scripts/Pages/Index.js" />
+    <abp-script type="typeof(JsTreeScriptContributor)" />
+</abp-script-bundle>
+```
+
+Both `BundleTagHelperFileItem` (raw path) and `BundleTagHelperContributorTypeItem`
+(contributor `Type`) participate; the service is `AbpTagHelperResourceService` which converts
+the children into a lazy bundle via `BundleConfigurationCollection.Configure(...)` if not
+already present, then defers to `IBundleManager` to materialize the output.
+
+### `<abp-script>` / `<abp-style>` (single file)
+
+```csharp
+[HtmlTargetElement("abp-script", TagStructure = TagStructure.NormalOrSelfClosing)]
+public class AbpScriptTagHelper : AbpBundleItemTagHelper<AbpScriptTagHelper, AbpScriptTagHelperService>
+{
+    [HtmlAttributeName("defer")] public bool Defer { get; set; }
+    protected override string GetFileExtension() => "js";
+}
+
+[HtmlTargetElement("abp-style", TagStructure = TagStructure.NormalOrSelfClosing)]
+public class AbpStyleTagHelper : AbpBundleItemTagHelper<AbpStyleTagHelper, AbpStyleTagHelperService>
+{
+    [HtmlAttributeName("preload")] public bool Preload { get; set; }
+    protected override string GetFileExtension() => "css";
+}
+```
+
+These are not bundles by themselves — they exist so views can declare a contributor type
+(or a single source file) without naming a bundle:
+
+```cshtml
+<abp-script type="typeof(BlockUiScriptContributor)" />
+```
+
+The tag helper service resolves the contributor, runs its `ConfigureBundle`, and emits the resulting `<script>` tags. The output participates in the same `IWebRequestResources` dedup table as named bundles.
+
+### `ScriptNonceTagHelper` and `ScriptTagHelper`
+
+A `ScriptNonceTagHelper` automatically applies an HTTP CSP nonce attribute to every `<script>` element when the request has one available (set by a third-party CSP middleware). The plain `ScriptTagHelper` is a `TagHelper` that targets `<script src>` and registers the file with `IWebRequestResources` so even hand-written `<script>` tags participate in deduplication.
+
+## `IWebRequestResources`
+
+```csharp
+public interface IWebRequestResources
+{
+    List<BundleFile> TryAdd(List<BundleFile> resources);
+}
+
+public class WebRequestResources : IWebRequestResources, IScopedDependency
+{
+    protected Dictionary<string, List<BundleFile>> Resources { get; }
+
+    public List<BundleFile> TryAdd(List<BundleFile> resources)
+    {
+        var path = HttpContextAccessor.HttpContext?.Request?.Path ?? "";
+
+        if (Resources.TryGetValue(path, out var res))
+        {
+            var resourceToBeAdded = resources.Except(res).ToList();
+            res.AddRange(resourceToBeAdded);
+            return resourceToBeAdded;
+        }
+
+        Resources.Add(path, resources);
+        return resources.ToList();
+    }
+}
+```
+
+The dictionary is **keyed by request path**, not by HTTP context. A single request can render multiple paths (think view components calling `_Layout.cshtml`); each gets its own dedup scope so a partial that the layout includes does not silently drop files the partial also wanted.
+
+`Except(...)` uses `BundleFile.Equals(BundleFile)` which compares only `FileName` — externals at different positions are still recognized as duplicates.
+
+## Bundling options integration
+
+Application authors configure `AbpBundlingOptions` like this:
+
+```csharp
+Configure<AbpBundlingOptions>(options =>
+{
+    options.Mode = BundlingMode.BundleAndMinify;
+
+    options.ScriptBundles
+        .Get(StandardBundles.Scripts.Global)
+        .AddContributors(typeof(MyAppGlobalScriptContributor));
+
+    options.StyleBundles.Add("MyPage", bundle =>
+    {
+        bundle.AddBaseBundles(StandardBundles.Styles.Global);
+        bundle.AddFiles("/styles/Pages/Index.css");
+    });
+
+    options.MinificationIgnoredFiles.Add("/libs/jquery/jquery.js");
+    options.DeferScripts.Add(StandardBundles.Scripts.Global);
+});
+```
+
+| Knob | What it does at runtime |
+| --- | --- |
+| `Mode` | Read by `BundleManager.IsBundlingEnabled` / `IsMinficationEnabled`. |
+| `ScriptBundles.Get(...).AddContributors(...)` | Appends to the contributor list of an existing (often theme-provided) bundle. |
+| `StyleBundles.Add("MyPage", b => …)` | Creates a new bundle, optionally inheriting another via `AddBaseBundles`. |
+| `MinificationIgnoredFiles` | Read by `BundlerBase` — the file is appended as-is even when bundling+minify is on. |
+| `DeferScriptsByDefault` / `DeferScripts` | Read by `AbpScriptBundleTagHelperService` to emit `defer` on the rendered `<script>`. |
+| `PreloadStylesByDefault` / `PreloadStyles` | Read by `AbpStyleBundleTagHelperService` to emit `<link rel="preload">`. |
+| `GlobalAssets.Enabled = true` | Triggers the boot-time `InitialGlobalAssetsAsync` to write `/wwwroot/global.js` and `/global.css`. |
+
+## Global assets
+
+When enabled at boot:
+
+```csharp
+protected virtual async Task InitialGlobalAssetsAsync(ApplicationInitializationContext context)
+{
+    var bundlingOptions = context.ServiceProvider.GetRequiredService<IOptions<AbpBundlingOptions>>().Value;
+    if (!bundlingOptions.GlobalAssets.Enabled) return;
+
+    var bundleManager = context.ServiceProvider.GetRequiredService<BundleManager>();
+
+    if (!bundlingOptions.GlobalAssets.GlobalStyleBundleName.IsNullOrWhiteSpace())
+    {
+        var styleFiles = await bundleManager.GetStyleBundleFilesAsync(bundlingOptions.GlobalAssets.GlobalStyleBundleName);
+        // concatenate every file's content (with CSS relative-path fix in dev) into a single string
+        // write it to /wwwroot/<CssFileName> via IDynamicFileProvider.AddOrUpdate(...)
+    }
+
+    if (!bundlingOptions.GlobalAssets.GlobalScriptBundleName.IsNullOrWhiteSpace())
+    {
+        var scriptFiles = await bundleManager.GetScriptBundleFilesAsync(bundlingOptions.GlobalAssets.GlobalScriptBundleName);
+        // same for JS, with EnsureEndsWith(';') guard between files
+    }
+}
+```
+
+Errors per file are logged but **do not throw**, so a missing optional file never crashes the host. The output is served from the same dynamic file provider as runtime bundles, but with a stable name (`/global.js`) so CDN caching policies can be applied.
+
+## `CachedBundleDynamicFileProvider`
+
+This wraps the framework's `IDynamicFileProvider`:
+
+- On first request to a bundle, the file content is loaded into memory and a long-lived
+  `IChangeToken` is created.
+- The same memory cache item is returned on subsequent requests; only invalidation flows
+  through the change token (which `BundleManagerBase` already triggers when source files
+  change).
+
+The net effect: the very first `GET /__bundles/Global.<hash>.js` after a cache-cold start
+re-runs the bundling pipeline; every subsequent request is a pure byte stream out of memory.
+
+<Tip>
+`CachedBundleDynamicFileProvider` is registered as a singleton. The actual response is still
+served by ASP.NET Core's static file middleware — the cached provider simply makes
+`GetFileInfo` cheap on the hot path.
+</Tip>
+
+## Working with `BundleConfigurationCollection`
+
+The `AbpBundlingOptions.ScriptBundles` / `StyleBundles` are
+[`BundleConfigurationCollection`](/aspnetcore/bundling/mvc-ui-bundling-abstractions)
+instances. The MVC manager calls `Get(bundleName)` which throws if the bundle was never
+declared — themes ensure the standard bundles (`Global`, `Modal`, etc.) exist by calling
+`Add` in their module's `ConfigureServices`, and downstream modules then use `Configure(...)`
+to add to them lazily:
+
+```csharp
+// In a module that depends on Theme.Shared:
+Configure<AbpBundlingOptions>(options =>
+{
+    options.ScriptBundles
+        .Configure(StandardBundles.Scripts.Global,           // lazy if not yet created
+            bundle => bundle.AddContributors(typeof(MyContributor)));
+});
+```
+
+`Configure(...)` queues the action in `_lazyBundleConfigurationActions` so it runs even when
+the bundle's `Add(...)` is called later by a different module — order-independence is
+the whole reason this API exists.

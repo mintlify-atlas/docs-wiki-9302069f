@@ -1,0 +1,252 @@
+---
+title: "Components Server — Blazor Server Host Module"
+sidebarTitle: "Components Server"
+description: "Volo.Abp.AspNetCore.Components.Server: registers ServerSideBlazor, maps the Blazor circuit endpoint, ignores _blazor in UoW and Auditing, and ships server-only services like the lookup API request service and configuration cache reset."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Components.Server` is the **Blazor Server host module**. It glues the
+[`Components.Web`](/aspnetcore/components/components-web) services into the ASP.NET Core
+pipeline, calls `AddServerSideBlazor`, maps the `_blazor` SignalR endpoint, configures the
+fallback to `_Host`, and registers server-only implementations of the abstractions defined
+upstream.
+
+The module is host-only — application code typically depends on
+[`*.Server.Theming`](/aspnetcore/components/components-server-theming), which in turn depends on
+this one.
+
+Source:
+[`framework/src/Volo.Abp.AspNetCore.Components.Server/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Components.Server).
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpHttpClientModule),
+    typeof(AbpAspNetCoreComponentsWebModule),
+    typeof(AbpAspNetCoreSignalRModule),
+    typeof(AbpEventBusModule),
+    typeof(AbpAspNetCoreMvcContractsModule)
+)]
+public class AbpAspNetCoreComponentsServerModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddHttpClient(nameof(BlazorServerLookupApiRequestService))
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+            {
+                AutomaticDecompression = DecompressionMethods.All
+            });
+
+        var serverSideBlazorBuilder = context.Services.AddServerSideBlazor(options =>
+        {
+            if (context.Services.GetHostingEnvironment().IsDevelopment())
+            {
+                options.DetailedErrors = true;
+            }
+        });
+        context.Services.ExecutePreConfiguredActions(serverSideBlazorBuilder);
+
+        Configure<AbpAspNetCoreUnitOfWorkOptions>(options =>
+        {
+            options.IgnoredUrls.AddIfNotContains("/_blazor");
+        });
+
+        Configure<AbpAspNetCoreAuditingOptions>(options =>
+        {
+            options.IgnoredUrls.AddIfNotContains("/_blazor");
+        });
+
+        if (!context.Services.ExecutePreConfiguredActions<AbpAspNetCoreComponentsWebOptions>().IsBlazorWebApp)
+        {
+            var preConfigureActions = context.Services.GetPreConfigureActions<HttpConnectionDispatcherOptions>();
+            Configure<AbpEndpointRouterOptions>(options =>
+            {
+                options.EndpointConfigureActions.Add(endpointContext =>
+                {
+                    endpointContext.Endpoints.MapBlazorHub(httpConnectionDispatcherOptions =>
+                        preConfigureActions.Configure(httpConnectionDispatcherOptions));
+                    endpointContext.Endpoints.MapFallbackToPage("/_Host");
+                });
+            });
+        }
+    }
+}
+```
+
+### What this does, in order
+
+| Step | Description |
+| --- | --- |
+| **Lookup HTTP client** | Registers a named `HttpClient` for `BlazorServerLookupApiRequestService` with automatic decompression for the Lookup-property remote calls. |
+| **`AddServerSideBlazor`** | Calls the Microsoft extension; auto-enables `DetailedErrors` when `IHostEnvironment.IsDevelopment()`. |
+| **PreConfigure for SSB** | Lets other modules call `PreConfigure<IServerSideBlazorBuilder>(b => b.AddCircuitOptions(...))` and have it executed against the actual builder. |
+| **UoW skip** | Adds `/_blazor` to `AbpAspNetCoreUnitOfWorkOptions.IgnoredUrls` — Unit-of-Work middleware must not wrap SignalR's persistent connection. |
+| **Auditing skip** | Same for auditing — we don't want a database row per long-poll. |
+| **Map Blazor Hub** | When the host is **not** a Blazor Web App (`IsBlazorWebApp == false`), the legacy Server topology applies: map `/_blazor` and fall back to `/_Host`. |
+| **PreConfigure HTTP connection options** | Allows e.g. tuning `MaximumReceiveMessageSize` from another module: `PreConfigure<HttpConnectionDispatcherOptions>(o => o.ApplicationMaxBufferSize = ...)`. |
+
+When `AbpAspNetCoreComponentsWebOptions.IsBlazorWebApp == true`, none of the endpoint mapping
+happens here — the Blazor Web App project takes care of that with `MapRazorComponents<App>()`.
+
+## Server-only services
+
+| Type | Replaces | Role |
+| --- | --- | --- |
+| `BlazorServerCurrentApplicationConfigurationCacheResetService` | `NullCurrentApplicationConfigurationCacheResetService` | Publishes a `CurrentApplicationConfigurationCacheResetEventData` on the **local event bus** so every active circuit refreshes its cached configuration. |
+| `BlazorServerLookupApiRequestService` | `ILookupApiRequestService` | Uses `IHttpContextAccessor` to forward all request headers to the lookup endpoint, supporting cookie-based auth in non-tiered deployments and OIDC bearer in tiered deployments. |
+
+### `BlazorServerCurrentApplicationConfigurationCacheResetService`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class BlazorServerCurrentApplicationConfigurationCacheResetService :
+    ICurrentApplicationConfigurationCacheResetService,
+    ITransientDependency
+{
+    public async Task ResetAsync(Guid? userId = null)
+        => await _localEventBus.PublishAsync(new CurrentApplicationConfigurationCacheResetEventData(userId));
+}
+```
+
+This integrates with `ApplicationConfigurationChangedService` (in
+[`Components.Web/Security`](/aspnetcore/components/components-web)) — when an admin grants a new
+permission, the application service calls `IDistributedEventBus.PublishAsync` followed by
+`ICurrentApplicationConfigurationCacheResetService.ResetAsync(userId)`; the Blazor Server circuit
+that owns `userId` picks up the local event and reloads its cached configuration so the new menu
+item / permission appears immediately without a hard reload.
+
+### `BlazorServerLookupApiRequestService`
+
+```csharp
+public async Task<string> SendAsync(string url)
+{
+    var client = HttpClientFactory.CreateClient(nameof(BlazorServerLookupApiRequestService));
+    var requestMessage = new HttpRequestMessage(HttpMethod.Get, url);
+
+    var uri = new Uri(url, UriKind.RelativeOrAbsolute);
+    if (!uri.IsAbsoluteUri)
+    {
+        var remoteServiceConfig = await RemoteServiceConfigurationProvider
+            .GetConfigurationOrDefaultOrNullAsync("Default");
+
+        if (remoteServiceConfig != null)
+        {
+            // Blazor *tiered* mode — call out to the API host via OIDC bearer
+            client.BaseAddress = new Uri(remoteServiceConfig.BaseUrl);
+            AddHeaders(requestMessage);
+            await HttpClientAuthenticator.Authenticate(new RemoteServiceHttpClientAuthenticateContext(...));
+        }
+        else
+        {
+            // Blazor *server* mode — same-process, forward all headers (incl. cookie auth)
+            client.BaseAddress = new Uri(NavigationManager.BaseUri);
+            foreach (var header in HttpContextAccessor.HttpContext!.Request.Headers)
+                requestMessage.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray());
+        }
+    }
+
+    var response = await client.SendAsync(requestMessage);
+    return await response.Content.ReadAsStringAsync();
+}
+```
+
+### `AddHeaders`
+
+```csharp
+protected virtual void AddHeaders(HttpRequestMessage requestMessage)
+{
+    if (CurrentTenant.Id.HasValue)
+        requestMessage.Headers.Add(TenantResolverConsts.DefaultTenantKey, CurrentTenant.Id.Value.ToString());
+
+    var currentCulture = CultureInfo.CurrentUICulture.Name ?? CultureInfo.CurrentCulture.Name;
+    if (!currentCulture.IsNullOrEmpty())
+        requestMessage.Headers.AcceptLanguage.Add(new(currentCulture));
+}
+```
+
+The tenant ID and culture are forwarded as well so the API host resolves the same tenant and
+applies the same localization.
+
+## Cookie authentication extension
+
+```csharp
+public static class CookieAuthenticationOptionsExtensions
+{
+    public static CookieOptions IntrospectAccessToken(this CookieAuthenticationOptions options,
+        string oidcAuthenticationScheme = "oidc")
+    {
+        options.Events.OnValidatePrincipal = async principalContext =>
+        {
+            if (principalContext.Principal?.Identity == null || !principalContext.Principal.Identity.IsAuthenticated)
+                return;
+
+            var accessToken = principalContext.Properties.GetTokenValue("access_token");
+            if (!accessToken.IsNullOrWhiteSpace())
+            {
+                var openIdConnectOptions = await GetOpenIdConnectOptions(principalContext, oidcAuthenticationScheme);
+                var response = await openIdConnectOptions.Backchannel.IntrospectTokenAsync(new TokenIntrospectionRequest
+                {
+                    Address = openIdConnectOptions.Configuration?.IntrospectionEndpoint
+                              ?? openIdConnectOptions.Authority!.EnsureEndsWith('/') + "connect/introspect",
+                    ClientId = openIdConnectOptions.ClientId!,
+                    ClientSecret = openIdConnectOptions.ClientSecret,
+                    Token = accessToken
+                });
+                // ... reject the principal if !response.IsActive
+            }
+        };
+        return options;
+    }
+}
+```
+
+Tiered Blazor Server applications call this from `AddAuthentication().AddCookie(o => o.IntrospectAccessToken("oidc"))`. Every cookie-protected page hit re-introspects the access token against the auth server and signs the user out if it has been revoked — closing the gap between **distributed** OAuth revocation and the **stateful** Blazor circuit.
+
+## Lifecycle
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant H as ASP.NET Core
+    participant C as Blazor Circuit
+    participant E as ILocalEventBus
+    B->>H: GET /counter
+    H->>H: AbpEndpointRouterOptions: MapFallbackToPage("/_Host")
+    H->>B: HTML shell + _blazor.js
+    B->>H: WebSocket /_blazor
+    H->>C: Create Circuit (skips UoW + Auditing per IgnoredUrls)
+    C->>C: AbpComponentBase.OnInitializedAsync resolves services
+    Note over C: Admin grants permission → ResetAsync(userId)
+    H->>E: Publish CurrentApplicationConfigurationCacheResetEventData
+    E->>C: Local event handler invalidates AbpComponentsClaimsCache
+    C->>B: Re-render header, menu, etc.
+```
+
+## Tiered vs. non-tiered
+
+| Concern | Blazor Server (single-host) | Blazor Server (tiered) |
+| --- | --- | --- |
+| API location | In-process | Remote host |
+| `BlazorServerLookupApiRequestService` | Forwards `HttpContext` headers | Uses OIDC bearer via `IRemoteServiceHttpClientAuthenticator` |
+| Auth | Cookie | Cookie + remote bearer (use `IntrospectAccessToken`) |
+| Endpoint mapping | Done by this module (`MapBlazorHub` + fallback `/_Host`) | Same |
+| Configuration reset | Via `ILocalEventBus` | Via `IDistributedEventBus` + this local fan-out |
+
+## Next steps
+
+<CardGroup cols={2}>
+<Card title="Server Theming" icon="palette" href="/aspnetcore/components/components-server-theming">
+`BlazorServerComponentBundleManager`, `Blazor.Global` bundle definitions and contributors.
+</Card>
+<Card title="Components Web" icon="globe" href="/aspnetcore/components/components-web">
+The shared layer this module builds on.
+</Card>
+<Card title="Components Core" icon="layer-group" href="/aspnetcore/components/components-core">
+`AbpComponentBase`, service contracts.
+</Card>
+<Card title="Blazorise UI" icon="grid" href="/aspnetcore/components/blazorise-ui">
+The UI library themes use to render server-rendered components.
+</Card>
+</CardGroup>

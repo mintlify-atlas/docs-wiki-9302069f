@@ -1,0 +1,300 @@
+---
+title: "Identity Web (MVC) UI"
+sidebarTitle: "Web UI"
+description: "Reference for Volo.Abp.Identity.Web — Razor Pages under Pages/Identity/Users and Pages/Identity/Roles, AbpIdentityWebModule, AbpIdentityWebMainMenuContributor and page-toolbar configuration."
+---
+
+The **`Volo.Abp.Identity.Web`** package ships the **MVC / Razor Pages** administration UI for the Identity module. It plugs into the *Administration → Identity Management* menu, exposes the `Users` and `Roles` management pages, and wires the dynamic page-toolbars that the LeptonX (and any other ABP-compatible) theme picks up.
+
+```csharp
+[DependsOn(typeof(AbpIdentityApplicationContractsModule))]
+[DependsOn(typeof(AbpMapperlyModule))]
+[DependsOn(typeof(AbpPermissionManagementWebModule))]
+[DependsOn(typeof(AbpAspNetCoreMvcUiThemeSharedModule))]
+public class AbpIdentityWebModule : AbpModule { /* ... */ }
+```
+
+Note that the Web module depends only on **`Volo.Abp.Identity.Application.Contracts`**, not on the Application implementation — that is what enables the Razor Pages to work *equally well* in a monolithic deployment (resolves the in-proc app service) or a tiered deployment (resolves the [HTTP API client proxy](./identity-http-api-client.mdx)).
+
+## Module wiring highlights
+
+### Razor Pages authorization
+
+Every page is bound to an `IdentityPermissions` value via `RazorPagesOptions.Conventions.AuthorizePage` so the framework's `AuthorizationFilter` short-circuits unauthorized navigation:
+
+```csharp
+Configure<RazorPagesOptions>(options =>
+{
+    options.Conventions.AuthorizePage("/Identity/Users/Index",       IdentityPermissions.Users.Default);
+    options.Conventions.AuthorizePage("/Identity/Users/CreateModal", IdentityPermissions.Users.Create);
+    options.Conventions.AuthorizePage("/Identity/Users/EditModal",   IdentityPermissions.Users.Update);
+    options.Conventions.AuthorizePage("/Identity/Roles/Index",       IdentityPermissions.Roles.Default);
+    options.Conventions.AuthorizePage("/Identity/Roles/CreateModal", IdentityPermissions.Roles.Create);
+    options.Conventions.AuthorizePage("/Identity/Roles/EditModal",   IdentityPermissions.Roles.Update);
+});
+```
+
+### Page toolbars
+
+The "+ New User" / "+ New Role" buttons that appear in the LeptonX page header are not hard-coded into the views — they are added via `AbpPageToolbarOptions` so other modules and the AbpStudio Studio extension can extend them:
+
+```csharp
+Configure<AbpPageToolbarOptions>(options =>
+{
+    options.Configure<Pages.Identity.Users.IndexModel>(toolbar =>
+    {
+        toolbar.AddButton(
+            LocalizableString.Create<IdentityResource>("NewUser"),
+            icon:               "plus",
+            name:               "CreateUser",
+            requiredPolicyName: IdentityPermissions.Users.Create);
+    });
+
+    options.Configure<Pages.Identity.Roles.IndexModel>(toolbar =>
+    {
+        toolbar.AddButton(
+            LocalizableString.Create<IdentityResource>("NewRole"),
+            icon:               "plus",
+            name:               "CreateRole",
+            requiredPolicyName: IdentityPermissions.Roles.Create);
+    });
+});
+```
+
+### Dynamic JavaScript proxies
+
+The module **disables** the dynamic JavaScript proxy generation for the `identity` module so the proxy script only ships static methods — the dynamic discovery happens once at build time:
+
+```csharp
+Configure<DynamicJavaScriptProxyOptions>(options =>
+{
+    options.DisableModule(IdentityRemoteServiceConsts.ModuleName);
+});
+```
+
+## Menu — `AbpIdentityWebMainMenuContributor`
+
+The contributor adds a single menu group to the *Administration* main menu and two child items wired to the corresponding permissions:
+
+```csharp
+public class AbpIdentityWebMainMenuContributor : IMenuContributor
+{
+    public virtual Task ConfigureMenuAsync(MenuConfigurationContext context)
+    {
+        if (context.Menu.Name != StandardMenus.Main) return Task.CompletedTask;
+
+        var l = context.GetLocalizer<IdentityResource>();
+
+        var identityMenuItem = new ApplicationMenuItem(
+            IdentityMenuNames.GroupName,
+            l["Menu:IdentityManagement"],
+            icon: "fa fa-id-card-o");
+
+        identityMenuItem.AddItem(
+            new ApplicationMenuItem(IdentityMenuNames.Roles, l["Roles"], url: "~/Identity/Roles")
+                .RequirePermissions(IdentityPermissions.Roles.Default));
+
+        identityMenuItem.AddItem(
+            new ApplicationMenuItem(IdentityMenuNames.Users, l["Users"], url: "~/Identity/Users")
+                .RequirePermissions(IdentityPermissions.Users.Default));
+
+        context.Menu.GetAdministration().AddItem(identityMenuItem);
+        return Task.CompletedTask;
+    }
+}
+```
+
+`IdentityMenuNames` provides the canonical constants used to reach the menu items from theme code or to override them in a tenant module:
+
+```csharp
+public class IdentityMenuNames
+{
+    public const string GroupName = "AbpIdentity";
+    public const string Roles     = GroupName + ".Roles";
+    public const string Users     = GroupName + ".Users";
+}
+```
+
+## Razor Pages
+
+All page models inherit from `IdentityPageModel : AbpPageModel`:
+
+```csharp
+public abstract class IdentityPageModel : AbpPageModel
+{
+    protected IdentityPageModel()
+    {
+        ObjectMapperContext = typeof(AbpIdentityWebModule);
+    }
+}
+```
+
+Setting `ObjectMapperContext = typeof(AbpIdentityWebModule)` is what makes `ObjectMapper.Map<IdentityUserDto, EditModalModel.UserInfoViewModel>(...)` find the Mapperly profile registered by this module (see `AbpIdentityWebMappers`).
+
+### Page map
+
+| Page | URL | Type | Permission | Purpose |
+| --- | --- | --- | --- | --- |
+| `Pages/Identity/Users/Index.cshtml` | `/Identity/Users` | List | `AbpIdentity.Users` | Server-rendered shell that loads the user table via the JS proxies. |
+| `Pages/Identity/Users/CreateModal.cshtml` | `/Identity/Users/CreateModal` | Modal | `AbpIdentity.Users.Create` | User-creation modal (`OnGet` / `OnPost`). |
+| `Pages/Identity/Users/EditModal.cshtml` | `/Identity/Users/EditModal/{id}` | Modal | `AbpIdentity.Users.Update` | User-edit modal. |
+| `Pages/Identity/Roles/Index.cshtml` | `/Identity/Roles` | List | `AbpIdentity.Roles` | Role table shell. |
+| `Pages/Identity/Roles/CreateModal.cshtml` | `/Identity/Roles/CreateModal` | Modal | `AbpIdentity.Roles.Create` | Role-creation modal. |
+| `Pages/Identity/Roles/EditModal.cshtml` | `/Identity/Roles/EditModal/{id}` | Modal | `AbpIdentity.Roles.Update` | Role-edit modal. |
+
+### `Users/Index.cshtml.cs`
+
+The list page is intentionally minimal — the table is rendered client-side by `index.js` calling the dynamic JS proxy for `IIdentityUserAppService`:
+
+```csharp
+public class IndexModel : IdentityPageModel
+{
+    public virtual Task<IActionResult> OnGetAsync()  => Task.FromResult<IActionResult>(Page());
+    public virtual Task<IActionResult> OnPostAsync() => Task.FromResult<IActionResult>(Page());
+}
+```
+
+### `Users/CreateModal.cshtml.cs`
+
+The modal **does** do work — it loads the assignable roles, builds a view model and posts back through the app service:
+
+```csharp
+public class CreateModalModel : IdentityPageModel
+{
+    [BindProperty] public UserInfoViewModel UserInfo { get; set; }
+    [BindProperty] public AssignedRoleViewModel[] Roles { get; set; }
+
+    protected IIdentityUserAppService IdentityUserAppService { get; }
+
+    public CreateModalModel(IIdentityUserAppService identityUserAppService)
+        => IdentityUserAppService = identityUserAppService;
+
+    public virtual async Task<IActionResult> OnGetAsync()
+    {
+        UserInfo = new UserInfoViewModel();
+
+        var roleDtoList = (await IdentityUserAppService.GetAssignableRolesAsync()).Items;
+
+        Roles = ObjectMapper.Map<IReadOnlyList<IdentityRoleDto>, AssignedRoleViewModel[]>(roleDtoList);
+
+        foreach (var role in Roles)
+            role.IsAssigned = role.IsDefault;       // pre-check default roles
+
+        return Page();
+    }
+
+    public virtual async Task<NoContentResult> OnPostAsync()
+    {
+        ValidateModel();
+        var input = ObjectMapper.Map<UserInfoViewModel, IdentityUserCreateDto>(UserInfo);
+        input.RoleNames = Roles.Where(r => r.IsAssigned).Select(r => r.Name).ToArray();
+        await IdentityUserAppService.CreateAsync(input);
+        return NoContent();
+    }
+
+    public class UserInfoViewModel : ExtensibleObject
+    {
+        [Required]
+        [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxUserNameLength))]
+        public string UserName { get; set; }
+        // ... Name, Surname, Email, Password, PhoneNumber, IsActive, LockoutEnabled, RoleNames ...
+    }
+
+    public class AssignedRoleViewModel
+    {
+        public Guid Id { get; set; }
+        public string Name { get; set; }
+        public bool IsAssigned { get; set; }
+        public bool IsDefault { get; set; }
+    }
+}
+```
+
+`UserInfoViewModel` derives from `ExtensibleObject`, so when a developer adds a custom user property via `ObjectExtensionManager` it shows up on the create-user modal automatically — no Razor changes required. This is also the type referenced by the **`createFormTypes`** entry in `PostConfigureServices`:
+
+```csharp
+ModuleExtensionConfigurationHelper.ApplyEntityConfigurationToUi(
+    IdentityModuleExtensionConsts.ModuleName,
+    IdentityModuleExtensionConsts.EntityNames.User,
+    createFormTypes: new[] { typeof(Pages.Identity.Users.CreateModalModel.UserInfoViewModel) },
+    editFormTypes:   new[] { typeof(Pages.Identity.Users.EditModalModel.UserInfoViewModel) });
+```
+
+### `Users/EditModal.cshtml.cs`
+
+The edit page loads the user, the assignable roles **only if the caller has `Users.ManageRoles`**, and exposes the audit fields (`CreatedBy`, `ModifiedBy`):
+
+```csharp
+public class EditModalModel : IdentityPageModel
+{
+    [BindProperty] public UserInfoViewModel UserInfo { get; set; }
+    [BindProperty] public AssignedRoleViewModel[] Roles { get; set; }
+    public DetailViewModel Detail { get; set; }
+    public bool IsEditCurrentUser { get; set; }
+
+    protected IIdentityUserAppService IdentityUserAppService { get; }
+    protected IPermissionChecker PermissionChecker { get; }
+
+    public virtual async Task<IActionResult> OnGetAsync(Guid id)
+    {
+        var user = await IdentityUserAppService.GetAsync(id);
+        UserInfo = ObjectMapper.Map<IdentityUserDto, UserInfoViewModel>(user);
+
+        if (await PermissionChecker.IsGrantedAsync(IdentityPermissions.Users.ManageRoles))
+        {
+            Roles = ObjectMapper.Map<IReadOnlyList<IdentityRoleDto>, AssignedRoleViewModel[]>(
+                (await IdentityUserAppService.GetAssignableRolesAsync()).Items);
+        }
+
+        IsEditCurrentUser = CurrentUser.Id == id;
+        // ... role assignment + audit ...
+        return Page();
+    }
+}
+```
+
+`IsEditCurrentUser` flips the *Delete* button off in the view, supporting the `UserSelfDeletion` business rule (the corresponding `BusinessException` is only the back-stop).
+
+### Roles pages
+
+`Roles/CreateModal.cshtml.cs` and `Roles/EditModal.cshtml.cs` mirror the users modals — they bind a `RoleInfoModel` view model, call `IIdentityRoleAppService.CreateAsync` / `UpdateAsync`. `Roles/Index.cshtml.cs` is again a server-rendered shell wrapping the JS table.
+
+## Object-extension wiring
+
+`PostConfigureServices` registers the Web view models for the **create** and **edit** forms of both `User` and `Role` so the [`ObjectExtensionManager`](https://docs.abp.io/en/abp/latest/Module-Entity-Extensions) can inject any custom properties:
+
+```csharp
+ModuleExtensionConfigurationHelper.ApplyEntityConfigurationToUi(
+    IdentityModuleExtensionConsts.ModuleName,
+    IdentityModuleExtensionConsts.EntityNames.Role,
+    createFormTypes: new[] { typeof(Pages.Identity.Roles.CreateModalModel.RoleInfoModel) },
+    editFormTypes:   new[] { typeof(Pages.Identity.Roles.EditModalModel.RoleInfoModel) });
+
+ModuleExtensionConfigurationHelper.ApplyEntityConfigurationToUi(
+    IdentityModuleExtensionConsts.ModuleName,
+    IdentityModuleExtensionConsts.EntityNames.User,
+    createFormTypes: new[] { typeof(Pages.Identity.Users.CreateModalModel.UserInfoViewModel) },
+    editFormTypes:   new[] { typeof(Pages.Identity.Users.EditModalModel.UserInfoViewModel) });
+```
+
+Add a property in your `Program.cs` (or a module's `ConfigureServices`):
+
+```csharp
+ObjectExtensionManager.Instance.Modules()
+    .ConfigureIdentity(identity =>
+    {
+        identity.ConfigureUser(user =>
+        {
+            user.AddOrUpdateProperty<string>("Department",
+                p => { p.Attributes.Add(new RequiredAttribute()); });
+        });
+    });
+```
+
+…and `Department` will appear on both the create and edit modals with full validation and value persistence.
+
+## Localization
+
+`AbpIdentityWebModule` does **not** add a localisation resource — it reuses the `IdentityResource` declared in `Volo.Abp.Identity.Domain.Shared` and adds `AbpUiResource` as a base type via `PreConfigure<AbpMvcDataAnnotationsLocalizationOptions>`. This is what makes `[Display(Name = "RoleName")]` on `IdentityRoleCreateOrUpdateDtoBase` resolve to the localised "Role name" string.
+
+Continue to [Blazor UI](./identity-blazor.mdx) for the WebAssembly / Server-side Blazor counterpart, or to [HTTP API](./identity-http-api.mdx) for the REST surface that powers both.

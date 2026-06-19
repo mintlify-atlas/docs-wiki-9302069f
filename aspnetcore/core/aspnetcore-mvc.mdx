@@ -1,0 +1,408 @@
+---
+title: "Volo.Abp.AspNetCore.Mvc — Controllers, Filters & Conventional API"
+sidebarTitle: "AspNetCore MVC"
+description: "The MVC integration package: AbpController(Base), conventional controller registration of application services, action/result filters, model binding, formatters, anti-forgery, API exploring, dynamic localization and the AbpServiceConvention."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Mvc` turns ABP application services into HTTP endpoints automatically and
+wraps every MVC controller with the cross-cutting concerns the DDD layer expects: a unit-of-work
+per request, model validation, audit logging, feature checks and a consistent error
+representation.
+
+The four headline features are:
+
+1. **`AbpController` / `AbpControllerBase`** — base classes with lazy access to `ICurrentUser`,
+   `ICurrentTenant`, `IObjectMapper`, `IFeatureChecker`, `IUnitOfWorkManager` and the localizer.
+2. **`AbpServiceConvention`** — application-model convention that registers every conventional
+   application service as a remote-callable controller with REST routes.
+3. **Filter pipeline** — `AbpExceptionFilter`, `AbpAuditActionFilter`, `AbpUowActionFilter`,
+   `AbpValidationActionFilter`, `AbpFeatureActionFilter`, `GlobalFeatureActionFilter`,
+   `AbpNoContentActionFilter` and `AbpAutoValidateAntiforgeryTokenAttribute`.
+4. **API Description model** — `AspNetCoreApiDescriptionModelProvider` produces the metadata
+   consumed by the dynamic JavaScript / Angular / Blazor client proxies (and by Swagger).
+
+## Module Registration
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreModule),
+    typeof(AbpLocalizationModule),
+    typeof(AbpApiVersioningAbstractionsModule),
+    typeof(AbpAspNetCoreMvcContractsModule),
+    typeof(AbpUiNavigationModule),
+    typeof(AbpGlobalFeaturesModule),
+    typeof(AbpDddApplicationModule),
+    typeof(AbpJsonSystemTextJsonModule))]
+public class AbpAspNetCoreMvcModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        DynamicProxyIgnoreTypes.Add<ControllerBase>();
+        DynamicProxyIgnoreTypes.Add<PageModel>();
+        DynamicProxyIgnoreTypes.Add<ViewComponent>();
+
+        context.Services.AddConventionalRegistrar(new AbpAspNetCoreMvcConventionalRegistrar());
+    }
+}
+```
+
+`PreConfigureServices` blocks Castle DynamicProxy from wrapping controllers (they are already
+intercepted by the ASP.NET Core filter pipeline) and registers a conventional registrar so
+every `IAbpFilter` / `IModelStateValidator` / `IConventionalRouteBuilder` is auto-discovered.
+
+## Request Pipeline
+
+```mermaid
+flowchart TD
+    Req([HTTP Request]) --> Mw1[AbpCorrelationIdMiddleware]
+    Mw1 --> Mw2[AbpRequestCultureMiddleware]
+    Mw2 --> Mw3[AbpDynamicClaimsMiddleware]
+    Mw3 --> Mw4[MultiTenancyMiddleware]
+    Mw4 --> Mw5[AbpAuditingMiddleware]
+    Mw5 --> Mw6[AbpUnitOfWorkMiddleware<br/><i>reserves UoW</i>]
+    Mw6 --> EP{Endpoint}
+    EP -- Controller Action --> R[Routing & Model Binding]
+    R --> AntiF[AbpAuto/ValidateAntiforgeryToken]
+    AntiF --> Auth[Authorization Filter]
+    Auth --> AF1[AbpAuditActionFilter]
+    AF1 --> AF2[AbpValidationActionFilter]
+    AF2 --> AF3[AbpUowActionFilter<br/><i>begins reserved UoW</i>]
+    AF3 --> AF4[AbpFeatureActionFilter]
+    AF4 --> AF5[GlobalFeatureActionFilter]
+    AF5 --> ACT[Controller Method]
+    ACT --> RF1[AbpNoContentActionFilter]
+    RF1 --> EX{Exception?}
+    EX -- yes --> Ef[AbpExceptionFilter<br/>→ RemoteServiceErrorInfo]
+    EX -- no --> OK[ObjectResult / Stream]
+    Ef --> Resp([HTTP Response])
+    OK --> Resp
+```
+
+The middleware *reserves* the unit of work; `AbpUowActionFilter` then *begins* it with options
+parsed from the `[UnitOfWork]` attribute. If the action throws, `AbpExceptionFilter` converts
+the exception to a `RemoteServiceErrorInfo`, `AbpAuditActionFilter` records it on the
+`AuditLogActionInfo`, and the response status is set by `IHttpExceptionStatusCodeFinder`.
+
+## Controller Base Classes
+
+### `AbpControllerBase` (API controllers)
+
+```csharp
+public abstract class AbpControllerBase : ControllerBase, IAvoidDuplicateCrossCuttingConcerns
+{
+    public IAbpLazyServiceProvider LazyServiceProvider { get; set; } = default!;
+
+    protected IUnitOfWorkManager UnitOfWorkManager => LazyServiceProvider.LazyGetRequiredService<IUnitOfWorkManager>();
+    protected IObjectMapper ObjectMapper          => LazyServiceProvider.LazyGetService<IObjectMapper>(...);
+    protected IGuidGenerator GuidGenerator        => LazyServiceProvider.LazyGetService<IGuidGenerator>(SimpleGuidGenerator.Instance);
+    protected ILogger Logger                      => LazyServiceProvider.LazyGetService<ILogger>(...);
+    protected ICurrentUser CurrentUser            => LazyServiceProvider.LazyGetRequiredService<ICurrentUser>();
+    protected ICurrentTenant CurrentTenant        => LazyServiceProvider.LazyGetRequiredService<ICurrentTenant>();
+    protected IAuthorizationService AuthorizationService => LazyServiceProvider.LazyGetRequiredService<IAuthorizationService>();
+    protected IUnitOfWork? CurrentUnitOfWork      => UnitOfWorkManager?.Current;
+    protected IClock Clock                        => LazyServiceProvider.LazyGetRequiredService<IClock>();
+    protected IModelStateValidator ModelValidator => LazyServiceProvider.LazyGetRequiredService<IModelStateValidator>();
+    protected IFeatureChecker FeatureChecker      => LazyServiceProvider.LazyGetRequiredService<IFeatureChecker>();
+    protected IStringLocalizer L { get; }
+    protected Type? LocalizationResource { get; set; }     // defaults to typeof(DefaultResource)
+}
+```
+
+`IAvoidDuplicateCrossCuttingConcerns` tells the DDD interceptors *"already audited / feature-checked
+by MVC, skip me"*, preventing the same operation from being logged twice when a controller calls
+into an app service.
+
+### `AbpController` (Razor view controllers)
+
+Extends `Controller` (not `ControllerBase`) and adds `IAppUrlProvider` for view-friendly URL
+generation. Use it whenever you need `View(...)` / `PartialView(...)`; use `AbpControllerBase`
+for pure API controllers.
+
+### `AbpViewComponent`
+
+Same pattern for `ViewComponent`. Exposes a localizer, logger and lazy access to scoped
+services without requiring constructor parameters.
+
+## Options — `AbpAspNetCoreMvcOptions`
+
+```csharp
+public class AbpAspNetCoreMvcOptions
+{
+    public bool? MinifyGeneratedScript { get; set; }
+    public AbpConventionalControllerOptions ConventionalControllers { get; }
+    public HashSet<Type> IgnoredControllersOnModelExclusion { get; }
+    public HashSet<Type> ControllersToRemove { get; }
+    public bool ExposeIntegrationServices { get; set; } = false;
+    public bool ExposeClientProxyServices { get; set; } = false;
+    public bool AutoModelValidation { get; set; } = true;
+    public bool ChangeControllerModelApiExplorerGroupName { get; set; } = true;
+}
+```
+
+| Property                                  | Effect                                                                                                |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `MinifyGeneratedScript`                   | Whether the API proxy `.js` files are minified. Defaults to `IsProduction()`.                         |
+| `ConventionalControllers`                 | Per-assembly settings for the `AbpServiceConvention` (see below).                                     |
+| `IgnoredControllersOnModelExclusion`      | Controllers that should never be removed by global-feature / model exclusion rules.                   |
+| `ControllersToRemove`                     | Explicit blacklist applied during application-model construction.                                     |
+| `ExposeIntegrationServices`               | When `false`, controllers under `/integration-api` are stripped from the model.                       |
+| `ExposeClientProxyServices`               | When `false`, `*ClientProxy` types from `Volo.Abp.Http.Client` are stripped from the model.           |
+| `AutoModelValidation`                     | When `true`, `AbpValidationActionFilter` runs `IModelStateValidator` after binding.                   |
+| `ChangeControllerModelApiExplorerGroupName` | Overrides Swagger's `GroupName` with the controller's `Area` so modules are grouped neatly.         |
+
+## Conventional Controllers
+
+### `AbpConventionalControllerOptions`
+
+```csharp
+public class AbpConventionalControllerOptions
+{
+    public ConventionalControllerSettingList ConventionalControllerSettings { get; }
+    public List<Type> FormBodyBindingIgnoredTypes { get; }
+    public bool UseV3UrlStyle { get; set; }
+    public string[] IgnoredUrlSuffixesInControllerNames { get; set; } = new[] { "Integration" };
+    public Action<UrlControllerNameNormalizerContext>? UrlControllerNameNormalizer { get; set; }
+    public Action<UrlActionNameNormalizerContext>?     UrlActionNameNormalizer { get; set; }
+}
+```
+
+Add an assembly:
+
+```csharp
+Configure<AbpAspNetCoreMvcOptions>(options =>
+{
+    options.ConventionalControllers.Create(typeof(MyAppApplicationModule).Assembly, opt =>
+    {
+        opt.RootPath           = "blog";
+        opt.RemoteServiceName  = "Blog";
+        opt.ApiVersions.Add(new ApiVersion(1, 0));
+    });
+});
+```
+
+### `ConventionalControllerSetting`
+
+| Property                                | Purpose                                                                            |
+| --------------------------------------- | ---------------------------------------------------------------------------------- |
+| `Assembly`                              | Source assembly to scan for `IRemoteService`-implementing application services.    |
+| `RootPath`                              | URL path prefix appended after `api/`.                                             |
+| `RemoteServiceName`                     | Logical grouping key (used by the `RemoteService` name resolver).                  |
+| `TypePredicate`                         | Optional filter — skip controllers when it returns `false`.                        |
+| `ControllerModelConfigurer`             | Hook to mutate the generated `ControllerModel` before MVC sees it.                 |
+| `ApiVersions`                           | Versions to expose this assembly's controllers under.                              |
+| `UseV3UrlStyle`                         | Overrides the global URL-style flag per assembly.                                  |
+
+### `AbpServiceConvention`
+
+The convention iterates the `ApplicationModel` and applies:
+
+1. `RemoveDuplicateControllers` — drops controllers replaced via `[ReplaceControllers]`.
+2. `RemoveIntegrationControllersIfNotExposed` — when `ExposeIntegrationServices == false`.
+3. For each remaining `IRemoteService` controller it computes route, HTTP method, parameter
+   binding and area metadata via `IConventionalRouteBuilder`.
+
+```csharp
+public class AbpServiceConvention : IAbpServiceConvention, ITransientDependency
+{
+    public void Apply(ApplicationModel application) => ApplyForControllers(application);
+}
+```
+
+`ConventionalRouteBuilder` decides:
+
+| Method name starts with | HTTP verb | Route segment            |
+| ----------------------- | --------- | ------------------------ |
+| `Get`                   | GET       | `{id?}`                  |
+| `Create`                | POST      | _none_                   |
+| `Update`                | PUT       | `{id}`                   |
+| `Delete`                | DELETE    | `{id}`                   |
+| anything else           | POST      | `<normalised-action>`    |
+
+## Filters
+
+| Filter                                        | Interface                | Responsibility                                                                                    |
+| --------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------- |
+| `AbpExceptionFilter`                          | `IAsyncExceptionFilter`  | Maps exceptions to `RemoteServiceErrorResponse` JSON, sets HTTP status, logs.                     |
+| `AbpAuditActionFilter`                        | `IAsyncActionFilter`     | Records execution duration + action arguments to the auditing scope.                              |
+| `AbpAuditPageFilter`                          | `IAsyncPageFilter`       | Same for Razor Pages.                                                                             |
+| `AbpUowActionFilter`                          | `IAsyncActionFilter`     | Begins the unit-of-work (reserved by the middleware) with options from `[UnitOfWork]`.            |
+| `AbpUowPageFilter`                            | `IAsyncPageFilter`       | Same for Razor Pages.                                                                             |
+| `AbpValidationActionFilter`                   | `IAsyncActionFilter`     | After binding, runs `IModelStateValidator` and throws `AbpValidationException` on errors.         |
+| `AbpFeatureActionFilter`                      | `IAsyncActionFilter`     | Enforces `[RequiresFeature]` via `IMethodInvocationFeatureCheckerService`.                        |
+| `AbpFeaturePageFilter`                        | `IAsyncPageFilter`       | Same for Razor Pages.                                                                             |
+| `GlobalFeatureActionFilter`                   | `IAsyncActionFilter`     | Short-circuits with 501 when `[RequiresGlobalFeature]` is not enabled.                            |
+| `GlobalFeaturePageFilter`                     | `IAsyncPageFilter`       | Same for Razor Pages.                                                                             |
+| `AbpNoContentActionFilter`                    | `IAsyncActionFilter`     | Converts a null `200 OK` from a controller-action to `204 No Content`.                            |
+| `AbpAutoValidateAntiforgeryTokenAttribute`    | `IAuthorizationFilter`   | Default antiforgery filter added to every MVC pipeline.                                           |
+| `AbpValidateAntiForgeryTokenAttribute`        | `IAuthorizationFilter`   | Opt-in stricter validator (validates token on GET as well).                                       |
+
+All of them implement `IAbpFilter` so they are picked up by the conventional registrar.
+
+### `AbpExceptionFilter` decision logic
+
+```csharp
+protected virtual bool ShouldHandleException(ExceptionContext context)
+{
+    if (context.ExceptionHandled) return false;
+    if (context.ActionDescriptor.IsControllerAction() && context.ActionDescriptor.HasObjectResult())
+        return true;
+    if (context.HttpContext.Request.CanAccept(MimeTypes.Application.Json)) return true;
+    if (context.HttpContext.Request.IsAjax()) return true;
+    return false;
+}
+```
+
+So Razor views with `<form>` POSTs flow back to the normal MVC error handler, while every API
+endpoint produces JSON.
+
+## Content Formatters
+
+| Type                                       | Direction | Purpose                                                                                                  |
+| ------------------------------------------ | --------- | -------------------------------------------------------------------------------------------------------- |
+| `RemoteStreamContentOutputFormatter`       | Out       | Writes `IRemoteStreamContent` bodies straight to the response (file downloads, exports).                 |
+| `AbpRemoteStreamContentModelBinder`        | In        | Binds `IRemoteStreamContent` from `multipart/form-data` for file uploads.                                |
+| `AbpRemoteStreamContentModelBinderProvider`| In        | Registers the binder for any parameter of type `IRemoteStreamContent` / `RemoteStreamContent`.           |
+
+`RemoteStreamContentOutputFormatter` accepts every media type (`*/*`) and short-circuits when
+the response type does not implement `IRemoteStreamContent`.
+
+## Model Binding
+
+| Type                                            | Purpose                                                                                         |
+| ----------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `AbpDateTimeModelBinder`                        | Wraps the default `DateTimeModelBinder` and normalises the bound value via `IClock.Normalize`.  |
+| `AbpDateTimeModelBinderProvider`                | Registers `AbpDateTimeModelBinder` for `DateTime` parameters.                                   |
+| `AbpExtraPropertyModelBinder`                   | Binds an `ExtraProperties[name]` value from the request to an extensible object.                |
+| `AbpExtraPropertiesDictionaryModelBinderProvider`| Binds the entire `ExtraProperties` dictionary.                                                |
+| `AbpModelMetadataProvider`                      | Adds object-extension metadata so dynamic properties show up in Swagger / model validation.     |
+| `AbpValidationAttributeAdapterProvider`         | Provides adapters for `DynamicMaxLengthAttribute`, `DynamicRangeAttribute`, etc.                |
+
+## Anti-Forgery
+
+```csharp
+public class AbpAntiForgeryOptions
+{
+    public CookieBuilder TokenCookie { get; }                 // default: XSRF-TOKEN
+    public string? AuthCookieSchemaName { get; set; }         // default: "Identity.Application"
+    public bool AutoValidate { get; set; } = true;
+    public List<string> AutoValidateIgnoredHttpMethods { get; } = new() { "GET", "OPTIONS", "HEAD", "TRACE" };
+    public Func<HttpContext, bool>? AutoValidateFilter { get; set; }
+    public List<string> TokenCookieRoutePathPrefixes { get; }
+}
+```
+
+`AspNetCoreAbpAntiForgeryManager` implements `IAbpAntiForgeryManager` and exposes
+`SetCookie(httpContext, claimsPrincipal)` so authentication handlers can refresh the token at
+sign-in.
+
+## API Description
+
+### `AspNetCoreApiDescriptionModelProvider`
+
+Implements `IApiDescriptionModelProvider`. It walks the live `IApiDescriptionGroupCollectionProvider`
+and produces `ApplicationApiDescriptionModel` instances — the metadata that drives:
+
+- The C# / TS / JS / Angular client proxy generators (`abp generate-proxy`).
+- The `AbpServiceProxyScriptController` that ships dynamic JavaScript proxies.
+- The Swagger model name annotations.
+
+### `AbpApiDefinitionController`
+
+```csharp
+[Area("abp")]
+[RemoteService(Name = "abp")]
+[Route("api/abp/api-definition")]
+public class AbpApiDefinitionController : AbpController, IRemoteService
+{
+    [HttpGet]
+    public virtual ApplicationApiDescriptionModel Get(ApplicationApiDescriptionModelRequestDto model)
+        => ModelProvider.CreateApiModel(model);
+}
+```
+
+Hit `GET /api/abp/api-definition` against any ABP host and you get a machine-readable map of
+every controller, parameter and return type — the same shape consumed by all official client
+proxies.
+
+### `AbpNoContentApiDescriptionProvider`
+
+Patches the API description so an action returning `Task` (no `ActionResult<T>`) advertises a
+204 instead of an empty 200 with `application/json`.
+
+### `AbpRemoteServiceApiDescriptionProvider`
+
+Adds the default error responses to every action that handles a remote service request:
+
+```csharp
+new ApiResponseType { Type = typeof(RemoteServiceErrorResponse), StatusCode = 400 },
+new ApiResponseType { Type = typeof(RemoteServiceErrorResponse), StatusCode = 401 },
+new ApiResponseType { Type = typeof(RemoteServiceErrorResponse), StatusCode = 403 },
+new ApiResponseType { Type = typeof(RemoteServiceErrorResponse), StatusCode = 404 },
+new ApiResponseType { Type = typeof(RemoteServiceErrorResponse), StatusCode = 501 },
+new ApiResponseType { Type = typeof(RemoteServiceErrorResponse), StatusCode = 500 },
+```
+
+## Localization
+
+| Type                                                | Role                                                                                          |
+| --------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `AbpLanguagesController`                            | `GET /Abp/Languages/Switch?culture=de` cookie writer used by language pickers.                |
+| `AbpApplicationLocalizationScriptController`        | Emits `localization.js` bundle for the legacy ABP JavaScript localization API.                |
+| `AbpAspNetCoreMvcQueryStringCultureReplacement`     | Default `IQueryStringCultureReplacement` for preserving culture across redirects.             |
+| `AbpMvcAttributeValidationResultProvider`           | Localises `DataAnnotations` `ValidationResult.ErrorMessage` lookups.                          |
+| `AbpMvcDataAnnotationsLocalizationOptions`          | Maps each assembly to a localization resource for DataAnnotations.                            |
+
+```csharp
+Configure<AbpMvcDataAnnotationsLocalizationOptions>(options =>
+{
+    options.AddAssemblyResource(typeof(MyResource),  typeof(MyApplicationModule).Assembly);
+});
+```
+
+## Auditing & UoW Attributes
+
+`AbpController(Base)` exposes `IUnitOfWorkManager`, but the recommended way to override UoW
+behaviour per action is the `[UnitOfWork(...)]` attribute defined in
+`Volo.Abp.Uow`. `AbpUowActionFilter` reads it via `UnitOfWorkHelper.GetUnitOfWorkAttributeOrNull`
+and falls back to `AspNetCoreUnitOfWorkTransactionBehaviourProvider` to decide whether the
+HTTP verb is transactional.
+
+Similarly `[Audited]` / `[DisableAuditing]` from `Volo.Abp.Auditing` plug into
+`AbpAuditActionFilter`'s `ShouldSaveAudit` logic.
+
+## Application Configuration App Service
+
+`AbpApplicationConfigurationAppService` (registered as `[Route("api/abp/application-configuration")]`)
+returns the giant `ApplicationConfigurationDto` consumed by every SPA client:
+
+- `Auth` — granted policies (resolved through `IPermissionDefinitionManager`).
+- `Setting` — visible settings (`ISettingProvider`).
+- `Features` — visible feature values (`IFeatureChecker`).
+- `GlobalFeatures` — `GlobalFeatureManager.Instance.GetEnabledFeatureNames()`.
+- `CurrentUser`, `CurrentTenant`, `MultiTenancy.IsEnabled`, `Clock`, `Timing`, `ObjectExtensions`.
+
+The cached version lives in `MvcCachedApplicationConfigurationClient` (see
+[MVC Client](aspnetcore-mvc-client.mdx)).
+
+## Application Builder Extensions
+
+```csharp
+app.UseConfiguredEndpoints(endpoints =>
+{
+    endpoints.MapControllers();
+    endpoints.MapAbpStaticAssets();
+});
+```
+
+`AbpEndpointRouterOptions.EndpointConfigureActions` lets modules contribute additional endpoint
+mappings (SignalR, GraphQL, gRPC) without forcing the host to know about them.
+
+## Related
+
+- [MVC Abs](aspnetcore-mvc-abstractions.mdx) — pluggable interfaces used by this package.
+- [MVC Contracts](aspnetcore-mvc-contracts.mdx) — DTOs shipped to clients.
+- [MVC Newtonsoft](aspnetcore-mvc-newtonsoftjson.mdx) — JSON.NET integration.
+- [MVC MultiTenancy](aspnetcore-mvc-multitenancy.mdx) — tenant resolution middleware.
+- [AspNetCore TestBase](aspnetcore-testbase.mdx) — integration-test host wiring.

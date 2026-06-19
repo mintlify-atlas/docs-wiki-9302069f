@@ -1,0 +1,289 @@
+---
+title: "Database provider integrations"
+sidebarTitle: "DB Providers"
+description: "Every ABP EF Core provider package (SQL Server, PostgreSQL, MySQL, Pomelo MySQL, Oracle, Devart Oracle, SQLite) plus the MongoDB module — registration extensions, connection-string conventions, and what each one ships."
+---
+
+ABP's data-access strategy is **one core module + thin provider adapters**. The core (`Volo.Abp.EntityFrameworkCore`) defines `AbpDbContext`, `IDbContextProvider`, `IRepository<>`, and the registration plumbing. Each provider adapter is a tiny package that adds `UseXxx(...)` extension methods and a connection-string checker.
+
+This page is the **provider matrix** — every package, its module, its `UseXxx` extension, and its `IConnectionStringChecker`.
+
+## EF Core provider matrix
+
+| Provider | Module | NuGet `Microsoft.EntityFrameworkCore.*` version | Provider package | Key files |
+| --- | --- | --- | --- | --- |
+| SQL Server | `AbpEntityFrameworkCoreSqlServerModule` | `Microsoft.EntityFrameworkCore.SqlServer` 10.0.2 | `Volo.Abp.EntityFrameworkCore.SqlServer` | `UseSqlServer` ext + `SqlServerConnectionStringChecker` |
+| PostgreSQL | `AbpEntityFrameworkCorePostgreSqlModule` | `Npgsql.EntityFrameworkCore.PostgreSQL` 10.0.0 | `Volo.Abp.EntityFrameworkCore.PostgreSql` | `UseNpgsql` ext + `NpgsqlConnectionStringChecker` |
+| MySQL (Oracle) | `AbpEntityFrameworkCoreMySQLModule` | `MySql.EntityFrameworkCore` 10.0.1 | `Volo.Abp.EntityFrameworkCore.MySQL` | `UseMySQL` ext + checker |
+| MySQL (Pomelo) | `AbpEntityFrameworkCoreMySQLPomeloModule` | `Pomelo.EntityFrameworkCore.MySql` 9.0.0 | `Volo.Abp.EntityFrameworkCore.MySQL.Pomelo` | `UseMySql` (Pomelo) ext + checker |
+| Oracle (Oracle.EFCore) | `AbpEntityFrameworkCoreOracleModule` | `Oracle.EntityFrameworkCore` 10.23.26000 | `Volo.Abp.EntityFrameworkCore.Oracle` | `UseOracle` ext + checker |
+| Oracle (Devart) | `AbpEntityFrameworkCoreOracleDevartModule` | `Devart.Data.Oracle.EFCore` 11.0.0.9 | `Volo.Abp.EntityFrameworkCore.Oracle.Devart` | `UseOracle` ext + checker |
+| SQLite | `AbpEntityFrameworkCoreSqliteModule` | `Microsoft.EntityFrameworkCore.Sqlite` 10.0.2 | `Volo.Abp.EntityFrameworkCore.Sqlite` | `UseSqlite` ext + `AbpSqliteOptions` |
+
+Every provider package ships **four classes** following the same shape:
+
+```text Volo.Abp.EntityFrameworkCore.SqlServer (representative)
+Volo.Abp.EntityFrameworkCore.SqlServer/
+├── SqlServer/AbpEntityFrameworkCoreSqlServerModule.cs        # registers sequential GUID + DB-function filter
+├── AbpDbContextConfigurationContextSqlServerExtensions.cs    # context.UseSqlServer(...)
+├── AbpDbContextOptionsSqlServerExtensions.cs                 # options.UseSqlServer<TDbContext>(...)
+├── ConnectionStrings/SqlServerConnectionStringChecker.cs     # IConnectionStringChecker impl
+└── Microsoft/EntityFrameworkCore/AbpSqlServerModelBuilderExtensions.cs  # modelBuilder.UseSqlServer()
+```
+
+The same five names exist for every provider — substitute `SqlServer` with `Npgsql`, `MySQL`, `MySqlPomelo`, `Oracle`, `Sqlite`, etc.
+
+## How a host wires a provider
+
+```csharp Your *.EntityFrameworkCore module
+[DependsOn(
+    typeof(MyProjectEntityFrameworkCoreModule),
+    typeof(AbpEntityFrameworkCoreSqlServerModule)        // ← provider module
+)]
+public class MyProjectEntityFrameworkCoreSqlServerModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpDbContextOptions>(options =>
+        {
+            options.Configure(opts =>
+            {
+                opts.UseSqlServer();                     // ← extension from provider package
+            });
+        });
+    }
+}
+```
+
+`options.UseSqlServer()` reads the connection string for the current `DbContext` via `IConnectionStringResolver` (see [Conn Strings](/reference/config/connection-strings)), then calls `DbContextOptionsBuilder.UseSqlServer(connStr, sqlOpts => {...})`. The `IConnectionStringResolver` step is what enables per-module / per-tenant resolution.
+
+## Per-provider notes
+
+### SQL Server (`Volo.Abp.EntityFrameworkCore.SqlServer`)
+
+```csharp framework/src/Volo.Abp.EntityFrameworkCore.SqlServer/SqlServer/AbpEntityFrameworkCoreSqlServerModule.cs
+[DependsOn(typeof(AbpEntityFrameworkCoreModule))]
+public class AbpEntityFrameworkCoreSqlServerModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAlwaysDisableUnitOfWorkTransaction();
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpSequentialGuidGeneratorOptions>(options =>
+        {
+            if (options.DefaultSequentialGuidType == null)
+            {
+                options.DefaultSequentialGuidType = SequentialGuidType.SequentialAtEnd;
+            }
+        });
+
+        Configure<AbpEfCoreGlobalFilterOptions>(options =>
+        {
+            options.UseDbFunction = true;
+        });
+
+        context.Services.Replace(ServiceDescriptor.Transient<IConnectionStringChecker, SqlServerConnectionStringChecker>());
+    }
+}
+```
+
+Things to know:
+
+- Sets `SequentialAtEnd` GUIDs so clustered-index inserts append rather than fragment.
+- Turns on `UseDbFunction = true` so soft-delete filters compile to SQL `dbo.IsDeleted = 0` rather than client-side expressions.
+- Replaces the default connection-string checker with `SqlServerConnectionStringChecker` (opens `SqlConnection`, swallows expected errors).
+
+Connection-string shape (from templates):
+
+```json
+"ConnectionStrings": {
+  "Default": "Server=(LocalDb)\\MSSQLLocalDB;Database=MyProjectName;Trusted_Connection=True;TrustServerCertificate=True"
+}
+```
+
+### PostgreSQL (`Volo.Abp.EntityFrameworkCore.PostgreSql`)
+
+```csharp framework/src/Volo.Abp.EntityFrameworkCore.PostgreSql/PostgreSql/AbpEntityFrameworkCorePostgreSqlModule.cs (intent)
+[DependsOn(typeof(AbpEntityFrameworkCoreModule))]
+public class AbpEntityFrameworkCorePostgreSqlModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        // SequentialAsString GUID for PG so clustered ordering works on UUID columns
+        // Replaces IConnectionStringChecker with NpgsqlConnectionStringChecker
+    }
+}
+```
+
+Connection string:
+
+```json
+"ConnectionStrings": {
+  "Default": "Host=localhost;Port=5432;Database=MyProjectName;Username=postgres;Password=postgres"
+}
+```
+
+`NpgsqlConnectionStringChecker` opens an `NpgsqlConnection` against `postgres` (the meta-db) to verify creds before module install.
+
+### MySQL — Oracle's official provider (`Volo.Abp.EntityFrameworkCore.MySQL`)
+
+Uses `MySql.EntityFrameworkCore` (10.0.1). Connection string:
+
+```json
+"ConnectionStrings": {
+  "Default": "Server=localhost;Port=3306;Database=MyProjectName;Uid=root;Pwd=root"
+}
+```
+
+### MySQL — Pomelo provider (`Volo.Abp.EntityFrameworkCore.MySQL.Pomelo`)
+
+Uses `Pomelo.EntityFrameworkCore.MySql` (9.0.0). Same connection-string shape. The Pomelo provider's `UseMySql(...)` requires a server-version hint:
+
+```csharp
+Configure<AbpDbContextOptions>(options =>
+{
+    options.Configure(opts =>
+    {
+        opts.UseMySql(ServerVersion.AutoDetect(opts.ConnectionString));
+    });
+});
+```
+
+ABP's provider package wraps that so the caller just writes `opts.UseMySql()` — server version detection is automatic.
+
+### Oracle (`Volo.Abp.EntityFrameworkCore.Oracle`)
+
+Uses `Oracle.EntityFrameworkCore` (10.23.26000) by Oracle. Connection string:
+
+```json
+"ConnectionStrings": {
+  "Default": "User Id=myapp;Password=app;Data Source=ORCLCDB"
+}
+```
+
+### Oracle Devart (`Volo.Abp.EntityFrameworkCore.Oracle.Devart`)
+
+Uses the third-party `Devart.Data.Oracle.EFCore` (11.0.0.9). Same wire-protocol but different `DbConnection` implementation; ABP ships both adapter modules so consumers can pick.
+
+### SQLite (`Volo.Abp.EntityFrameworkCore.Sqlite`)
+
+Has an extra options class:
+
+```csharp framework/src/Volo.Abp.EntityFrameworkCore.Sqlite/Volo/Abp/EntityFrameworkCore/AbpSqliteOptions.cs (effective shape)
+public class AbpSqliteOptions
+{
+    public Action<SqliteDbContextOptionsBuilder>? SqliteOptionsAction { get; set; }
+}
+```
+
+Used pervasively in tests (paired with `:memory:` connection strings):
+
+```json
+"ConnectionStrings": { "Default": "Data Source=app.db" }
+```
+
+The `UseSqlite()` extension respects the `AbpSqliteOptions.SqliteOptionsAction` if set.
+
+## MongoDB
+
+`Volo.Abp.MongoDB` is the equivalent of the EF Core core + provider, rolled into one (MongoDB has only one driver). Layout:
+
+```text framework/src/Volo.Abp.MongoDB/Volo/Abp/MongoDB/
+AbpBsonClassMapExtensions.cs
+AbpBsonSerializer.cs
+AbpGuidCustomBsonTypeMapper.cs
+AbpMongoDbConsts.cs
+AbpMongoDbContext.cs                        # base class for app contexts
+AbpMongoDbContextExtensions.cs
+AbpMongoDbContextOptions.cs                 # AbpXxxOptions class
+AbpMongoDbDateTimeSerializer.cs
+AbpMongoDbModule.cs
+AbpMongoDbOptions.cs                        # AbpXxxOptions class
+AbpMongoModelBuilderConfigurationOptions.cs # AbpXxxOptions class
+```
+
+Wiring:
+
+```csharp Your *.MongoDB module
+[DependsOn(typeof(AbpMongoDbModule))]
+public class MyProjectMongoDbModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMongoDbContext<MyProjectMongoDbContext>(options =>
+        {
+            options.AddDefaultRepositories(includeAllEntities: true);
+        });
+    }
+}
+```
+
+Connection string:
+
+```json
+"ConnectionStrings": {
+  "Default": "mongodb://localhost:27017/MyProjectName"
+}
+```
+
+MongoDB connection-string checker (`MongoDbConnectionStringChecker`) probes the server with a ping before module install. Pinned driver version: `MongoDB.Driver` 3.5.2.
+
+## Picking a provider per module
+
+ABP supports the same DbContext on different providers across hosts: the `*.EntityFrameworkCore` module is provider-agnostic and you ship a separate `*.EntityFrameworkCore.SqlServer` / `*.EntityFrameworkCore.PostgreSql` module that does `opts.UseXxx()`. The official templates default to SQL Server; switching is a host-side edit.
+
+```mermaid
+flowchart LR
+  A["*.EntityFrameworkCore module<br/>(IRepository, DbContext)"] -.referenced by.-> B["Host"]
+  C["*.EntityFrameworkCore.SqlServer<br/>(UseSqlServer)"] -.alternative.-> B
+  D["*.EntityFrameworkCore.PostgreSql<br/>(UseNpgsql)"] -.alternative.-> B
+  E["*.EntityFrameworkCore.MySQL.Pomelo<br/>(UseMySql)"] -.alternative.-> B
+  F["*.EntityFrameworkCore.Oracle<br/>(UseOracle)"] -.alternative.-> B
+  G["*.EntityFrameworkCore.Sqlite<br/>(UseSqlite)"] -.alternative.-> B
+  H["*.MongoDB module<br/>(AbpMongoDbContext)"] -.alternative.-> B
+```
+
+## Connection-string resolution recap
+
+Each DbContext is tagged with `[ConnectionStringName("AbpIdentity")]` (or your custom name). At runtime:
+
+1. `IDbContextProvider` resolves the context via the provider's `UseXxx` callback.
+2. The callback calls `IConnectionStringResolver.ResolveAsync("AbpIdentity")`.
+3. The resolver consults `AbpDbConnectionOptions` (exact name → mappings → `Default`) and tenant overrides.
+4. The returned string is fed to `Microsoft.EntityFrameworkCore.DbContextOptionsBuilder.UseXxx(connStr, sqlOpts => {…})`.
+
+See [Conn Strings](/reference/config/connection-strings) for the full decision tree.
+
+## Per-module DB modules
+
+The official modules each ship a SQL Server / PostgreSQL / MySQL / Mongo flavour:
+
+| Module | Per-provider packages |
+| --- | --- |
+| Identity | `Volo.Abp.Identity.EntityFrameworkCore`, `Volo.Abp.Identity.MongoDB` |
+| OpenIddict | `Volo.Abp.OpenIddict.EntityFrameworkCore`, `Volo.Abp.OpenIddict.MongoDB` |
+| Permission Management | `Volo.Abp.PermissionManagement.EntityFrameworkCore`, `Volo.Abp.PermissionManagement.MongoDB` |
+| Setting Management | `Volo.Abp.SettingManagement.EntityFrameworkCore`, `Volo.Abp.SettingManagement.MongoDB` |
+| Audit Logging | `Volo.Abp.AuditLogging.EntityFrameworkCore`, `Volo.Abp.AuditLogging.MongoDB` |
+| BLOB Storing DB | `Volo.Abp.BlobStoring.Database.EntityFrameworkCore`, `Volo.Abp.BlobStoring.Database.MongoDB` |
+| Background Jobs | `Volo.Abp.BackgroundJobs.EntityFrameworkCore`, `Volo.Abp.BackgroundJobs.MongoDB` |
+| CMS Kit | `Volo.Abp.CmsKit.EntityFrameworkCore`, `Volo.Abp.CmsKit.MongoDB` |
+
+Modules are EF-Core-agnostic — they ship one EF Core flavour that works against any of the provider adapters above.
+
+## Practical guidance
+
+1. **Pick one provider per host.** The framework supports per-DbContext provider choices via separate modules; cross-pollinating in one DbContext requires `OnModelCreating` branching that ABP doesn't try to abstract.
+2. **Set `AbpSequentialGuidGeneratorOptions.DefaultSequentialGuidType`** explicitly when you mix providers — SQL Server wants `SequentialAtEnd`, PostgreSQL `SequentialAsString`, MySQL `SequentialAsBinary`.
+3. **Probe with `IConnectionStringChecker`** before running migrations in CI/CD; it surfaces TLS / cert / auth errors before they hit `dotnet ef`.
+4. **For tests, use SQLite (`:memory:`)** or `AbpInMemoryDb`. The Sqlite provider package exists for exactly this purpose.
+
+## Related references
+
+- [Module Options](/reference/config/abp-module-options) — `AbpDbContextOptions`, `AbpEntityOptions`, `AbpSqliteOptions`, `AbpMongoDbContextOptions`.
+- [Conn Strings](/reference/config/connection-strings) — `[ConnectionStringName]` + `IConnectionStringResolver`.
+- [Central Pkgs](/reference/config/directory-packages-and-versions) — pinned versions for every provider package above.
+- [appsettings conventions](/reference/config/appsettings-conventions) — where the ConnectionStrings section lives.

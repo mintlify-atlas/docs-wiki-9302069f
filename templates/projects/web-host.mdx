@@ -1,0 +1,372 @@
+---
+title: "Web.Host (MVC tiered)"
+description: "Reference for the Web.Host project — the MVC presentation host in the tiered template that consumes a remote HttpApi.Host and authenticates via OpenID Connect against the AuthServer."
+icon: "browsers"
+keywords: ["abp", "Web.Host", "tiered", "mvc client", "openid connect", "remote services", "redis data protection"]
+---
+
+`Web.Host` is the MVC presentation host produced when you generate the **tiered** version of ABP's MVC application template (`abp new -t app -u mvc --tiered`). It looks similar to the [non-tiered Web](./web-mvc) project on the surface — same LeptonX Lite theme, same admin pages — but the moving parts beneath are different:
+
+| | Web (non-tiered) | Web.Host (tiered) |
+| --- | --- | --- |
+| Hosts application services in-proc | ✅ | ❌ (calls the API over HTTP) |
+| Hosts OpenIddict authorization server | ✅ | ❌ (delegates to AuthServer) |
+| Authentication scheme | Cookie (local IDS) | Cookie + OpenID Connect → AuthServer |
+| Redis for data-protection / cache | – | ✅ |
+| Reads from `RemoteServices:Default:BaseUrl` | – | ✅ |
+
+<Info>
+Source: `templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Web.Host/`. Companion projects in the tiered topology: [`AuthServer`](./auth-server), `HttpApi.Host`, [`DbMigrator`](./db-migrator).
+</Info>
+
+## Project file
+
+```xml MyCompanyName.MyProjectName.Web.Host.csproj
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName.Web</RootNamespace>
+    <UserSecretsId>MyCompanyName.MyProjectName-4681b4fd-151f-4221-84a4-929d86723e4c</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="DistributedLock.Redis" Version="1.1.0" />
+    <PackageReference Include="Serilog.AspNetCore" Version="9.0.0" />
+    <PackageReference Include="Serilog.Sinks.Async" Version="2.1.0" />
+    <PackageReference Include="Microsoft.AspNetCore.DataProtection.StackExchangeRedis" Version="10.0.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Volo.Abp.AspNetCore.Mvc.UI.Theme.LeptonXLite" Version="5.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Autofac\Volo.Abp.Autofac.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Caching.StackExchangeRedis\Volo.Abp.Caching.StackExchangeRedis.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.DistributedLocking\Volo.Abp.DistributedLocking.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.AspNetCore.Mvc.Client\Volo.Abp.AspNetCore.Mvc.Client.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.AspNetCore.Authentication.OpenIdConnect\Volo.Abp.AspNetCore.Authentication.OpenIdConnect.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Http.Client.Web\Volo.Abp.Http.Client.Web.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.AspNetCore.Serilog\Volo.Abp.AspNetCore.Serilog.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Http.Client.IdentityModel.Web\Volo.Abp.Http.Client.IdentityModel.Web.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Swashbuckle\Volo.Abp.Swashbuckle.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\identity\src\Volo.Abp.Identity.Web\Volo.Abp.Identity.Web.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\tenant-management\src\Volo.Abp.TenantManagement.Web\Volo.Abp.TenantManagement.Web.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\setting-management\src\Volo.Abp.SettingManagement.Web\Volo.Abp.SettingManagement.Web.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.HttpApi.Client\MyCompanyName.MyProjectName.HttpApi.Client.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.HttpApi\MyCompanyName.MyProjectName.HttpApi.csproj" />
+  </ItemGroup>
+
+</Project>
+```
+
+| Reference | Why it's here (and not in the non-tiered Web) |
+| --- | --- |
+| `MyCompanyName.MyProjectName.HttpApi.Client` | Generated dynamic proxies for the remote API. Application service contracts are called as if local. |
+| `Volo.Abp.AspNetCore.Mvc.Client` | Glue that makes the Razor Pages assume a "client" persona — auto-API calls go via HTTP, not in-proc. |
+| `Volo.Abp.AspNetCore.Authentication.OpenIdConnect` | ABP's OIDC integration on top of `Microsoft.AspNetCore.Authentication.OpenIdConnect`. |
+| `Volo.Abp.Http.Client.Web` / `Volo.Abp.Http.Client.IdentityModel.Web` | Token acquisition + caching for outgoing API calls. |
+| `Volo.Abp.Caching.StackExchangeRedis` + `Volo.Abp.DistributedLocking` + `DistributedLock.Redis` | Shared cache/lock so multiple instances behave consistently. |
+| `Microsoft.AspNetCore.DataProtection.StackExchangeRedis` | Cookies issued by one replica decrypt on another. |
+
+There is **no** `Volo.Abp.Account.Web.OpenIddict` reference here — `Web.Host` does not host an authorization server.
+
+## Program.cs
+
+Same shape as the other web hosts:
+
+```csharp Program.cs
+public class Program
+{
+    public async static Task<int> Main(string[] args)
+    {
+        Log.Logger = new LoggerConfiguration()
+#if DEBUG
+            .MinimumLevel.Debug()
+#else
+            .MinimumLevel.Information()
+#endif
+            .MinimumLevel.Override("Microsoft", LogEventLevel.Information)
+            .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
+            .Enrich.FromLogContext()
+            .WriteTo.Async(c => c.File("Logs/logs.txt"))
+            .WriteTo.Async(c => c.Console())
+            .CreateLogger();
+
+        try
+        {
+            Log.Information("Starting web host.");
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Host.AddAppSettingsSecretsJson()
+                .UseAutofac()
+                .UseSerilog();
+            await builder.AddApplicationAsync<MyProjectNameWebModule>();
+            var app = builder.Build();
+            await app.InitializeApplicationAsync();
+            await app.RunAsync();
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            if (ex is HostAbortedException) { throw; }
+            Log.Fatal(ex, "Host terminated unexpectedly!");
+            return 1;
+        }
+        finally { Log.CloseAndFlush(); }
+    }
+}
+```
+
+## The module class
+
+```csharp
+[DependsOn(
+    typeof(MyProjectNameHttpApiClientModule),
+    typeof(MyProjectNameHttpApiModule),
+    typeof(AbpAspNetCoreAuthenticationOpenIdConnectModule),
+    typeof(AbpAspNetCoreMvcClientModule),
+    typeof(AbpHttpClientWebModule),
+    typeof(AbpAspNetCoreMvcUiLeptonXLiteThemeModule),
+    typeof(AbpAutofacModule),
+    typeof(AbpCachingStackExchangeRedisModule),
+    typeof(AbpDistributedLockingModule),
+    typeof(AbpSettingManagementWebModule),
+    typeof(AbpHttpClientIdentityModelWebModule),
+    typeof(AbpIdentityWebModule),
+    typeof(AbpTenantManagementWebModule),
+    typeof(AbpAspNetCoreSerilogModule),
+    typeof(AbpSwashbuckleModule)
+)]
+public class MyProjectNameWebModule : AbpModule { /* ... */ }
+```
+
+### OIDC authentication
+
+The single most important block in this project is the OIDC wiring. Cookies are used between browser and `Web.Host`; the code below also tells the OIDC handler how to talk to the AuthServer.
+
+```csharp
+private void ConfigureAuthentication(ServiceConfigurationContext context, IConfiguration configuration)
+{
+    context.Services.AddAuthentication(options =>
+        {
+            options.DefaultScheme = "Cookies";
+            options.DefaultChallengeScheme = "oidc";
+        })
+        .AddCookie("Cookies", options =>
+        {
+            options.ExpireTimeSpan = TimeSpan.FromDays(365);
+            options.CheckTokenExpiration();
+        })
+        .AddAbpOpenIdConnect("oidc", options =>
+        {
+            options.Authority = configuration["AuthServer:Authority"];
+            options.RequireHttpsMetadata = configuration.GetValue<bool>("AuthServer:RequireHttpsMetadata");
+            options.ResponseType = OpenIdConnectResponseType.CodeIdToken;
+
+            options.ClientId = configuration["AuthServer:ClientId"];
+            options.ClientSecret = configuration["AuthServer:ClientSecret"];
+
+            options.UsePkce = true;
+            options.SaveTokens = true;
+            options.GetClaimsFromUserInfoEndpoint = true;
+
+            options.Scope.Add("roles");
+            options.Scope.Add("email");
+            options.Scope.Add("phone");
+            options.Scope.Add("MyProjectName");
+        });
+```
+
+- `CheckTokenExpiration()` is an ABP extension that triggers a silent refresh (or a re-challenge) when the access token saved in the cookie is past expiry.
+- The `MyProjectName` scope grants access to the application API; `roles/email/phone` add the corresponding standard claims to the cookie principal.
+
+#### Containerized override
+
+When the AuthServer is reachable via an *internal* DNS name in your cluster while the browser still talks to the public URL, the standard issuer / metadata-address tricks get tangled. The template handles this:
+
+```csharp
+if (configuration.GetValue<bool>("AuthServer:IsContainerized"))
+{
+    context.Services.Configure<OpenIdConnectOptions>("oidc", options =>
+    {
+        options.TokenValidationParameters.ValidIssuers = new[]
+        {
+            configuration["AuthServer:MetaAddress"]!.EnsureEndsWith('/'),
+            configuration["AuthServer:Authority"]!.EnsureEndsWith('/')
+        };
+
+        options.MetadataAddress = configuration["AuthServer:MetaAddress"]!.EnsureEndsWith('/') +
+                                  ".well-known/openid-configuration";
+
+        var previousOnRedirectToIdentityProvider = options.Events.OnRedirectToIdentityProvider;
+        options.Events.OnRedirectToIdentityProvider = async ctx =>
+        {
+            ctx.ProtocolMessage.IssuerAddress =
+                configuration["AuthServer:Authority"]!.EnsureEndsWith('/') + "connect/authorize";
+            if (previousOnRedirectToIdentityProvider != null)
+                await previousOnRedirectToIdentityProvider(ctx);
+        };
+        var previousOnRedirectToIdentityProviderForSignOut = options.Events.OnRedirectToIdentityProviderForSignOut;
+        options.Events.OnRedirectToIdentityProviderForSignOut = async ctx =>
+        {
+            ctx.ProtocolMessage.IssuerAddress =
+                configuration["AuthServer:Authority"]!.EnsureEndsWith('/') + "connect/logout";
+            if (previousOnRedirectToIdentityProviderForSignOut != null)
+                await previousOnRedirectToIdentityProviderForSignOut(ctx);
+        };
+    });
+}
+```
+
+| Setting | Used by | Example |
+| --- | --- | --- |
+| `AuthServer:Authority` | Browser-visible URL for redirects | `https://auth.contoso.com` |
+| `AuthServer:MetaAddress` | Internal URL used by the server-to-server metadata fetch | `http://authserver-svc/` |
+| `AuthServer:IsContainerized` | Toggles the override | `true` in K8s, `false` locally |
+
+This pattern eliminates the classic "wrong issuer" / "metadata address mismatch" runtime errors when the same identity provider has two URLs.
+
+### Other ConfigureServices helpers
+
+<AccordionGroup>
+  <Accordion title="Data protection" icon="key">
+    Redis-backed in non-dev, with the same application name as the AuthServer so cookies can be re-issued and shared if needed:
+
+    ```csharp
+    var dataProtectionBuilder = context.Services.AddDataProtection()
+        .SetApplicationName("MyProjectName");
+    if (!hostingEnvironment.IsDevelopment())
+    {
+        var redis = ConnectionMultiplexer.Connect(configuration["Redis:Configuration"]!);
+        dataProtectionBuilder.PersistKeysToStackExchangeRedis(redis, "MyProjectName-Protection-Keys");
+    }
+    ```
+  </Accordion>
+  <Accordion title="Distributed cache + lock" icon="lock">
+    ```csharp
+    Configure<AbpDistributedCacheOptions>(options => { options.KeyPrefix = "MyProjectName:"; });
+    context.Services.AddSingleton<IDistributedLockProvider>(sp =>
+    {
+        var connection = ConnectionMultiplexer.Connect(configuration["Redis:Configuration"]!);
+        return new RedisDistributedSynchronizationProvider(connection.GetDatabase());
+    });
+    ```
+  </Accordion>
+  <Accordion title="Multi-tenancy" icon="building">
+    ```csharp
+    Configure<AbpMultiTenancyOptions>(options =>
+    {
+        options.IsEnabled = MultiTenancyConsts.IsEnabled;
+    });
+    ```
+  </Accordion>
+  <Accordion title="Virtual file system" icon="folder-tree">
+    Replaces the embedded UI resources from the framework / module assemblies with their physical files in Development for fast iteration.
+  </Accordion>
+</AccordionGroup>
+
+## appsettings.json
+
+```json appsettings.json
+{
+  "App": {
+    "SelfUrl": "https://localhost:44302"
+  },
+  "RemoteServices": {
+    "Default": {
+      "BaseUrl": "https://localhost:44300/"
+    }
+  },
+  "Redis": {
+    "Configuration": "127.0.0.1"
+  },
+  "AuthServer": {
+    "Authority": "https://localhost:44301",
+    "RequireHttpsMetadata": true,
+    "ClientId": "MyProjectName_Web",
+    "ClientSecret": "1q2w3e*",
+    "IsContainerized": false
+  },
+  "StringEncryption": {
+    "DefaultPassPhrase": "gsKnGZ041HLL4IM8"
+  }
+}
+```
+
+| Section | Purpose |
+| --- | --- |
+| `App:SelfUrl` | This host's public URL (`44302`). |
+| `RemoteServices:Default:BaseUrl` | The `HttpApi.Host` URL (`44300`) used by the dynamic HTTP client proxies. |
+| `Redis:Configuration` | StackExchange.Redis connection string. |
+| `AuthServer:Authority` | Browser-visible URL of the [AuthServer](./auth-server) (`44301`). |
+| `AuthServer:ClientId` / `ClientSecret` | Credentials for the `MyProjectName_Web` OpenIddict client (seeded by the [DbMigrator](./db-migrator)). |
+| `AuthServer:IsContainerized` | Toggles the metadata-address / issuer override described above. |
+
+<Warning>
+`ClientSecret` lives in `appsettings.json` only as a template default. Move it to user-secrets / environment variables / a secret store before deploying.
+</Warning>
+
+## File layout
+
+```
+MyCompanyName.MyProjectName.Web.Host/
+├── Components/                 # View components
+├── Controllers/                # Optional custom MVC controllers
+├── Menus/
+│   ├── MyProjectNameMenuContributor.cs
+│   └── MyProjectNameMenus.cs
+├── Pages/
+│   ├── Index.cshtml
+│   ├── Index.cshtml.cs
+│   └── _ViewImports.cshtml
+├── Views/
+├── Properties/launchSettings.json
+├── wwwroot/
+│   ├── global-styles.css
+│   ├── libs/
+│   └── images/
+├── appsettings.json
+├── appsettings.Development.json
+├── abp.resourcemapping.js
+├── package.json
+├── web.config
+├── MyProjectNameBrandingProvider.cs
+├── MyProjectNameWebMappers.cs
+├── MyProjectNameWebModule.cs
+└── Program.cs
+```
+
+## Request flow
+
+```
+Browser ──cookie──▶ Web.Host ──HTTP+JWT──▶ HttpApi.Host
+                       │
+                       └──OIDC code+PKCE──▶ AuthServer
+```
+
+1. Anonymous request → `Web.Host` issues a challenge → browser is redirected to the AuthServer.
+2. User logs in on the AuthServer → authorization code returned to `Web.Host`.
+3. `Web.Host` exchanges code for access + refresh tokens, encrypts them into the cookie (Data Protection).
+4. Razor Page calls an application service → the `HttpApi.Client` dynamic proxy issues an HTTP call to `HttpApi.Host`, attaching the access token (via `Volo.Abp.Http.Client.IdentityModel.Web`).
+5. Just before expiry, `CheckTokenExpiration()` triggers a silent OIDC refresh.
+
+## Endpoints exposed
+
+<CardGroup cols={2}>
+  <Card title="UI" icon="window">
+    Same admin Razor Pages as Web (Identity, TenantManagement, SettingManagement) plus your custom pages — but data fetches use the remote API.
+  </Card>
+  <Card title="API surface" icon="plug">
+    No business endpoints. Only the well-known callback routes: `/signin-oidc`, `/signout-callback-oidc`. `HttpApi.Host` is where `/api/app/*` lives.
+  </Card>
+</CardGroup>
+
+## Related templates
+
+- [Web (non-tiered)](./web-mvc) — the simpler all-in-one MVC host.
+- [AuthServer](./auth-server) — where authentication happens.
+- [DbMigrator](./db-migrator) — seeds the `MyProjectName_Web` OpenIddict client used here.

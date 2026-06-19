@@ -1,0 +1,276 @@
+---
+title: "Volo.Abp.AspNetCore.Mvc.UI.Packages prebuilt contributors"
+sidebarTitle: "UI Packages"
+description: "The catalog of out-of-the-box BundleContributor classes — jQuery, Bootstrap, DataTables, Font Awesome, Chart.js, Moment, Select2 and friends — that ABP themes depend on."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Mvc.UI.Packages` ships **one tiny module per third-party UI library**.
+Each package contributes:
+
+- a `BundleContributor` for scripts (`<lib>ScriptContributor` or `<lib>ScriptBundleContributor`),
+- optionally a `BundleContributor` for styles (`<lib>StyleContributor`),
+- optionally an options class (`<lib>Options`) for files that vary per app,
+- optional `[DependsOn]` attributes that pull in transitive contributors (jQuery, Core, etc.).
+
+Themes ([Theme.Shared](/aspnetcore/mvc-ui/mvc-ui-theme-shared) and downstream LeptonX / Basic
+themes) compose these contributors into the `Global` script and style bundles. Application
+authors rarely add files directly; they reference contributor types.
+
+The npm package versions that back each contributor are declared in the matching
+`<lib>.abppkg.json` and copied into `wwwroot/libs/...` by the `abp install-libs` CLI command.
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreMvcUiBundlingAbstractionsModule),
+    typeof(AbpLocalizationModule)
+)]
+public class AbpAspNetCoreMvcUiPackagesModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.AddLanguagesMapOrUpdate(BootstrapDatepickerScriptContributor.PackageName, /* ... */ );
+            options.AddLanguageFilesMapOrUpdate(MomentScriptContributor.PackageName,
+                new NameValue("zh-Hans", "zh-cn"),
+                new NameValue("zh-Hant", "zh-tw"),
+                new NameValue("de-DE", "de"));
+            // …same for Timeago, JQueryValidation
+        });
+    }
+}
+```
+
+The only runtime behavior of the module is wiring **culture mapping tables**. Several
+libraries name their locale files differently from the .NET culture code (e.g. `de-DE` vs
+`de` in moment.js). The maps let `ConfigureDynamicResources` look up the right per-culture
+file name without each contributor re-implementing the same table.
+
+## Catalog
+
+| Package directory | Script contributor | Style contributor | Notes |
+| --- | --- | --- | --- |
+| `Anchor` | `AnchorJsScriptBundleContributor` | — | anchor-js for in-page links. |
+| `Bootstrap` | `BootstrapScriptContributor` | `BootstrapStyleContributor` | RTL-aware style. Depends on `JQueryScriptContributor`. |
+| `BootstrapDatepicker` | `BootstrapDatepickerScriptContributor` | `BootstrapDatepickerStyleContributor` | Per-culture locale via `PackageName`. |
+| `BootstrapDaterangepicker` | `BootstrapDaterangepickerScriptContributor` | `BootstrapDaterangepickerStyleContributor` | Depends on Bootstrap + Moment. |
+| `ChartJs` | `ChartjsScriptContributor` | — | Chart.js v4. |
+| `Clipboard` | `ClipboardScriptBundleContributor` | — | clipboard.js. |
+| `CmsKit` | `CmsKitScriptContributor` | `CmsKitStyleContributor` | Shared assets for the CMS Kit module. |
+| `Codemirror` | `CodemirrorScriptBundleContributor` | `CodemirrorStyleBundleContributor` | Embeddable code editor. |
+| `Core` | `CoreScriptContributor` | — | `/libs/abp/core/abp.js` — the ABP JS runtime. Depends on `UtilsScriptContributor`. |
+| `CropperJs` | `CropperJsScriptContributor` | `CropperJsStyleContributor` | Image cropping. |
+| `DatatablesNet` | `DatatablesNetScriptContributor` | — | Core DataTables. Depends on jQuery. |
+| `DatatablesNetBs4` | `DatatablesNetBs4ScriptContributor` | `DatatablesNetBs4StyleContributor` | Bootstrap 4 integration. |
+| `DatatablesNetBs5` | `DatatablesNetBs5ScriptContributor` | `DatatablesNetBs5StyleContributor` | Bootstrap 5 integration — default for current themes. |
+| `FlagIconCss` | — | `FlagIconCssStyleContributor` | Country flags as CSS sprites. |
+| `FontAwesome` | — | `FontAwesomeStyleContributor` | Adds `all.css` + `v4-shims.css`. |
+| `HighlightJs` | `HighlightJsScriptContributor` | `HighlightJsStyleContributor` | Syntax highlighting. |
+| `JQuery` | `JQueryScriptContributor` | — | Loads `jquery.js` + `abp.jquery.js`. Depends on `CoreScriptContributor`. |
+| `JQueryForm` | `JQueryFormScriptContributor` | — | Form serialization. |
+| `JQueryValidation` | `JQueryValidationScriptContributor` | — | Per-culture validator messages. |
+| `JQueryValidationUnobtrusive` | `JQueryValidationUnobtrusiveScriptContributor` | — | ASP.NET unobtrusive validation glue. |
+| `JsTree` | `JsTreeScriptContributor` | `JsTreeStyleContributor` | Options: `JsTreeOptions.StylePath`. |
+| `Lodash` | `LodashScriptContributor` | — | lodash UMD build. |
+| `Luxon` | `LuxonScriptContributor` | — | Modern date/time. |
+| `MalihuCustomScrollbar` | `MalihuCustomScrollbarPluginScriptBundleContributor` | `MalihuCustomScrollbarPluginStyleBundleContributor` | Custom scrollbars. |
+| `MarkdownIt` | `MarkdownItScriptContributor` | — | Markdown rendering. |
+| `Moment` | `MomentScriptContributor` | — | Per-culture locale loaded as dynamic resource. |
+| `OwlCarousel` | `OwlCarouselScriptContributor` | `OwlCarouselStyleContributor` | jQuery carousel. |
+| `Popper` | `PopperJsScriptBundleContributor` | — | Bootstrap tooltip/popover backend. |
+| `Prismjs` | `PrismjsScriptBundleContributor` | `PrismjsStyleBundleContributor` | Alternative syntax highlighter. |
+| `QRCode` | `QRCodeScriptContributor` | — | QR code generation. |
+| `Select2` | `Select2ScriptContributor` | `Select2StyleContributor` | Enhanced `<select>` controls. |
+| `SignalR` | `SignalRBrowserScriptContributor` | — | `@microsoft/signalr` browser client. |
+| `Slugify` | `SlugifyScriptContributor` | — | URL slug generator. |
+| `StarRatingSvg` | `StarRatingSvgScriptContributor` | `StarRatingSvgStyleContributor` | jQuery star rating widget. |
+| `SweetAlert2` | `Sweetalert2ScriptContributor` | — | SweetAlert2 popups. |
+| `Timeago` | `TimeagoScriptContributor` | — | Relative-time formatting; per-culture file. |
+| `TuiEditor` | `TuiEditorScriptContributor` | `TuiEditorStyleContributor` | Toast UI Markdown editor. |
+| `Uppy` | `UppyScriptContributor` | `UppyStyleContributor` | Uppy uploader. |
+| `Utils` | `UtilsScriptContributor` | — | `/libs/abp/utils/abp-utils.umd.min.js` — pulled in by `Core`. |
+| `VeeValidate` | `VeeValidateScriptContributor` | — | Vue validation. |
+| `Vue` | `VueScriptContributor` | — | Vue 3 runtime. |
+| `Zxcvbn` | `ZxcvbnScriptContributor` | — | Password strength estimator. |
+
+Every contributor inherits from
+[`BundleContributor`](/aspnetcore/bundling/mvc-ui-bundling-abstractions) and is **constructed
+via `Activator.CreateInstance`** by the bundling engine — they have public parameterless
+constructors and never hit DI directly. Anything they need at request time is fetched from
+`context.LazyServiceProvider`.
+
+## Reference implementations
+
+### The smallest contributor — `UtilsScriptContributor`
+
+```csharp
+public class UtilsScriptContributor : BundleContributor
+{
+    public override void ConfigureBundle(BundleConfigurationContext context)
+    {
+        context.Files.AddIfNotContains("/libs/abp/utils/abp-utils.umd.min.js");
+    }
+}
+```
+
+### Transitive deps — `JQueryScriptContributor`
+
+```csharp
+[DependsOn(typeof(CoreScriptContributor))]
+public class JQueryScriptContributor : BundleContributor
+{
+    public override void ConfigureBundle(BundleConfigurationContext context)
+    {
+        context.Files.AddIfNotContains("/libs/jquery/jquery.js");
+        context.Files.AddIfNotContains("/libs/abp/jquery/abp.jquery.js");
+    }
+}
+```
+
+`[DependsOn(typeof(CoreScriptContributor))]` causes `BundleContributorCollection.Add` to
+recurse and pull `CoreScriptContributor` (and its dependency `UtilsScriptContributor`) into
+the bundle first.
+
+### RTL/LTR style swap — `BootstrapStyleContributor`
+
+```csharp
+public class BootstrapStyleContributor : BundleContributor
+{
+    public override void ConfigureBundle(BundleConfigurationContext context)
+    {
+        if (CultureHelper.IsRtl)
+            context.Files.AddIfNotContains("/libs/bootstrap/css/bootstrap.rtl.css");
+        else
+            context.Files.AddIfNotContains("/libs/bootstrap/css/bootstrap.css");
+    }
+}
+```
+
+Two requests under different cultures produce **two different bundle hashes** because the
+file list differs — the cache automatically partitions per-RTL.
+
+### Per-culture dynamic resources — `MomentScriptContributor`
+
+```csharp
+public class MomentScriptContributor : BundleContributor
+{
+    public const string PackageName = "moment";
+
+    public override void ConfigureBundle(BundleConfigurationContext context)
+    {
+        context.Files.AddIfNotContains("/libs/moment/moment.min.js");
+    }
+
+    public override void ConfigureDynamicResources(BundleConfigurationContext context)
+    {
+        var fileName = context.LazyServiceProvider
+            .LazyGetRequiredService<IOptions<AbpLocalizationOptions>>()
+            .Value
+            .GetCurrentUICultureLanguageFilesMap(PackageName);
+
+        var filePath = $"/libs/moment/locale/{fileName}.js";
+        if (context.FileProvider.GetFileInfo(filePath).Exists)
+            context.Files.AddIfNotContains(filePath);
+    }
+}
+```
+
+Locale files are added in `ConfigureDynamicResources` — they're **not** bundled, just
+appended as an extra `<script>` per request. `GetCurrentUICultureLanguageFilesMap("moment")`
+consults the table set up by `AbpAspNetCoreMvcUiPackagesModule` and returns `zh-cn` for
+`zh-Hans`, `de` for `de-DE`, etc.
+
+### Options-driven assets — `JsTreeOptions`
+
+```csharp
+public class JsTreeOptions
+{
+    /// <summary>
+    /// Path of the style file for the JsTree library. Setting to null ignores the style file.
+    /// Default value: "/libs/jstree/themes/default/style.min.css".
+    /// </summary>
+    public string StylePath { get; set; } = "/libs/jstree/themes/default/style.min.css";
+}
+```
+
+Pages override the path:
+
+```csharp
+Configure<JsTreeOptions>(options =>
+{
+    options.StylePath = "/styles/jstree-custom.css";
+});
+```
+
+The contributor reads it via `context.LazyServiceProvider.LazyGetRequiredService<IOptions<JsTreeOptions>>()`
+inside `ConfigureBundle`.
+
+## Composing into themes
+
+`Theme.Shared` declares the `Global` script bundle and seeds it with `SharedThemeGlobalScriptContributor`, which in turn depends on `BootstrapScriptContributor`, `LodashScriptContributor`, etc. Application authors **rarely** add jQuery directly — they extend the global bundle:
+
+```csharp
+Configure<AbpBundlingOptions>(options =>
+{
+    options.ScriptBundles
+        .Configure(StandardBundles.Scripts.Global,
+            bundle => bundle.AddContributors(typeof(SweetAlert2ScriptContributor)));
+});
+```
+
+`SweetAlert2ScriptContributor` has no `[DependsOn]` so it adds exactly one file and nothing else; if it needed jQuery, the attribute would do the work.
+
+## Cultures & language-file maps
+
+`AbpLocalizationOptions` exposes two related maps used by package contributors:
+
+| API | Purpose |
+| --- | --- |
+| `AddLanguagesMapOrUpdate(package, NameValue[])` | Maps a request culture → a target **culture code** that the library understands. |
+| `AddLanguageFilesMapOrUpdate(package, NameValue[])` | Maps a request culture → a target **file-name suffix** used to build the locale path. |
+| `GetCurrentUICultureLanguageFilesMap(package)` | Resolves the current culture to its target file suffix. |
+| `GetCurrentUICultureLanguageMap(package)` | Resolves to the target culture code. |
+
+The `Packages` module updates these for:
+
+- `BootstrapDatepicker` (`zh-Hans → zh-CN`, `zh-Hant → zh-TW`)
+- `Moment` (`zh-Hans → zh-cn`, `zh-Hant → zh-tw`, `de-DE → de`)
+- `Timeago` (`zh-Hans → zh-CN`, `zh-Hant → zh-TW`)
+- `JQueryValidation` (`zh-Hans → zh`, `zh-Hant → zh_TW`)
+
+Custom packages register their own maps the same way:
+
+```csharp
+Configure<AbpLocalizationOptions>(options =>
+{
+    options.AddLanguageFilesMapOrUpdate("mylib",
+        new NameValue("pt-BR", "pt"),
+        new NameValue("nb-NO", "no"));
+});
+```
+
+## Where files live on disk
+
+Every contributor expects its files under `wwwroot/libs/<package>/...`. Those files are
+populated by the `abp install-libs` CLI command which reads `package.json` and an internal
+`libs/manifest.json` for ABP-specific UMD bundles. The `AbpAspNetCoreMvcUiBundlingModule.OnApplicationInitializationAsync`
+[CheckLibs](/aspnetcore/bundling/mvc-ui-bundling) middleware fails fast if `wwwroot/libs` is
+missing — a useful guard after a fresh clone.
+
+<Tip>
+Adding a brand-new third-party library is conventionally done by writing your own
+`BundleContributor` in the application module that references it. The package directory
+inside this assembly is reserved for libraries the framework itself uses — promoting a
+contributor here is rare and usually goes through an RFC.
+</Tip>
+
+## Lifetime summary
+
+All contributors are stateless and parameterless. They're instantiated on demand by
+`BundleContributorCollection` and never held across requests. Anything that needs to vary
+per-request happens inside `ConfigureBundle` / `ConfigureDynamicResources` using the values
+on `BundleConfigurationContext`.

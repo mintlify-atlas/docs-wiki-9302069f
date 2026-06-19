@@ -1,0 +1,247 @@
+---
+title: "Dapper"
+sidebarTitle: "Dapper"
+description: "Volo.Abp.Dapper exposes a DapperRepository that shares the EF Core DbContext connection and transaction inside the active unit of work."
+---
+
+`Volo.Abp.Dapper` is a deliberately minimal integration. It does not try to be a fully-fledged repository like `EfCoreRepository`; instead it gives you direct, transaction-aware access to the underlying `IDbConnection` and `IDbTransaction` that the current `EfCoreDbContext` is using. That makes it the right tool when you need hand-tuned SQL, table-valued parameters, or bulk reads — without losing transactional consistency with the rest of your unit of work.
+
+## File inventory
+
+The package is two files plus a module manifest:
+
+| File | Purpose |
+| --- | --- |
+| `Volo/Abp/Dapper/AbpDapperModule.cs` | Module manifest. Depends on `AbpDddDomainModule` and `AbpEntityFrameworkCoreModule`. |
+| `Volo/Abp/Domain/Repositories/Dapper/IDapperRepository.cs` | The repository abstraction. |
+| `Volo/Abp/Domain/Repositories/Dapper/DapperRepository.cs` | The single implementation, `DapperRepository<TDbContext>`. |
+
+## .NET dependencies
+
+| Package | Why |
+| --- | --- |
+| `Dapper` | The reason this package exists — Dapper extension methods (`QueryAsync`, `ExecuteAsync`, ...) are called on the `IDbConnection` returned by `GetDbConnectionAsync()`. |
+| `Volo.Abp.EntityFrameworkCore` | `DapperRepository<TDbContext>` is generic over `IEfCoreDbContext`; the connection/transaction come from the matching EF Core `DbContext` inside the active UoW. |
+| `Volo.Abp.Ddd.Domain` | Provides `IUnitOfWorkEnabled`, `ICancellationTokenProvider`, the `IDataFilter` plumbing. |
+
+<Note>The dependency on `AbpEntityFrameworkCoreModule` is intentional: Dapper has no notion of a `DbContext` or a unit of work, so ABP reuses EF Core's plumbing. There is no Dapper-without-EF-Core mode in this package — if you do not want EF Core, hand-roll your own repository that injects `IConnectionStringResolver` directly.</Note>
+
+## `AbpDapperModule`
+
+```csharp Volo/Abp/Dapper/AbpDapperModule.cs
+using Volo.Abp.Domain;
+using Volo.Abp.EntityFrameworkCore;
+using Volo.Abp.Modularity;
+
+namespace Volo.Abp.Dapper;
+
+[DependsOn(
+    typeof(AbpDddDomainModule),
+    typeof(AbpEntityFrameworkCoreModule))]
+public class AbpDapperModule : AbpModule
+{
+}
+```
+
+No `ConfigureServices` — there is nothing to wire because `DapperRepository<TDbContext>` discovers everything it needs through `IAbpLazyServiceProvider`.
+
+## `IDapperRepository`
+
+```csharp Volo/Abp/Domain/Repositories/Dapper/IDapperRepository.cs
+public interface IDapperRepository
+{
+    [Obsolete("Use GetDbConnectionAsync method.")]
+    IDbConnection DbConnection { get; }
+
+    Task<IDbConnection> GetDbConnectionAsync();
+
+    [Obsolete("Use GetDbTransactionAsync method.")]
+    IDbTransaction? DbTransaction { get; }
+
+    Task<IDbTransaction?> GetDbTransactionAsync();
+}
+```
+
+The two synchronous properties are obsolete shims kept for binary compatibility — always prefer the `*Async` variants. The transaction is nullable: when the surrounding UoW is non-transactional (`AbpUnitOfWorkOptions.IsTransactional = false`) you get the connection without a transaction.
+
+## `DapperRepository<TDbContext>`
+
+```csharp Volo/Abp/Domain/Repositories/Dapper/DapperRepository.cs
+public class DapperRepository<TDbContext> : IDapperRepository, IUnitOfWorkEnabled
+    where TDbContext : IEfCoreDbContext
+{
+    public IAbpLazyServiceProvider LazyServiceProvider { get; set; } = default!;
+
+    public IDataFilter DataFilter
+        => LazyServiceProvider.LazyGetRequiredService<IDataFilter>();
+
+    public ICurrentTenant CurrentTenant
+        => LazyServiceProvider.LazyGetRequiredService<ICurrentTenant>();
+
+    public IUnitOfWorkManager UnitOfWorkManager
+        => LazyServiceProvider.LazyGetRequiredService<IUnitOfWorkManager>();
+
+    public ICancellationTokenProvider CancellationTokenProvider
+        => LazyServiceProvider.LazyGetService<ICancellationTokenProvider>(
+               NullCancellationTokenProvider.Instance);
+
+    private readonly IDbContextProvider<TDbContext> _dbContextProvider;
+
+    public DapperRepository(IDbContextProvider<TDbContext> dbContextProvider)
+    {
+        _dbContextProvider = dbContextProvider;
+    }
+
+    [Obsolete("Use GetDbConnectionAsync method.")]
+    public IDbConnection DbConnection
+        => _dbContextProvider.GetDbContext().Database.GetDbConnection();
+
+    public virtual async Task<IDbConnection> GetDbConnectionAsync()
+        => (await _dbContextProvider.GetDbContextAsync()).Database.GetDbConnection();
+
+    [Obsolete("Use GetDbTransactionAsync method.")]
+    public IDbTransaction? DbTransaction
+        => _dbContextProvider.GetDbContext().Database.CurrentTransaction?.GetDbTransaction();
+
+    public virtual async Task<IDbTransaction?> GetDbTransactionAsync()
+        => (await _dbContextProvider.GetDbContextAsync()).Database.CurrentTransaction?.GetDbTransaction();
+
+    protected virtual CancellationToken GetCancellationToken(CancellationToken preferredValue = default)
+    {
+        return CancellationTokenProvider.FallbackToProvider(preferredValue);
+    }
+}
+```
+
+Three things to notice:
+
+1. **`IUnitOfWorkEnabled`** — the marker interface from `Volo.Abp.Uow`. Because of it, every public method of a `DapperRepository` subclass is automatically wrapped in a UoW when called from outside an existing UoW (e.g. from a background job). Inside an application service the call simply joins the ambient UoW.
+2. **`IDbContextProvider<TDbContext>`** — the same provider EF Core repositories use. It resolves the `DbContext` for the active UoW; calling `Database.GetDbConnection()` returns the *exact same* `DbConnection` instance that EF Core uses. There is no separate connection pool, and therefore no fight over the transaction.
+3. **`Database.CurrentTransaction?.GetDbTransaction()`** — EF Core opens its transaction lazily (on the first `SaveChanges` of a transactional UoW). The repository exposes the underlying `IDbTransaction` so Dapper calls can enlist in it.
+
+## Writing a Dapper repository
+
+Subclass `DapperRepository<TDbContext>` and use Dapper extensions directly:
+
+```csharp
+public interface IBookDapperRepository : IDapperRepository, ITransientDependency
+{
+    Task<List<BookSummary>> GetTopSellersAsync(int top, CancellationToken ct = default);
+    Task<int> BulkArchiveAsync(IEnumerable<Guid> ids, CancellationToken ct = default);
+}
+
+public class BookDapperRepository
+    : DapperRepository<MyAppDbContext>, IBookDapperRepository
+{
+    public BookDapperRepository(IDbContextProvider<MyAppDbContext> provider)
+        : base(provider) { }
+
+    public async Task<List<BookSummary>> GetTopSellersAsync(int top, CancellationToken ct = default)
+    {
+        var conn = await GetDbConnectionAsync();
+        var tx = await GetDbTransactionAsync();
+
+        const string sql = @"
+            SELECT TOP (@top) b.Id AS Id, b.Name AS Name, SUM(o.Quantity) AS Sold
+            FROM AppBooks b
+            JOIN AppOrderLines o ON o.BookId = b.Id
+            WHERE b.IsDeleted = 0
+            GROUP BY b.Id, b.Name
+            ORDER BY Sold DESC";
+
+        var rows = await conn.QueryAsync<BookSummary>(
+            new CommandDefinition(sql,
+                new { top },
+                transaction: tx,
+                cancellationToken: GetCancellationToken(ct)));
+        return rows.AsList();
+    }
+
+    public async Task<int> BulkArchiveAsync(IEnumerable<Guid> ids, CancellationToken ct = default)
+    {
+        var conn = await GetDbConnectionAsync();
+        var tx = await GetDbTransactionAsync();
+
+        return await conn.ExecuteAsync(
+            new CommandDefinition(
+                "UPDATE AppBooks SET IsArchived = 1 WHERE Id IN @ids",
+                new { ids },
+                transaction: tx,
+                cancellationToken: GetCancellationToken(ct)));
+    }
+}
+```
+
+Because `BookDapperRepository` implements `IUnitOfWorkEnabled` (via the base class), and `IBookDapperRepository` is registered as a transient dependency, calling it from an application service participates in the same UoW that started the request — both EF Core and Dapper changes commit together.
+
+## Filters and tenancy — manual application
+
+`DapperRepository` exposes `IDataFilter` and `ICurrentTenant`, but it does *not* automatically rewrite your SQL. The soft-delete and multi-tenant filter strings shown above (`WHERE b.IsDeleted = 0`) are written explicitly. Pattern:
+
+```csharp
+public async Task<List<Book>> GetForCurrentTenantAsync()
+{
+    var conn = await GetDbConnectionAsync();
+    var tx = await GetDbTransactionAsync();
+
+    var sql = "SELECT * FROM AppBooks WHERE 1=1";
+    var p = new DynamicParameters();
+
+    if (DataFilter.IsEnabled<ISoftDelete>())
+        sql += " AND IsDeleted = 0";
+
+    if (typeof(IMultiTenant).IsAssignableFrom(typeof(Book)))
+    {
+        sql += " AND TenantId = @TenantId";
+        p.Add("TenantId", CurrentTenant.Id);
+    }
+
+    var rows = await conn.QueryAsync<Book>(
+        new CommandDefinition(sql, p, transaction: tx));
+    return rows.AsList();
+}
+```
+
+<Tip>If you find yourself doing this often, encapsulate it in a helper method that accepts a base SQL fragment and adds soft-delete/tenant predicates by entity type.</Tip>
+
+## Transaction semantics
+
+The `IDbTransaction?` returned from `GetDbTransactionAsync` is the **EF Core transaction**, not a Dapper-created one. That means:
+
+- If the UoW is **transactional** (`IsTransactional = true` — the default for non-`Get*` methods), Dapper writes enlist in the UoW transaction. Rollback rolls back both Dapper and EF Core changes.
+- If the UoW is **non-transactional**, the transaction is `null`. Dapper writes auto-commit per command. EF Core writes also auto-commit on `SaveChangesAsync`. No atomicity between the two.
+- If there is **no UoW** (calling from a method that isn't `[UnitOfWork]` and isn't `IUnitOfWorkEnabled`), `IUnitOfWorkEnabled` on `DapperRepository` ensures one is opened. The transactional/non-transactional choice falls back to `AbpUnitOfWorkDefaultOptions`.
+
+The most common pitfall is starting a `BEGIN TRAN` from raw SQL inside Dapper code. **Don't.** EF Core does not know about it and will happily start its own when `SaveChangesAsync` runs. Let the UoW own the transaction.
+
+## Multiple `DbContext`s
+
+`DapperRepository<TDbContext>` is generic — register one per `DbContext` you want Dapper access to:
+
+```csharp
+[DependsOn(typeof(AbpDapperModule))]
+public class MyAppDataModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        // optional - default IDbContextProvider<MyAppDbContext> is enough
+    }
+}
+```
+
+```csharp
+public class BookDapperRepository : DapperRepository<MyAppDbContext>, IBookDapperRepository { }
+public class ReportingDapperRepository : DapperRepository<ReportingDbContext>, IReportingDapperRepository { }
+```
+
+Each repository shares the UoW with its own `DbContext`. Two `DapperRepository`s targeting different `DbContext`s in the same UoW only share a transaction if both `DbContext`s do — which means both connecting to the same database via the same connection string (or via `ExistingConnection` reuse).
+
+## Why not use Dapper without `DbContextProvider`?
+
+In principle you could `IConnectionStringResolver.ResolveAsync<TKey>()` and open your own connection — but that connection would not participate in EF Core's transaction. Reads against the same UoW that just wrote would see stale data; writes would commit on their own and could not be rolled back when the UoW failed. `DapperRepository` exists precisely to avoid all of that.
+
+## Related pages
+
+- [EF Core](/framework/data/entity-framework-core) — the provider whose `DbContext`/connection/transaction Dapper reuses.
+- [Unit of Work](/framework/data/unit-of-work) — `ITransactionApi` and the commit pipeline.
+- [Data Module](/framework/data/data-module) — `IDataFilter` and `IConnectionStringResolver` references.

@@ -1,0 +1,332 @@
+---
+title: "Domain Project"
+description: "The Domain project hosts entities, aggregate roots, domain services, repository interfaces, settings, and data seed contributors for an ABP application template solution."
+seoTitle: "ABP Domain Project — Entities, Settings, Seed Contributors"
+seoDescription: "Inside MyCompanyName.MyProjectName.Domain: module dependencies, IDbSchemaMigrator, MyProjectNameDbMigrationService, OpenIddictDataSeedContributor, setting providers, language list, and email configuration."
+---
+
+## Purpose
+
+`MyCompanyName.MyProjectName.Domain` is the **heart** of the solution. It owns:
+
+- Aggregate roots, entities, value objects.
+- Domain services / managers.
+- Repository **interfaces** (implementations live in the EF Core or MongoDB projects).
+- Domain events.
+- Setting definitions.
+- Data seed contributors.
+- The `IMyProjectNameDbSchemaMigrator` abstraction the `DbMigrator` host uses to apply migrations.
+
+The Domain layer follows DDD principles and does **not** reference any infrastructure technology — no EF Core, no MongoDB, no ASP.NET Core. It depends only on `Domain.Shared` and the `*.Domain` packages of the pre‑installed ABP modules.
+
+<Info>
+You spend most of your time writing real code in this project and in `Application` — the rest of the solution is glue.
+</Info>
+
+## Project file layout
+
+| Path                                                | Purpose                                                                   |
+| --------------------------------------------------- | ------------------------------------------------------------------------- |
+| `MyProjectNameDomainModule.cs`                      | ABP module — registers languages, multi‑tenancy, dev email sender.        |
+| `MyProjectNameConsts.cs`                            | `DbTablePrefix` and `DbSchema` constants for entity table mapping.        |
+| `Data/IMyProjectNameDbSchemaMigrator.cs`            | Abstraction implemented by EF Core / MongoDB projects.                    |
+| `Data/MyProjectNameDbMigrationService.cs`           | Transient service used by `DbMigrator` to migrate + seed.                 |
+| `Data/NullMyProjectNameDbSchemaMigrator.cs`         | Fallback no‑op implementation if no provider registers one.               |
+| `Settings/MyProjectNameSettingDefinitionProvider.cs`| Defines the application's settings.                                       |
+| `Settings/MyProjectNameSettings.cs`                 | Constant names for settings.                                              |
+| `OpenIddict/OpenIddictDataSeedContributor.cs`       | Seeds OpenIddict applications and scopes from `appsettings.json`.         |
+
+## csproj — package references
+
+```xml MyCompanyName.MyProjectName.Domain.csproj
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Domain.Shared\MyCompanyName.MyProjectName.Domain.Shared.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Volo.Abp.Emailing" />
+    <PackageReference Include="Volo.Abp.Identity.Domain" />
+    <PackageReference Include="Volo.Abp.PermissionManagement.Domain.Identity" />
+    <PackageReference Include="Volo.Abp.BackgroundJobs.Domain" />
+    <PackageReference Include="Volo.Abp.AuditLogging.Domain" />
+    <PackageReference Include="Volo.Abp.TenantManagement.Domain" />
+    <PackageReference Include="Volo.Abp.FeatureManagement.Domain" />
+    <PackageReference Include="Volo.Abp.SettingManagement.Domain" />
+    <PackageReference Include="Volo.Abp.OpenIddict.Domain" />
+    <PackageReference Include="Volo.Abp.PermissionManagement.Domain.OpenIddict" />
+  </ItemGroup>
+
+</Project>
+```
+
+| Reference                                     | Why                                                                   |
+| --------------------------------------------- | --------------------------------------------------------------------- |
+| `MyProjectName.Domain.Shared`                 | Constants, localization, error codes.                                 |
+| `Volo.Abp.Emailing`                           | `IEmailSender` interface + `NullEmailSender` used in DEBUG builds.    |
+| `Volo.Abp.Identity.Domain`                    | `IdentityUserManager`, `IdentityRoleManager`, `IdentityDataSeedContributor`. |
+| `Volo.Abp.PermissionManagement.Domain.Identity` | Brings `Roles → Permissions` integration.                            |
+| `Volo.Abp.PermissionManagement.Domain.OpenIddict` | Brings `OpenIddict applications → Permissions` integration.        |
+| `Volo.Abp.OpenIddict.Domain`                  | `IAbpApplicationManager`, `IOpenIddictScopeManager`, etc.            |
+| `Volo.Abp.TenantManagement.Domain`            | `Tenant`, `TenantConnectionString`, `ITenantRepository`.             |
+| `Volo.Abp.SettingManagement.Domain`           | Settings persistence pipeline.                                       |
+| `Volo.Abp.FeatureManagement.Domain`           | Feature persistence pipeline.                                        |
+| `Volo.Abp.BackgroundJobs.Domain`              | Background jobs persistence.                                         |
+| `Volo.Abp.AuditLogging.Domain`                | Audit log persistence + entities.                                    |
+
+## The `MyProjectNameDomainModule`
+
+```csharp MyProjectNameDomainModule.cs
+[DependsOn(
+    typeof(MyProjectNameDomainSharedModule),
+    typeof(AbpAuditLoggingDomainModule),
+    typeof(AbpBackgroundJobsDomainModule),
+    typeof(AbpFeatureManagementDomainModule),
+    typeof(AbpIdentityDomainModule),
+    typeof(AbpOpenIddictDomainModule),
+    typeof(AbpPermissionManagementDomainOpenIddictModule),
+    typeof(AbpPermissionManagementDomainIdentityModule),
+    typeof(AbpSettingManagementDomainModule),
+    typeof(AbpTenantManagementDomainModule),
+    typeof(AbpEmailingModule)
+)]
+public class MyProjectNameDomainModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Languages.Add(new LanguageInfo("ar", "ar", "العربية"));
+            options.Languages.Add(new LanguageInfo("cs", "cs", "Čeština"));
+            options.Languages.Add(new LanguageInfo("en", "en", "English"));
+            options.Languages.Add(new LanguageInfo("en-GB", "en-GB", "English (UK)"));
+            options.Languages.Add(new LanguageInfo("hu", "hu", "Magyar"));
+            options.Languages.Add(new LanguageInfo("hr", "hr", "Croatian"));
+            options.Languages.Add(new LanguageInfo("fi", "fi", "Finnish"));
+            options.Languages.Add(new LanguageInfo("fr", "fr", "Français"));
+            options.Languages.Add(new LanguageInfo("hi", "hi", "Hindi"));
+            options.Languages.Add(new LanguageInfo("it", "it", "Italiano"));
+            options.Languages.Add(new LanguageInfo("pt-BR", "pt-BR", "Português"));
+            options.Languages.Add(new LanguageInfo("ru", "ru", "Русский"));
+            options.Languages.Add(new LanguageInfo("sk", "sk", "Slovak"));
+            options.Languages.Add(new LanguageInfo("tr", "tr", "Türkçe"));
+            options.Languages.Add(new LanguageInfo("zh-Hans", "zh-Hans", "简体中文"));
+            options.Languages.Add(new LanguageInfo("zh-Hant", "zh-Hant", "繁體中文"));
+            options.Languages.Add(new LanguageInfo("de-DE", "de-DE", "Deutsch"));
+            options.Languages.Add(new LanguageInfo("es", "es", "Español"));
+        });
+
+        Configure<AbpMultiTenancyOptions>(options =>
+        {
+            options.IsEnabled = MultiTenancyConsts.IsEnabled;
+        });
+
+#if DEBUG
+        context.Services.Replace(ServiceDescriptor.Singleton<IEmailSender, NullEmailSender>());
+#endif
+    }
+}
+```
+
+Three things happen here:
+
+1. **Language registration.** Each `LanguageInfo` becomes a switchable culture in the UI. The set must be a subset of the JSON files shipped in `Domain.Shared/Localization/MyProjectName`.
+2. **Multi‑tenancy enable/disable.** Reads the single switch from `MultiTenancyConsts.IsEnabled`.
+3. **Null email in DEBUG.** Replaces `IEmailSender` with `NullEmailSender` so developers don't accidentally send real emails when running locally.
+
+<Warning>
+The `#if DEBUG` block is **stripped** in Release builds. Production deployments must configure a real SMTP setting through the Settings management UI or a tenant's connection settings.
+</Warning>
+
+## Domain consts
+
+```csharp MyProjectNameConsts.cs
+public static class MyProjectNameConsts
+{
+    public const string DbTablePrefix = "App";
+    public const string DbSchema = null;
+}
+```
+
+Used when configuring entities in EF Core, e.g.:
+
+```csharp
+builder.Entity<YourEntity>(b =>
+{
+    b.ToTable(MyProjectNameConsts.DbTablePrefix + "YourEntities", MyProjectNameConsts.DbSchema);
+    b.ConfigureByConvention();
+});
+```
+
+By centralizing both values you can rename the prefix or move to a specific schema in one place.
+
+## Schema migrator abstraction
+
+The DbMigrator project depends only on `Domain` — it must not know whether EF Core or MongoDB is being used. The trick is this abstraction:
+
+```csharp Data/IMyProjectNameDbSchemaMigrator.cs
+public interface IMyProjectNameDbSchemaMigrator
+{
+    Task MigrateAsync();
+}
+```
+
+```csharp Data/NullMyProjectNameDbSchemaMigrator.cs
+/* This is used if database provider doesn't define
+ * IMyProjectNameDbSchemaMigrator implementation. */
+public class NullMyProjectNameDbSchemaMigrator : IMyProjectNameDbSchemaMigrator, ITransientDependency
+{
+    public Task MigrateAsync() => Task.CompletedTask;
+}
+```
+
+- `EntityFrameworkCoreMyProjectNameDbSchemaMigrator` (in the EF Core project) calls `DbContext.Database.MigrateAsync()`.
+- `MongoDbMyProjectNameDbSchemaMigrator` (in the MongoDB project) initializes the Mongo collections.
+- `NullMyProjectNameDbSchemaMigrator` is the safety net so DI never fails to resolve `IEnumerable<IMyProjectNameDbSchemaMigrator>`.
+
+The Domain layer can iterate over `IEnumerable<IMyProjectNameDbSchemaMigrator>` and apply every registered migrator — that's exactly what `MyProjectNameDbMigrationService` does.
+
+## The migration & seed orchestrator
+
+`MyProjectNameDbMigrationService` is a transient service consumed by the `DbMigrator` host project. It does three things:
+
+```csharp Data/MyProjectNameDbMigrationService.cs (excerpt)
+public async Task MigrateAsync()
+{
+    // (1) EF Core only: auto-add an initial migration if none exists.
+    var initialMigrationAdded = AddInitialMigrationIfNotExist();
+    if (initialMigrationAdded) return;
+
+    Logger.LogInformation("Started database migrations...");
+
+    await MigrateDatabaseSchemaAsync();
+    await SeedDataAsync();
+
+    // (2) Migrate every tenant database.
+    var tenants = await _tenantRepository.GetListAsync(includeDetails: true);
+    var migratedDatabaseSchemas = new HashSet<string>();
+
+    foreach (var tenant in tenants)
+    {
+        using (_currentTenant.Change(tenant.Id))
+        {
+            if (tenant.ConnectionStrings.Any())
+            {
+                var tenantConnectionStrings = tenant.ConnectionStrings
+                    .Select(x => x.Value).ToList();
+
+                if (!migratedDatabaseSchemas.IsSupersetOf(tenantConnectionStrings))
+                {
+                    await MigrateDatabaseSchemaAsync(tenant);
+                    migratedDatabaseSchemas.AddIfNotContains(tenantConnectionStrings);
+                }
+            }
+            await SeedDataAsync(tenant);
+        }
+    }
+}
+
+private async Task SeedDataAsync(Tenant? tenant = null)
+{
+    await _dataSeeder.SeedAsync(new DataSeedContext(tenant?.Id)
+        .WithProperty(IdentityDataSeedContributor.AdminEmailPropertyName,
+                      IdentityDataSeedContributor.AdminEmailDefaultValue)
+        .WithProperty(IdentityDataSeedContributor.AdminPasswordPropertyName,
+                      IdentityDataSeedContributor.AdminPasswordDefaultValue));
+}
+```
+
+Notable behaviors:
+
+- **Initial‑migration scaffolding.** If the EF Core project exists but has no `Migrations` folder, the service shells out to `dotnet ef migrations add Initial` so first‑run developers don't have to.
+- **Host‑first, then tenants.** Host schema and seed always run first; tenants run inside `ICurrentTenant.Change(tenantId)` so any tenant‑scoped seeder uses the right `ICurrentTenant`.
+- **Connection‑string deduplication.** A `HashSet<string>` of already‑migrated connection strings prevents re‑migrating a shared tenant DB.
+- **Default admin credentials.** Passes the well‑known `admin` / `1q2w3E*` properties to `IDataSeeder`, which the Identity module's seed contributor picks up.
+
+## Settings
+
+```csharp Settings/MyProjectNameSettings.cs
+public static class MyProjectNameSettings
+{
+    private const string Prefix = "MyProjectName";
+
+    // public const string MySetting1 = Prefix + ".MySetting1";
+}
+```
+
+```csharp Settings/MyProjectNameSettingDefinitionProvider.cs
+public class MyProjectNameSettingDefinitionProvider : SettingDefinitionProvider
+{
+    public override void Define(ISettingDefinitionContext context)
+    {
+        // context.Add(new SettingDefinition(MyProjectNameSettings.MySetting1));
+    }
+}
+```
+
+ABP discovers any class that derives from `SettingDefinitionProvider` automatically; you only need to register the names in one place and define them in the other. Common per‑setting options on `SettingDefinition` include `defaultValue`, `displayName`, `description`, `isVisibleToClients`, `isEncrypted`, and the `providers` list (Global / Tenant / User).
+
+## The OpenIddict seed contributor
+
+`OpenIddict/OpenIddictDataSeedContributor.cs` is the biggest file in the project (~450 lines). It creates the **scopes** and **applications** OpenIddict needs for the host to authenticate clients.
+
+```csharp OpenIddict/OpenIddictDataSeedContributor.cs (excerpt)
+public class OpenIddictDataSeedContributor : IDataSeedContributor, ITransientDependency
+{
+    private readonly IConfiguration _configuration;
+    private readonly IOpenIddictApplicationRepository _openIddictApplicationRepository;
+    private readonly IAbpApplicationManager _applicationManager;
+    private readonly IOpenIddictScopeRepository _openIddictScopeRepository;
+    private readonly IOpenIddictScopeManager _scopeManager;
+    private readonly IPermissionDataSeeder _permissionDataSeeder;
+    private readonly IStringLocalizer<OpenIddictResponse> L;
+
+    [UnitOfWork]
+    public virtual async Task SeedAsync(DataSeedContext context)
+    {
+        await CreateScopesAsync();
+        await CreateApplicationsAsync();
+    }
+    // ...
+}
+```
+
+What it produces, driven by `OpenIddict:Applications` and `OpenIddict:Resources` in `appsettings.json`:
+
+- **API scope** — typically `MyProjectName` — that protected resources require.
+- **Web client** — confidential client used by the MVC/Blazor host (authorization‑code + refresh‑token).
+- **Console / test client** — for password/client‑credentials grants.
+- **Swagger client** — public client used by the host's Swagger UI to obtain tokens.
+- **Blazor / Angular SPA clients** — public clients with PKCE.
+
+Permissions are then granted to those applications through `_permissionDataSeeder.SeedAsync(...)`.
+
+<Tip>
+This contributor implements `IDataSeedContributor`. ABP's `IDataSeeder` automatically discovers and runs every contributor in dependency order — you don't register it manually.
+</Tip>
+
+## Conventions
+
+<CardGroup cols={2}>
+  <Card title="No infra references" icon="layer-group">
+    Never reference `Microsoft.EntityFrameworkCore`, `MongoDB.Driver`, or `Microsoft.AspNetCore.*` from Domain.
+  </Card>
+  <Card title="Repository interfaces only" icon="square-binary">
+    Concrete repositories live in EF Core or MongoDB projects; Domain holds `IXxxRepository : IRepository<TEntity, TKey>`.
+  </Card>
+  <Card title="Use domain services" icon="wrench">
+    Cross‑aggregate logic goes into a `Manager` class that derives from `DomainService`, not into application services.
+  </Card>
+  <Card title="Settings, not config" icon="sliders">
+    Anything a tenant should be able to override at runtime is a Setting, not an `appsettings.json` key.
+  </Card>
+</CardGroup>

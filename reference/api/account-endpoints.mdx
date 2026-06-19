@@ -1,0 +1,212 @@
+---
+title: "Account HTTP endpoints"
+sidebarTitle: "Account endpoints"
+description: "Reference for Volo.Abp.Account.HttpApi — AccountController, ProfileController and DynamicClaimsController endpoints for registration, password reset, profile management and dynamic claim refresh."
+icon: "lock"
+keywords:
+  - "AccountController"
+  - "ProfileController"
+  - "DynamicClaimsController"
+  - "/api/account/register"
+  - "/api/account/send-password-reset-code"
+  - "/api/account/my-profile"
+  - "/api/account/dynamic-claims/refresh"
+---
+
+`Volo.Abp.Account.HttpApi` exposes the self-service account endpoints used by every ABP-based application: registration, password reset, profile updates and the dynamic-claims refresh hook. Three controllers cover the surface, all rooted at `/api/account/`.
+
+Source: [`modules/account/src/Volo.Abp.Account.HttpApi/Volo/Abp/Account/`](https://github.com/abpframework/abp/tree/dev/modules/account/src/Volo.Abp.Account.HttpApi/Volo/Abp/Account).
+
+All controllers share:
+
+```csharp
+[RemoteService(Name = AccountRemoteServiceConsts.RemoteServiceName)]
+[Area(AccountRemoteServiceConsts.ModuleName)]
+```
+
+where `RemoteServiceName = "AbpAccount"` and `ModuleName = "account"`.
+
+<Note>
+**OAuth / OIDC sign-in is NOT in this module.** The login flow is implemented by the chosen identity-server (OpenIddict by default, see [OpenIddict entities](../models/openiddict-entities.mdx)) at `/connect/token`, `/connect/authorize`, etc. The endpoints documented here are the *self-service* surface that complements the protocol endpoints.
+</Note>
+
+## `/api/account` (AccountController)
+
+[`AccountController.cs`](https://github.com/abpframework/abp/blob/dev/modules/account/src/Volo.Abp.Account.HttpApi/Volo/Abp/Account/AccountController.cs):
+
+```csharp
+[Route("api/account")]
+public class AccountController : AbpControllerBase, IAccountAppService
+```
+
+| Verb | Path | Method | Returns | Notes |
+| --- | --- | --- | --- | --- |
+| `POST` | `/api/account/register` | `RegisterAsync(RegisterDto input)` | `IdentityUserDto` | Creates an `IdentityUser`. Honours `IdentitySettingNames.User.IsSelfRegistrationEnabled`. |
+| `POST` | `/api/account/send-password-reset-code` | `SendPasswordResetCodeAsync(SendPasswordResetCodeDto input)` | `204` | Generates a token and dispatches an email via `IEmailSender`. Always returns 204 to avoid user-enumeration. |
+| `POST` | `/api/account/verify-password-reset-token` | `VerifyPasswordResetTokenAsync(VerifyPasswordResetTokenInput input)` | `bool` | Used by the reset-page UI to validate the token before showing the form. |
+| `POST` | `/api/account/reset-password` | `ResetPasswordAsync(ResetPasswordDto input)` | `204` | Consumes the token. Throws `BusinessException("Volo.Account:ResetPassword.InvalidToken")` if invalid/expired. |
+
+### `RegisterDto`
+
+```csharp
+public class RegisterDto
+{
+    public string UserName { get; set; }    // required, max 256
+    public string EmailAddress { get; set; }// required
+    public string Password { get; set; }    // required, password complexity from IdentityOptions
+    public string AppName { get; set; }     // tenant/host identifier (used for return-url)
+}
+```
+
+### `SendPasswordResetCodeDto`
+
+```csharp
+public class SendPasswordResetCodeDto
+{
+    public string Email { get; set; }
+    public string AppName { get; set; }
+    public string ReturnUrl { get; set; }
+    public string ReturnUrlHash { get; set; }
+}
+```
+
+### `ResetPasswordDto`
+
+```csharp
+public class ResetPasswordDto
+{
+    public Guid UserId { get; set; }
+    public string ResetToken { get; set; }    // from the reset email
+    public string Password { get; set; }
+}
+```
+
+### `VerifyPasswordResetTokenInput`
+
+```csharp
+public class VerifyPasswordResetTokenInput
+{
+    public Guid UserId { get; set; }
+    public string ResetToken { get; set; }
+}
+```
+
+## `/api/account/my-profile` (ProfileController)
+
+[`ProfileController.cs`](https://github.com/abpframework/abp/blob/dev/modules/account/src/Volo.Abp.Account.HttpApi/Volo/Abp/Account/ProfileController.cs):
+
+```csharp
+[Route("/api/account/my-profile")]
+public class ProfileController : AbpControllerBase, IProfileAppService
+```
+
+All endpoints require an authenticated user (`Authorize` attribute on `IProfileAppService`).
+
+| Verb | Path | Method | Returns |
+| --- | --- | --- | --- |
+| `GET` | `/api/account/my-profile` | `GetAsync()` | `ProfileDto` |
+| `PUT` | `/api/account/my-profile` | `UpdateAsync(UpdateProfileDto input)` | `ProfileDto` |
+| `POST` | `/api/account/my-profile/change-password` | `ChangePasswordAsync(ChangePasswordInput input)` | `204` |
+
+### `ProfileDto`
+
+| Field | Type |
+| --- | --- |
+| `UserName` | `string` |
+| `Email` | `string` |
+| `Name` | `string?` |
+| `Surname` | `string?` |
+| `PhoneNumber` | `string?` |
+| `IsExternal` | `bool` |
+| `HasPassword` | `bool` |
+| `EmailConfirmed` | `bool` |
+| `PhoneNumberConfirmed` | `bool` |
+| `SupportTwoFactor` | `bool` |
+| `ConcurrencyStamp` | `string` |
+| `ExtraProperties` | `ExtraPropertyDictionary` |
+
+### `UpdateProfileDto`
+
+```csharp
+public class UpdateProfileDto : ExtensibleObject
+{
+    public string UserName { get; set; }
+    public string Email { get; set; }
+    public string Name { get; set; }
+    public string Surname { get; set; }
+    public string PhoneNumber { get; set; }
+    public string ConcurrencyStamp { get; set; }
+}
+```
+
+### `ChangePasswordInput`
+
+```csharp
+public class ChangePasswordInput
+{
+    public string CurrentPassword { get; set; }   // required when HasPassword
+    public string NewPassword { get; set; }       // required, complexity enforced
+}
+```
+
+## `/api/account/dynamic-claims` (DynamicClaimsController)
+
+[`DynamicClaimsController.cs`](https://github.com/abpframework/abp/blob/dev/modules/account/src/Volo.Abp.Account.HttpApi/Volo/Abp/Account/DynamicClaimsController.cs):
+
+```csharp
+[Route("/api/account/dynamic-claims")]
+public class DynamicClaimsController : AbpControllerBase, IDynamicClaimsAppService
+```
+
+| Verb | Path | Method | Returns | Notes |
+| --- | --- | --- | --- | --- |
+| `POST` | `/api/account/dynamic-claims/refresh` | `RefreshAsync()` | `204` | Invalidates the cached dynamic claims for the *current* user so the next `HttpContext.User` build re-runs every `IAbpDynamicClaimsContributor`. |
+
+ABP's dynamic-claims framework augments the JWT-bound `ClaimsPrincipal` with claims that change between requests (latest tenant overrides, real-time roles). The cache lives in `IDistributedCache`; the endpoint is the way for the client to force a refresh after an admin grants a new role.
+
+## Settings consumed by the account flow
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `Abp.Account.IsSelfRegistrationEnabled` | `true` | When `false`, `/register` throws `BusinessException("Volo.Account:01003")`. |
+| `Abp.Account.EnableLocalLogin` | `true` | When `false`, the OAuth login page hides the username/password form. |
+| `Abp.Identity.SignIn.RequireConfirmedEmail` | `false` | Enables the confirm-email flow before sign-in. |
+| `Abp.Account.RequireEmailVerificationForExternalLogin` | `false` | Forces a verification round trip after external login. |
+| `Abp.Account.IsPasswordChangeEnabled` | `true` | When `false`, the `change-password` endpoint throws `BusinessException("Volo.Account:01006")`. |
+
+Settings are managed through [`/api/setting-management/...`](./setting-management-endpoints.mdx).
+
+## Permissions
+
+The account module exposes one permission group, declared by `AccountPermissionDefinitionProvider`:
+
+```csharp
+public static class AccountPermissions
+{
+    public const string GroupName = "AbpAccount";
+    public const string SettingManagement = GroupName + ".SettingManagement";
+}
+```
+
+`SettingManagement` is required by Pro-tier account-settings management screens. The OSS profile endpoints rely on the *built-in* policy `RequireAuthenticatedUser`.
+
+## Error codes
+
+| Code | When |
+| --- | --- |
+| `Volo.Account:01001` | Invalid current password during `ChangePassword`. |
+| `Volo.Account:01003` | Self-registration disabled. |
+| `Volo.Account:01006` | Password change disabled by settings. |
+| `Volo.Account:ResetPassword.InvalidToken` | Reset token expired or wrong. |
+| `Volo.Account:01009` | Two-factor required but not configured. |
+
+The set is defined in [`AccountResource`](https://github.com/abpframework/abp/blob/dev/modules/account/src/Volo.Abp.Account.Domain.Shared/Volo/Abp/Account/Localization/AccountResource.cs) localisation keys.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Identity entities" icon="user-shield" href="../models/identity-entities" />
+  <Card title="Identity endpoints" icon="user-tag" href="./identity-endpoints" />
+  <Card title="OpenIddict entities" icon="key" href="../models/openiddict-entities" />
+  <Card title="Setting management endpoints" icon="gear" href="./setting-management-endpoints" />
+</CardGroup>

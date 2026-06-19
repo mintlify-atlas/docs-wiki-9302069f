@@ -1,0 +1,527 @@
+---
+title: "Exception Handling — BusinessException, Notifier, Subscribers"
+sidebarTitle: "Exceptions"
+description: "AbpException, BusinessException, UserFriendlyException, IHasErrorCode/Details/HttpStatusCode/LogLevel, IExceptionNotifier and AbpExceptionFilter wiring."
+---
+
+## Purpose
+
+ABP applications need exceptions that **carry intent**: a business rule that failed, an end-user
+message in a localised string, an HTTP status code that maps naturally to REST, a log severity
+hint that prevents WARN-floods. The contracts in `Volo.Abp` (root) and
+`Volo.Abp.ExceptionHandling` form that vocabulary; the actual presentation pipeline is
+built on top in the `Volo.Abp.ExceptionHandling` package and consumed by the
+`Volo.Abp.AspNetCore.Mvc` exception filter.
+
+This page covers the surface across three projects:
+
+| Where | What it owns |
+| --- | --- |
+| [`framework/src/Volo.Abp.Core/Volo/Abp/*.cs`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.Core/Volo/Abp) | `AbpException`, `BusinessException`, `UserFriendlyException`, and their marker interfaces. |
+| [`framework/src/Volo.Abp.Core/Volo/Abp/ExceptionHandling/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.Core/Volo/Abp/ExceptionHandling) | `IHasErrorCode/Details/HttpStatusCode`, `IExceptionNotifier`, `ExceptionSubscriber`, `ILocalizeErrorMessage`. |
+| [`framework/src/Volo.Abp.ExceptionHandling/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.ExceptionHandling) | `AbpExceptionHandlingOptions`, `IExceptionToErrorInfoConverter`. |
+| [`framework/src/Volo.Abp.AspNetCore.Mvc/.../ExceptionHandling/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/ExceptionHandling) | `AbpExceptionFilter` — the MVC filter that calls everything above. |
+
+## Type inventory
+
+| Type | File | Role |
+| --- | --- | --- |
+| `AbpException` | `Volo/Abp/AbpException.cs` | Base of every framework-thrown exception. |
+| `BusinessException` | `Volo/Abp/BusinessException.cs` | Domain/business rule violation; carries `Code`, `Details`, `LogLevel`. |
+| `IBusinessException` | `Volo/Abp/IBusinessException.cs` | Marker — used by the MVC filter to opt in to `WithDataToClients`. |
+| `UserFriendlyException` | `Volo/Abp/UserFriendlyException.cs` | `BusinessException` shown verbatim to the user. |
+| `IUserFriendlyException` | `Volo/Abp/IUserFriendlyException.cs` | Marker for the above. |
+| `AbpInitializationException` | `Volo/Abp/AbpInitializationException.cs` | Wraps configuration/init failures. |
+| `AbpShutdownException` | `Volo/Abp/AbpShutdownException.cs` | Wraps shutdown failures. |
+| `IHasErrorCode` | `Volo/Abp/ExceptionHandling/IHasErrorCode.cs` | `string? Code { get; }`. |
+| `IHasErrorDetails` | `Volo/Abp/ExceptionHandling/IHasErrorDetails.cs` | `string? Details { get; }`. |
+| `IHasHttpStatusCode` | `Volo/Abp/ExceptionHandling/IHasHttpStatusCode.cs` | `int HttpStatusCode { get; }`. |
+| `IHasLogLevel` | `Volo/Abp/Logging/IHasLogLevel.cs` | `LogLevel LogLevel { get; set; }`. |
+| `ILocalizeErrorMessage` | `Volo/Abp/ExceptionHandling/ILocalizeErrorMessage.cs` | Optional `LocalizeMessage(LocalizationContext)`. |
+| `IExceptionNotifier` | `Volo/Abp/ExceptionHandling/IExceptionNotifier.cs` | One-method notify contract. |
+| `ExceptionNotifier` | `Volo/Abp/ExceptionHandling/ExceptionNotifier.cs` | Default impl; dispatches to every `IExceptionSubscriber`. |
+| `NullExceptionNotifier` | `Volo/Abp/ExceptionHandling/NullExceptionNotifier.cs` | No-op sentinel. |
+| `ExceptionNotificationContext` | `Volo/Abp/ExceptionHandling/ExceptionNotificationContext.cs` | `Exception`, `LogLevel`, `Handled`. |
+| `IExceptionSubscriber` | `Volo/Abp/ExceptionHandling/IExceptionSubscriber.cs` | Subscriber contract: `HandleAsync(ctx)`. |
+| `ExceptionSubscriber` | `Volo/Abp/ExceptionHandling/ExceptionSubscriber.cs` | Abstract base — `[ExposeServices(typeof(IExceptionSubscriber))]` + `ITransientDependency`. |
+| `IExceptionWithSelfLogging` | `Volo/Abp/Logging/IExceptionWithSelfLogging.cs` | Lets an exception type decide its own `Log(ILogger)` call. |
+| `AbpExceptionHandlingOptions` | `Volo.Abp.ExceptionHandling/.../AbpExceptionHandlingOptions.cs` | Tunables for the MVC filter (see below). |
+| `IExceptionToErrorInfoConverter` | `Volo.Abp.ExceptionHandling/.../IExceptionToErrorInfoConverter.cs` | Converts `Exception` → `RemoteServiceErrorInfo`. |
+| `AbpExceptionFilter` | `Volo.Abp.AspNetCore.Mvc/.../AbpExceptionFilter.cs` | The MVC `IAsyncExceptionFilter` that ties everything together. |
+
+## The exception class hierarchy
+
+```mermaid
+classDiagram
+    class Exception
+    class AbpException
+    class BusinessException {
+      +string? Code
+      +string? Details
+      +LogLevel LogLevel
+      +WithData(string,object)
+    }
+    class UserFriendlyException
+    class IBusinessException
+    class IUserFriendlyException
+    class IHasErrorCode
+    class IHasErrorDetails
+    class IHasLogLevel
+    Exception <|-- AbpException
+    Exception <|-- BusinessException
+    BusinessException <|-- UserFriendlyException
+    IBusinessException <|.. BusinessException
+    IUserFriendlyException <|.. UserFriendlyException
+    IUserFriendlyException --|> IBusinessException
+    IHasErrorCode <|.. BusinessException
+    IHasErrorDetails <|.. BusinessException
+    IHasLogLevel <|.. BusinessException
+```
+
+### `AbpException` — the framework-internal base
+
+```csharp Volo/Abp/AbpException.cs
+public class AbpException : Exception
+{
+    public AbpException() {}
+    public AbpException(string? message) : base(message) {}
+    public AbpException(string? message, Exception? innerException) : base(message, innerException) {}
+}
+```
+
+A bare marker. Anything thrown by the framework's own code (loader, modules, helpers) derives
+from this so callers can `catch (AbpException)` and distinguish framework errors from user code
+issues. `AbpInitializationException` and `AbpShutdownException` are the two concrete
+specialisations.
+
+### `BusinessException` — the domain-rule violation
+
+```csharp Volo/Abp/BusinessException.cs
+public class BusinessException : Exception,
+    IBusinessException, IHasErrorCode, IHasErrorDetails, IHasLogLevel
+{
+    public string? Code { get; set; }
+    public string? Details { get; set; }
+    public LogLevel LogLevel { get; set; }
+
+    public BusinessException(
+        string? code = null,
+        string? message = null,
+        string? details = null,
+        Exception? innerException = null,
+        LogLevel logLevel = LogLevel.Warning)
+        : base(message, innerException)
+    {
+        Code = code;
+        Details = details;
+        LogLevel = logLevel;
+    }
+
+    public BusinessException WithData(string name, object value)
+    {
+        Data[name] = value;
+        return this;
+    }
+}
+```
+
+Three things to know:
+
+- **`Code`** is a dotted string convention — e.g. `"Volo.Abp.Identity:010001"`. It is used both
+  as a translation key (via the localiser) and as a stable identifier surfaced to clients.
+- **`Details`** is optional long-form text shown when `SendExceptionsDetailsToClients` is on.
+- **`LogLevel`** defaults to `Warning` because business exceptions are expected, not
+  catastrophic; the MVC filter respects this setting through `HasLogLevelExtensions.GetLogLevel()`.
+
+The fluent `WithData(name, value)` writes into `Exception.Data`. The MVC filter copies that
+dictionary into the `RemoteServiceErrorInfo.Data` payload **iff** the exception's type is one
+of `AbpExceptionHandlingOptions.SendExceptionDataToClientTypes` (default: `typeof(IBusinessException)`).
+
+### `UserFriendlyException` — show this verbatim
+
+```csharp Volo/Abp/UserFriendlyException.cs
+public class UserFriendlyException : BusinessException, IUserFriendlyException
+{
+    public UserFriendlyException(
+        string message,
+        string? code = null,
+        string? details = null,
+        Exception? innerException = null,
+        LogLevel logLevel = LogLevel.Warning)
+        : base(code, message, details, innerException, logLevel)
+    {
+        Details = details;
+    }
+}
+```
+
+The marker `IUserFriendlyException : IBusinessException` is what the framework checks before
+including the original message in the response. For any other exception type the response
+message defaults to a localised "An internal error occurred" string.
+
+## The error-shape interfaces
+
+| Interface | Property | Why |
+| --- | --- | --- |
+| `IHasErrorCode` | `string? Code` | Stable, localiseable identifier; used as the `RemoteServiceErrorInfo.Code`. |
+| `IHasErrorDetails` | `string? Details` | Optional long form; opt-in disclosure via `SendExceptionsDetailsToClients`. |
+| `IHasHttpStatusCode` | `int HttpStatusCode` | Lets an exception advertise its own HTTP code (e.g. `404`). The `IHttpExceptionStatusCodeFinder` consults this. |
+| `IHasLogLevel` | `LogLevel LogLevel { get; set; }` | Permits the thrower to downgrade noise — e.g. expected 401s being `Information`. |
+| `ILocalizeErrorMessage` | `string LocalizeMessage(LocalizationContext)` | Custom message resolution outside the standard string-localiser convention. |
+
+The fluent extension:
+
+```csharp Volo/Abp/Logging/HasLogLevelExtensions.cs
+public static TException WithLogLevel<TException>(this TException exception, LogLevel logLevel)
+    where TException : IHasLogLevel
+{
+    exception.LogLevel = logLevel;
+    return exception;
+}
+```
+
+You see it in code as `throw new BusinessException("Sample:001").WithLogLevel(LogLevel.Information);`.
+
+## `IExceptionNotifier` — publish/subscribe
+
+```csharp Volo/Abp/ExceptionHandling/IExceptionNotifier.cs
+public interface IExceptionNotifier
+{
+    Task NotifyAsync([NotNull] ExceptionNotificationContext context);
+}
+```
+
+```csharp Volo/Abp/ExceptionHandling/ExceptionNotificationContext.cs
+public class ExceptionNotificationContext
+{
+    [NotNull] public Exception Exception { get; }
+    public LogLevel LogLevel { get; }
+    public bool Handled { get; }   // true if the exception filter already returned a response
+
+    public ExceptionNotificationContext(
+        [NotNull] Exception exception,
+        LogLevel? logLevel = null,
+        bool handled = true)
+    {
+        Exception = Check.NotNull(exception, nameof(exception));
+        LogLevel = logLevel ?? exception.GetLogLevel();
+        Handled = handled;
+    }
+}
+```
+
+The default implementation **resolves a new scope for each notification** so subscribers can
+safely use scoped services (current-tenant, current-user, EF Core context):
+
+```csharp Volo/Abp/ExceptionHandling/ExceptionNotifier.cs
+public class ExceptionNotifier : IExceptionNotifier, ITransientDependency
+{
+    public virtual async Task NotifyAsync([NotNull] ExceptionNotificationContext context)
+    {
+        using (var scope = ServiceScopeFactory.CreateScope())
+        {
+            var exceptionSubscribers = scope.ServiceProvider.GetServices<IExceptionSubscriber>();
+
+            foreach (var exceptionSubscriber in exceptionSubscribers)
+            {
+                try { await exceptionSubscriber.HandleAsync(context); }
+                catch (Exception e)
+                {
+                    Logger.LogWarning($"Exception subscriber of type {exceptionSubscriber.GetType().AssemblyQualifiedName} has thrown an exception!");
+                    Logger.LogException(e, LogLevel.Warning);
+                }
+            }
+        }
+    }
+}
+```
+
+Subscriber errors are swallowed and logged at `Warning`, so a faulty subscriber can never
+block the rest of the chain.
+
+### Writing a subscriber
+
+```csharp Volo/Abp/ExceptionHandling/ExceptionSubscriber.cs
+[ExposeServices(typeof(IExceptionSubscriber))]
+public abstract class ExceptionSubscriber : IExceptionSubscriber, ITransientDependency
+{
+    public abstract Task HandleAsync(ExceptionNotificationContext context);
+}
+```
+
+Any class deriving from `ExceptionSubscriber` is auto-registered — the attribute exposes it
+through the `IExceptionSubscriber` interface, and the lifetime is transient (a new instance per
+notification scope).
+
+```csharp
+public class SentrySubscriber : ExceptionSubscriber
+{
+    public override Task HandleAsync(ExceptionNotificationContext context)
+    {
+        if (context.Exception is IBusinessException) return Task.CompletedTask;
+        SentrySdk.CaptureException(context.Exception);
+        return Task.CompletedTask;
+    }
+}
+```
+
+`ExceptionNotifierExtensions.NotifyAsync` wraps the construction of the context for ad-hoc
+callers:
+
+```csharp Volo/Abp/ExceptionHandling/ExceptionNotifierExtensions.cs
+public static Task NotifyAsync(
+    [NotNull] this IExceptionNotifier exceptionNotifier,
+    [NotNull] Exception exception,
+    LogLevel? logLevel = null,
+    bool handled = true)
+{
+    return exceptionNotifier.NotifyAsync(
+        new ExceptionNotificationContext(exception, logLevel, handled));
+}
+```
+
+## The MVC presentation pipeline
+
+The `Volo.Abp.ExceptionHandling` package adds the **wire format** types:
+
+```csharp Volo.Abp.ExceptionHandling/Volo/Abp/AspNetCore/ExceptionHandling/AbpExceptionHandlingOptions.cs
+public class AbpExceptionHandlingOptions
+{
+    public bool SendExceptionsDetailsToClients { get; set; }
+    public bool SendStackTraceToClients { get; set; }
+    public List<Type> SendExceptionDataToClientTypes { get; set; }
+    public List<Func<Exception, bool>> ExcludeExceptionFromLoggerSelectors { get; }
+
+    public AbpExceptionHandlingOptions()
+    {
+        SendExceptionsDetailsToClients = false;
+        SendStackTraceToClients = true;
+        SendExceptionDataToClientTypes = [ typeof(IBusinessException) ];
+        ExcludeExceptionFromLoggerSelectors = new List<Func<Exception, bool>>();
+    }
+
+    public bool ShouldLogException(Exception exception)
+        => ExcludeExceptionFromLoggerSelectors.All(selector => !selector(exception));
+}
+```
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `SendExceptionsDetailsToClients` | `false` | When `true`, the `Details` field is included in the response (set to `true` in development to surface stack traces). |
+| `SendStackTraceToClients` | `true` | Sends `Exception.ToString()` in the response payload. Turn off in prod. |
+| `SendExceptionDataToClientTypes` | `[IBusinessException]` | If the thrown exception **implements** any of these types, copy `Exception.Data` into `RemoteServiceErrorInfo.Data`. |
+| `ExcludeExceptionFromLoggerSelectors` | `[]` | Predicates that, if any returns `true`, suppress logging of the exception (useful to silence `OperationCanceledException` floods). |
+
+And the converter contract:
+
+```csharp Volo.Abp.ExceptionHandling/Volo/Abp/AspNetCore/ExceptionHandling/IExceptionToErrorInfoConverter.cs
+public interface IExceptionToErrorInfoConverter
+{
+    [Obsolete("Use other Convert method.")]
+    RemoteServiceErrorInfo Convert(Exception exception, bool includeSensitiveDetails);
+
+    RemoteServiceErrorInfo Convert(Exception exception, Action<AbpExceptionHandlingOptions>? options = null);
+}
+```
+
+`RemoteServiceErrorInfo` (in `Volo.Abp.Http`) holds `Code`, `Message`, `Details`, `Data`, and
+`ValidationErrors`. The default converter walks the exception chain, picks up `IHasErrorCode`
+and friends, resolves localised messages, and outputs a single envelope.
+
+## `AbpExceptionFilter` — putting it all together
+
+```csharp Volo.Abp.AspNetCore.Mvc/.../AbpExceptionFilter.cs
+public class AbpExceptionFilter : IAsyncExceptionFilter, IAbpFilter, ITransientDependency
+{
+    public virtual async Task OnExceptionAsync(ExceptionContext context)
+    {
+        if (!ShouldHandleException(context))
+        {
+            LogException(context, out _);
+            return;
+        }
+
+        await HandleAndWrapException(context);
+    }
+    // ...
+}
+```
+
+### Should this exception be handled?
+
+```csharp
+protected virtual bool ShouldHandleException(ExceptionContext context)
+{
+    if (context.ExceptionHandled) return false;
+
+    if (context.ActionDescriptor.IsControllerAction() && context.ActionDescriptor.HasObjectResult())
+        return true;
+
+    if (context.HttpContext.Request.CanAccept(MimeTypes.Application.Json)) return true;
+    if (context.HttpContext.Request.IsAjax()) return true;
+
+    return false;
+}
+```
+
+The filter only takes over when the request looks like a JSON API call — that way Razor-page
+HTML responses keep the default ASP.NET developer-page experience.
+
+### Handle + wrap
+
+```csharp
+protected virtual async Task HandleAndWrapException(ExceptionContext context)
+{
+    LogException(context, out var remoteServiceErrorInfo);
+
+    await context.GetRequiredService<IExceptionNotifier>()
+                 .NotifyAsync(new ExceptionNotificationContext(context.Exception));
+
+    if (context.Exception is AbpAuthorizationException)
+    {
+        await context.HttpContext.RequestServices
+            .GetRequiredService<IAbpAuthorizationExceptionHandler>()
+            .HandleAsync(context.Exception.As<AbpAuthorizationException>(), context.HttpContext);
+    }
+    else
+    {
+        if (!context.HttpContext.Response.HasStarted)
+        {
+            context.HttpContext.Response.Headers.Append(AbpHttpConsts.AbpErrorFormat, "true");
+            context.HttpContext.Response.StatusCode = (int)context
+                .GetRequiredService<IHttpExceptionStatusCodeFinder>()
+                .GetStatusCode(context.HttpContext, context.Exception);
+        }
+        context.Result = new ObjectResult(new RemoteServiceErrorResponse(remoteServiceErrorInfo));
+    }
+
+    context.ExceptionHandled = true;
+}
+```
+
+Note the `X-AbpErrorFormat: true` header — that's the contract between the server-side filter
+and the ABP-generated TypeScript / C# proxies, which know to deserialise the body as a
+`RemoteServiceErrorInfo` rather than a generic payload.
+
+### Logging
+
+```csharp
+protected virtual void LogException(ExceptionContext context, out RemoteServiceErrorInfo remoteServiceErrorInfo)
+{
+    var exceptionHandlingOptions = context.GetRequiredService<IOptions<AbpExceptionHandlingOptions>>().Value;
+    var exceptionToErrorInfoConverter = context.GetRequiredService<IExceptionToErrorInfoConverter>();
+
+    remoteServiceErrorInfo = exceptionToErrorInfoConverter.Convert(context.Exception, options =>
+    {
+        options.SendExceptionsDetailsToClients = exceptionHandlingOptions.SendExceptionsDetailsToClients;
+        options.SendStackTraceToClients = exceptionHandlingOptions.SendStackTraceToClients;
+        options.SendExceptionDataToClientTypes = exceptionHandlingOptions.SendExceptionDataToClientTypes;
+    });
+
+    if (exceptionHandlingOptions.ShouldLogException(context.Exception))
+    {
+        var logger = context.GetService<ILogger<AbpExceptionFilter>>(NullLogger<AbpExceptionFilter>.Instance)!;
+        var logLevel = context.Exception.GetLogLevel();
+        logger.LogWithLevel(logLevel, remoteServiceErrorInfoBuilder.ToString());
+        logger.LogException(context.Exception, logLevel);
+    }
+}
+```
+
+The two key consultations:
+
+- `context.Exception.GetLogLevel()` — checks `IHasLogLevel.LogLevel`, defaulting to `Error`.
+- `exceptionHandlingOptions.ShouldLogException(...)` — runs the
+  `ExcludeExceptionFromLoggerSelectors` list, allowing silent suppression.
+
+## Sequence — a request that throws
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant MVC as ASP.NET MVC pipeline
+    participant Filter as AbpExceptionFilter
+    participant Conv as IExceptionToErrorInfoConverter
+    participant Notif as IExceptionNotifier
+    participant Subs as IExceptionSubscriber[]
+    participant Log as ILogger
+
+    Client->>MVC: POST /api/orders {bad}
+    MVC->>Filter: OnExceptionAsync(ExceptionContext)
+    Filter->>Filter: ShouldHandleException? yes (JSON/Ajax)
+    Filter->>Conv: Convert(exception, opts)
+    Conv-->>Filter: RemoteServiceErrorInfo
+    Filter->>Log: LogException(level = GetLogLevel())
+    Filter->>Notif: NotifyAsync(ctx)
+    Notif->>Subs: HandleAsync(ctx) (per subscriber, in scope)
+    Filter->>MVC: 4xx/5xx + ObjectResult(RemoteServiceErrorResponse)
+    MVC-->>Client: JSON body with code, message, details, data
+```
+
+## Practical recipes
+
+### Throw a business error with a translation key
+
+```csharp
+throw new BusinessException(MyResource.UserName_TooShort)
+    .WithData("MinLength", 4);
+// localisation: BusinessException.Code is looked up in the localisation table at conversion time.
+```
+
+### Show a friendly message verbatim
+
+```csharp
+throw new UserFriendlyException(L["TenantQuotaExceeded"], "MyApp:0001");
+```
+
+### Suppress logging for a noisy exception
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    Configure<AbpExceptionHandlingOptions>(options =>
+    {
+        options.ExcludeExceptionFromLoggerSelectors.Add(ex => ex is OperationCanceledException);
+    });
+}
+```
+
+### Send extra error data to clients for a custom exception type
+
+```csharp
+Configure<AbpExceptionHandlingOptions>(options =>
+{
+    options.SendExceptionDataToClientTypes.Add(typeof(MyDomainException));
+});
+```
+
+### React to every exception via a subscriber
+
+```csharp
+public class MetricsExceptionSubscriber : ExceptionSubscriber
+{
+    public override Task HandleAsync(ExceptionNotificationContext context)
+    {
+        Metrics.ExceptionCounter.WithLabels(context.Exception.GetType().Name).Inc();
+        return Task.CompletedTask;
+    }
+}
+```
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Volo.Abp.Core" icon="cube" href="./volo-abp-core">
+    Where AbpException, BusinessException and UserFriendlyException live.
+  </Card>
+  <Card title="Modularity" icon="cubes" href="./modularity">
+    AbpInitializationException / AbpShutdownException — wrap module errors.
+  </Card>
+  <Card title="Aspects" icon="layer-group" href="./dynamic-proxy-and-aspects">
+    How interceptors call IExceptionNotifier.NotifyAsync on failure.
+  </Card>
+  <Card title="Options" icon="sliders" href="./options-and-static-definitions">
+    Configure&lt;AbpExceptionHandlingOptions&gt; pattern.
+  </Card>
+</CardGroup>

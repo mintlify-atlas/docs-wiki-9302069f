@@ -1,0 +1,318 @@
+---
+title: "Volo.Abp.FeatureManagement.Application"
+sidebarTitle: "Application"
+description: "FeatureAppService, DTOs, and the FeaturesController that expose the feature management module to UIs and remote clients."
+---
+
+## What this package provides
+
+`Volo.Abp.FeatureManagement.Application` is the orchestration + HTTP layer that sits on top of
+[`FeatureManager`](/modules/features/feature-management-domain). It implements one application
+service — `IFeatureAppService` — which the bundled `FeaturesController` re-exposes one-to-one over
+`/api/feature-management/features`, and which the Blazor / MVC feature editors call from the
+browser.
+
+The Application.Contracts package next to it ships:
+
+- The `IFeatureAppService` interface and every DTO it returns
+- `FeatureManagementPermissions` (`ManageHostFeatures`)
+- `FeaturePermissionDefinitionProvider` which registers that permission
+- `FeatureManagementRemoteServiceConsts` (`RemoteServiceName = "AbpFeatureManagement"`,
+  `ModuleName  = "abpFeatureManagement"`)
+
+The HTTP transport for this module lives in the same NuGet bundle as the Application module — there
+is no separate `Volo.Abp.FeatureManagement.HttpApi` page because the controller is small enough to
+document inline below.
+
+## Module classes
+
+```csharp Volo/Abp/FeatureManagement/AbpFeatureManagementApplicationContractsModule.cs
+[DependsOn(typeof(AbpDddApplicationContractsModule))]
+[DependsOn(typeof(AbpFeatureManagementDomainSharedModule))]
+[DependsOn(typeof(AbpAuthorizationAbstractionsModule))]
+public class AbpFeatureManagementApplicationContractsModule : AbpModule { }
+```
+
+```csharp Volo/Abp/FeatureManagement/AbpFeatureManagementApplicationModule.cs
+[DependsOn(
+    typeof(AbpFeatureManagementDomainModule),
+    typeof(AbpFeatureManagementApplicationContractsModule),
+    typeof(AbpDddApplicationModule)
+)]
+public class AbpFeatureManagementApplicationModule : AbpModule { }
+```
+
+The contracts module is a pure contract package — no runtime — so client modules (HTTP API
+clients, Blazor WebAssembly) can depend on it without pulling EF Core or the database.
+
+## Permission
+
+```csharp Volo/Abp/FeatureManagement/FeatureManagementPermissions.cs
+public class FeatureManagementPermissions
+{
+    public const string GroupName = "FeatureManagement";
+    public const string ManageHostFeatures = GroupName + ".ManageHostFeatures";
+}
+```
+
+`ManageHostFeatures` is the gate for editing **host-level** features (when `providerKey` is null
+and the request runs in a host context). All other writes are gated by the per-provider policy
+registered in `FeatureManagementOptions.ProviderPolicies` — most notably the Tenant Management
+module wires `AbpTenantManagement.Tenants.ManageFeatures` to `TenantFeatureValueProvider.ProviderName`.
+
+## `IFeatureAppService`
+
+```csharp Volo/Abp/FeatureManagement/IFeatureAppService.cs
+public interface IFeatureAppService : IApplicationService
+{
+    Task<GetFeatureListResultDto> GetAsync([NotNull] string providerName, string providerKey);
+
+    Task UpdateAsync([NotNull] string providerName, string providerKey, UpdateFeaturesDto input);
+
+    Task DeleteAsync([NotNull] string providerName, string providerKey);
+}
+```
+
+| Operation | Purpose |
+| --- | --- |
+| `GetAsync` | Return every group and feature for the `(providerName, providerKey)` principal |
+| `UpdateAsync` | Apply an `UpdateFeaturesDto` (a list of `{ Name, Value }` pairs) |
+| `DeleteAsync` | Remove every override for the principal — falls back through the chain again |
+
+## The DTO graph
+
+```csharp Volo/Abp/FeatureManagement/FeatureDto.cs
+public class FeatureDto
+{
+    public string Name { get; set; }
+    public string DisplayName { get; set; }
+    public string Value { get; set; }
+    public FeatureProviderDto Provider { get; set; }
+    public string Description { get; set; }
+    public IStringValueType ValueType { get; set; }
+    public int Depth { get; set; }
+    public string ParentName { get; set; }
+}
+```
+
+| DTO | Returned by | Notes |
+| --- | --- | --- |
+| `GetFeatureListResultDto` | `GetAsync` | Carries the list of `FeatureGroupDto` |
+| `FeatureGroupDto` | `GetFeatureListResultDto.Groups` | Holds display name + the nested features |
+| `FeatureDto` | `FeatureGroupDto.Features` | One node per feature with its `Value`, `ValueType`, and `Provider` |
+| `FeatureProviderDto` | `FeatureDto.Provider` | `Name` + `Key` of the provider that supplied the resolved value |
+| `UpdateFeatureDto` | `UpdateFeaturesDto.Features` | Write contract — `Name` + `Value` |
+| `UpdateFeaturesDto` | `UpdateAsync` input | The list of toggles to save |
+
+`ValueType` is an `IStringValueType` so the UI can render the appropriate widget (toggle, integer
+input, select…) and validate the input client-side.
+
+## `FeatureAppService` walk-through
+
+```csharp Volo/Abp/FeatureManagement/FeatureAppService.cs
+[Authorize]
+public class FeatureAppService : FeatureManagementAppServiceBase, IFeatureAppService
+{
+    protected FeatureManagementOptions Options { get; }
+    protected IFeatureManager FeatureManager { get; }
+    protected IFeatureDefinitionManager FeatureDefinitionManager { get; }
+
+    public virtual async Task<GetFeatureListResultDto> GetAsync(string providerName, string providerKey)
+    {
+        await CheckProviderPolicy(providerName, providerKey);
+
+        var result = new GetFeatureListResultDto { Groups = new List<FeatureGroupDto>() };
+
+        foreach (var group in await FeatureDefinitionManager.GetGroupsAsync())
+        {
+            var groupDto = CreateFeatureGroupDto(group);
+
+            foreach (var featureDefinition in group.GetFeaturesWithChildren())
+            {
+                if (providerName == TenantFeatureValueProvider.ProviderName &&
+                    CurrentTenant.Id == null &&
+                    providerKey == null &&
+                    !featureDefinition.IsAvailableToHost)
+                {
+                    continue;
+                }
+
+                var feature = await FeatureManager.GetOrNullWithProviderAsync(
+                    featureDefinition.Name, providerName, providerKey);
+                groupDto.Features.Add(CreateFeatureDto(feature, featureDefinition));
+            }
+
+            SetFeatureDepth(groupDto.Features, providerName, providerKey);
+
+            if (groupDto.Features.Any())
+            {
+                result.Groups.Add(groupDto);
+            }
+        }
+
+        return result;
+    }
+}
+```
+
+Notable behaviours:
+
+- **`IsAvailableToHost` filtering.** When the host edits its own features
+  (`providerName == TenantFeatureValueProvider.ProviderName`, `providerKey == null`, no
+  `CurrentTenant.Id`), only features explicitly flagged available to the host are returned. That
+  keeps tenant-only features (e.g. SaaS quotas) out of the host editor.
+- **Depth assignment.** `SetFeatureDepth` walks the parent/child links and tags every feature with
+  its `Depth` so the UI can indent nested features in the editor without re-discovering the tree
+  shape.
+- **Provider metadata.** `GetOrNullWithProviderAsync` returns *which* provider supplied the
+  resolved value, so the editor can render hints like "Inherited from edition" next to the toggle.
+
+## Updating features
+
+```csharp
+public virtual async Task UpdateAsync(string providerName, string providerKey, UpdateFeaturesDto input)
+{
+    await CheckProviderPolicy(providerName, providerKey);
+
+    var inputFeatureNames = input.Features.Select(f => f.Name).ToHashSet();
+    var featureMap = input.Features.ToDictionary(f => f.Name);
+    var features = new Dictionary<UpdateFeatureDto, List<UpdateFeatureDto>>();
+    var processed = new HashSet<string>();
+
+    foreach (var feature in input.Features)
+    {
+        if (!processed.Add(feature.Name)) continue;
+
+        var featureDefinition = await FeatureDefinitionManager.GetAsync(feature.Name);
+        var validChildren = new List<UpdateFeatureDto>();
+
+        foreach (var childFeature in featureDefinition.Children)
+        {
+            if (inputFeatureNames.Contains(childFeature.Name) &&
+                featureMap.TryGetValue(childFeature.Name, out var childDto) &&
+                processed.Add(childFeature.Name))
+            {
+                validChildren.Add(childDto);
+            }
+        }
+
+        features[feature] = validChildren;
+    }
+
+    foreach (var feature in features)
+    {
+        var forceToSet = false;
+        foreach (var childFeature in feature.Value)
+        {
+            await FeatureManager.SetAsync(childFeature.Name, childFeature.Value, providerName, providerKey);
+            var value = await FeatureManager.GetOrNullWithProviderAsync(
+                childFeature.Name, providerName, providerKey);
+            if (value.Provider.Name == providerName && value.Provider.Key == providerKey)
+            {
+                forceToSet = true;
+            }
+        }
+
+        await FeatureManager.SetAsync(
+            feature.Key.Name, feature.Key.Value, providerName, providerKey, forceToSet: forceToSet);
+    }
+}
+```
+
+The update path does two non-obvious things:
+
+1. **Children are written before their parent.** Feature trees often have a "parent enabled →
+   children configurable" semantic; writing children first ensures the parent's `forceToSet` flag
+   can detect when any child actually persisted, so the parent isn't left dangling at its default.
+2. **`forceToSet` is sticky per-parent.** If a child override actually landed in the target
+   provider's row, the parent is written with `forceToSet: true` even if its value matches the
+   inherited default — keeping the override explicit so future edition changes don't reset it.
+
+## Authorization model
+
+```csharp
+protected virtual async Task CheckProviderPolicy(string providerName, string providerKey)
+{
+    string policyName;
+    if (providerName == TenantFeatureValueProvider.ProviderName &&
+        CurrentTenant.Id == null && providerKey == null)
+    {
+        policyName = FeatureManagementPermissions.ManageHostFeatures;
+    }
+    else
+    {
+        policyName = Options.ProviderPolicies.GetOrDefault(providerName);
+        if (policyName.IsNullOrEmpty())
+        {
+            throw new AbpException(
+                $"No policy defined to get/set permissions for the provider '{providerName}'. " +
+                $"Use {nameof(FeatureManagementOptions)} to map the policy.");
+        }
+    }
+
+    await AuthorizationService.CheckAsync(policyName);
+}
+```
+
+Two paths:
+
+- **Host editing host features** → `FeatureManagement.ManageHostFeatures`.
+- **Anything else** → the policy registered in `FeatureManagementOptions.ProviderPolicies` for the
+  provider. The Domain module wires Tenant Management's `Tenants.ManageFeatures` for the
+  `TenantFeatureValueProvider`. Custom providers must register their own policy or the call throws.
+
+## HTTP transport
+
+`FeaturesController` re-exposes the three operations at `/api/feature-management/features`:
+
+```csharp Volo/Abp/FeatureManagement/FeaturesController.cs
+[RemoteService(Name = FeatureManagementRemoteServiceConsts.RemoteServiceName)]
+[Area(FeatureManagementRemoteServiceConsts.ModuleName)]
+[Route("api/feature-management/features")]
+public class FeaturesController : AbpControllerBase, IFeatureAppService
+{
+    [HttpGet]
+    public virtual Task<GetFeatureListResultDto> GetAsync(string providerName, string providerKey)
+        => FeatureAppService.GetAsync(providerName, providerKey);
+
+    [HttpPut]
+    public virtual Task UpdateAsync(string providerName, string providerKey, UpdateFeaturesDto input)
+        => FeatureAppService.UpdateAsync(providerName, providerKey, input);
+
+    [HttpDelete]
+    public virtual Task DeleteAsync(string providerName, string providerKey)
+        => FeatureAppService.DeleteAsync(providerName, providerKey);
+}
+```
+
+### Endpoint reference
+
+| Verb | Route | App service method | Authorization |
+| --- | --- | --- | --- |
+| GET | `/api/feature-management/features` | `GetAsync` | Provider policy (e.g. `ManageHostFeatures` or `Tenants.ManageFeatures`) |
+| PUT | `/api/feature-management/features` | `UpdateAsync` | Same |
+| DELETE | `/api/feature-management/features` | `DeleteAsync` | Same |
+
+A typical "Save feature toggles" round-trip:
+
+```http
+PUT /api/feature-management/features?providerName=T&providerKey=00000000-0000-0000-0000-000000000123 HTTP/1.1
+Content-Type: application/json
+
+{
+  "features": [
+    { "name": "MyApp.AdvancedReporting", "value": "true" },
+    { "name": "MyApp.MaxUserCount",     "value": "50"   }
+  ]
+}
+```
+
+`providerName = "T"` is `TenantFeatureValueProvider.ProviderName`; `providerKey` is the target
+tenant's id. Both reads and writes are serialised as plain strings — the framework's value type
+serializers cast them back to bool/int/etc on read.
+
+## Where to go next
+
+- Persistence: [`Volo.Abp.FeatureManagement.EntityFrameworkCore`](/modules/features/feature-management-ef-core)
+- Domain internals: [`Volo.Abp.FeatureManagement.Domain`](/modules/features/feature-management-domain)
+- Framework abstractions: [`Volo.Abp.Features`](/framework/core/features)

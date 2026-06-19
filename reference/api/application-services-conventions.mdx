@@ -1,0 +1,203 @@
+---
+title: "Application service & dynamic API conventions"
+sidebarTitle: "App service conventions"
+description: "Reference for the ABP convention pipeline that turns IApplicationService interfaces and implementations into REST endpoints — AbpServiceConvention, ConventionalRouteBuilder, HttpMethodHelper, ApplicationService postfix rules and CRUD app-service generics."
+icon: "plug"
+keywords:
+  - "AbpServiceConvention"
+  - "ConventionalRouteBuilder"
+  - "HttpMethodHelper"
+  - "IApplicationService"
+  - "ICrudAppService"
+  - "[RemoteService]"
+  - "AbpAspNetCoreMvcOptions"
+  - "Dynamic API"
+---
+
+ABP turns *any* `IApplicationService` exposed on a controller (or auto-discovered via `ConventionalControllers`) into a fully-routed REST endpoint without writing controllers by hand. This page documents the *rules* that the convention pipeline applies — what becomes `GET` versus `POST`, where the `{id}` segment is inserted, what URL prefix is used and which interfaces drive **CRUD app services**.
+
+The implementation lives in [`framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/Conventions/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/Conventions).
+
+## Pipeline overview
+
+```mermaid
+flowchart LR
+    A[Controller / IApplicationService] --> B[AbpServiceConvention]
+    B --> C[Strip CommonPostfixes]
+    B --> D[ConventionalRouteBuilder]
+    D --> E[HttpMethodHelper]
+    D --> F[Inject Area + RemoteService<br/>+ ApiExplorer]
+    E --> G[Endpoint routing]
+```
+
+1. **`AbpServiceConvention`** is registered as an `IApplicationModelConvention`. ASP.NET Core invokes it once at start-up against every controller in the application.
+2. For each controller that implements `IRemoteService` (or has `[RemoteService]`) the convention strips common postfixes and delegates URL generation to `IConventionalRouteBuilder`.
+3. **`ConventionalRouteBuilder`** synthesises the URL: `{apiRoutePrefix}/{rootPath}/{controllerInUrl}/{id?}/{actionInUrl?}`.
+4. **`HttpMethodHelper`** picks the HTTP verb based on method name prefix.
+
+## Postfix stripping
+
+`AbpServiceConvention.ApplyForControllers` removes the standard postfixes from the controller name *before* URL generation:
+
+```csharp
+public static string[] CommonPostfixes { get; set; } =
+    { "AppService", "ApplicationService", "Service" };
+```
+
+So `IdentityUserAppService` becomes `IdentityUser`, which then becomes the URL segment `identity-user` (case rules below). The constant lives on [`ApplicationService.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Ddd.Application/Volo/Abp/Application/Services/ApplicationService.cs) and is **mutable** if you need to add custom postfixes.
+
+## HTTP verb selection
+
+[`HttpMethodHelper`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Http/Volo/Abp/Http/HttpMethodHelper.cs) maps a method name prefix to an HTTP verb:
+
+```csharp
+public static Dictionary<string, string[]> ConventionalPrefixes { get; set; } = new()
+{
+    { "GET",    new[] { "GetList", "GetAll", "Get" } },
+    { "PUT",    new[] { "Put", "Update" } },
+    { "DELETE", new[] { "Delete", "Remove" } },
+    { "POST",   new[] { "Create", "Add", "Insert", "Post" } },
+    { "PATCH",  new[] { "Patch" } }
+};
+
+public const string DefaultHttpVerb = "POST";
+```
+
+| Method name | Resulting verb | Action name stripped to |
+| --- | --- | --- |
+| `GetAsync` / `GetListAsync` / `GetAllAsync` | `GET` | empty (mapped to controller root) |
+| `CreateAsync` / `AddAsync` / `PostAsync` | `POST` | empty / `Add` / `Insert` removed |
+| `UpdateAsync` / `PutAsync` | `PUT` | empty |
+| `DeleteAsync` / `RemoveAsync` | `DELETE` | empty |
+| `PatchAsync` | `PATCH` | empty |
+| Anything else (e.g. `SearchAsync`) | `POST` | `Search` — appended to URL |
+
+So `Task<X> SearchAsync(SearchInput input)` on `OrderAppService` becomes:
+
+```
+POST /api/app/order/search
+```
+
+The action name (`search`) is appended after the controller segment unless the method name was a pure prefix (e.g. `GetAsync` ⇒ no action segment).
+
+## URL synthesis
+
+[`ConventionalRouteBuilder.Build`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/Conventions/ConventionalRouteBuilder.cs):
+
+```csharp
+var url = $"{apiRoutePrefix}/{rootPath}/{controllerInUrl}";
+// + "/{id}" if there is an "id" parameter
+// + "/" + actionInUrl when present
+// + "/{secondaryId}" when a single "*Id" parameter exists
+```
+
+Components:
+
+| Element | Default | Override |
+| --- | --- | --- |
+| `apiRoutePrefix` | `"api"` | `AbpAspNetCoreConsts.DefaultApiPrefix` — set via `AbpAspNetCoreMvcOptions.ConventionalControllers.Create(typeof(MyModule).Assembly, opts => opts.RootPath = "...")`. For `[IntegrationService]` controllers the prefix is `"api/integrations"`. |
+| `rootPath` | `"app"` | The "module" segment. Modules override it (Identity ⇒ `"identity"`, OpenIddict ⇒ `"openiddict"`, …). |
+| `controllerInUrl` | Kebab-case of stripped controller name (`IdentityUser` ⇒ `users`) | `[ControllerName("User")]` attribute. The convention also strips a trailing `s` when the controller is registered with `UrlActionNameNormalizer` defaults. |
+| `actionInUrl` | Method name minus HTTP-prefix, kebab-cased | `[Route("...")]` always wins. |
+| `{id}` | Inserted automatically when an `id` parameter exists. Composite-key DTOs explode each property into its own segment. | |
+| `{secondaryId}` | Inserted when exactly one method parameter ends in `Id`. | |
+
+So `Task<X> GetByEmailAsync(string email)` on `IdentityUserAppService` would naturally become `GET /api/identity/users/by-email/{email}`. Indeed, browsing `IdentityUserController` shows the same shape via explicit `[Route]` attributes — modules opt to use explicit routes for OpenAPI stability rather than relying purely on inference.
+
+## CRUD app services
+
+[`ICrudAppService<…>`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Ddd.Application.Contracts/Volo/Abp/Application/Services/ICrudAppService.cs) is a six-parameter generic that wraps the five sub-interfaces:
+
+```csharp
+public interface ICrudAppService<TGetOutputDto, TGetListOutputDto, in TKey,
+                                 in TGetListInput, in TCreateInput, in TUpdateInput>
+    : IReadOnlyAppService<TGetOutputDto, TGetListOutputDto, TKey, TGetListInput>,
+      ICreateUpdateAppService<TGetOutputDto, TKey, TCreateInput, TUpdateInput>,
+      IDeleteAppService<TKey>;
+```
+
+Composition of the sub-interfaces with explicit methods:
+
+| Sub-interface | Method signatures |
+| --- | --- |
+| `IReadOnlyAppService` | `Task<TGetOutputDto> GetAsync(TKey id)`; `Task<PagedResultDto<TGetListOutputDto>> GetListAsync(TGetListInput input)` |
+| `ICreateAppService` | `Task<TGetOutputDto> CreateAsync(TCreateInput input)` |
+| `IUpdateAppService` | `Task<TGetOutputDto> UpdateAsync(TKey id, TUpdateInput input)` |
+| `IDeleteAppService` | `Task DeleteAsync(TKey id)` |
+| `ICreateUpdateAppService` | Composition of `Create` + `Update`. |
+
+Convention table for an `OrderAppService : CrudAppService<Order, OrderDto, Guid, ...>` with default `rootPath = "app"`:
+
+| Method | Verb | Route |
+| --- | --- | --- |
+| `GetAsync(Guid id)` | `GET` | `api/app/order/{id}` |
+| `GetListAsync(input)` | `GET` | `api/app/order` |
+| `CreateAsync(input)` | `POST` | `api/app/order` |
+| `UpdateAsync(Guid id, input)` | `PUT` | `api/app/order/{id}` |
+| `DeleteAsync(Guid id)` | `DELETE` | `api/app/order/{id}` |
+
+The base class [`CrudAppService<TEntity, TGetOutputDto, …>`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Ddd.Application/Volo/Abp/Application/Services/CrudAppService.cs) provides default implementations on top of `IRepository<TEntity, TKey>`, including paged/sorted listing, authorisation (`GetPolicyName`, `CreatePolicyName`, `UpdatePolicyName`, `DeletePolicyName`) and Mapperly-based DTO projection.
+
+## Module composition
+
+Solution code typically *implements* the interface and *also* exposes a thin HTTP API controller that derives from `AbpControllerBase`, implements the same interface and forwards calls. That double-bind buys three things:
+
+1. **OpenAPI stability** — explicit `[Route]`/`[HttpGet]` attributes survive convention changes.
+2. **Client proxy generation** — the same C# interface that the controller implements is reused by ABP's *dynamic HTTP client proxies* (`Volo.Abp.Http.Client`), so the .NET, Angular and Blazor clients have a strongly-typed binding.
+3. **Compatible with the convention pipeline** — even though the controller is explicit, the convention still strips the `Controller` postfix and applies `Area`/`RemoteService` so the assembly is consistent.
+
+See [`IdentityUserController`](https://github.com/abpframework/abp/blob/dev/modules/identity/src/Volo.Abp.Identity.HttpApi/Volo/Abp/Identity/IdentityUserController.cs) for a worked example.
+
+## `[RemoteService]` attribute
+
+```csharp
+[RemoteService(Name = IdentityRemoteServiceConsts.RemoteServiceName)]
+[Area(IdentityRemoteServiceConsts.ModuleName)]
+[Route("api/identity/users")]
+public class IdentityUserController : AbpControllerBase, IIdentityUserAppService
+```
+
+| Property | Effect |
+| --- | --- |
+| `IsEnabled` (default `true`) | Allows opting *out* of the dynamic exposure entirely. |
+| `Name` | OpenAPI document group + dynamic-proxy module key. |
+| `IsMetadataEnabled` | Controls whether the endpoint appears in `IApiDescriptionGroupCollectionProvider` output. |
+
+`[IntegrationService]` is a stricter variant: those endpoints are hidden by default and only mounted under `/api/integrations` when `AbpAspNetCoreMvcOptions.ExposeIntegrationServices = true`. This is how service-to-service contracts (e.g. `IIdentityUserIntegrationService`) stay off the public surface unless explicitly opened.
+
+## ApplicationModel removal rules
+
+[`AbpServiceConvention.RemoveDuplicateControllers`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/Conventions/AbpServiceConvention.cs):
+
+| Source | Removed when |
+| --- | --- |
+| `AbpAspNetCoreMvcOptions.ControllersToRemove` | Always. Manual deny-list. |
+| `[IntegrationService]` controllers | `ExposeIntegrationServices = false`. |
+| Client-proxy base types (`Volo.Abp.Http.Client.ClientProxying.ClientProxyBase<T>`) | `ExposeClientProxyServices = false`. |
+| Duplicate controllers (same `Name`) | Always; the last-registered wins. |
+
+## Configuring conventional controllers
+
+```csharp
+Configure<AbpAspNetCoreMvcOptions>(options =>
+{
+    options.ConventionalControllers.Create(typeof(MyModule).Assembly, opts =>
+    {
+        opts.RootPath = "shop";
+        opts.RemoteServiceName = "Shop";
+        opts.UrlActionNameNormalizer = ctx => ctx.ActionNameInUrl;
+        opts.ControllerModelConfigurer = c => c.ApiExplorer.GroupName = "shop";
+    });
+});
+```
+
+This registers every public class in the assembly that derives from `ApplicationService` (or implements `IApplicationService`) as a dynamic controller — `RootPath` replaces `app`, and the optional configurers let you override per-controller URL building or model attributes.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Dynamic HTTP API client proxies" icon="bolt" href="./dynamic-http-api" />
+  <Card title="ABP Application Configuration endpoint" icon="sliders" href="./abp-application-configuration-endpoint" />
+  <Card title="Identity endpoints" icon="user-shield" href="./identity-endpoints" />
+  <Card title="Entities & aggregates" icon="cube" href="../models/entities-and-aggregates" />
+</CardGroup>

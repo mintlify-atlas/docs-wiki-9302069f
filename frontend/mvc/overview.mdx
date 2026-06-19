@@ -1,0 +1,267 @@
+---
+title: "MVC / Razor Pages Client Pack Overview"
+sidebarTitle: "MVC Pack Overview"
+description: "Catalogue of the @abp/* npm packages that ship the JavaScript, SCSS and vendored libraries used by ABP's MVC / Razor Pages / Blazor Server UIs, with version unification and resource mapping conventions."
+---
+
+The ABP MVC / Razor Pages UI stack is built out of two parallel artifact streams that share the
+same version number and are released together:
+
+1. **NuGet packages** under `Volo.Abp.AspNetCore.*` — server-side Razor components, tag helpers,
+   bundling pipeline, theme contributors.
+2. **npm packages** under `@abp/*` — the corresponding client side: ABP's own `abp.js` API
+   surface, jQuery / Bootstrap / SweetAlert / DataTables glue, plus thin wrappers around vendored
+   third-party libraries so they can be mapped into the bundling pipeline.
+
+All of these npm packages live in a single folder in the framework monorepo —
+[`npm/packs`](https://github.com/abpframework/abp/tree/dev/npm/packs) — and are published
+together by a single Lerna run.
+
+<Info>
+This page is the table-of-contents for the **MVC Pack** section of the wiki. Each cell in the
+catalogue below links to the deep-dive page for the corresponding npm package.
+</Info>
+
+## Repository layout
+
+The MVC / Razor Pages client pack source lives entirely under
+[`npm/packs`](https://github.com/abpframework/abp/tree/dev/npm/packs) in the framework
+repository, separate from the Angular workspace (`npm/ng-packs`).
+
+| Path | Purpose |
+| --- | --- |
+| [`npm/package.json`](https://github.com/abpframework/abp/blob/dev/npm/package.json) | Top-level workspace metadata. Hosts the `lerna`, `npm-check-updates` and `replace-with-tilde` scripts used during release. |
+| [`npm/lerna.json`](https://github.com/abpframework/abp/blob/dev/npm/lerna.json) | Lerna config — declares `"packages": ["packs/*"]` and the unified `version` that every `@abp/*` MVC package inherits. |
+| [`npm/packs/`](https://github.com/abpframework/abp/tree/dev/npm/packs) | One folder per published `@abp/*` package. |
+| [`npm/publish-mvc.ps1`](https://github.com/abpframework/abp/blob/dev/npm/publish-mvc.ps1) | Release pipeline — calls `lerna version`, `yarn replace-with-tilde`, the `scripts/validate-versions` helper, then `npm publish` per pack. |
+| [`npm/replace-with-tilde.js`](https://github.com/abpframework/abp/blob/dev/npm/replace-with-tilde.js) | Normalises the cross-pack dependency ranges to the `~` (patch) range before publish. |
+| [`npm/package-update-script.js`](https://github.com/abpframework/abp/blob/dev/npm/package-update-script.js) | One-shot helper that bulk-updates third-party dependency versions across every pack. |
+
+Lerna pins the version once in
+[`npm/lerna.json`](https://github.com/abpframework/abp/blob/dev/npm/lerna.json):
+
+```json lerna.json
+{
+  "version": "10.1.0",
+  "packages": [
+    "packs/*"
+  ],
+  "npmClient": "yarn",
+  "lerna": "3.18.4"
+}
+```
+
+`lerna version` then writes that number into every `packs/*/package.json` and rewrites the
+cross-package dependency ranges. `replace-with-tilde.js` makes sure cross-`@abp` deps land as
+`~10.1.0` so consumers always pull a matching patch family.
+
+## Package categories
+
+The 50+ folders under `packs/` fall into four buckets:
+
+<Tabs>
+  <Tab title="ABP framework">
+    Real JavaScript / SCSS authored by the ABP team. Files live under
+    `packs/<pack>/src/` and are exposed to consumers via `abp.resourcemapping.js`.
+  </Tab>
+  <Tab title="ABP composite">
+    Meta-packages that contain only `package.json` and exist to express transitive
+    dependency edges (e.g. `@abp/aspnetcore.mvc.ui.theme.shared` pulls in 15 vendored libs).
+  </Tab>
+  <Tab title="Vendored third-party">
+    Thin wrappers around a public npm package (`bootstrap`, `jquery`, `select2`, …) that
+    add an `abp.resourcemapping.js` so the bundling pipeline knows which files to copy under
+    `wwwroot/libs/`.
+  </Tab>
+  <Tab title="Module client packs">
+    Application-module client packs (`@abp/cms-kit`, `@abp/blogging`, `@abp/docs`) — bag of
+    composite dependencies needed by the corresponding `Volo.*` server module.
+  </Tab>
+</Tabs>
+
+## ABP framework packs
+
+The framework-level packs supply the `abp` global, the SweetAlert / Toast / Datatable glue,
+and the SCSS / JS of the Basic theme. They map 1:1 to NuGet packages.
+
+| npm package | NuGet counterpart | Provides | Detail |
+| --- | --- | --- | --- |
+| `@abp/core` | `Volo.Abp.AspNetCore.Mvc.UI` | Core `abp` global, `abp.utils`, `abp.localization`, `abp.event`, `abp.ui.block`, `abp.auth`, `abp.clock`. Pure-JS, framework-free. | [@abp/core](/frontend/mvc/core-pack) |
+| `@abp/utils` | `Volo.Abp.Cli` (shared TS utils) | Angular-friendly helpers (`LinkedList`, `ConfigStateService` mixins). | This page |
+| `@abp/aspnetcore.mvc.ui` | `Volo.Abp.AspNetCore.Mvc.UI` | Meta-package; pulls `ansi-colors`; documents the MVC pack umbrella. | [MVC UI Pack](/frontend/mvc/aspnetcore-mvc-ui) |
+| `@abp/aspnetcore.mvc.ui.theme.shared` | `Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared` | Forms / modal / SweetAlert2 / Toast / DataTables / DateRangePicker / WidgetManager glue. | [Theme Shared Pack](/frontend/mvc/theme-shared) |
+| `@abp/aspnetcore.mvc.ui.theme.basic` | `Volo.Abp.AspNetCore.Mvc.UI.Theme.Basic` | Basic theme — `layout.css`, `layout.js`, Google fonts. | [Basic Theme Pack](/frontend/mvc/theme-basic) |
+| `@abp/aspnetcore.components.server.theming` | `Volo.Abp.AspNetCore.Components.Server.Theming` | Blazor-Server theming meta-pack — pulls Bootstrap + Font Awesome. | [Server Pack](/frontend/mvc/components-server-pack) |
+| `@abp/aspnetcore.components.server.basictheme` | `Volo.Abp.AspNetCore.Components.Server.BasicTheme` | Blazor-Server basic-theme meta-pack. | [Server Pack](/frontend/mvc/components-server-pack) |
+
+## Module client packs
+
+Each application module that ships an MVC / Razor Pages surface has a matching `@abp/*` pack
+that aggregates the JS dependencies its views need.
+
+| npm package | NuGet counterpart | Provides | Detail |
+| --- | --- | --- | --- |
+| `@abp/cms-kit` | `Volo.CmsKit.Web` | Umbrella; pulls `cms-kit.admin` + `cms-kit.public`. | [CMS Kit Pack](/frontend/mvc/cms-kit-pack) |
+| `@abp/cms-kit.admin` | `Volo.CmsKit.Admin.Web` | CodeMirror, jsTree, markdown-it, slugify, TUI editor, Uppy. | [CMS Kit Pack](/frontend/mvc/cms-kit-pack) |
+| `@abp/cms-kit.public` | `Volo.CmsKit.Public.Web` | highlight.js, star-rating-svg. | [CMS Kit Pack](/frontend/mvc/cms-kit-pack) |
+| `@abp/blogging` | `Volo.Blogging.Web` | OWL carousel, Prism, TUI editor, theme-shared. | [Blogging Pack](/frontend/mvc/blogging-pack) |
+| `@abp/docs` | `Volo.Docs.Web` | AnchorJS, clipboard.js, Malihu scrollbar, Popper, Prism. | [Docs Pack](/frontend/mvc/docs-pack) |
+
+## Vendored third-party packs
+
+The remaining ~40 folders under `packs/` are tiny shims around public npm libraries. Their job is
+twofold:
+
+1. Pin the version in lock-step with the ABP release.
+2. Add an `abp.resourcemapping.js` file so the
+   [bundling tool chain](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Mvc.UI.Packages)
+   knows which files to copy into `wwwroot/libs/<package>/` on `npm install`.
+
+A representative `package.json` is `@abp/bootstrap`:
+
+```json packs/bootstrap/package.json
+{
+  "version": "10.1.0",
+  "name": "@abp/bootstrap",
+  "dependencies": {
+    "@abp/core": "~10.1.0",
+    "bootstrap": "^5.3.8"
+  }
+}
+```
+
+And the matching mapping file is just four lines —
+[`packs/bootstrap-datepicker/abp.resourcemapping.js`](https://github.com/abpframework/abp/blob/dev/npm/packs/bootstrap-datepicker/abp.resourcemapping.js):
+
+```js packs/bootstrap-datepicker/abp.resourcemapping.js
+module.exports = {
+    mappings: {
+        "@node_modules/bootstrap-datepicker/dist/js/bootstrap-datepicker.min.js":  "@libs/bootstrap-datepicker/",
+        "@node_modules/bootstrap-datepicker/dist/css/bootstrap-datepicker.min.css": "@libs/bootstrap-datepicker/",
+        "@node_modules/bootstrap-datepicker/dist/css/bootstrap-datepicker.css.map": "@libs/bootstrap-datepicker/",
+        "@node_modules/bootstrap-datepicker/dist/locales/*.*":                      "@libs/bootstrap-datepicker/locales/"
+    }
+}
+```
+
+See the [Third-party libraries](/frontend/mvc/third-party-libraries) page for the full
+inventory of vendored packs and what each one ships.
+
+## Version unification
+
+Because every pack is part of the same Lerna workspace, all `@abp/*` MVC packages publish under
+the same SemVer. The current train is `10.1.0` — that number is baked into
+[`npm/lerna.json`](https://github.com/abpframework/abp/blob/dev/npm/lerna.json) and every
+`packs/*/package.json`.
+
+The release script `replace-with-tilde.js` walks every `package.json`, finds entries whose key
+starts with `@abp/`, and rewrites their version range to `~<X>.<Y>.<Z>`:
+
+```js npm/replace-with-tilde.js (excerpt — conceptual)
+// before:  "@abp/core": "10.1.0"
+// after:   "@abp/core": "~10.1.0"
+```
+
+The `~` range is intentional — patch releases (`10.1.x`) can flow to consumers automatically,
+but a minor bump requires an explicit upgrade. This is the same rule the
+[`scripts/validate-versions`](https://github.com/abpframework/abp/tree/dev/npm/scripts) helper
+enforces in CI: a publish is aborted if it detects an `@abp/foo` declared as `^10.1.0` instead
+of `~10.1.0`.
+
+<Tip>
+The C# `Volo.Abp.*` NuGet packages, the `@abp/*` MVC npm packs and the `@abp/ng.*` Angular
+packs all share the same release train. If you are on `Volo.Abp.AspNetCore.Mvc.UI 10.1.0`,
+your `@abp/aspnetcore.mvc.ui.theme.shared` must also be on `10.1.0`.
+</Tip>
+
+## How the bundling pipeline finds these files
+
+ABP does not bundle a script tag for every `node_modules` path. Instead, the
+[Volo.Abp.AspNetCore.Mvc.UI.Packages](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Mvc.UI.Packages)
+gulp pipeline reads each pack's `abp.resourcemapping.js` and copies the listed files into
+`wwwroot/libs/<package>/`. From there, the Bundling & Minification subsystem references them by
+their `wwwroot/libs/...` virtual path.
+
+The bridge convention is:
+
+| Token in mapping file | Resolves to |
+| --- | --- |
+| `@node_modules/...` | `node_modules/...` in the consuming app. |
+| `@libs/...` | `wwwroot/libs/...` in the consuming app. |
+| `@abp/<pack>` | The matching `node_modules/@abp/<pack>` folder. |
+
+Look at `@abp/core` for the canonical case:
+
+```js packs/core/abp.resourcemapping.js
+module.exports = {
+    mappings: {
+        "@node_modules/@abp/core/src/*": "@libs/abp/core/"
+    }
+}
+```
+
+After `npm install @abp/core` and the gulp run, every file under
+`node_modules/@abp/core/src/` lands in `wwwroot/libs/abp/core/`, and the C# `BundleContributor`s
+can reference `/libs/abp/core/abp.js` without knowing or caring it came from npm.
+
+## Dependency graph at a glance
+
+```text
+@abp/aspnetcore.mvc.ui.theme.basic
+└── @abp/aspnetcore.mvc.ui.theme.shared
+    ├── @abp/aspnetcore.mvc.ui                  (meta)
+    ├── @abp/bootstrap          ──> bootstrap, @abp/core
+    ├── @abp/bootstrap-datepicker
+    ├── @abp/bootstrap-daterangepicker
+    ├── @abp/datatables.net-bs5
+    ├── @abp/font-awesome
+    ├── @abp/jquery-form
+    ├── @abp/jquery-validation-unobtrusive
+    ├── @abp/lodash
+    ├── @abp/luxon
+    ├── @abp/malihu-custom-scrollbar-plugin
+    ├── @abp/moment
+    ├── @abp/select2
+    ├── @abp/sweetalert2
+    └── @abp/timeago
+
+@abp/jquery ──> @abp/core, jquery
+@abp/core   ──> @abp/utils
+```
+
+Installing `@abp/aspnetcore.mvc.ui.theme.basic` therefore hydrates roughly 25 packs and ~120 MB
+of `node_modules`, all locked to compatible majors.
+
+## Reading order
+
+Start with these pages in this order if you are new to the MVC client stack:
+
+<CardGroup cols={2}>
+  <Card title="@abp/core" href="/frontend/mvc/core-pack">
+    The `abp` global, utilities, event bus, localization, auth-token cookies.
+  </Card>
+  <Card title="MVC UI Pack" href="/frontend/mvc/aspnetcore-mvc-ui">
+    Where the MVC umbrella package fits and what it brings in.
+  </Card>
+  <Card title="Theme Shared Pack" href="/frontend/mvc/theme-shared">
+    SweetAlert2, Toastr-compatible toasts, DataTables, modal manager, jQuery extensions.
+  </Card>
+  <Card title="Basic Theme Pack" href="/frontend/mvc/theme-basic">
+    Basic theme layout SCSS + the tiny dropdown-toggle JS.
+  </Card>
+  <Card title="Server Pack" href="/frontend/mvc/components-server-pack">
+    `abp.js` for Blazor Server, dir/lang storage and OIDC auth-state listener.
+  </Card>
+  <Card title="CMS Kit Pack" href="/frontend/mvc/cms-kit-pack">
+    Comments, reactions, ratings, markdown editor glue.
+  </Card>
+  <Card title="Blogging Pack" href="/frontend/mvc/blogging-pack">
+    OWL carousel hero, Prism for code blocks, TUI editor for posts.
+  </Card>
+  <Card title="Docs Pack" href="/frontend/mvc/docs-pack">
+    Documentation navigation tree, in-page search, anchor injection.
+  </Card>
+  <Card title="3rd Party Libs" href="/frontend/mvc/third-party-libraries">
+    The full vendored-library inventory.
+  </Card>
+</CardGroup>

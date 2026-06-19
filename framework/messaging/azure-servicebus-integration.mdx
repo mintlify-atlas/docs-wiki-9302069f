@@ -1,0 +1,513 @@
+---
+title: "Azure Service Bus Integration"
+description: "Pool ServiceBusClient, sender and processor instances and consume topic subscriptions with Volo.Abp.AzureServiceBus."
+sidebarTitle: "Azure ServiceBus"
+keywords: ["ABP", "Azure Service Bus", "ServiceBusClient", "ServiceBusProcessor", "IPublisherPool", "IProcessorPool", "AbpAzureServiceBusOptions"]
+---
+
+The `Volo.Abp.AzureServiceBus` package gives ABP applications a pooled, options‑driven wrapper around the official `Azure.Messaging.ServiceBus` SDK. It separates concerns into four pools:
+
+- `IConnectionPool` — keeps one `ServiceBusClient` and one `ServiceBusAdministrationClient` per named connection.
+- `IPublisherPool` — caches `ServiceBusSender` instances per topic and auto‑creates the topic if missing.
+- `IProcessorPool` — caches `ServiceBusProcessor` instances per `(topic, subscription)` pair and auto‑creates the subscription.
+- `IAzureServiceBusMessageConsumerFactory` — builds long‑lived `AzureServiceBusMessageConsumer` instances that fan messages out to your callbacks.
+
+<Info>
+The package configures itself from the `Azure:ServiceBus` configuration section and supports both connection‑string and token‑credential (Azure AD / managed identity) authentication out of the box.
+</Info>
+
+## Installation
+
+<Steps>
+  <Step title="Install the package">
+    ```bash
+    dotnet add package Volo.Abp.AzureServiceBus
+    ```
+  </Step>
+  <Step title="Depend on the module">
+    ```csharp
+    [DependsOn(typeof(AbpAzureServiceBusModule))]
+    public class MyMessagingModule : AbpModule { }
+    ```
+  </Step>
+  <Step title="Provide a connection">
+    Populate either `ConnectionString` or `FullyQualifiedNamespace` + `TokenCredential` on the `Default` connection.
+  </Step>
+</Steps>
+
+## `AbpAzureServiceBusModule`
+
+```csharp
+[DependsOn(
+    typeof(AbpJsonModule),
+    typeof(AbpThreadingModule)
+)]
+public class AbpAzureServiceBusModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+        Configure<AbpAzureServiceBusOptions>(configuration.GetSection("Azure:ServiceBus"));
+    }
+}
+```
+
+The module binds the `Azure:ServiceBus` section. All pools are `ISingletonDependency` and are disposed by the DI container at shutdown (`PublisherPool`, `ProcessorPool` and `ConnectionPool` all implement `IAsyncDisposable`).
+
+## Configuration
+
+### `AbpAzureServiceBusOptions`
+
+```csharp
+public class AbpAzureServiceBusOptions
+{
+    public AzureServiceBusConnections Connections { get; }
+
+    public AbpAzureServiceBusOptions()
+    {
+        Connections = new AzureServiceBusConnections();
+    }
+}
+```
+
+### `AzureServiceBusConnections`
+
+```csharp
+[Serializable]
+public class AzureServiceBusConnections : Dictionary<string, ClientConfig>
+{
+    public const string DefaultConnectionName = "Default";
+
+    [NotNull]
+    public ClientConfig Default {
+        get => this[DefaultConnectionName];
+        set => this[DefaultConnectionName] = Check.NotNull(value, nameof(value));
+    }
+
+    public AzureServiceBusConnections()
+    {
+        Default = new ClientConfig();
+    }
+
+    public ClientConfig GetOrDefault(string connectionName)
+        => TryGetValue(connectionName, out var connectionFactory) ? connectionFactory : Default;
+}
+```
+
+### `ClientConfig`
+
+This is the package‑local config DTO — not the same `ClientConfig` as in the Kafka package.
+
+```csharp
+public class ClientConfig
+{
+    public string? ConnectionString { get; set; }
+
+    public ServiceBusAdministrationClientOptions Admin { get; set; } = new();
+
+    public ServiceBusClientOptions Client { get; set; } = new();
+
+    public ServiceBusProcessorOptions Processor { get; set; } = new()
+    {
+        AutoCompleteMessages = false
+    };
+
+    public TokenCredential? TokenCredential { get; set; }
+
+    public string? FullyQualifiedNamespace { get; set; }
+}
+```
+
+| Property | Use when | Notes |
+| --- | --- | --- |
+| `ConnectionString` | Using shared access policies | Takes precedence over the namespace + token combo. |
+| `FullyQualifiedNamespace` + `TokenCredential` | Using Azure AD / Managed Identity | Pass any `Azure.Core.TokenCredential` (e.g. `DefaultAzureCredential`). |
+| `Client` | Tuning transport (`AmqpWebSockets`, retry, identifier) | Forwarded to `ServiceBusClient`. |
+| `Admin` | Tuning the admin client | Forwarded to `ServiceBusAdministrationClient`. |
+| `Processor` | Tuning concurrency, lock duration, prefetch | Forwarded to `ServiceBusClient.CreateProcessor`. ABP sets `AutoCompleteMessages = false`. |
+
+### `appsettings.json` example
+
+```json
+{
+  "Azure": {
+    "ServiceBus": {
+      "Connections": {
+        "Default": {
+          "ConnectionString": "Endpoint=sb://...;SharedAccessKeyName=...;SharedAccessKey=...",
+          "Client": { "TransportType": "AmqpWebSockets" },
+          "Processor": {
+            "MaxConcurrentCalls": 8,
+            "PrefetchCount": 16,
+            "AutoCompleteMessages": false
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+For Azure AD / Managed Identity, configure the credential in code:
+
+```csharp
+Configure<AbpAzureServiceBusOptions>(options =>
+{
+    options.Connections.Default = new ClientConfig
+    {
+        FullyQualifiedNamespace = "my-namespace.servicebus.windows.net",
+        TokenCredential = new DefaultAzureCredential()
+    };
+});
+```
+
+## Connection Pool
+
+### `IConnectionPool`
+
+```csharp
+public interface IConnectionPool : IAsyncDisposable
+{
+    ServiceBusClient GetClient(string? connectionName);
+
+    ServiceBusAdministrationClient GetAdministrationClient(string? connectionName);
+}
+```
+
+### `ConnectionPool`
+
+Caches both clients per named connection. The selection logic is:
+
+1. If `ConnectionString` is set → build with `(connectionString, options)`.
+2. Else if `FullyQualifiedNamespace` and `TokenCredential` are set → build with `(namespace, credential, options)`.
+3. Else throw `InvalidOperationException`.
+
+```csharp
+public ServiceBusClient GetClient(string? connectionName)
+{
+    connectionName ??= AzureServiceBusConnections.DefaultConnectionName;
+    return _clients.GetOrAdd(connectionName, new Lazy<ServiceBusClient>(() =>
+    {
+        var config = _options.Connections.GetOrDefault(connectionName);
+        if (!config.ConnectionString.IsNullOrWhiteSpace())
+        {
+            return new ServiceBusClient(config.ConnectionString, config.Client);
+        }
+        if (!config.FullyQualifiedNamespace.IsNullOrWhiteSpace() && config.TokenCredential != null)
+        {
+            return new ServiceBusClient(config.FullyQualifiedNamespace, config.TokenCredential, config.Client);
+        }
+        throw new InvalidOperationException(
+            $"{connectionName} does not have a valid Service Bus connection configuration.");
+    })).Value;
+}
+```
+
+The same fallback applies to `GetAdministrationClient` so administrative operations (topic / subscription creation) reuse the same auth.
+
+## Publisher Pool
+
+### `IPublisherPool`
+
+```csharp
+public interface IPublisherPool : IAsyncDisposable
+{
+    Task<ServiceBusSender> GetAsync(string topicName, string? connectionName);
+}
+```
+
+### `PublisherPool`
+
+```csharp
+public async Task<ServiceBusSender> GetAsync(string topicName, string? connectionName)
+{
+    var admin = _connectionPool.GetAdministrationClient(connectionName);
+    await admin.SetupTopicAsync(topicName);
+
+    return _publishers.GetOrAdd(topicName, new Lazy<ServiceBusSender>(() =>
+    {
+        var client = _connectionPool.GetClient(connectionName);
+        return client.CreateSender(topicName);
+    })).Value;
+}
+```
+
+Each call ensures the topic exists (via `ServiceBusAdministrationClientExtensions.SetupTopicAsync`) and caches the sender by topic name. Disposal closes and disposes every sender.
+
+```csharp
+public static async Task SetupTopicAsync(this ServiceBusAdministrationClient client, string topicName)
+{
+    if (!await client.TopicExistsAsync(topicName))
+    {
+        await client.CreateTopicAsync(topicName);
+    }
+}
+```
+
+<Warning>
+The publisher cache key is **topic name only**. If you publish the same topic name through multiple connections, swap to a composite key by replacing `PublisherPool` — otherwise the first connection wins.
+</Warning>
+
+## Processor Pool
+
+### `IProcessorPool`
+
+```csharp
+public interface IProcessorPool : IAsyncDisposable
+{
+    Task<ServiceBusProcessor> GetAsync(string subscriptionName, string topicName, string connectionName);
+}
+```
+
+### `ProcessorPool`
+
+```csharp
+public async Task<ServiceBusProcessor> GetAsync(
+    string subscriptionName, string topicName, string connectionName)
+{
+    var admin = _connectionPool.GetAdministrationClient(connectionName);
+    await admin.SetupSubscriptionAsync(topicName, subscriptionName);
+
+    return _processors.GetOrAdd($"{topicName}-{subscriptionName}",
+        new Lazy<ServiceBusProcessor>(() =>
+        {
+            var config = _options.Connections.GetOrDefault(connectionName);
+            var client = _connectionPool.GetClient(connectionName);
+            return client.CreateProcessor(topicName, subscriptionName, config.Processor);
+        })).Value;
+}
+```
+
+`SetupSubscriptionAsync` ensures both the topic and the subscription exist before the processor is built:
+
+```csharp
+public static async Task SetupSubscriptionAsync(
+    this ServiceBusAdministrationClient client,
+    string topicName, string subscriptionName)
+{
+    await client.SetupTopicAsync(topicName);
+    if (!await client.SubscriptionExistsAsync(topicName, subscriptionName))
+    {
+        await client.CreateSubscriptionAsync(topicName, subscriptionName);
+    }
+}
+```
+
+### Pool topology
+
+```mermaid
+flowchart LR
+    Cfg[AbpAzureServiceBusOptions<br/>Connections name → ClientConfig] --> Conn[IConnectionPool]
+
+    Conn -->|GetClient| Cli[(ServiceBusClient<br/>per connection)]
+    Conn -->|GetAdministrationClient| Adm[(ServiceBusAdministrationClient<br/>per connection)]
+
+    Pub[Publisher] -->|GetAsync topic| PP[IPublisherPool]
+    PP -->|SetupTopicAsync| Adm
+    PP -->|CreateSender| Cli
+    PP --> Sender[(ServiceBusSender<br/>per topic)]
+
+    Sub[Subscriber] -->|GetAsync topic, subscription| PR[IProcessorPool]
+    PR -->|SetupSubscriptionAsync| Adm
+    PR -->|CreateProcessor| Cli
+    PR --> Proc[(ServiceBusProcessor<br/>per topic-subscription)]
+```
+
+| Pool | Cache key | Auto‑provisioning | Lifetime |
+| --- | --- | --- | --- |
+| `ConnectionPool` | connection name | — | Singleton |
+| `PublisherPool` | topic | Creates topic if missing | Singleton |
+| `ProcessorPool` | `topic-subscription` | Creates topic + subscription if missing | Singleton |
+| `AzureServiceBusMessageConsumerFactory` | DI scope (one per app) | — | Singleton |
+
+## Consuming Messages
+
+### `IAzureServiceBusMessageConsumerFactory`
+
+```csharp
+public interface IAzureServiceBusMessageConsumerFactory
+{
+    IAzureServiceBusMessageConsumer CreateMessageConsumer(
+        string topicName,
+        string subscriptionName,
+        string? connectionName);
+}
+```
+
+### `AzureServiceBusMessageConsumerFactory`
+
+```csharp
+public class AzureServiceBusMessageConsumerFactory
+    : IAzureServiceBusMessageConsumerFactory, ISingletonDependency, IDisposable
+{
+    protected IServiceScope ServiceScope { get; }
+
+    public AzureServiceBusMessageConsumerFactory(IServiceScopeFactory serviceScopeFactory)
+    {
+        ServiceScope = serviceScopeFactory.CreateScope();
+    }
+
+    public IAzureServiceBusMessageConsumer CreateMessageConsumer(
+        string topicName, string subscriptionName, string? connectionName)
+    {
+        var processor = ServiceScope.ServiceProvider
+            .GetRequiredService<AzureServiceBusMessageConsumer>();
+        processor.Initialize(topicName, subscriptionName, connectionName);
+        return processor;
+    }
+
+    public void Dispose() => ServiceScope?.Dispose();
+}
+```
+
+### `IAzureServiceBusMessageConsumer`
+
+```csharp
+public interface IAzureServiceBusMessageConsumer
+{
+    void OnMessageReceived(Func<ServiceBusReceivedMessage, Task> callback);
+}
+```
+
+### Implementation behavior
+
+`AzureServiceBusMessageConsumer.StartProcessing` resolves a pooled `ServiceBusProcessor`, hooks up `ProcessMessageAsync` and `ProcessErrorAsync`, calls `StartProcessingAsync` and parks on a sleep loop. On every message it iterates all registered callbacks **and then** calls `args.CompleteMessageAsync` — this is why `ClientConfig.Processor.AutoCompleteMessages` defaults to `false`.
+
+```csharp
+protected virtual async Task HandleIncomingMessage(ProcessMessageEventArgs args)
+{
+    try
+    {
+        foreach (var callback in _callbacks)
+        {
+            await callback(args.Message);
+        }
+        await args.CompleteMessageAsync(args.Message);
+    }
+    catch (Exception exception)
+    {
+        await HandleError(exception);
+    }
+}
+```
+
+### Subscribing
+
+```csharp
+public class BillingSubscriber : IHostedService, ISingletonDependency
+{
+    private readonly IAzureServiceBusMessageConsumerFactory _factory;
+    private readonly IAzureServiceBusSerializer _serializer;
+    private IAzureServiceBusMessageConsumer? _consumer;
+
+    public BillingSubscriber(
+        IAzureServiceBusMessageConsumerFactory factory,
+        IAzureServiceBusSerializer serializer)
+    {
+        _factory = factory;
+        _serializer = serializer;
+    }
+
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        _consumer = _factory.CreateMessageConsumer(
+            topicName: "invoices",
+            subscriptionName: "billing-svc",
+            connectionName: null);
+
+        _consumer.OnMessageReceived(async msg =>
+        {
+            var dto = _serializer.Deserialize<InvoiceEto>(msg.Body.ToArray());
+            // ... process
+            await Task.CompletedTask;
+        });
+
+        return Task.CompletedTask;
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+```
+
+## Publishing
+
+```csharp
+public class InvoicePublisher : ITransientDependency
+{
+    private readonly IPublisherPool _publishers;
+    private readonly IAzureServiceBusSerializer _serializer;
+
+    public InvoicePublisher(IPublisherPool publishers, IAzureServiceBusSerializer serializer)
+    {
+        _publishers = publishers;
+        _serializer = serializer;
+    }
+
+    public async Task PublishAsync(InvoiceEto invoice)
+    {
+        var sender = await _publishers.GetAsync("invoices", connectionName: null);
+        var bytes = _serializer.Serialize(invoice);
+        await sender.SendMessageAsync(new ServiceBusMessage(bytes)
+        {
+            ContentType = "application/json",
+            Subject = nameof(InvoiceEto)
+        });
+    }
+}
+```
+
+## Serialization
+
+### `IAzureServiceBusSerializer`
+
+```csharp
+public interface IAzureServiceBusSerializer
+{
+    byte[] Serialize(object obj);
+    object Deserialize(byte[] value, Type type);
+    T Deserialize<T>(byte[] value);
+}
+```
+
+### `Utf8JsonAzureServiceBusSerializer`
+
+```csharp
+public class Utf8JsonAzureServiceBusSerializer : IAzureServiceBusSerializer, ITransientDependency
+{
+    public byte[] Serialize(object obj)
+        => Encoding.UTF8.GetBytes(_jsonSerializer.Serialize(obj));
+
+    public object Deserialize(byte[] value, Type type)
+        => _jsonSerializer.Deserialize(type, Encoding.UTF8.GetString(value));
+
+    public T Deserialize<T>(byte[] value)
+        => _jsonSerializer.Deserialize<T>(Encoding.UTF8.GetString(value));
+}
+```
+
+## Public API Summary
+
+| Type | Kind | Lifetime | Purpose |
+| --- | --- | --- | --- |
+| `AbpAzureServiceBusModule` | Module | — | Binds `Azure:ServiceBus` configuration |
+| `AbpAzureServiceBusOptions` | Options | Singleton | Holds named `ClientConfig` connections |
+| `AzureServiceBusConnections` | Collection | — | `Dictionary<string, ClientConfig>` |
+| `ClientConfig` | DTO | — | Connection string / namespace + token + client/admin/processor options |
+| `IConnectionPool` / `ConnectionPool` | Service | Singleton | Pools `ServiceBusClient` and `ServiceBusAdministrationClient` |
+| `IPublisherPool` / `PublisherPool` | Service | Singleton | Pools `ServiceBusSender` per topic, ensures topic exists |
+| `IProcessorPool` / `ProcessorPool` | Service | Singleton | Pools `ServiceBusProcessor` per topic/subscription |
+| `IAzureServiceBusMessageConsumerFactory` / `AzureServiceBusMessageConsumerFactory` | Service | Singleton | Builds consumers in a dedicated scope |
+| `IAzureServiceBusMessageConsumer` / `AzureServiceBusMessageConsumer` | Service | Transient | Wires processor callbacks and manual completion |
+| `ServiceBusAdministrationClientExtensions` | Static | — | `SetupTopicAsync`, `SetupSubscriptionAsync` idempotent helpers |
+| `IAzureServiceBusSerializer` / `Utf8JsonAzureServiceBusSerializer` | Service | Transient | UTF‑8 JSON over ABP `IJsonSerializer` |
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="RabbitMQ Integration" href="/framework/messaging/rabbitmq-integration">
+    On‑prem AMQP equivalent with connection + channel pooling.
+  </Card>
+  <Card title="Kafka Integration" href="/framework/messaging/kafka-integration">
+    Confluent.Kafka producer / consumer pools.
+  </Card>
+</CardGroup>

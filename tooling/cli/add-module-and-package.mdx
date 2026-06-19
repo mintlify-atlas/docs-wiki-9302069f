@@ -1,0 +1,521 @@
+---
+title: "abp add-module / add-package — solution & project modifiers"
+sidebarTitle: "add-module/package"
+description: "How AddModuleCommand walks a ModuleWithMastersInfo, drives SolutionModuleAdder across every layer; how AddPackageCommand routes single NuGet/NPM packages through ProjectNugetPackageAdder / ProjectNpmPackageAdder; the full ProjectModification namespace."
+---
+
+`abp add-module` and `abp add-package` are the two most common solution-mutation verbs.
+Both live under `Volo.Abp.Cli.ProjectModification` and reuse a shared cast of services
+(`SolutionModuleAdder`, `ProjectNugetPackageAdder`, `ProjectNpmPackageAdder`,
+`SolutionFileModifier`, `ModuleClassDependcyAdder`, `UsingStatementAdder`, the
+`SolutionPackageVersionFinder`, etc.). The difference is what they operate on:
+
+- `add-package` adds **one** NuGet or NPM package (chosen by name prefix: `@…` ⇒ NPM,
+  everything else ⇒ NuGet) into a single project.
+- `add-module` resolves a multi-package **module manifest** from `abp.io`, then iterates
+  every contained package and drops it into the right `.csproj` of the solution, plus the
+  Angular project for any matching NPM packages.
+
+| Verb | Class | Engine |
+| --- | --- | --- |
+| `add-package` | `Volo.Abp.Cli.Commands.AddPackageCommand` | `ProjectNugetPackageAdder` / `ProjectNpmPackageAdder` |
+| `add-module` | `Volo.Abp.Cli.Commands.AddModuleCommand` | `SolutionModuleAdder` |
+| Manifest | `ModuleWithMastersInfo : ModuleInfo` | downloaded from abp.io module metadata endpoint |
+| Per-project target enum | `NuGetPackageTarget` | 16 layer values from `Undefined` to `MauiBlazor` |
+| Output | `AddModuleInfoOutput` (DisplayName / Name / DocumentationLinks / InstallationCompleteMessage) | exposed via `AddModuleCommand.LastAddedModuleInfo` |
+
+## `abp add-package`
+
+`AddPackageCommand` is a thin router: it decides between the NuGet and NPM paths based on
+the **first character** of the package name and delegates to the matching adder.
+
+### Options
+
+| Flag | Argument | Default | Behaviour |
+| --- | --- | --- | --- |
+| `-p` / `--project` | `<csproj path>` | first `*.csproj` in cwd | Target project (NuGet only). |
+| `-s` / `--solution` | `<sln/slnx path>` | first `.sln`/`.slnx` in cwd | Target solution (NuGet only). |
+| `--with-source-code` | — | off | Download the package source code instead of referencing the NuGet. |
+| `--add-to-solution-file` | — | off | Also add the downloaded project to the `.sln` file. Requires `--with-source-code`. |
+| `-ad` / `--angular-directory` | `<path>` | cwd | Where the Angular workspace lives (NPM only). |
+| `-v` / `--version` | `<version>` | inferred from `.csproj` | Pin a specific package version. |
+
+The complete `Options` class:
+
+```csharp
+public static class Options
+{
+    public static class Project          { public const string Short = "p";   public const string Long = "project"; }
+    public static class Solution         { public const string Short = "s";   public const string Long = "solution"; }
+    public static class AngularDirectory { public const string Short = "ad";  public const string Long = "angular-directory"; }
+    public static class Version          { public const string Short = "v";   public const string Long = "version"; }
+    public static class SourceCode       {                                     public const string Long = "with-source-code"; }
+}
+```
+
+### Routing rule
+
+```csharp
+var isNpmPackage = false;
+var isNugetPackage = true;
+
+if (commandLineArgs.Target.StartsWith("@"))
+{
+    isNpmPackage = true;
+    isNugetPackage = false;
+}
+```
+
+The convention is simple: any package starting with `@` is treated as an NPM scoped package
+(e.g. `@abp/ng.theme.basic`, `@abp/signalr`). Everything else is a NuGet package
+(`Volo.Abp.FluentValidation`, `Volo.Abp.Identity.Web`, …).
+
+### NuGet path
+
+```csharp
+if (isNugetPackage)
+{
+    var addSourceCodeToSolutionFile = withSourceCode
+        && commandLineArgs.Options.ContainsKey("add-to-solution-file");
+
+    await ProjectNugetPackageAdder.AddAsync(
+        GetSolutionFile(commandLineArgs),
+        GetProjectFile(commandLineArgs),
+        commandLineArgs.Target,
+        version,
+        true,
+        withSourceCode,
+        addSourceCodeToSolutionFile
+    );
+}
+```
+
+The resolution helpers `GetProjectFile` and `GetSolutionFile` look up
+`-p` / `--project` and `-s` / `--solution` respectively; when missing, they fall back to
+the **first** `*.csproj` / `*.sln` / `*.slnx` found in the current directory.
+
+### NPM path
+
+```csharp
+else if (isNpmPackage)
+{
+    await ProjectNpmPackageAdder.AddNpmPackageAsync(
+        GetAngularDirectory(commandLineArgs),
+        commandLineArgs.Target,
+        version,
+        withSourceCode
+    );
+}
+```
+
+`GetAngularDirectory` honours `-ad` / `--angular-directory`; the default is the current
+directory.
+
+### Telemetry
+
+Two activities are opened for an `add-package` run:
+
+```csharp
+await using var _  = _telemetryService.TrackActivityAsync(ActivityNameConsts.AbpCliCommandsNewPackage);
+await using var __ = _telemetryService.TrackActivityAsync(ActivityNameConsts.AbpCliCommandsAddPackage);
+```
+
+The first frames the "new package introduced" event; the second is the verb-level activity.
+
+### Examples (from `GetUsageInfo`)
+
+```bash
+abp add-package Volo.Abp.FluentValidation
+abp add-package Volo.Abp.FluentValidation -p Acme.BookStore.Application
+abp add-package @abp/signalr
+abp add-package @abp/ng.theme.basic
+```
+
+## `abp add-module`
+
+`AddModuleCommand` is the heavy verb: it operates against the **solution**, resolves the
+module manifest, decides which package goes into which project, runs the right
+`ProjectNugetPackageAdder.AddAsync(...)` per `(package, project)` pair, optionally
+downloads source code, optionally creates a fresh migration, and finally opens the
+module's documentation page in the browser.
+
+### Options
+
+| Flag | Argument | Default | Behaviour |
+| --- | --- | --- | --- |
+| `--new` | — | off | Create a **brand new** module specialised for this solution (delegates to `NewCommand` with the `module` template) and then add it. |
+| `--with-source-code` | — | off | Download the module's source code into the solution folder; switch project refs to local. Implied by `--new` and `-t module-pro`. |
+| `--add-to-solution-file` | — | off | Also write the downloaded module's projects into the `.sln` file. Requires source code. |
+| `-s` / `--solution` | `<sln/slnx path>` | only solution in cwd | Pick the solution explicitly. |
+| `--skip-db-migrations` | `<bool>` | `false` (unless `--new`/`module-pro`) | Don't run `dotnet ef migrations add` after the module is added. |
+| `-sp` / `--startup-project` | `<path>` | cwd | The migrator startup project. |
+| `-v` / `--version` | `<version>` | resolved from `.csproj` via `SolutionPackageVersionFinder` | Pin module version. |
+| `-t` / `--template` | `<template-name>` | implied | Template used by `--new`; `module-pro` triggers Pro-specific defaults. |
+| `--skip-opening-documentation` | — | off | Don't open the module's first doc link. |
+
+The full `Options`:
+
+```csharp
+public static class Options
+{
+    public static class Solution { public const string Short = "s"; public const string Long = "solution"; }
+    public static class Version  { public const string Short = "v"; public const string Long = "version"; }
+
+    public static class DbMigrations { public const string Skip = "skip-db-migrations"; }
+    public static class SourceCode   { public const string Long = "with-source-code"; }
+
+    public class NewTemplate              { public const string Long = "new"; }
+    public class Template                 { public const string Short = "t"; public const string Long = "template"; }
+    public class SkipOpeningDocumentation { public const string Long = "skip-opening-documentation"; }
+}
+```
+
+### Disabled modules
+
+`AbpCliOptions.DisabledModulesToAddToSolution` is the safety list of modules that the
+command refuses to install. The base list (set in `AbpCliCoreModule`) is:
+
+| Module ID | Reason |
+| --- | --- |
+| `Volo.Abp.LeptonXTheme.Pro` | Themes are installed via the `--theme` flag of `abp new`, not `add-module`. |
+| `Volo.Abp.LeptonXTheme.Lite` | Same — open-source flavour of the theme. |
+
+Trying to install one of these throws:
+
+```text
+{Module} Module is not available for this command! You can check the module's documentation for more info.
+```
+
+### `ExecuteAsync` flow
+
+```csharp
+public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+{
+    if (commandLineArgs.Target == null) throw new CliUsageException(…);
+
+    if (_options.DisabledModulesToAddToSolution.Contains(commandLineArgs.Target))
+        throw new CliUsageException(…);
+
+    var newTemplate = commandLineArgs.Options.ContainsKey(Options.NewTemplate.Long);
+
+    await using var _ = _telemetryService.TrackActivityAsync(newTemplate
+        ? ActivityNameConsts.AbpCliCommandsInstallLocalModule
+        : ActivityNameConsts.AbpCliCommandsInstallModule);
+
+    var template       = commandLineArgs.Options.GetOrNull(Options.Template.Short, Options.Template.Long);
+    var newProTemplate = !string.IsNullOrEmpty(template) && template == ModuleProTemplate.TemplateName;
+    var withSourceCode = newTemplate || newProTemplate
+                       || commandLineArgs.Options.ContainsKey(Options.SourceCode.Long);
+    var addSourceCodeToSolutionFile = withSourceCode
+        && commandLineArgs.Options.ContainsKey("add-to-solution-file");
+    var skipOpeningDocumentation = commandLineArgs.Options.ContainsKey(
+        Options.SkipOpeningDocumentation.Long);
+    var skipDbMigrations = newTemplate || newProTemplate
+                         || commandLineArgs.Options.ContainsKey(Options.DbMigrations.Skip);
+    var solutionFile = GetSolutionFile(commandLineArgs);
+
+    var version = commandLineArgs.Options.GetOrNull(Options.Version.Short, Options.Version.Long);
+    if (version == null)
+    {
+        if (commandLineArgs.Target.Contains("LeptonX"))
+        {
+            version = SolutionPackageVersionFinder.FindByCsprojVersion(
+                solutionFile, excludedKeywords: null, includedKeyword: "LeptonX");
+            if (version.Contains("*"))
+            {
+                version = SolutionPackageVersionFinder.FindByDllVersion(
+                    solutionFile, "Volo.Abp.*LeptonX*");
+            }
+        }
+        else
+        {
+            version = SolutionPackageVersionFinder.FindByCsprojVersion(solutionFile);
+        }
+    }
+
+    var moduleInfo = await SolutionModuleAdder.AddAsync(
+        solutionFile, commandLineArgs.Target, version,
+        skipDbMigrations, withSourceCode, addSourceCodeToSolutionFile,
+        newTemplate, newProTemplate, skipOpeningDocumentation);
+
+    _lastAddedModuleInfo = new AddModuleInfoOutput
+    {
+        DisplayName                = moduleInfo.DisplayName,
+        Name                       = moduleInfo.Name,
+        DocumentationLinks         = moduleInfo.DocumentationLinks,
+        InstallationCompleteMessage = moduleInfo.InstallationCompleteMessage
+    };
+}
+```
+
+| Step | Behaviour |
+| --- | --- |
+| Telemetry | `AbpCliCommandsInstallLocalModule` (with `--new`) or `AbpCliCommandsInstallModule`. |
+| `withSourceCode` derivation | `true` when `--new`, when `-t module-pro`, or when `--with-source-code` is passed. |
+| `addSourceCodeToSolutionFile` | Only honored if `withSourceCode` is `true`. |
+| `skipDbMigrations` | Forced `true` by `--new` and by `-t module-pro` (new modules don't have schema to migrate yet). |
+| Version resolution | First `-v` flag, otherwise `SolutionPackageVersionFinder.FindByCsprojVersion`. LeptonX gets a wildcard pass that falls back to DLL inspection (`FindByDllVersion`). |
+
+### Solution discovery
+
+`GetSolutionFile` is a small helper with three branches:
+
+1. If `-s` / `--solution` is provided, use it.
+2. Otherwise, list `*.sln` + `*.slnx` in the current directory. If exactly one — use it.
+3. If zero — `CliUsageException("'abp add-module' command should be used inside a folder containing a .sln or .slnx file!")`.
+4. If two or more — print the list and ask the user to pick one via `-p` (a copy-paste-friendly example is rendered for them).
+
+### Module manifest — `ModuleWithMastersInfo` and `ModuleInfo`
+
+The HTTP response from abp.io is deserialized into `ModuleWithMastersInfo`, which extends
+`ModuleInfo`:
+
+```csharp
+public class ModuleInfo
+{
+    public string Name { get; set; }
+    public string DisplayName { get; set; }
+    public string EfCoreConfigureMethodName { get; set; }
+    public string DocumentationLinks { get; set; }
+    public List<NugetPackageInfo> NugetPackages { get; set; }
+    public List<NpmPackageInfo> NpmPackages { get; set; }
+    public string InstallationCompleteMessage { get; set; }
+}
+
+public class ModuleWithMastersInfo : ModuleInfo
+{
+    public List<ModuleWithMastersInfo> MasterModuleInfos { get; set; }
+}
+```
+
+| Property | Purpose |
+| --- | --- |
+| `Name` | Logical ID like `Volo.Blogging`. |
+| `DisplayName` | Human-readable, shown in logs. |
+| `EfCoreConfigureMethodName` | The `modelBuilder.Configure…()` method to inject into `OnModelCreating` via `DbContextFileBuilderConfigureAdder`. |
+| `DocumentationLinks` | Space-separated list of URLs. The first is opened in a browser unless `--skip-opening-documentation`. |
+| `NugetPackages` | The .NET packages that ship in the module. |
+| `NpmPackages` | The NPM packages that ship in the module. |
+| `InstallationCompleteMessage` | Optional post-install notice surfaced to the user. |
+| `MasterModuleInfos` | Recursive parent modules — installing a module also installs its parents. |
+
+### `NugetPackageInfo` and the layer enum
+
+Each `NugetPackageInfo` carries an explicit layer assignment that tells
+`SolutionModuleAdder` which project of the solution it belongs in:
+
+```csharp
+public class NugetPackageInfo
+{
+    public string Name { get; set; }
+    public string ModuleClass { get; set; }
+    public NuGetPackageTarget Target { get; set; }
+    public NuGetPackageTarget TieredTarget { get; set; }
+    public string MinVersion { get; set; }
+    public string MaxVersion { get; set; }
+}
+```
+
+The `NuGetPackageTarget` enum is the canonical list of layers a module can target:
+
+```csharp
+public enum NuGetPackageTarget : byte
+{
+    Undefined            = 0,
+    DomainShared         = 1,
+    Domain               = 2,
+    ApplicationContracts = 3,
+    Application          = 4,
+    HttpApi              = 5,
+    HttpApiClient        = 6,
+    Web                  = 7,
+    EntityFrameworkCore  = 8,
+    MongoDB              = 9,
+    SignalR              = 10,
+    Blazor               = 11,
+    IdentityServer       = 12, // todo: Rename to AuthServer
+    BlazorServer         = 13,
+    BlazorWebAssembly    = 14,
+    MauiBlazor           = 15
+}
+```
+
+The `TieredTarget` allows a different layer assignment when the solution is **tiered** —
+e.g. an Identity module may go to the `Web` project in a single-host solution but to the
+`AuthServer` project in a tiered one.
+
+### `NpmPackageInfo`
+
+```csharp
+public class NpmPackageInfo
+{
+    public string Name { get; set; }
+    public NpmApplicationType ApplicationType { get; set; }
+    public string MinVersion { get; set; }
+    public string MaxVersion { get; set; }
+}
+```
+
+`NpmApplicationType` lets the adder decide whether the package is meant for the Angular
+project, the MVC `package.json`, or both.
+
+## `SolutionModuleAdder` — the orchestrator
+
+`SolutionModuleAdder` is the engine behind `add-module`. Its constructor lists every
+collaborator the verb needs:
+
+```csharp
+public SolutionModuleAdder(
+    IJsonSerializer jsonSerializer,
+    ProjectNugetPackageAdder projectNugetPackageAdder,
+    DbContextFileBuilderConfigureAdder dbContextFileBuilderConfigureAdder,
+    EfCoreMigrationManager efCoreMigrationManager,
+    DerivedClassFinder derivedClassFinder,
+    ProjectNpmPackageAdder projectNpmPackageAdder,
+    NpmGlobalPackagesChecker npmGlobalPackagesChecker,
+    IRemoteServiceExceptionHandler remoteServiceExceptionHandler,
+    SourceCodeDownloadService sourceCodeDownloadService,
+    SolutionFileModifier solutionFileModifier,
+    NugetPackageToLocalReferenceConverter nugetPackageToLocalReferenceConverter,
+    AngularSourceCodeAdder angularSourceCodeAdder,
+    NewCommand newCommand,
+    BundleCommand bundleCommand,
+    CliHttpClientFactory cliHttpClientFactory,
+    ICmdHelper cmdHelper,
+    ILocalEventBus localEventBus,
+    SolutionPackageVersionFinder solutionPackageVersionFinder)
+```
+
+The interesting bits:
+
+| Collaborator | Role |
+| --- | --- |
+| `SourceCodeDownloadService` | Pulls the module's source zip from abp.io when `--with-source-code` is on. |
+| `SolutionFileModifier` | Adds/removes project entries from `.sln` / `.slnx` files. |
+| `NugetPackageToLocalReferenceConverter` | Rewrites `<PackageReference>` → `<ProjectReference>` when source code is brought in. |
+| `AngularSourceCodeAdder` | Drops the Angular subproject into `apps/angular/projects/<module>`. |
+| `NewCommand` | Re-used for `--new` (scaffolds a fresh module via the standard template pipeline). |
+| `BundleCommand` | Runs `abp bundle` after install when the target solution contains a Blazor WASM host. |
+| `DbContextFileBuilderConfigureAdder` | Inserts `modelBuilder.Configure…()` calls into `OnModelCreating`. |
+| `EfCoreMigrationManager` | Runs `dotnet ef migrations add`. |
+| `DerivedClassFinder` | Locates the project's `AbpModule` class so `[DependsOn]` can be added. |
+| `ModuleClassDependcyAdder` (used via `ProjectNugetPackageAdder`) | Actually inserts the `[DependsOn(typeof(...))]` attribute. |
+| `NpmGlobalPackagesChecker` | Validates the global `@angular/cli`, `@abp/ng.schematics` versions. |
+
+## `ProjectNugetPackageAdder` — single-package primitive
+
+`ProjectNugetPackageAdder.AddAsync` is the primitive that both `add-package` and (per
+`NugetPackageInfo`) `add-module` ultimately call. It does:
+
+1. Resolve the package's `ModuleClass` so it knows what to `[DependsOn]`.
+2. Run `dotnet add package <name> [--version <v>]` (`useDotnetCliToInstall == true`).
+3. Locate the project's class derived from `AbpModule` (`DerivedClassFinder`).
+4. Insert `[DependsOn(typeof(<ModuleClass>))]` on that class
+   (`ModuleClassDependcyAdder`).
+5. Insert the `using` statement for the new module class (`UsingStatementAdder`).
+6. If `--with-source-code`, download the source zip via `SourceCodeDownloadService`, write
+   it as a sibling project, and rewrite the package reference to a project reference via
+   `NugetPackageToLocalReferenceConverter`.
+7. If `addSourceCodeToSolutionFile`, append the new project to the `.sln` /
+   `.slnx`.
+
+The error path that fires when the project structure is wrong is informative:
+
+```text
+Could not find a class derived from AbpModule in the project {projectFile}
+There are multiple classes derived from AbpModule in the project {projectFile}: …
+```
+
+## `ProjectNpmPackageAdder` — single-package primitive
+
+`ProjectNpmPackageAdder.AddNpmPackageAsync` is the analogue for NPM:
+
+1. Look up the package metadata via `INpmPackageInfoProvider`.
+2. Verify there is a `package.json` in the target directory.
+3. Detect whether the package is already listed; if not, run
+   `yarn add <name>[@<version>]` (or the npm equivalent).
+4. If the target is an Angular workspace, ask `AngularSourceCodeAdder` to wire the
+   secondary entry-point into `angular.json` and `tsconfig`.
+5. Run `IInstallLibsService.InstallLibsAsync` to refresh `wwwroot/libs/` for any
+   project that needs it.
+
+For source code: when `withSourceCode == true`, the adder asks
+`SourceCodeDownloadService` for the package source, lays it down under the workspace, and
+patches `tsconfig.base.json` paths to point at it.
+
+## Examples — from `GetUsageInfo`
+
+```bash
+# add-package
+abp add-package Volo.Abp.FluentValidation                                  # current project
+abp add-package Volo.Abp.FluentValidation -p Acme.BookStore.Application    # explicit project
+abp add-package @abp/signalr                                               # NPM
+abp add-package @abp/ng.theme.basic                                        # NPM
+
+# add-module
+abp add-module Volo.Blogging
+abp add-module Volo.Blogging -s Acme.BookStore
+abp add-module Volo.Blogging -s Acme.BookStore --skip-db-migrations false
+abp add-module Volo.Blogging -s Acme.BookStore -sp ..\Acme.BookStore.Web\Acme.BookStore.Web.csproj
+abp add-module ProductManagement --new -sp ..\Acme.BookStore.Web\Acme.BookStore.Web.csproj
+abp add-module ProductManagement --new --add-to-solution-file -sp ..\Acme.BookStore.Web\Acme.BookStore.Web.csproj
+```
+
+## The full `ProjectModification` namespace at a glance
+
+For reference, every file in `framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/ProjectModification`
+and what it does:
+
+| File | Purpose |
+| --- | --- |
+| `AddModuleInfoOutput.cs` | DTO returned by `AddModuleCommand` after install. |
+| `AngularPwaSupportAdder.cs` | Runs `ng add @angular/pwa` for `-pwa` solutions. |
+| `AngularSourceCodeAdder.cs` | Drops downloaded Angular sources into `apps/angular/projects/`. |
+| `AngularThemeConfigurer.cs` | Switches the Angular theme bundle when `--theme` is non-default. |
+| `BlazorProjectTypeChecker.cs` | Discriminates Blazor Server / WASM / Web App / MAUI Blazor. |
+| `DbContextFileBuilderConfigureAdder.cs` | Inserts `modelBuilder.Configure…()` calls. |
+| `DerivedClassFinder.cs` | Locates classes derived from a given base (e.g. `AbpModule`). |
+| `EfCoreMigrationManager.cs` | Wraps `dotnet ef migrations add`. |
+| `Events/` | Local-event-bus DTOs published during installs. |
+| `LocalReferenceConverter.cs` | Switches `<PackageReference>` → `<ProjectReference>` when sources are local. |
+| `ModuleClassDependcyAdder.cs` | Edits `[DependsOn(...)]` attribute lists on `AbpModule` derivatives. |
+| `ModuleInfo.cs` / `ModuleWithMastersInfo.cs` | The two-level module manifest. |
+| `MyGetApiResponse.cs` / `MyGetPackage.cs` / `MyGetPackageListFinder.cs` | Resolve nightly versions from MyGet. |
+| `NpmApplicationType.cs` | Tells the NPM adder which sub-app to install into. |
+| `NpmGlobalPackagesChecker.cs` | Verifies global Angular / schematic tool versions. |
+| `NpmPackageInfo.cs` / `NpmPackagesUpdater.cs` | NPM metadata + the `abp update` driver. |
+| `NuGetPackageInfo.cs` / `NuGetPackageTarget.cs` | The .NET side of the manifest. |
+| `NugetPackageToLocalReferenceConverter.cs` | `<PackageReference>` ↔ `<ProjectReference>` rewrites for source-code installs. |
+| `PackageJsonFileFinder.cs` | Walks the solution for `package.json` files. |
+| `PackagePreviewSwitcher.cs` | Toggles a project between stable and preview package feeds. |
+| `PackageSourceManager.cs` | Adds/removes feeds in `NuGet.config`. |
+| `ProjectFileNameHelper.cs` | Convention-based naming (`Acme.BookStore.{Layer}`). |
+| `ProjectFinder.cs` | Solution-level project lookup by suffix / layer enum. |
+| `ProjectNpmPackageAdder.cs` | Primitive for installing a single NPM package. |
+| `ProjectNugetPackageAdder.cs` | Primitive for installing a single NuGet package. |
+| `SolutionFileModifier.cs` | Reads/writes `.sln` and `.slnx`. |
+| `SolutionModuleAdder.cs` | Orchestrator for `add-module`. |
+| `SolutionPackageVersionFinder.cs` | Resolves the solution's ABP version from `.csproj` files (or assemblies). |
+| `ThemePackageAdder.cs` | Adds the theme NuGet/NPM packages for `--theme` in `abp new`. |
+| `UsingStatementAdder.cs` | Inserts the right `using …;` for newly added types. |
+| `VoloNugetPackagesVersionUpdater.cs` | The bulk NuGet bump driver behind `abp update`. |
+
+## Failure modes
+
+| Symptom | Source |
+| --- | --- |
+| `Module name is missing!` / `Package name is missing!` | The verb was invoked without `<target>`. |
+| `{Module} Module is not available for this command!` | Module ID is in `DisabledModulesToAddToSolution`. |
+| `'abp add-module' command should be used inside a folder containing a .sln or .slnx file!` | No solution discovered. |
+| `There are multiple solution (.sln or .slnx) files in the current directory.` | Ambiguous solution discovery; use `-s`. |
+| `Could not find a class derived from AbpModule in the project {projectFile}` | Target project does not have an `AbpModule` derivative — pick the right project with `-p`. |
+| `There are multiple classes derived from AbpModule …` | Project has multiple modules; refactor or split. |
+| `package.json not found!` (NPM path) | `-ad` directory has no `package.json`. |
+
+## Where to go next
+
+- [`abp new`](/tooling/cli/new-command) — for the parent solution and the `--new` scaffold step.
+- [`abp install-libs`](/tooling/cli/install-libs) — invoked automatically by
+  `ProjectNpmPackageAdder` after every NPM install.
+- [CLI Overview](/tooling/cli/cli-overview) — the catalog index that links every verb,
+  including `update` and `get-source` which reuse the same `ProjectModification` primitives.

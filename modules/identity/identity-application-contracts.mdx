@@ -1,0 +1,327 @@
+---
+title: "Identity Application Contracts"
+sidebarTitle: "App Contracts"
+description: "Reference for Volo.Abp.Identity.Application.Contracts — application service interfaces, DTOs (IdentityUserDto, IdentityUserCreateDto, IdentityRoleDto), input filters and the IdentityPermissionDefinitionProvider."
+---
+
+The **`Volo.Abp.Identity.Application.Contracts`** package contains every public **interface**, **DTO** and **permission definition** that callers — Razor pages, Blazor components, third-party microservices, HTTP API client proxies — need to consume the Identity module *without* a hard reference to either the domain layer or the concrete application implementation.
+
+```csharp
+[DependsOn(
+    typeof(AbpIdentityDomainSharedModule),
+    typeof(AbpPermissionManagementApplicationContractsModule),
+    typeof(AbpFeatureManagementApplicationContractsModule),
+    typeof(AbpObjectExtendingModule)
+)]
+public class AbpIdentityApplicationContractsModule : AbpModule { /* ... */ }
+```
+
+## Application service interfaces
+
+| Interface | Extends | Purpose |
+| --- | --- | --- |
+| `IIdentityUserAppService` | `ICrudAppService<IdentityUserDto, Guid, GetIdentityUsersInput, IdentityUserCreateDto, IdentityUserUpdateDto>` | CRUD + role management + lookup. |
+| `IIdentityRoleAppService` | `ICrudAppService<IdentityRoleDto, Guid, GetIdentityRolesInput, IdentityRoleCreateDto, IdentityRoleUpdateDto>` | Role CRUD. |
+| `IIdentityUserLookupAppService` | `IApplicationService` | **Obsolete** — kept for backwards compatibility with the `/api/identity/users/lookup/...` routes. |
+| `IIdentityUserIntegrationService` | `IApplicationService` (decorated with `[IntegrationService]`) | Microservice-friendly user/role lookup. |
+
+### `IIdentityUserAppService`
+
+```csharp
+public interface IIdentityUserAppService
+    : ICrudAppService<
+        IdentityUserDto,
+        Guid,
+        GetIdentityUsersInput,
+        IdentityUserCreateDto,
+        IdentityUserUpdateDto>
+{
+    Task<ListResultDto<IdentityRoleDto>> GetRolesAsync(Guid id);
+    Task<ListResultDto<IdentityRoleDto>> GetAssignableRolesAsync();
+    Task UpdateRolesAsync(Guid id, IdentityUserUpdateRolesDto input);
+    Task<IdentityUserDto> FindByUsernameAsync(string userName);
+    Task<IdentityUserDto> FindByEmailAsync(string email);
+}
+```
+
+Inheriting `ICrudAppService` gives the consumer `GetAsync`, `GetListAsync`, `CreateAsync`, `UpdateAsync` and `DeleteAsync` for free; the extra methods round out role assignment and identity-key lookups.
+
+### `IIdentityRoleAppService`
+
+```csharp
+public interface IIdentityRoleAppService
+    : ICrudAppService<
+        IdentityRoleDto,
+        Guid,
+        GetIdentityRolesInput,
+        IdentityRoleCreateDto,
+        IdentityRoleUpdateDto>
+{
+    Task<ListResultDto<IdentityRoleDto>> GetAllListAsync();
+}
+```
+
+`GetAllListAsync()` is intentionally unpaged — meant for role pickers that need *every* role at once.
+
+### `IIdentityUserIntegrationService`
+
+The non-deprecated integration entry point. The `[IntegrationService]` attribute tags it so it is **excluded** from the regular dynamic API discovery — only the dedicated `IdentityUserIntegrationController` exposes it (under `/api/identity/integration/users/...`).
+
+```csharp
+[IntegrationService]
+public interface IIdentityUserIntegrationService : IApplicationService
+{
+    Task<string[]> GetRoleNamesAsync(Guid id);
+    Task<UserData> FindByIdAsync(Guid id);
+    Task<UserData> FindByUserNameAsync(string userName);
+    Task<ListResultDto<UserData>> SearchAsync(UserLookupSearchInputDto input);
+    Task<ListResultDto<UserData>> SearchByIdsAsync(Guid[] ids);
+    Task<long> GetCountAsync(UserLookupCountInputDto input);
+    Task<ListResultDto<RoleData>> SearchRoleAsync(RoleLookupSearchInputDto input);
+    Task<ListResultDto<RoleData>> SearchRoleByNamesAsync(string[] ids);
+    Task<long> GetRoleCountAsync(RoleLookupCountInputDto input);
+}
+```
+
+## DTOs
+
+### `IdentityUserDto`
+
+```csharp
+public class IdentityUserDto : ExtensibleFullAuditedEntityDto<Guid>, IMultiTenant, IHasConcurrencyStamp, IHasEntityVersion
+{
+    public Guid? TenantId { get; set; }
+    public string UserName { get; set; }
+    public string Name { get; set; }
+    public string Surname { get; set; }
+    public string Email { get; set; }
+    public bool EmailConfirmed { get; set; }
+    public string PhoneNumber { get; set; }
+    public bool PhoneNumberConfirmed { get; set; }
+    public bool IsActive { get; set; }
+    public bool LockoutEnabled { get; set; }
+    public int AccessFailedCount { get; set; }
+    public DateTimeOffset? LockoutEnd { get; set; }
+    public string ConcurrencyStamp { get; set; }
+    public int EntityVersion { get; set; }
+    public DateTimeOffset? LastPasswordChangeTime { get; set; }
+}
+```
+
+Because `IdentityUserDto` derives from `ExtensibleFullAuditedEntityDto`, every property registered via `ObjectExtensionManager.AddOrUpdateProperty<...>` (e.g. `Title`, `Department`, custom identity claims) is included automatically in the `ExtraProperties` bag.
+
+### `IdentityUserCreateOrUpdateDtoBase` / `IdentityUserCreateDto` / `IdentityUserUpdateDto`
+
+```csharp
+public abstract class IdentityUserCreateOrUpdateDtoBase : ExtensibleObject
+{
+    [Required]
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxUserNameLength))]
+    public string UserName { get; set; }
+
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxNameLength))]
+    public string Name { get; set; }
+
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxSurnameLength))]
+    public string Surname { get; set; }
+
+    [Required, EmailAddress]
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxEmailLength))]
+    public string Email { get; set; }
+
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxPhoneNumberLength))]
+    public string PhoneNumber { get; set; }
+
+    public bool IsActive { get; set; }
+    public bool LockoutEnabled { get; set; }
+
+    [CanBeNull]
+    public string[] RoleNames { get; set; }
+}
+
+public class IdentityUserCreateDto : IdentityUserCreateOrUpdateDtoBase
+{
+    [Required]
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxPasswordLength))]
+    public string Password { get; set; }
+}
+
+public class IdentityUserUpdateDto : IdentityUserCreateOrUpdateDtoBase, IHasConcurrencyStamp
+{
+    [DisableAuditing]
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxPasswordLength))]
+    public string Password { get; set; }    // optional — only when admin resets it
+
+    public string ConcurrencyStamp { get; set; }
+}
+```
+
+The use of `DynamicStringLength` means the validator reads the *current* `IdentityUserConsts.Max…Length` value — so if you override those constants in `Program.cs` at startup, validation respects the new limits without code changes.
+
+### `IdentityUserUpdateRolesDto`
+
+```csharp
+public class IdentityUserUpdateRolesDto
+{
+    [Required]
+    public string[] RoleNames { get; set; }
+}
+```
+
+### `IdentityRoleDto`
+
+```csharp
+public class IdentityRoleDto : ExtensibleEntityDto<Guid>, IHasConcurrencyStamp, IHasCreationTime
+{
+    public string Name { get; set; }
+    public bool IsDefault { get; set; }
+    public bool IsStatic { get; set; }
+    public bool IsPublic { get; set; }
+    public string ConcurrencyStamp { get; set; }
+    public DateTime CreationTime { get; set; }
+}
+```
+
+### `IdentityRoleCreateOrUpdateDtoBase` / `IdentityRoleCreateDto` / `IdentityRoleUpdateDto`
+
+```csharp
+public class IdentityRoleCreateOrUpdateDtoBase : ExtensibleObject
+{
+    [Required]
+    [DynamicStringLength(typeof(IdentityRoleConsts), nameof(IdentityRoleConsts.MaxNameLength))]
+    [Display(Name = "RoleName")]
+    public string Name { get; set; }
+
+    public bool IsDefault { get; set; }
+    public bool IsPublic { get; set; }
+}
+
+public class IdentityRoleCreateDto : IdentityRoleCreateOrUpdateDtoBase { }
+
+public class IdentityRoleUpdateDto : IdentityRoleCreateOrUpdateDtoBase, IHasConcurrencyStamp
+{
+    public string ConcurrencyStamp { get; set; }
+}
+```
+
+`IsStatic` is **deliberately absent** from the update DTO — once a role is static, only data seeding can untie it.
+
+### Input DTOs
+
+```csharp
+public class GetIdentityUsersInput : ExtensiblePagedAndSortedResultRequestDto
+{
+    public string Filter { get; set; }
+}
+
+public class GetIdentityRolesInput : ExtensiblePagedAndSortedResultRequestDto
+{
+    public string Filter { get; set; }
+}
+```
+
+`ExtensiblePagedAndSortedResultRequestDto` brings `MaxResultCount`, `SkipCount` and `Sorting` plus the `ExtraProperties` bag — extensions like a custom `IsActive` filter can be added without breaking the base class.
+
+### Integration lookup DTOs
+
+| DTO | Carries |
+| --- | --- |
+| `UserLookupSearchInputDto` | `Filter`, `Sorting`, `MaxResultCount`, `SkipCount`. |
+| `UserLookupCountInputDto` | `Filter`. |
+| `RoleLookupSearchInputDto` | `Filter`, `Sorting`, `MaxResultCount`, `SkipCount`. |
+| `RoleLookupCountInputDto` | `Filter`. |
+
+## Constants — `IdentityRemoteServiceConsts`
+
+```csharp
+public static class IdentityRemoteServiceConsts
+{
+    public const string RemoteServiceName = "AbpIdentity";   // matches AbpRemoteServiceOptions
+    public const string ModuleName       = "identity";        // matches the [Area] attribute on controllers
+}
+```
+
+`RemoteServiceName` is what `AbpHttpClientModule` looks up when resolving the base URL of the identity microservice (`RemoteServices:AbpIdentity:BaseUrl`). `ModuleName` is the MVC area used in route generation and the Swagger group name.
+
+## Permissions — `IdentityPermissions`
+
+```csharp
+public static class IdentityPermissions
+{
+    public const string GroupName = "AbpIdentity";
+
+    public static class Roles
+    {
+        public const string Default            = GroupName + ".Roles";
+        public const string Create             = Default + ".Create";
+        public const string Update             = Default + ".Update";
+        public const string Delete             = Default + ".Delete";
+        public const string ManagePermissions  = Default + ".ManagePermissions";
+    }
+
+    public static class Users
+    {
+        public const string Default            = GroupName + ".Users";
+        public const string Create             = Default + ".Create";
+        public const string Update             = Default + ".Update";
+        public const string Delete             = Default + ".Delete";
+        public const string ManagePermissions  = Default + ".ManagePermissions";
+        public const string ManageRoles        = Update + ".ManageRoles";   // child of Update!
+    }
+
+    public static class UserLookup
+    {
+        public const string Default = GroupName + ".UserLookup";
+    }
+
+    public static string[] GetAll()
+        => ReflectionHelper.GetPublicConstantsRecursively(typeof(IdentityPermissions));
+}
+```
+
+## `IdentityPermissionDefinitionProvider`
+
+The provider walks the constants above and registers them with the permission management system so they show up in the *Permissions* dialog:
+
+```csharp
+public class IdentityPermissionDefinitionProvider : PermissionDefinitionProvider
+{
+    public override void Define(IPermissionDefinitionContext context)
+    {
+        var identityGroup = context.AddGroup(
+            IdentityPermissions.GroupName,
+            L("Permission:IdentityManagement"));
+
+        var roles = identityGroup.AddPermission(
+            IdentityPermissions.Roles.Default, L("Permission:RoleManagement"));
+        roles.AddChild(IdentityPermissions.Roles.Create,             L("Permission:Create"));
+        roles.AddChild(IdentityPermissions.Roles.Update,             L("Permission:Edit"));
+        roles.AddChild(IdentityPermissions.Roles.Delete,             L("Permission:Delete"));
+        roles.AddChild(IdentityPermissions.Roles.ManagePermissions,  L("Permission:ChangePermissions"));
+
+        var users = identityGroup.AddPermission(
+            IdentityPermissions.Users.Default, L("Permission:UserManagement"));
+        users.AddChild(IdentityPermissions.Users.Create, L("Permission:Create"));
+
+        var edit = users.AddChild(IdentityPermissions.Users.Update, L("Permission:Edit"));
+        edit.AddChild(IdentityPermissions.Users.ManageRoles, L("Permission:ManageRoles"));
+
+        users.AddChild(IdentityPermissions.Users.Delete,            L("Permission:Delete"));
+        users.AddChild(IdentityPermissions.Users.ManagePermissions, L("Permission:ChangePermissions"));
+
+        identityGroup
+            .AddPermission(IdentityPermissions.UserLookup.Default, L("Permission:UserLookup"))
+            .WithProviders(ClientPermissionValueProvider.ProviderName);
+    }
+
+    private static LocalizableString L(string name)
+        => LocalizableString.Create<IdentityResource>(name);
+}
+```
+
+Two subtleties worth pointing out:
+
+1. `Users.ManageRoles` is **a child of `Users.Update`**, not of `Users.Default`. Revoking *Edit* automatically revokes *ManageRoles*.
+2. `UserLookup.Default` is bound to `ClientPermissionValueProvider` — it can only be granted to a **client application** (OpenIddict client id), not to a human user or a role. This is what allows microservices to call `/api/identity/integration/users/by-id/...` with a machine token while ordinary users are blocked.
+
+Continue to [HTTP API](./identity-http-api.mdx) for the REST surface that exposes these contracts, or jump to [Application](./identity-application.mdx) for the concrete implementations.

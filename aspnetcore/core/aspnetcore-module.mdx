@@ -1,0 +1,353 @@
+---
+title: "Volo.Abp.AspNetCore — Host Pipeline Foundation"
+sidebarTitle: "AspNetCore"
+description: "Core ASP.NET Core integration: middleware (correlation-id, claims-map, auditing, exception handling, unit of work, security headers), options and contributors shared by every Abp web host."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore` is the host-agnostic ASP.NET Core integration package. It plugs the ABP
+runtime into the Kestrel / IIS pipeline:
+
+- A set of **`AbpMiddlewareBase`-derived middleware** that surface ABP services
+  (`ICorrelationIdProvider`, `IUnitOfWorkManager`, `IAuditingManager`, `ICurrentPrincipalAccessor`)
+  to every request.
+- An **exception-handling pipeline** that maps ABP exceptions to RFC-compatible JSON `RemoteServiceErrorInfo`
+  responses with HTTP status codes resolved by `IHttpExceptionStatusCodeFinder`.
+- A web-aware **auditing contributor** (`AspNetCoreAuditLogContributor`) that fills in URL,
+  HTTP method, client IP, and headers.
+- A **virtual file system** bridge so embedded files from any module are served as if they were
+  on disk under `wwwroot`.
+
+The MVC, Razor Pages, SignalR, MultiTenancy, Serilog and TestBase packages all build on top of
+this module.
+
+## Module Registration
+
+```csharp
+[DependsOn(
+    typeof(AbpAuditingModule),
+    typeof(AbpSecurityModule),
+    typeof(AbpVirtualFileSystemModule),
+    typeof(AbpUnitOfWorkModule),
+    typeof(AbpHttpModule),
+    typeof(AbpAuthorizationModule),
+    typeof(AbpValidationModule),
+    typeof(AbpExceptionHandlingModule),
+    typeof(AbpAspNetCoreAbstractionsModule)
+)]
+public class AbpAspNetCoreModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        var abpHostEnvironment = context.Services.GetSingletonInstance<IAbpHostEnvironment>();
+        if (abpHostEnvironment.EnvironmentName.IsNullOrWhiteSpace())
+            abpHostEnvironment.EnvironmentName = context.Services.GetHostingEnvironment().EnvironmentName;
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAuthorization();
+
+        Configure<AbpAuditingOptions>(o => o.Contributors.Add(new AspNetCoreAuditLogContributor()));
+        Configure<StaticFileOptions>(o =>
+            o.ContentTypeProvider = context.Services.GetRequiredService<AbpFileExtensionContentTypeProvider>());
+
+        context.Services.AddObjectAccessor<IApplicationBuilder>();
+        context.Services.AddAbpDynamicOptions<RequestLocalizationOptions, AbpRequestLocalizationOptionsManager>();
+        StaticWebAssetsLoader.UseStaticWebAssets(context.Services.GetHostingEnvironment(), context.Services.GetConfiguration());
+        context.Services.AddHttpUserAgentCachedParser();
+        context.Services.AddHttpContextAccessor();
+    }
+}
+```
+
+`AbpAspNetCoreConsts` exposes the well-known string constants:
+
+```csharp
+public static class AbpAspNetCoreConsts
+{
+    public const string DefaultApiPrefix = "api";
+    public const string DefaultIntegrationServiceApiPrefix = "integration-api";
+    public const string ScriptNonceKey = "ScriptNonce";
+}
+```
+
+## Middleware Catalogue
+
+All middleware in this package derive from `AbpMiddlewareBase`, which centralises a
+"skip if `[DisableAbpFeatures(DisableMiddleware = true)]`" check:
+
+```csharp
+public abstract class AbpMiddlewareBase : IMiddleware
+{
+    protected virtual Task<bool> ShouldSkipAsync(HttpContext context, RequestDelegate next)
+    {
+        var endpoint = context.GetEndpoint();
+        var descriptor = endpoint?.Metadata.GetMetadata<ControllerActionDescriptor>();
+        var disable = descriptor?.ControllerTypeInfo.GetCustomAttribute<DisableAbpFeaturesAttribute>();
+        return Task.FromResult(disable != null && disable.DisableMiddleware);
+    }
+    public abstract Task InvokeAsync(HttpContext context, RequestDelegate next);
+}
+```
+
+| Middleware                        | Namespace                            | Purpose                                                                                              |
+| --------------------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `AbpCorrelationIdMiddleware`      | `Volo.Abp.AspNetCore.Tracing`        | Reads/writes the correlation-id header configured in `AbpCorrelationIdOptions`.                      |
+| `AbpClaimsMapMiddleware` *(obsolete)* | `Volo.Abp.AspNetCore.Security.Claims` | Maps JWT-style claims (`sub`, `role`, `name`) to ABP claim types via `AbpClaimsMapOptions`.       |
+| `AbpDynamicClaimsMiddleware`      | `Volo.Abp.AspNetCore.Security.Claims` | Lets `IDynamicClaimsPrincipalContributor`s augment the principal on every request.                  |
+| `AbpAuditingMiddleware`           | `Volo.Abp.AspNetCore.Auditing`       | Wraps the request in an `IAuditingManager.BeginScope()` and persists the log on success/exception.  |
+| `AbpExceptionHandlingMiddleware`  | `Volo.Abp.AspNetCore.ExceptionHandling` | Catches unhandled exceptions, defers to `IExceptionToErrorInfoConverter` for non-MVC responses.   |
+| `AbpUnitOfWorkMiddleware`         | `Volo.Abp.AspNetCore.Uow`            | Reserves an `IUnitOfWork` named `UnitOfWork.UnitOfWorkReservationName` for the rest of the pipeline. |
+| `AbpSecurityHeadersMiddleware`    | `Volo.Abp.AspNetCore.Security`       | Writes `X-Content-Type-Options`, `X-XSS-Protection`, `X-Frame-Options`, CSP headers.                |
+
+### Correlation Id
+
+```csharp
+public async override Task InvokeAsync(HttpContext context, RequestDelegate next)
+{
+    var correlationId = GetCorrelationIdFromRequest(context);
+    using (_correlationIdProvider.Change(correlationId))
+    {
+        CheckAndSetCorrelationIdOnResponse(context, _options, correlationId);
+        await next(context);
+    }
+}
+```
+
+A new `Guid.NewGuid("N")` is generated when no header is found, ensuring downstream services
+always have a non-empty value.
+
+### Claims Map
+
+```csharp
+public class AbpClaimsMapOptions
+{
+    public Dictionary<string, Func<string>> Maps { get; } = new()
+    {
+        { "sub",         () => AbpClaimTypes.UserId },
+        { "role",        () => AbpClaimTypes.Role },
+        { "email",       () => AbpClaimTypes.Email },
+        { "name",        () => AbpClaimTypes.UserName },
+        { "family_name", () => AbpClaimTypes.SurName },
+        { "given_name",  () => AbpClaimTypes.Name }
+    };
+}
+```
+
+The middleware itself is marked obsolete — prefer `services.TransformAbpClaims(...)` which
+performs the mapping inside `IClaimsTransformation` instead of a request middleware.
+
+### Unit of Work
+
+```csharp
+using (var uow = _unitOfWorkManager.Reserve(UnitOfWork.UnitOfWorkReservationName))
+{
+    await next(context);
+    await uow.CompleteAsync(_cancellationTokenProvider.Token);
+}
+```
+
+The middleware *reserves* the UoW; the actual transaction options are decided later by
+`AbpUowActionFilter` (controllers) or `AbpUowPageFilter` (Razor Pages). Blazor Server endpoints
+are skipped to avoid concurrent DbContext usage.
+
+`AbpAspNetCoreUnitOfWorkOptions` lets you list URL prefixes to *skip*:
+
+```csharp
+public class AbpAspNetCoreUnitOfWorkOptions
+{
+    public List<string> IgnoredUrls { get; } = new();
+}
+```
+
+### Auditing
+
+`AbpAuditingMiddleware` opens an auditing scope, collects unhandled exceptions, and saves the
+log unless `AbpAuditingOptions.IsEnabled` is false or the URL matches the ignore list.
+
+`AspNetCoreAuditLogContributor` fills in:
+
+| Field             | Source                                                |
+| ----------------- | ----------------------------------------------------- |
+| `Url`             | `HttpContext.Request.GetDisplayUrl()`                 |
+| `HttpMethod`      | `HttpContext.Request.Method`                          |
+| `HttpStatusCode`  | `HttpContext.Response.StatusCode`                     |
+| `ClientIpAddress` | `IWebClientInfoProvider.ClientIpAddress`              |
+| `BrowserInfo`     | `IWebClientInfoProvider.BrowserInfo`                  |
+| `ClientName`     | `HttpContextWebClientInfoProvider.ResolveDeviceInfo()` |
+
+`AbpAspNetCoreAuditingOptions` exposes the `IgnoredUrls` HashSet for paths like `/health`.
+
+### Exception Handling
+
+`AbpExceptionHandlingMiddleware` only handles exceptions when the current endpoint was *not*
+an MVC action that produced an `ObjectResult` (those flow through `AbpExceptionFilter`
+instead). For everything else (raw endpoints, Razor Pages with API responses) the middleware:
+
+1. Calls `IExceptionToErrorInfoConverter` to produce a `RemoteServiceErrorInfo`.
+2. Logs via `ILogger.LogException(...)` if `AbpExceptionHandlingOptions.ShouldLogException`
+   returns `true`.
+3. Notifies `IExceptionNotifier`.
+4. Writes the JSON body using the registered `IJsonSerializer`.
+5. Sets the HTTP status code via `IHttpExceptionStatusCodeFinder`.
+
+#### `IHttpExceptionStatusCodeFinder` & `DefaultHttpExceptionStatusCodeFinder`
+
+```csharp
+public interface IHttpExceptionStatusCodeFinder
+{
+    HttpStatusCode GetStatusCode(HttpContext httpContext, Exception exception);
+}
+```
+
+The default mapping in `DefaultHttpExceptionStatusCodeFinder`:
+
+| Exception type / interface           | HTTP status                                              |
+| ------------------------------------ | -------------------------------------------------------- |
+| `IHasHttpStatusCode` (and non-zero)  | `HttpStatusCode` returned by the exception.              |
+| `IHasErrorCode` + custom mapping     | Value from `AbpExceptionHttpStatusCodeOptions.Map(...)`. |
+| `AbpAuthorizationException` (anon)   | 401 Unauthorized.                                        |
+| `AbpAuthorizationException` (authed) | 403 Forbidden.                                           |
+| `AbpValidationException`             | 400 Bad Request.                                         |
+| `EntityNotFoundException`            | 404 Not Found.                                           |
+| `AbpDbConcurrencyException`          | 409 Conflict.                                            |
+| `NotImplementedException`            | 501 Not Implemented.                                     |
+| `IBusinessException`                 | 403 Forbidden.                                           |
+| _anything else_                      | 500 Internal Server Error.                               |
+
+You can override the mapping in your module:
+
+```csharp
+Configure<AbpExceptionHttpStatusCodeOptions>(o => o.Map("MyApp:001", HttpStatusCode.Conflict));
+```
+
+### Security Headers
+
+`AbpSecurityHeadersMiddleware` writes the standard "browser hardening" headers and an optional
+CSP, only when the request looks like a browser request (`Accept` contains `text/html` or
+`*/*`).
+
+```csharp
+public class AbpSecurityHeadersOptions
+{
+    public bool UseContentSecurityPolicyHeader { get; set; }
+    public bool UseContentSecurityPolicyScriptNonce { get; set; }
+    public List<string> IgnoredScriptNoncePaths { get; }
+    // ...
+}
+```
+
+`IgnoreAbpSecurityHeaderAttribute` marks individual endpoints that should be served without the
+hardening headers (file downloads, embeddable widgets).
+
+## Auditing Contributor
+
+```csharp
+context.Services.Configure<AbpAuditingOptions>(o => o.Contributors.Add(new AspNetCoreAuditLogContributor()));
+```
+
+It implements `IAuditLogContributor.PreContribute` *and* `PostContribute`, so headers/IP set
+before the action are preserved even if the auditing scope was opened later by Hangfire or a
+background dispatch.
+
+## Threading & Tracing
+
+| Type                                    | Role                                                                                                                |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `HttpContextCancellationTokenProvider`  | Implements `ICancellationTokenProvider` from `HttpContext.RequestAborted`.                                          |
+| `HttpContextCurrentPrincipalAccessor`   | Implements `ICurrentPrincipalAccessor.Principal` from `HttpContext.User`.                                           |
+| `HttpContextWebClientInfoProvider`      | Resolves IP / device / browser using `MyCSharp.HttpUserAgentParser`.                                                |
+
+## Unit of Work Extensions
+
+```csharp
+public class AspNetCoreUnitOfWorkTransactionBehaviourProvider : IUnitOfWorkTransactionBehaviourProvider
+{
+    public bool IsTransactional(string httpMethod) => Options.TransactionalHttpMethods.Contains(httpMethod);
+}
+
+public class AspNetCoreUnitOfWorkTransactionBehaviourProviderOptions
+{
+    public HashSet<string> TransactionalHttpMethods { get; } = new() { "POST", "PUT", "PATCH", "DELETE" };
+}
+```
+
+This is how ABP decides automatically that a GET request runs without a transaction while a
+POST does — fully configurable per host.
+
+## Razor Views & Static Files
+
+| Type                                      | Purpose                                                                                                  |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `AbpStaticFileProvider`                   | Composite file provider stacking embedded files from every module on top of the physical wwwroot.        |
+| `AbpFileExtensionContentTypeProvider`     | MIME-type provider that respects extensions added by modules (e.g. `.json5`, `.woff2`).                  |
+| `WebContentFileProvider`                  | Implements `IWebContentFileProvider` (declared in `Volo.Abp.AspNetCore.Abstractions`).                   |
+| `RazorViewEngineVirtualFileProvider`      | Adapter that exposes the ABP virtual file system to the Razor View Engine.                               |
+| `AbpCompilationRazorPageBase`             | Base class for embedded Razor pages compiled in-memory at startup.                                       |
+| `AttributeValue` / `HelperResult`         | Helpers re-implemented for compiled Razor pages.                                                         |
+
+## Controllers Folder
+
+`ReplaceControllersAttribute` marks a base controller as *replaceable*. The MVC application
+model walks `ApplicationPartSorter` and removes any controller whose type has been replaced by
+a derived class carrying the same attribute, enabling drop-in extension of module controllers.
+
+## Security Log
+
+`AspNetCoreSecurityLogManager` inherits the default `SecurityLogManager` and injects
+`HttpContext` into every persisted entry — IP, user agent, browser identity-cookie.
+
+## Options Reference
+
+| Option type                                                   | Default                                  | Notes                                                                                  |
+| ------------------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------- |
+| `AbpAspNetCoreOptions`                                         | n/a                                      | Reserved for the host. Populated by other modules (MVC, MultiTenancy).                |
+| `AbpClaimsMapOptions`                                         | `sub`,`role`,`email`,`name`,…            | Add `o.Maps[customClaim] = () => AbpClaimTypes.SomeClaim`.                              |
+| `AbpAspNetCoreAuditingOptions`                                 | empty ignore lists                       | Add URL prefixes that should not be audited.                                           |
+| `AbpAspNetCoreAuditingUrlOptions`                              | empty include/exclude lists              | Fine-grained per-URL inclusion when `AbpAuditingOptions.IsEnabledForGetRequests` = `true`. |
+| `AbpAspNetCoreUnitOfWorkOptions`                               | empty ignore list                        | Prefix-based skip list for the UoW middleware.                                         |
+| `AspNetCoreUnitOfWorkTransactionBehaviourProviderOptions`      | POST/PUT/PATCH/DELETE transactional     | Override per host (e.g. allow GETs to be transactional).                              |
+| `AbpExceptionHttpStatusCodeOptions`                            | empty                                    | `Map(errorCode, statusCode)` to override per-error-code mapping.                       |
+| `AbpAuthorizationExceptionHandlerOptions`                      | redirect to `/Account/Login`             | Where to send the user on a 401 if the request accepts HTML.                           |
+| `AbpSecurityHeadersOptions`                                    | CSP/Nonce off                           | Enable CSP and per-path nonce exclusions.                                              |
+| `AbpAspNetCoreContentOptions`                                  | empty                                    | Add additional content directories to the virtual file system.                         |
+
+## Application Builder Extensions
+
+ABP doesn't ship a single `app.UseAbp()` — instead each module adds its own extension method.
+The most common ones from this package:
+
+| Extension                          | Purpose                                                          |
+| ---------------------------------- | ---------------------------------------------------------------- |
+| `UseUnitOfWork()`                  | Adds `AbpUnitOfWorkMiddleware`.                                  |
+| `UseAuditing()`                    | Adds `AbpAuditingMiddleware`.                                    |
+| `UseCorrelationId()`               | Adds `AbpCorrelationIdMiddleware`.                               |
+| `UseAbpClaimsMap()` *(obsolete)*   | Adds `AbpClaimsMapMiddleware`. Prefer `TransformAbpClaims`.      |
+| `UseDynamicClaims()`               | Adds `AbpDynamicClaimsMiddleware`.                               |
+| `UseAbpSecurityHeaders()`          | Adds `AbpSecurityHeadersMiddleware`.                              |
+
+Order is important — typical pipeline:
+
+```csharp
+app.UseCorrelationId();
+app.UseAbpRequestLocalization();
+app.UseStaticFiles();
+app.UseRouting();
+app.UseAuthentication();
+app.UseAbpClaimsMap();          // or services.TransformAbpClaims()
+app.UseMultiTenancy();
+app.UseAuthorization();
+app.UseAbpSecurityHeaders();
+app.UseAuditing();
+app.UseUnitOfWork();
+app.UseConfiguredEndpoints();
+```
+
+## Related
+
+- [AspNetCore Abs](aspnetcore-abstractions.mdx) — interfaces this package implements.
+- [AspNetCore MVC](aspnetcore-mvc.mdx) — controllers / filters / conventions.
+- [AspNetCore MultiTenancy](aspnetcore-mvc-multitenancy.mdx) — adds the tenant resolution
+  middleware on top of this package.

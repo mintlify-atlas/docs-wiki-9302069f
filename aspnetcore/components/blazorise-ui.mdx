@@ -1,0 +1,363 @@
+---
+title: "Blazorise UI — AbpCrudPageBase, ExtensibleDataGrid, Message/Notification & Page Alert"
+sidebarTitle: "Blazorise"
+description: "Volo.Abp.BlazoriseUI: the concrete Blazorise-based implementations of the ABP UI contracts — BlazoriseUiMessageService, BlazoriseUiNotificationService, BlazoriseUiPageProgressService, AbpCrudPageBase, AbpExtensibleDataGrid, EntityActions, PageAlert, SubmitButton, ToolbarButton, and the object-extension property components."
+---
+
+## Purpose
+
+`Volo.Abp.BlazoriseUI` provides the **default theme-independent UI components** for ABP Blazor —
+all built on top of the [Blazorise](https://blazorise.com/) component library. It supplies:
+
+- Concrete implementations of `IUiMessageService`, `IUiNotificationService`, `IUiPageProgressService`
+  that surface Blazorise `Modal` and `Snackbar` UI.
+- A family of `AbpCrudPageBase<...>` generic base classes that implement standard list/create/edit/
+  delete pages in a few hundred lines, complete with paging, sorting, validation, permission checks
+  and object-extension property support.
+- The `AbpExtensibleDataGrid<TItem>` component that materialises module-contributed table columns
+  and row actions into a Blazorise `DataGrid`.
+- Common building blocks (`PageAlert`, `SubmitButton`, `ToolbarButton`, `EntityAction`,
+  `EntityActions`, `BreadcrumbItem`, …).
+- A complete object-extension property modal — `ExtensionProperties` plus seven typed editors
+  (text/textarea/check/date/time/select/lookup).
+
+Every standard ABP module (Identity, Tenant Management, Feature Management, …) and every theme
+ships pages built on these primitives — making them probably the single highest-leverage package
+in the Blazor stack.
+
+Source:
+[`framework/src/Volo.Abp.BlazoriseUI/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.BlazoriseUI).
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreComponentsWebModule),
+    typeof(AbpDddApplicationContractsModule),
+    typeof(AbpAuthorizationModule),
+    typeof(AbpGlobalFeaturesModule),
+    typeof(AbpFeaturesModule)
+)]
+public class AbpBlazoriseUIModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddBlazorise(options =>
+        {
+            options.Debounce = true;
+            options.DebounceInterval = 800;
+        });
+
+        context.Services.Replace(ServiceDescriptor.Scoped<IComponentActivator, ComponentActivator>());
+        context.Services.AddSingleton(typeof(AbpBlazorMessageLocalizerHelper<>));
+    }
+}
+```
+
+| Step | Effect |
+| --- | --- |
+| `AddBlazorise(...)` | Configures the Blazorise root service with an 800 ms debounce — good defaults for forms. |
+| `Replace IComponentActivator` | Switches to Blazorise's `ComponentActivator` so Blazorise components are scoped and DI-aware. |
+| Register `AbpBlazorMessageLocalizerHelper<>` open generic | Used by `AbpCrudPageBase` and `ExtensionProperties` to localize DataAnnotations error messages. |
+
+A theme module needs to install Blazorise providers separately (`Blazorise.Bootstrap5`,
+`Blazorise.Icons.FontAwesome`) inside its own `IServiceCollection` — the BlazoriseUI module
+deliberately stays provider-neutral.
+
+## Replacement services
+
+| Service | Implementation | Lifetime |
+| --- | --- | --- |
+| `IUiMessageService` | `BlazoriseUiMessageService` | Scoped, `[Dependency(ReplaceServices = true)]` |
+| `IUiNotificationService` | `BlazoriseUiNotificationService` | Scoped, replaces null |
+| `IUiPageProgressService` | `BlazoriseUiPageProgressService` | Scoped, replaces null |
+
+Each service exposes an `event EventHandler<...>` that the corresponding alert/snackbar component
+subscribes to in `OnInitialized`. `MessageReceived`, `NotificationReceived`, `ProgressChanged` —
+this is why the components must come from the same DI scope as the service that raises the event.
+
+### `BlazoriseUiNotificationService` example
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class BlazoriseUiNotificationService : IUiNotificationService, IScopedDependency
+{
+    public event EventHandler<UiNotificationEventArgs>? NotificationReceived;
+
+    public Task Info(string message, string? title = null, Action<UiNotificationOptions>? options = null)
+    {
+        var opts = CreateDefaultOptions();
+        options?.Invoke(opts);
+        NotificationReceived?.Invoke(this, new UiNotificationEventArgs(UiNotificationType.Info, message, title, opts));
+        return Task.CompletedTask;
+    }
+
+    protected virtual UiNotificationOptions CreateDefaultOptions() => new();
+}
+```
+
+## Components catalogue
+
+| Component | File | Purpose |
+| --- | --- | --- |
+| `UiMessageAlert` | `UiMessageAlert.razor.cs` | Blazorise `Modal` rendered into the layout; listens for `MessageReceived`. Renders the Confirm/OK/Cancel dialog with type-coloured icon. |
+| `UiNotificationAlert` | `UiNotificationAlert.razor.cs` | Blazorise `Snackbar` host; listens for `NotificationReceived`. Toast notifications. |
+| `UiPageProgress` | `UiPageProgress.razor.cs` | Top page progress bar; subscribes to `ProgressChanged`. |
+| `PageAlert` | `PageAlert.razor.cs` | Renders `AlertManager.Alerts` as dismissable Blazorise alerts. Clears on `NavigationManager.LocationChanged`. |
+| `SubmitButton` | `SubmitButton.razor.cs` | Wraps Blazorise `Button` with `Submiting` state, localized "Save" caption and disabled-while-running semantics. |
+| `ToolbarButton` | `ToolbarButton.razor.cs` | Header toolbar button used by `PageHeader`. |
+| `EntityAction<TItem>` | `EntityAction.razor.cs` | A single row-level action; renders as button or dropdown item. Performs `IsGrantedAsync` if `RequiredPolicy` is set (deprecated). Calls `IUiMessageService.Confirm` if `ConfirmationMessage` is set. |
+| `EntityActions<TItem>` | `EntityActions.razor.cs` | Container that lays out child `EntityAction<TItem>` components as `Dropdown` (default) or `Button` group. |
+| `DataGridEntityActionsColumn<TItem>` | `DataGridEntityActionsColumn.razor.cs` | Blazorise `DataGridColumn<TItem>` subclass for the "Actions" column — caption defaults to localized `Actions`, width `150px`. |
+| `AbpExtensibleDataGrid<TItem>` | `AbpExtensibleDataGrid.razor.cs` | Generic DataGrid that maps `IEnumerable<TableColumn>` → Blazorise columns, handles paging and module-injected extra properties. |
+| `ExtensionProperties` | `ObjectExtending/ExtensionProperties.razor.cs` | Renders all `ObjectExtensionManager`-registered extra properties of an entity into form fields. |
+
+### `PageAlert`
+
+```csharp
+public partial class PageAlert : ComponentBase, IDisposable
+{
+    [Inject] protected IAlertManager AlertManager { get; set; } = default!;
+    [Inject] protected NavigationManager NavigationManager { get; set; } = default!;
+
+    protected override void OnInitialized()
+    {
+        NavigationManager.LocationChanged += NavigationManager_LocationChanged;
+        AlertManager.Alerts.CollectionChanged += Alerts_CollectionChanged;
+
+        Alerts.AddRange(AlertManager.Alerts.Select(t => new AlertWrapper
+        {
+            AlertMessage = t,
+            IsVisible = true
+        }));
+    }
+
+    private void NavigationManager_LocationChanged(object? sender, LocationChangedEventArgs e)
+    {
+        AlertManager.Alerts.Clear();
+        Alerts.Clear();
+    }
+}
+```
+
+Note the comment in the source: *"Since Blazor WASM doesn't support scoped dependency, we need to
+clear alerts on each location changed event."* — important when porting alert-using code from
+Razor Pages.
+
+### `EntityAction<TItem>`
+
+Key parameters:
+
+```csharp
+[Parameter] public bool Visible { get; set; } = true;
+[Parameter] public bool Disabled { get; set; } = false;
+[Parameter] public string Text { get; set; } = default!;
+[Parameter] public bool Primary { get; set; }
+[Parameter] public EventCallback Clicked { get; set; }
+[Parameter, Obsolete("Use Visible to hide actions based on permissions.")] public string? RequiredPolicy { get; set; }
+[Parameter] public Color? Color { get; set; }
+[Parameter] public Func<string>? ConfirmationMessage { get; set; }
+[Parameter] public string? Icon { get; set; }
+```
+
+If `Primary` is true, the action is rendered as the **split-button default**; the other actions
+collapse into a dropdown. If `ConfirmationMessage` is non-null, the click first awaits
+`IUiMessageService.Confirm(...)` and short-circuits when the user cancels.
+
+### `SubmitButton`
+
+```csharp
+public partial class SubmitButton : ComponentBase
+{
+    protected bool Submiting { get; set; }
+    [Parameter] public string Form { get; set; } = default!;
+    [Parameter] public ButtonType Type { get; set; } = ButtonType.Submit;
+    [Parameter] public Color Color { get; set; } = Color.Primary;
+    [Parameter] public bool PreventDefaultOnSubmit { get; set; } = true;
+    [Parameter] public bool? Disabled { get; set; }
+    [Parameter] public string SaveResourceKey { get; set; } = "Save";
+    [Parameter] public EventCallback Clicked { get; set; }
+    protected bool IsDisabled => Disabled == true || Submiting;
+    protected string SaveString => StringLocalizer[SaveResourceKey];
+
+    protected virtual async Task OnClickedHandler()
+    {
+        try
+        {
+            Submiting = true;
+            await Clicked.InvokeAsync(null);
+        }
+        finally
+        {
+            Submiting = false;
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+}
+```
+
+`Submiting` flips to `true` for the duration of the user's `Clicked` callback so the user can't
+double-submit.
+
+## `AbpExtensibleDataGrid<TItem>`
+
+```csharp
+public partial class AbpExtensibleDataGrid<TItem> : ComponentBase
+{
+    protected const string DataFieldAttributeName = "Data";
+    [Parameter] public IEnumerable<TItem> Data { get; set; } = default!;
+    [Parameter] public EventCallback<DataGridReadDataEventArgs<TItem>> ReadData { get; set; }
+    [Parameter] public int? TotalItems { get; set; }
+    [Parameter] public bool ShowPager { get; set; }
+    [Parameter] public int PageSize { get; set; }
+    [Parameter] public IEnumerable<TableColumn> Columns { get; set; } = default!;
+    [Parameter] public int CurrentPage { get; set; } = 1;
+    [Parameter] public string? Class { get; set; }
+    [Parameter] public bool Responsive { get; set; }
+    [Parameter] public bool AutoGenerateColumns { get; set; }
+}
+```
+
+The grid iterates `Columns` and for each one decides whether to render:
+
+1. A custom **component** (if `TableColumn.Component != null`),
+2. A **value-converted** display (if `TableColumn.ValueConverter` is set),
+3. The **extra-property** value (matched against `ExtraProperties[propertyName]` via regex),
+4. The **plain** `TableColumn.Data` field.
+
+This is what allows modules to inject e.g. `["LastLoginTime"]` on the Identity user grid via
+`Configure<AbpTableColumnOptions>` without modifying the original page.
+
+## `AbpCrudPageBase` family
+
+There are eight overloads to fit the most common CRUD service shapes:
+
+```csharp
+AbpCrudPageBase<TAppService, TEntityDto, TKey>
+AbpCrudPageBase<TAppService, TEntityDto, TKey, TGetListInput>
+AbpCrudPageBase<TAppService, TEntityDto, TKey, TGetListInput, TCreateInput>
+AbpCrudPageBase<TAppService, TEntityDto, TKey, TGetListInput, TCreateInput, TUpdateInput>
+AbpCrudPageBase<TAppService, TGetOutputDto, TGetListOutputDto, TKey, TGetListInput, TCreateInput, TUpdateInput>
+AbpCrudPageBase<TAppService, TGetOutputDto, TGetListOutputDto, TKey, TGetListInput, TCreateInput, TUpdateInput, TListViewModel, TCreateViewModel, TUpdateViewModel>
+```
+
+The fullest overload is the **only one that contains logic** — every shorter overload just delegates
+to it with the missing generic arguments defaulted (e.g. `TUpdateInput := TCreateInput`,
+`TListViewModel := TEntityDto`). All inherit from `AbpComponentBase` and expose:
+
+```csharp
+[Inject] protected TAppService AppService { get; set; }
+[Inject] protected IStringLocalizer<AbpUiResource> UiLocalizer { get; set; }
+[Inject] public IAbpEnumLocalizer AbpEnumLocalizer { get; set; }
+[Inject] protected ExtensionPropertyPolicyChecker ExtensionPropertyPolicyChecker { get; set; }
+
+protected int CurrentPage = 1;
+protected string CurrentSorting;
+protected int? TotalCount;
+protected TGetListInput GetListInput = new();
+protected IReadOnlyList<TListViewModel> Entities = Array.Empty<TListViewModel>();
+protected TCreateViewModel NewEntity;
+protected TKey EditingEntityId;
+protected TUpdateViewModel EditingEntity;
+protected Modal? CreateModal;
+protected Modal? EditModal;
+protected Validations? CreateValidationsRef;
+protected Validations? EditValidationsRef;
+protected List<BreadcrumbItem> BreadcrumbItems = new(2);
+protected DataGridEntityActionsColumn<TListViewModel> EntityActionsColumn;
+protected EntityActionDictionary EntityActions { get; set; }
+protected TableColumnDictionary TableColumns { get; set; }
+
+protected string? CreatePolicyName { get; set; }
+protected string? UpdatePolicyName { get; set; }
+protected string? DeletePolicyName { get; set; }
+
+protected virtual int PageSize { get; } = LimitedResultRequestDto.DefaultMaxResultCount;
+```
+
+A page typically only sets `CreatePolicyName/UpdatePolicyName/DeletePolicyName`, overrides
+`OnInitializedAsync` to call `await GetEntitiesAsync()`, and writes a couple of methods to map
+between DTOs and view-models — the base class supplies everything else (paging, sorting,
+permission gating, modal show/hide, validation reset, extra-property merge).
+
+## Object-extension components
+
+These render `ObjectExtensionManager`-registered properties into a form, respecting their
+declared type, validation attributes, and lookup providers:
+
+| Component | Property kind |
+| --- | --- |
+| `TextExtensionProperty` | `string` (single line) |
+| `TextAreaExtensionProperty` | `string` (multi-line) |
+| `CheckExtensionProperty` | `bool` |
+| `DateTimeExtensionProperty` | `DateTime` |
+| `TimeExtensionProperty` | `TimeSpan` |
+| `SelectExtensionProperty` | enum / fixed options |
+| `LookupExtensionProperty` | foreign-key lookup |
+
+All inherit `ExtensionPropertyComponentBase<TEntity, TResourceType>`:
+
+```csharp
+public abstract class ExtensionPropertyComponentBase<TEntity, TResourceType> : OwningComponentBase
+    where TEntity : IHasExtraProperties
+{
+    [Inject] public IStringLocalizerFactory StringLocalizerFactory { get; set; }
+    [Inject] public IAbpEnumLocalizer AbpEnumLocalizer { get; set; }
+    [Inject] public IValidationMessageLocalizerAttributeFinder ValidationMessageLocalizerAttributeFinder { get; set; }
+    [Parameter] public TEntity Entity { get; set; }
+    [Parameter] public ObjectExtensionPropertyInfo PropertyInfo { get; set; }
+    [Parameter] public AbpBlazorMessageLocalizerHelper<TResourceType> LH { get; set; }
+    [Parameter] public ExtensionPropertyModalType? ModalType { get; set; }
+}
+
+public enum ExtensionPropertyModalType { Create, Edit }
+```
+
+`BlazoriseExtensionPropertyPolicyChecker` enforces the per-property policies declared via
+`ObjectExtensionManager` (e.g. only show `LicensePlate` to drivers).
+
+## Other utilities
+
+| Type | Purpose |
+| --- | --- |
+| `BreadcrumbItem` | `{ Text, Icon, Url }` used by `PageHeader` and `PageLayout.BreadcrumbItems`. |
+| `AbpBlazoriseUiModalExtensions.CancelClosingModalWhenFocusLost(Modal, ModalClosingEventArgs)` | Hook to prevent the standard "click outside dismisses modal" behaviour for sensitive forms. |
+| `BlazoriseUiObjectExtensionPropertyInfoExtensions` | Extension methods used by `ExtensionProperties` to map `ObjectExtensionPropertyInfo` to Blazorise form controls. |
+| `ObjectExtensionPropertyInfoBlazorExtensions` | Older overloads kept for backward compat. |
+| `EnumHelper` | Builds Blazorise `SelectItem<T>` lists from enum values for `SelectExtensionProperty`. |
+
+## Lifecycle of a Confirm-then-Delete flow
+
+```mermaid
+sequenceDiagram
+    participant Page as AbpCrudPageBase
+    participant MS as BlazoriseUiMessageService
+    participant UM as UiMessageAlert (Modal)
+    participant API as Application Service
+    participant Notify as BlazoriseUiNotificationService
+    Page->>MS: Confirm(L["AreYouSure"], L["Delete"])
+    MS->>UM: MessageReceived event
+    UM-->>Page: TaskCompletionSource&lt;bool&gt;.SetResult(true)
+    Page->>API: DeleteAsync(id)
+    API-->>Page: ok
+    Page->>Notify: Success(L["SuccessfullyDeleted"])
+    Notify->>UM: NotificationReceived event
+    Page->>Page: await GetEntitiesAsync(); StateHasChanged()
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+<Card title="Components Core" icon="layer-group" href="/aspnetcore/components/components-core">
+The UI-neutral contracts these Blazorise components implement.
+</Card>
+<Card title="Web Theming" icon="palette" href="/aspnetcore/components/components-web-theming">
+Theming abstractions — themes are expected to render these Blazorise components inside their layouts.
+</Card>
+<Card title="Components Web" icon="globe" href="/aspnetcore/components/components-web">
+The shared HTTP handler, cookies, local storage that BlazoriseUI consumes via `AbpComponentBase`.
+</Card>
+<Card title="Object Extending" icon="puzzle-piece" href="/framework/core/options-and-static-definitions">
+The object-extension manager that drives `ExtensionProperties` and `AbpExtensibleDataGrid`.
+</Card>
+</CardGroup>

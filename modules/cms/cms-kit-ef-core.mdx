@@ -1,0 +1,258 @@
+---
+title: "CMS Kit Entity Framework Core Integration"
+sidebarTitle: "CMS EF"
+description: "Reference for Volo.CmsKit.EntityFrameworkCore — CmsKitDbContext, model creating extensions, EF Core repositories, and global feature gated table mapping."
+---
+
+The **`Volo.CmsKit.EntityFrameworkCore`** package is the EF Core persistence backend for the CMS Kit. It ships:
+
+* `CmsKitDbContext` — the `AbpDbContext<CmsKitDbContext>` that exposes a `DbSet<>` for every aggregate declared in [`Volo.CmsKit.Domain`](./cms-kit-domain.mdx).
+* `CmsKitDbContextModelCreatingExtensions.ConfigureCmsKit` — the model-builder extension that maps every aggregate, configures indexes, enforces max-length constraints and is **gated by Global Features** so disabled features keep their tables out of the database.
+* Implementations of every `I*Repository` from the domain layer, such as `EfCorePageRepository : EfCoreRepository<ICmsKitDbContext, Page, Guid>, IPageRepository`.
+
+It depends on `CmsKitDomainModule`, `AbpUsersEntityFrameworkCoreModule` (so the `CmsUser` mapping can call `ConfigureAbpUser`) and `AbpEntityFrameworkCoreModule`.
+
+## Module wiring
+
+`CmsKitEntityFrameworkCoreModule` registers the DbContext and the repository overrides in a single block:
+
+```csharp
+[DependsOn(
+    typeof(CmsKitDomainModule),
+    typeof(AbpUsersEntityFrameworkCoreModule),
+    typeof(AbpEntityFrameworkCoreModule)
+)]
+public class CmsKitEntityFrameworkCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<CmsKitDbContext>(options =>
+        {
+            options.AddRepository<CmsUser, EfCoreCmsUserRepository>();
+            options.AddRepository<UserReaction, EfCoreUserReactionRepository>();
+            options.AddRepository<Comment, EfCoreCommentRepository>();
+            options.AddRepository<Rating, EfCoreRatingRepository>();
+            options.AddRepository<Tag, EfCoreTagRepository>();
+            options.AddRepository<EntityTag, EfCoreEntityTagRepository>();
+            options.AddRepository<Page, EfCorePageRepository>();
+            options.AddRepository<Blog, EfCoreBlogRepository>();
+            options.AddRepository<BlogPost, EfCoreBlogPostRepository>();
+            options.AddRepository<BlogFeature, EfCoreBlogFeatureRepository>();
+            options.AddRepository<MediaDescriptor, EfCoreMediaDescriptorRepository>();
+            options.AddRepository<GlobalResource, EfCoreGlobalResourceRepository>();
+            options.AddRepository<UserMarkedItem, EfCoreUserMarkedItemRepository>();
+        });
+    }
+}
+```
+
+The connection string is resolved via `[ConnectionStringName(AbpCmsKitDbProperties.ConnectionStringName)]` on the DbContext, so hosts can route CMS Kit to a dedicated database simply by configuring `"ConnectionStrings:AbpCmsKit"`.
+
+## CmsKitDbContext
+
+```csharp
+[ConnectionStringName(AbpCmsKitDbProperties.ConnectionStringName)]
+public class CmsKitDbContext : AbpDbContext<CmsKitDbContext>, ICmsKitDbContext
+{
+    public DbSet<Comment> Comments { get; set; }
+    public DbSet<CmsUser> User { get; set; }
+    public DbSet<UserReaction> Reactions { get; set; }
+    public DbSet<Rating> Ratings { get; set; }
+    public DbSet<Tag> Tags { get; set; }
+    public DbSet<EntityTag> EntityTags { get; set; }
+    public DbSet<Page> Pages { get; set; }
+    public DbSet<Blog> Blogs { get; set; }
+    public DbSet<BlogPost> BlogPosts { get; set; }
+    public DbSet<BlogFeature> BlogFeatures { get; set; }
+    public DbSet<MediaDescriptor> MediaDescriptors { get; set; }
+    public DbSet<MenuItem> MenuItems { get; set; }
+    public DbSet<GlobalResource> GlobalResources { get; set; }
+    public DbSet<UserMarkedItem> UserMarkedItems { get; set; }
+
+    public CmsKitDbContext(DbContextOptions<CmsKitDbContext> options) : base(options) { }
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+        builder.ConfigureCmsKit();
+    }
+}
+```
+
+`ICmsKitDbContext` exposes the same `DbSet<>` properties so repositories can depend on the interface rather than the concrete type — this is what allows third-party hosts to swap in a derived `DbContext` (e.g. one that participates in their own application's `DbContext`) without changing CMS Kit code.
+
+## Table layout
+
+Every table is prefixed with `AbpCmsKitDbProperties.DbTablePrefix` (default `Cms`) and lives in the optional `AbpCmsKitDbProperties.DbSchema`.
+
+| Entity | Table | Notable columns | Indexes |
+| --- | --- | --- | --- |
+| `Page` | `CmsPages` | `Title`, `Slug`, `Content`, `Status` | `(TenantId, Slug)` |
+| `Blog` | `CmsBlogs` | `Name`, `Slug` | conventional |
+| `BlogPost` | `CmsBlogPosts` | `AuthorId`, `BlogId`, `Title`, `Slug`, `ShortDescription`, `Content` | `(Slug, BlogId)` |
+| `BlogFeature` | `CmsBlogFeatures` | `BlogId`, `FeatureName`, `IsEnabled` | conventional |
+| `Comment` | `CmsComments` | `EntityType`, `EntityId`, `Text`, `RepliedCommentId`, `Url`, `IdempotencyToken`, `IsApproved` | `(TenantId, EntityType, EntityId)`, `(TenantId, RepliedCommentId)` |
+| `Tag` | `CmsTags` | `EntityType`, `Name` | `(TenantId, Name)` |
+| `EntityTag` | `CmsEntityTags` | `TagId`, `EntityId` (composite PK) | `(TenantId, EntityId, TagId)` |
+| `Rating` | `CmsRatings` | `EntityType`, `EntityId`, `StarCount`, `CreatorId` | `(TenantId, EntityType, EntityId, CreatorId)` |
+| `UserReaction` | `CmsUserReactions` | `EntityType`, `EntityId`, `ReactionName`, `CreatorId` | `(TenantId, EntityType, EntityId, ReactionName)` |
+| `MediaDescriptor` | `CmsMediaDescriptors` | `EntityType`, `Name`, `MimeType`, `Size` | conventional |
+| `MenuItem` | `CmsMenuItems` | `ParentId`, `DisplayName`, `Url`, `Icon`, `Order`, `PageId`, `RequiredPermissionName` | conventional |
+| `GlobalResource` | `CmsGlobalResources` | `Name`, `Value` | conventional |
+| `UserMarkedItem` | `CmsUserMarkedItems` | `EntityType`, `EntityId`, `CreatorId` | `(TenantId, EntityType, EntityId)`, `(TenantId, CreatorId, EntityType, EntityId)` |
+| `CmsUser` | `CmsUsers` | `UserName`, `Email`, `Name`, `Surname`, `IsActive`, … | `(TenantId, UserName)`, `(TenantId, Email)` |
+
+## ConfigureCmsKit — feature-gated mapping
+
+The model-builder extension is the unique piece of CMS Kit EF Core mapping: **every block is wrapped in `GlobalFeatureManager.Instance.IsEnabled<*Feature>()`** so disabled features call `builder.Ignore<TEntity>()` and EF Core does not even create migrations for them.
+
+```csharp
+public static void ConfigureCmsKit(this ModelBuilder builder)
+{
+    Check.NotNull(builder, nameof(builder));
+
+    if (GlobalFeatureManager.Instance.IsEnabled<CmsUserFeature>())
+    {
+        builder.Entity<CmsUser>(b =>
+        {
+            b.ToTable(AbpCmsKitDbProperties.DbTablePrefix + "Users",
+                      AbpCmsKitDbProperties.DbSchema);
+            b.ConfigureByConvention();
+            b.ConfigureAbpUser();                       // shared with Volo.Abp.Users.EntityFrameworkCore
+            b.HasIndex(x => new { x.TenantId, x.UserName });
+            b.HasIndex(x => new { x.TenantId, x.Email });
+            b.ApplyObjectExtensionMappings();
+        });
+    }
+    else builder.Ignore<CmsUser>();
+
+    if (GlobalFeatureManager.Instance.IsEnabled<CommentsFeature>())
+    {
+        builder.Entity<Comment>(b =>
+        {
+            b.ToTable(AbpCmsKitDbProperties.DbTablePrefix + "Comments",
+                      AbpCmsKitDbProperties.DbSchema);
+            b.ConfigureByConvention();
+            b.Property(x => x.EntityType).IsRequired().HasMaxLength(CommentConsts.MaxEntityTypeLength);
+            b.Property(x => x.EntityId).IsRequired().HasMaxLength(CommentConsts.MaxEntityIdLength);
+            b.Property(x => x.Text).IsRequired().HasMaxLength(CommentConsts.MaxTextLength);
+            b.Property(x => x.IdempotencyToken).HasMaxLength(CommentConsts.MaxIdempotencyTokenLength);
+
+            b.HasIndex(x => new { x.TenantId, x.EntityType, x.EntityId });
+            b.HasIndex(x => new { x.TenantId, x.RepliedCommentId });
+
+            b.ApplyObjectExtensionMappings();
+        });
+    }
+    else builder.Ignore<Comment>();
+
+    // … one block per feature: Reactions, Ratings, Tags, Pages, Blogs, Media,
+    //                          Menu, GlobalResources, MarkedItems …
+
+    builder.TryConfigureObjectExtensions<CmsKitDbContext>();
+}
+```
+
+The Pages block, for example, defines the same `(TenantId, Slug)` index `EfCorePageRepository.ExistsAsync` relies on:
+
+```csharp
+if (GlobalFeatureManager.Instance.IsEnabled<PagesFeature>())
+{
+    builder.Entity<Page>(b =>
+    {
+        b.ToTable(AbpCmsKitDbProperties.DbTablePrefix + "Pages",
+                  AbpCmsKitDbProperties.DbSchema);
+        b.ConfigureByConvention();
+        b.Property(x => x.Title).IsRequired().HasMaxLength(PageConsts.MaxTitleLength);
+        b.Property(x => x.Slug).IsRequired().HasMaxLength(PageConsts.MaxSlugLength);
+        b.Property(x => x.Content).HasMaxLength(PageConsts.MaxContentLength);
+        b.Property(x => x.Status).IsRequired();
+        b.HasIndex(x => new { x.TenantId, Url = x.Slug });
+        b.ApplyObjectExtensionMappings();
+    });
+}
+else builder.Ignore<Page>();
+```
+
+Blogs map the same way; `BlogPost` adds the `(Slug, BlogId)` composite index that powers `EfCoreBlogPostRepository.SlugExistsAsync`. `EntityTag` declares its composite primary key explicitly:
+
+```csharp
+builder.Entity<EntityTag>(b =>
+{
+    b.ToTable(AbpCmsKitDbProperties.DbTablePrefix + "EntityTags");
+    b.ConfigureByConvention();
+    b.HasKey(x => new { x.EntityId, x.TagId });
+    b.Property(x => x.EntityId).IsRequired();
+    b.Property(x => x.TagId).IsRequired();
+    b.HasIndex(x => new { x.TenantId, x.EntityId, x.TagId });
+    b.ApplyObjectExtensionMappings();
+});
+```
+
+`builder.TryConfigureObjectExtensions<CmsKitDbContext>()` is the standard ABP entry point that flushes any [object extensions](../../framework/infrastructure/object-extension-system.mdx) callers registered through `ObjectExtensionManager.Instance.Modules()`.
+
+## Repositories
+
+Every repository derives from `EfCoreRepository<ICmsKitDbContext, TEntity, Guid>` so it can be injected against either the concrete type or the interface, and so it participates in the standard ABP unit-of-work pipeline.
+
+`EfCorePageRepository` is representative:
+
+```csharp
+public class EfCorePageRepository :
+    EfCoreRepository<ICmsKitDbContext, Page, Guid>, IPageRepository
+{
+    public EfCorePageRepository(IDbContextProvider<ICmsKitDbContext> p) : base(p) { }
+
+    public virtual async Task<int> GetCountAsync(string filter = null,
+        PageStatus? status = null, CancellationToken cancellationToken = default)
+        => await (await GetDbSetAsync())
+            .WhereIf(!filter.IsNullOrWhiteSpace(),
+                x => x.Title.ToLower().Contains(filter.ToLower())
+                  || x.Slug.ToLower().Contains(filter.ToLower()))
+            .WhereIf(status.HasValue, x => x.Status == status)
+            .CountAsync(GetCancellationToken(cancellationToken));
+
+    public virtual Task<Page> GetBySlugAsync(string slug,
+        CancellationToken cancellationToken = default)
+        => GetAsync(x => x.Slug == slug,
+            cancellationToken: GetCancellationToken(cancellationToken));
+
+    public virtual async Task<bool> ExistsAsync(string slug,
+        CancellationToken cancellationToken = default)
+        => await (await GetDbSetAsync())
+            .AnyAsync(x => x.Slug == slug, GetCancellationToken(cancellationToken));
+
+    public virtual Task<List<Page>> GetListOfHomePagesAsync(
+        CancellationToken cancellationToken = default)
+        => GetListAsync(x => x.IsHomePage,
+            cancellationToken: GetCancellationToken(cancellationToken));
+}
+```
+
+Highlights of the other repositories:
+
+| Repository | Notable LINQ |
+| --- | --- |
+| `EfCoreBlogPostRepository` | Builds the multi-filter blog-post query (`blogId`, `authorId`, `tagId`, `favoriteUserId`, `statusFilter`). When `favoriteUserId` is set it joins `UserMarkedItems` to filter on user bookmarks. `GetAuthorsHasBlogPostsAsync` joins `BlogPost` to `CmsUser` and projects unique authors. |
+| `EfCoreCommentRepository` | `GetListWithAuthorsAsync` joins `Comment` to `CmsUser` and returns `CommentWithAuthorQueryResultItem`. `DeleteWithRepliesAsync` recursively traverses `RepliedCommentId`. |
+| `EfCoreTagRepository` | `GetPopularTagsAsync` joins `Tag` to `EntityTag`, groups by tag and orders by count. |
+| `EfCoreRatingRepository` | `GetGroupedStarCountsAsync` projects per-star histograms; `GetAverageStarCountAsync` runs `AverageAsync`. |
+| `EfCoreUserReactionRepository` | `GetSummariesAsync` groups by `ReactionName`. |
+| `EfCoreMenuItemRepository` | `GetOrderedListAsync` returns the full tree ordered by `Order`. |
+| `EfCoreCmsUserRepository` | Inherits `EfCoreUserRepositoryBase<ICmsKitDbContext, CmsUser>` from the [Users module](./users-module.mdx) — `FindByUserNameAsync`, `SearchAsync`, etc. are all reused. |
+
+## Migrations
+
+Because **mapping is feature-gated**, enabling a previously-disabled feature *does* require a new migration. The migration tooling reads `GlobalFeatureManager.Instance` at design time, so the typical workflow is:
+
+1. Enable the feature in `GlobalFeatureConfigurator.Configure(...)` in your host project.
+2. Run `dotnet ef migrations add EnableCmsBlogs --context CmsKitDbContext`.
+3. The resulting migration creates the `CmsBlogs`, `CmsBlogPosts`, `CmsBlogFeatures` tables — but **not** the tables for disabled features, keeping the database lean.
+
+For greenfield projects ABP ships a one-shot `CmsKitDbMigrationService` (in `Volo.CmsKit.Installer`) that calls `db.Database.MigrateAsync()` during boot.
+
+## See also
+
+* [CMS Kit Domain](./cms-kit-domain.mdx) — entities and repository contracts mapped here.
+* [CMS Kit MongoDB](./cms-kit-mongodb.mdx) — Mongo equivalent of this layer.
+* [CMS Kit Application](./cms-kit-application.mdx) and [CMS Kit Public Application](./cms-kit-public-application.mdx) — services that consume these repositories.

@@ -1,0 +1,299 @@
+---
+title: "MAUI Client — Non-Blazor MAUI Integration (XAML / Shell apps)"
+sidebarTitle: "MAUI Client"
+description: "Volo.Abp.Maui.Client: a minimal ABP client module for .NET MAUI XAML and Shell applications that do not host a BlazorWebView. Wires the application configuration cache, dynamic localization fetch, and the cached application configuration client used by every other client-side ABP service."
+---
+
+## Purpose
+
+`Volo.Abp.Maui.Client` is the **client integration** for .NET MAUI applications that do *not* host
+a `BlazorWebView` — pure XAML, Shell, or MVVM-style apps that consume ABP application services via
+the standard HTTP client proxy. It is the smaller sibling of
+[`*.AspNetCore.Components.MauiBlazor`](/aspnetcore/components/components-mauiblazor): everything
+related to Razor components is omitted, but the application configuration bootstrap and the
+cached configuration client are kept so the standard `IPermissionChecker`, `ISettingProvider`,
+`ICurrentUser`, `ICurrentTenant` services work the same way they do on every other client.
+
+Source:
+[`framework/src/Volo.Abp.Maui.Client/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.Maui.Client).
+
+## Module
+
+```csharp
+[DependsOn(typeof(AbpAspNetCoreMvcClientCommonModule))]
+public class AbpMauiClientModule : AbpModule
+{
+    public async Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+    {
+        await context.ServiceProvider
+            .GetRequiredService<IClientScopeServiceProviderAccessor>()
+            .ServiceProvider
+            .GetRequiredService<MauiCachedApplicationConfigurationClient>()
+            .InitializeAsync();
+    }
+}
+```
+
+The module's entire job is to **bootstrap the cached application configuration** at startup. Because
+MAUI XAML apps live for as long as the process, the cache stays warm for the whole session. Logins,
+tenant switches and permission grants invalidate the cache by re-calling `InitializeAsync()`.
+
+The only depend-on is `AbpAspNetCoreMvcClientCommonModule`, which contributes:
+
+- `ICachedApplicationConfigurationClient` (interface only — implemented by this module).
+- `AbpApplicationConfigurationClientProxy` / `AbpApplicationLocalizationClientProxy`.
+- Standard client-side accessors (`ICurrentUser`, `ICurrentTenantAccessor`, …).
+- The HTTP client proxy generator infrastructure.
+
+## `ApplicationConfigurationCache`
+
+```csharp
+public class ApplicationConfigurationCache : ISingletonDependency
+{
+    protected ApplicationConfigurationDto? Configuration { get; set; }
+
+    public event Action? ApplicationConfigurationChanged;
+
+    public virtual ApplicationConfigurationDto? Get() => Configuration;
+
+    public void Set(ApplicationConfigurationDto configuration)
+    {
+        Configuration = configuration;
+        ApplicationConfigurationChanged?.Invoke();
+    }
+}
+```
+
+A trivial in-memory hold-and-broadcast cache. Any service that depends on the cached configuration —
+including `MauiCachedApplicationConfigurationClient` itself when it's re-entered — reads through
+`Get()`; the `ApplicationConfigurationChanged` event lets ViewModels re-bind when the config
+flips (login, logout, tenant change).
+
+## `MauiCachedApplicationConfigurationClient`
+
+```csharp
+public class MauiCachedApplicationConfigurationClient :
+    ICachedApplicationConfigurationClient,
+    ISingletonDependency
+{
+    protected AbpApplicationConfigurationClientProxy ApplicationConfigurationClientProxy { get; }
+    protected AbpApplicationLocalizationClientProxy ApplicationLocalizationClientProxy { get; }
+    protected ApplicationConfigurationCache Cache { get; }
+    protected ICurrentTenantAccessor CurrentTenantAccessor { get; }
+
+    public virtual async Task<ApplicationConfigurationDto> InitializeAsync()
+    {
+        var configurationDto = await ApplicationConfigurationClientProxy.GetAsync(
+            new ApplicationConfigurationRequestOptions
+            {
+                IncludeLocalizationResources = false,
+            });
+
+        var localizationDto = await ApplicationLocalizationClientProxy.GetAsync(
+            new ApplicationLocalizationRequestDto
+            {
+                CultureName = configurationDto.Localization.CurrentCulture.Name,
+                OnlyDynamics = true
+            });
+
+        configurationDto.Localization.Resources = localizationDto.Resources;
+
+        CurrentTenantAccessor.Current = new BasicTenantInfo(
+            configurationDto.CurrentTenant.Id,
+            configurationDto.CurrentTenant.Name);
+
+        Cache.Set(configurationDto);
+        return configurationDto;
+    }
+
+    public virtual ApplicationConfigurationDto Get()
+        => AsyncHelper.RunSync(GetAsync);
+
+    public virtual async Task<ApplicationConfigurationDto> GetAsync()
+    {
+        var configurationDto = Cache.Get();
+        if (configurationDto is null)
+        {
+            return await InitializeAsync();
+        }
+        return configurationDto;
+    }
+}
+```
+
+### Why two parallel calls?
+
+The standard `application-configuration` endpoint includes the localization resources — but they can
+be megabytes large for an application with many cultures. The MAUI client splits the work:
+
+1. **Configuration** — current user, permissions, features, settings, tenant. Small.
+2. **Localization** — only *dynamic* resources (custom-added at runtime) since the static ones are
+   shipped with the app as `.resx` files.
+
+The result is merged before being placed in the cache.
+
+### Tenant assignment
+
+```csharp
+CurrentTenantAccessor.Current = new BasicTenantInfo(
+    configurationDto.CurrentTenant.Id,
+    configurationDto.CurrentTenant.Name);
+```
+
+This is what makes every subsequent HTTP call attach the `__tenant` header automatically through
+the standard `AbpClientHttpModule` — without any per-call boilerplate.
+
+## Lifecycle
+
+```mermaid
+sequenceDiagram
+    participant App as MAUI Application
+    participant Mod as AbpMauiClientModule
+    participant Cli as MauiCachedApplicationConfigurationClient
+    participant Cache as ApplicationConfigurationCache
+    participant API as Remote API
+    App->>Mod: OnApplicationInitializationAsync(context)
+    Mod->>Cli: InitializeAsync()
+    Cli->>API: AbpApplicationConfigurationClientProxy.GetAsync
+    API-->>Cli: ApplicationConfigurationDto (no resources)
+    Cli->>API: AbpApplicationLocalizationClientProxy.GetAsync (OnlyDynamics)
+    API-->>Cli: dynamic localization
+    Cli->>Cache: Set(configurationDto)
+    Cache-->>App: fires ApplicationConfigurationChanged
+    Note over App: ViewModels bound to ICurrentUser refresh
+    App->>API: any future HTTP call (via client proxy)
+    Note over App,API: __tenant + Authorization headers attached automatically
+```
+
+## Typical bootstrap
+
+A simplified `MauiProgram.cs` for a XAML-based MAUI app:
+
+```csharp
+public static class MauiProgram
+{
+    public static MauiApp CreateMauiApp()
+    {
+        var builder = MauiApp.CreateBuilder();
+        builder.UseMauiApp<App>();
+
+        // ABP application setup
+        var application = builder.Services.AddApplication<MyMauiClientModule>(options =>
+        {
+            options.UseAutofac();
+        });
+
+        var app = builder.Build();
+
+        // Run the ABP lifecycle pipeline (which calls AbpMauiClientModule.OnApplicationInitializationAsync)
+        application.Initialize(app.Services);
+
+        return app;
+    }
+}
+
+[DependsOn(
+    typeof(AbpMauiClientModule),
+    typeof(MyApplicationContractsModule),
+    typeof(MyHttpApiClientModule)
+)]
+public class MyMauiClientModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+
+        Configure<AbpRemoteServiceOptions>(options =>
+        {
+            options.RemoteServices.Default = new RemoteServiceConfiguration(
+                configuration["RemoteServices:Default:BaseUrl"]!);
+        });
+
+        // Register your XAML pages, MVVM ViewModels, etc.
+        context.Services.AddTransient<MainPage>();
+        context.Services.AddTransient<MainViewModel>();
+    }
+}
+```
+
+## Authentication
+
+The package itself does **not** prescribe an auth scheme — that's intentional. Typical MAUI apps
+authenticate via:
+
+- `IdentityModel.OidcClient` for OIDC with `WebAuthenticator` callbacks.
+- An access token stored in `SecureStorage` and replayed via a custom `IHttpClientFactory`
+  message handler.
+
+The standard `AbpAccessTokenAuthenticationHandler` (from `Volo.Abp.Http.Client.IdentityModel`) can
+be wired in to combine `IAccessTokenProvider` with the ABP HTTP pipeline.
+
+A common pattern:
+
+```csharp
+public class SecureStorageAccessTokenProvider : IAccessTokenProvider, ITransientDependency
+{
+    public Task<string?> GetTokenAsync() => SecureStorage.Default.GetAsync("access_token");
+    public Task SetTokenAsync(string token) => SecureStorage.Default.SetAsync("access_token", token);
+    public Task ClearAsync() { SecureStorage.Default.Remove("access_token"); return Task.CompletedTask; }
+}
+```
+
+Once the user has logged in and the token is persisted in `SecureStorage`, you call
+`MauiCachedApplicationConfigurationClient.InitializeAsync()` again to refresh the cached
+permissions/settings/tenant for the new user — and every `IPermissionChecker.IsGrantedAsync(...)`
+on the client immediately reflects the new state.
+
+## Cache invalidation patterns
+
+| Trigger | Code |
+| --- | --- |
+| User logs in | `await cachedConfig.InitializeAsync();` |
+| User logs out | `cache.Set(emptyConfigurationDto);` or restart the app |
+| Tenant switch | Update `CurrentTenantAccessor.Current`, then `await cachedConfig.InitializeAsync();` |
+| Backend permission change while running | Listen to a SignalR notification, then `await cachedConfig.InitializeAsync();` |
+| Settings change | Same as above; or wire `ApplicationConfigurationChanged` to your ViewModel `INotifyPropertyChanged` to re-bind labels |
+
+## Comparison: MAUI Client vs MAUI Blazor
+
+| Concern | `Volo.Abp.Maui.Client` | `Volo.Abp.AspNetCore.Components.MauiBlazor` |
+| --- | --- | --- |
+| Hosts Razor components | ❌ | ✅ (BlazorWebView) |
+| Provides `IUiMessageService` etc. | ❌ — you write your own with `IPage.DisplayAlert` | ✅ via BlazoriseUI |
+| Cached app configuration | ✅ | ✅ (via `MauiBlazorCachedApplicationConfigurationClient`) |
+| Tenant accessor | Default `AsyncLocal` — caller maintains | `MauiBlazorCurrentTenantAccessor` reads from cache |
+| Anti-forgery, language headers | Up to caller / standard handlers | Done by `AbpMauiBlazorClientHttpMessageHandler` |
+| Bundling | ❌ | ✅ |
+| Theming | ❌ | ✅ |
+
+If you need a hybrid app, use the MAUI Blazor module. If you want pure XAML/Shell with ABP
+application services on the wire, this is the right module.
+
+## Module dependency snapshot
+
+```mermaid
+flowchart LR
+    Common[AbpAspNetCoreMvcClientCommonModule] -->|DependsOn| ClientMod[AbpMauiClientModule]
+    ClientMod -->|registers| Cache[ApplicationConfigurationCache]
+    ClientMod -->|registers| Client[MauiCachedApplicationConfigurationClient]
+    Client -->|reads| Common
+    Common -->|exposes| Proxies[AbpApplication*ClientProxy]
+    Cache -->|event| VM[Your ViewModels]
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+<Card title="MAUI Blazor" icon="mobile" href="/aspnetcore/components/components-mauiblazor">
+The hybrid module that adds Razor component support on top of this client integration.
+</Card>
+<Card title="MAUI Bundling" icon="package" href="/aspnetcore/components/components-mauiblazor-bundling">
+On-device bundle deployment used by the hybrid host.
+</Card>
+<Card title="MAUI Theming" icon="palette" href="/aspnetcore/components/components-mauiblazor-theming">
+Theming chain for MAUI Blazor hybrid apps.
+</Card>
+<Card title="Components Core" icon="layer-group" href="/aspnetcore/components/components-core">
+The shared base — useful as reference even for non-Blazor MAUI apps that re-implement message/notification services.
+</Card>
+</CardGroup>

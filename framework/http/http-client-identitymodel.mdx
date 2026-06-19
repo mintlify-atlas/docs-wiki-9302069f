@@ -1,0 +1,426 @@
+---
+title: "Client IdentityModel"
+description: "Volo.Abp.Http.Client.IdentityModel uses Duende.IdentityModel to acquire OAuth 2.0 / OpenID Connect access tokens for ABP HTTP client proxies, with host-specific variants for ASP.NET Core, Blazor WebAssembly, and .NET MAUI Blazor."
+sidebarTitle: "Client IDModel"
+keywords: ["ABP IdentityModel", "OAuth2", "OpenID Connect", "Bearer Token", "Blazor WebAssembly", "MAUI"]
+---
+
+## Overview
+
+`Volo.Abp.Http.Client.IdentityModel` plugs an OAuth 2.0 / OpenID Connect token acquisition flow into ABP's HTTP client pipeline. Concretely, it replaces the no-op `NullRemoteServiceHttpClientAuthenticator` with `IdentityModelRemoteServiceHttpClientAuthenticator`, which:
+
+1. Resolves the `IdentityClientConfiguration` for the remote service from `AbpIdentityClientOptions` (via `IIdentityModelAuthenticationService`).
+2. Acquires an access token via the configured grant type (`client_credentials`, `password`, or anything else Duende.IdentityModel supports).
+3. Sets `Authorization: Bearer …` on the outgoing `HttpRequestMessage`.
+
+Four packages ship in this family. The base one targets *any* host; three subclass it to integrate with a specific UI host's token store:
+
+| Package | Module | Use case |
+| ------- | ------ | -------- |
+| `Volo.Abp.Http.Client.IdentityModel` | `AbpHttpClientIdentityModelModule` | Server-side daemon, console, generic worker. Always asks the IdentityServer for a fresh token. |
+| `Volo.Abp.Http.Client.IdentityModel.Web` | `AbpHttpClientIdentityModelWebModule` | ASP.NET Core MVC / Razor Pages BFF. Reuses the user's cookie-stored access token. |
+| `Volo.Abp.Http.Client.IdentityModel.WebAssembly` | `AbpHttpClientIdentityModelWebAssemblyModule` | Blazor WebAssembly. Uses `IAccessTokenProvider` from the WASM hosting stack. |
+| `Volo.Abp.Http.Client.IdentityModel.MauiBlazor` | `AbpHttpClientIdentityModelMauiBlazorModule` | .NET MAUI Blazor Hybrid. Stub token provider — defer to the IdentityModel flow. |
+
+<Info>
+The base module relies on `Volo.Abp.IdentityModel` (covered on [its own page](./identity-model)) for client configuration, token caching, and discovery document caching. This page focuses on the **HTTP client integration** layer.
+</Info>
+
+## Base Module (`AbpHttpClientIdentityModelModule`)
+
+```csharp
+[DependsOn(
+    typeof(AbpHttpClientModule),
+    typeof(AbpIdentityModelModule)
+)]
+public class AbpHttpClientIdentityModelModule : AbpModule
+{
+}
+```
+
+No `ConfigureServices` override is required — registration is driven by `[Dependency(ReplaceServices = true)]` on the authenticator class.
+
+### `IdentityModelRemoteServiceHttpClientAuthenticator`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class IdentityModelRemoteServiceHttpClientAuthenticator
+    : IRemoteServiceHttpClientAuthenticator, ITransientDependency
+{
+    protected IIdentityModelAuthenticationService IdentityModelAuthenticationService { get; }
+
+    public IdentityModelRemoteServiceHttpClientAuthenticator(
+        IIdentityModelAuthenticationService identityModelAuthenticationService)
+    {
+        IdentityModelAuthenticationService = identityModelAuthenticationService;
+    }
+
+    public virtual async Task Authenticate(RemoteServiceHttpClientAuthenticateContext context)
+    {
+        await IdentityModelAuthenticationService.TryAuthenticateAsync(
+            context.Client,
+            context.RemoteService.GetIdentityClient() ?? context.RemoteServiceName
+        );
+    }
+}
+```
+
+Key points:
+
+- The client name is resolved with `RemoteServiceConfiguration.GetIdentityClient()` first, falling back to the **remote-service name**. So a `RemoteServices:Default` entry uses the `Default` identity client unless you've set `IdentityClient = "…"` on the remote-service entry.
+- `TryAuthenticateAsync` sets the token on **the `HttpClient` default headers** — meaning every subsequent request through that client carries the bearer. Because `IProxyHttpClientFactory.Create(name)` is invoked per call, the default headers are scoped to a single proxy call.
+
+### `RemoteServiceConfigurationExtensions`
+
+Two strongly typed bag-extensions on `RemoteServiceConfiguration` drive both the base and host-specific variants:
+
+```csharp
+public static class RemoteServiceConfigurationExtensions
+{
+    public const string IdentityClientName        = "IdentityClient";
+    public const string UseCurrentAccessTokenName = "UseCurrentAccessToken";
+
+    public static string? GetIdentityClient(this RemoteServiceConfiguration configuration);
+    public static RemoteServiceConfiguration SetIdentityClient(this RemoteServiceConfiguration configuration, string? value);
+
+    public static bool? GetUseCurrentAccessToken(this RemoteServiceConfiguration configuration);
+    public static RemoteServiceConfiguration SetUseCurrentAccessToken(this RemoteServiceConfiguration configuration, bool? value);
+}
+```
+
+| Key (in `appsettings.json`) | Semantics |
+| --------------------------- | --------- |
+| `RemoteServices:{name}:IdentityClient` | Name of the `IdentityClients:{name}` entry to use. Defaults to the remote-service name itself. |
+| `RemoteServices:{name}:UseCurrentAccessToken` | Web/WASM/MAUI only. When `"true"` (default), the current user's access token is reused; when `"false"`, a fresh token is acquired via the configured grant. |
+
+### `appsettings.json` example (server-to-server)
+
+```json
+{
+  "RemoteServices": {
+    "Default": {
+      "BaseUrl": "https://api.example.com/",
+      "IdentityClient": "Default"
+    }
+  },
+  "IdentityClients": {
+    "Default": {
+      "GrantType": "client_credentials",
+      "ClientId": "MyApp",
+      "ClientSecret": "1q2w3e*",
+      "Authority": "https://auth.example.com/",
+      "Scope": "MyApp"
+    }
+  }
+}
+```
+
+That's the entire wire-up for a daemon worker — every proxy call automatically acquires (and caches) a token and presents it as a bearer.
+
+## Web Variant (`AbpHttpClientIdentityModelWebModule`)
+
+```csharp
+[DependsOn(typeof(AbpHttpClientIdentityModelModule))]
+public class AbpHttpClientIdentityModelWebModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddHttpContextAccessor();
+    }
+}
+```
+
+Two new services are registered (both via `[Dependency(ReplaceServices = true)]`):
+
+### `HttpContextAbpAccessTokenProvider`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class HttpContextAbpAccessTokenProvider : IAbpAccessTokenProvider, ITransientDependency
+{
+    protected IHttpContextAccessor HttpContextAccessor { get; }
+
+    public HttpContextAbpAccessTokenProvider(IHttpContextAccessor httpContextAccessor)
+    {
+        HttpContextAccessor = httpContextAccessor;
+    }
+
+    public virtual async Task<string?> GetTokenAsync()
+    {
+        var httpContext = HttpContextAccessor?.HttpContext;
+        if (httpContext == null) return null;
+        if (!httpContext.RequestServices.GetRequiredService<ICurrentUser>().IsAuthenticated)
+            return null;
+        return await httpContext.GetTokenAsync("access_token");
+    }
+}
+```
+
+This pulls the access token from the cookie-stored OIDC properties (`SignInScheme` saves it there during `OnTokenValidated`). It's exactly the same token the browser flow obtained.
+
+### `HttpContextIdentityModelRemoteServiceHttpClientAuthenticator`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class HttpContextIdentityModelRemoteServiceHttpClientAuthenticator
+    : IdentityModelRemoteServiceHttpClientAuthenticator
+{
+    protected IAbpAccessTokenProvider AccessTokenProvider { get; }
+
+    public HttpContextIdentityModelRemoteServiceHttpClientAuthenticator(
+        IIdentityModelAuthenticationService identityModelAuthenticationService,
+        IAbpAccessTokenProvider accessTokenProvider)
+        : base(identityModelAuthenticationService)
+    {
+        AccessTokenProvider = accessTokenProvider;
+    }
+
+    public async override Task Authenticate(RemoteServiceHttpClientAuthenticateContext context)
+    {
+        if (context.RemoteService.GetUseCurrentAccessToken() != false)
+        {
+            var accessToken = await AccessTokenProvider.GetTokenAsync();
+            if (accessToken != null)
+            {
+                context.Request.SetBearerToken(accessToken);
+                return;
+            }
+        }
+
+        await base.Authenticate(context);
+    }
+}
+```
+
+Decision matrix:
+
+| Condition | Token source |
+| --------- | ------------ |
+| `RemoteService.UseCurrentAccessToken == false` | Fresh token via `IIdentityModelAuthenticationService`. |
+| `AccessTokenProvider.GetTokenAsync()` returns non-null | The current user's cookie-stored access token. |
+| Token provider returns null (unauthenticated / no `access_token` saved) | Fresh token via `IIdentityModelAuthenticationService`. |
+
+So the Web BFF transparently forwards the caller's user identity downstream, but falls back to a service token for anonymous endpoints — exactly what you want.
+
+## WebAssembly Variant (`AbpHttpClientIdentityModelWebAssemblyModule`)
+
+```csharp
+[DependsOn(
+    typeof(AbpHttpClientIdentityModelModule),
+    typeof(AbpAspNetCoreComponentsWebAssemblyModule)
+)]
+public class AbpHttpClientIdentityModelWebAssemblyModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        AbpClaimTypes.UserName = JwtClaimTypes.PreferredUserName;
+        AbpClaimTypes.Name     = JwtClaimTypes.GivenName;
+        AbpClaimTypes.SurName  = JwtClaimTypes.FamilyName;
+        AbpClaimTypes.UserId   = JwtClaimTypes.Subject;
+        AbpClaimTypes.Role     = JwtClaimTypes.Role;
+        AbpClaimTypes.Email    = JwtClaimTypes.Email;
+    }
+}
+```
+
+WASM applications receive JWTs from an upstream IdP, so the claim-mapping is aligned to standard OIDC names.
+
+### `WebAssemblyAbpAccessTokenProvider`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class WebAssemblyAbpAccessTokenProvider : IAbpAccessTokenProvider, ITransientDependency
+{
+    protected IAccessTokenProvider? AccessTokenProvider { get; }
+
+    public WebAssemblyAbpAccessTokenProvider(IAccessTokenProvider accessTokenProvider)
+    {
+        AccessTokenProvider = accessTokenProvider;
+    }
+
+    public virtual async Task<string?> GetTokenAsync()
+    {
+        if (AccessTokenProvider == null) return null;
+        var result = await AccessTokenProvider.RequestAccessToken();
+        if (result.Status != AccessTokenResultStatus.Success) return null;
+        result.TryGetToken(out var token);
+        return token?.Value;
+    }
+}
+```
+
+This wraps `Microsoft.AspNetCore.Components.WebAssembly.Authentication.IAccessTokenProvider`, the same abstraction Blazor's `BaseAddressAuthorizationMessageHandler` uses.
+
+### `AccessTokenProviderIdentityModelRemoteServiceHttpClientAuthenticator`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class AccessTokenProviderIdentityModelRemoteServiceHttpClientAuthenticator
+    : IdentityModelRemoteServiceHttpClientAuthenticator
+{
+    protected IAbpAccessTokenProvider AccessTokenProvider { get; }
+
+    public async override Task Authenticate(RemoteServiceHttpClientAuthenticateContext context)
+    {
+        if (context.RemoteService.GetUseCurrentAccessToken() != false)
+        {
+            var accessToken = await AccessTokenProvider.GetTokenAsync();
+            if (accessToken != null)
+            {
+                context.Request.SetBearerToken(accessToken);
+                return;
+            }
+        }
+        await base.Authenticate(context);
+    }
+}
+```
+
+Behaviour mirrors the Web variant — only the token *source* differs.
+
+## MAUI Blazor Variant (`AbpHttpClientIdentityModelMauiBlazorModule`)
+
+```csharp
+[DependsOn(
+    typeof(AbpHttpClientIdentityModelModule),
+    typeof(AbpAspNetCoreComponentsMauiBlazorModule)
+)]
+public class AbpHttpClientIdentityModelMauiBlazorModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        AbpClaimTypes.UserName = JwtClaimTypes.PreferredUserName;
+        AbpClaimTypes.Name     = JwtClaimTypes.GivenName;
+        AbpClaimTypes.SurName  = JwtClaimTypes.FamilyName;
+        AbpClaimTypes.UserId   = JwtClaimTypes.Subject;
+        AbpClaimTypes.Role     = JwtClaimTypes.Role;
+        AbpClaimTypes.Email    = JwtClaimTypes.Email;
+    }
+}
+```
+
+### `MauiBlazorAbpAccessTokenProvider` (stub)
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class MauiBlazorAbpAccessTokenProvider : IAbpAccessTokenProvider, ITransientDependency
+{
+    public virtual Task<string?> GetTokenAsync() => Task.FromResult(null as string);
+}
+```
+
+The default implementation returns `null` because MAUI Blazor Hybrid apps typically run the login flow inside the host shell (e.g. native browser tab) and **don't** rebroadcast that token through DI by default — most production apps replace this provider with one that reads from `SecureStorage` or `WebAuthenticator`.
+
+### `MauiBlazorIdentityModelRemoteServiceHttpClientAuthenticator`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class MauiBlazorIdentityModelRemoteServiceHttpClientAuthenticator
+    : IdentityModelRemoteServiceHttpClientAuthenticator
+{
+    protected IAbpAccessTokenProvider AccessTokenProvider { get; }
+
+    public async override Task Authenticate(RemoteServiceHttpClientAuthenticateContext context)
+    {
+        if (context.RemoteService.GetUseCurrentAccessToken() != false)
+        {
+            var accessToken = await AccessTokenProvider.GetTokenAsync();
+            if (accessToken != null)
+            {
+                context.Request.SetBearerToken(accessToken);
+                return;
+            }
+        }
+        await base.Authenticate(context);
+    }
+}
+```
+
+## `IdentityModelHttpRequestMessageOptions`
+
+Live-modify the token request before it leaves the box:
+
+```csharp
+public class IdentityModelHttpRequestMessageOptions
+{
+    public Action<HttpRequestMessage>? ConfigureHttpRequestMessage { get; set; }
+}
+```
+
+Typical use cases:
+
+```csharp
+Configure<IdentityModelHttpRequestMessageOptions>(options =>
+{
+    options.ConfigureHttpRequestMessage = req =>
+    {
+        // mTLS client cert hint
+        req.Headers.Add("X-Client-Cert-Thumbprint", "…");
+
+        // Override the token endpoint via a proxy
+        req.RequestUri = new Uri("https://auth-proxy.local/token");
+    };
+});
+```
+
+The action is invoked by `IdentityModelAuthenticationService` for both discovery and token endpoint calls.
+
+## Authenticator Resolution Order
+
+When all four packages could be in play (impossible in practice, but useful to know the precedence), the `[Dependency(ReplaceServices = true)]` chain looks like:
+
+```
+NullRemoteServiceHttpClientAuthenticator        ← AbpHttpClientModule (baseline)
+↑ replaced by
+IdentityModelRemoteServiceHttpClientAuthenticator                  ← AbpHttpClientIdentityModelModule
+↑ replaced by
+HttpContextIdentityModelRemoteServiceHttpClientAuthenticator       ← Web module
+or AccessTokenProviderIdentityModelRemoteServiceHttpClientAuthenticator ← WASM module
+or MauiBlazorIdentityModelRemoteServiceHttpClientAuthenticator     ← MAUI module
+```
+
+So if you depend on, say, `AbpHttpClientIdentityModelWebModule`, the *Web* authenticator is the one actually resolved.
+
+## Cookbook
+
+### Force a fresh service token (ignore the user's token)
+
+```json
+"RemoteServices": {
+  "MyService": {
+    "BaseUrl": "https://my.example.com/",
+    "UseCurrentAccessToken": "false",
+    "IdentityClient": "MyServiceServiceAccount"
+  }
+}
+```
+
+### Different identity client per remote service
+
+```json
+"IdentityClients": {
+    "Default":   { "GrantType": "client_credentials", "ClientId": "App",            "…": "…" },
+    "Reporting": { "GrantType": "client_credentials", "ClientId": "App-Reporting",  "…": "…" }
+},
+"RemoteServices": {
+    "Default":   { "BaseUrl": "…" },
+    "Reporting": { "BaseUrl": "…", "IdentityClient": "Reporting" }
+}
+```
+
+### Per-tenant identity client
+
+`AbpIdentityClientOptions.GetClientConfiguration` resolves `"Default.{tenantId}"` and `"Default.{tenantName}"` before falling back to `"Default"`, so you can keep tenant-specific credentials:
+
+```json
+"IdentityClients": {
+    "Default":        { "ClientId": "Shared",      "…": "…" },
+    "Default.acme":   { "ClientId": "AcmeOnly",    "…": "…" }
+}
+```
+
+## See also
+
+- [IdentityModel](./identity-model) — the lower-level `IIdentityModelAuthenticationService`, caches, and configuration this package builds on.
+- [HTTP Client](./http-client) — the proxy pipeline whose `IRemoteServiceHttpClientAuthenticator` slot we're plugging into.
+- [Remote Services](./remote-services) — where `BaseUrl` and the `IdentityClient`/`UseCurrentAccessToken` extension keys live.

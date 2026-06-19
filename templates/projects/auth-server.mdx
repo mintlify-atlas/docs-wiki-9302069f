@@ -1,0 +1,427 @@
+---
+title: "AuthServer"
+description: "Reference for the AuthServer project: a dedicated ASP.NET Core host that runs ABP's OpenIddict-based authorization server, login UI, and Account application service."
+icon: "shield-halved"
+keywords: ["abp", "AuthServer", "OpenIddict", "tiered", "data protection redis", "distributed lock", "openiddict.pfx"]
+---
+
+The `AuthServer` project is the **dedicated** authorization server used by ABP's **tiered** application templates. It hosts the OpenIddict authorization endpoints, the Account UI (login, register, forgot-password, two-factor, consent), and the `IAccountAppService` HTTP API. It is intentionally minimal — no business endpoints, no Swagger UI, no domain controllers — so that it can be:
+
+- Scaled and deployed independently of the API,
+- Hardened with its own production signing certificate,
+- Shared across multiple back-end APIs,
+- Placed behind a stricter network perimeter than your application APIs.
+
+<Info>
+Source: `templates/app/aspnet-core/src/MyCompanyName.MyProjectName.AuthServer/` of the [`abpframework/abp`](https://github.com/abpframework/abp) repository. The naming `MyProjectName...` is replaced by the template engine on `abp new`.
+</Info>
+
+## When you get this project
+
+`abp new` generates an AuthServer when you pick a tiered topology — for example `--tiered` with the MVC template, or any of the `blazor-server-tiered`, `blazor-webapp-tiered` and Angular tiered combinations. Non-tiered MVC, single-process Blazor, and the Angular-with-HostWithIds variant do **not** generate it.
+
+| Topology | AuthServer? | API host |
+| --- | --- | --- |
+| MVC (non-tiered) | – | [`Web`](./web-mvc) (MVC + API in one process) |
+| MVC tiered | ✅ | [`Web.Host`](./web-host) + `HttpApi.Host` |
+| Angular | – | [`HttpApi.HostWithIds`](./http-api-host-with-ids) |
+| Angular tiered | ✅ | `HttpApi.Host` |
+| Blazor WebAssembly | – | `HttpApi.Host` (embedded IDS) |
+| Blazor Server | – | [`Blazor.Server`](./blazor-server) |
+| Blazor Server tiered | ✅ | [`Blazor.Server.Tiered`](./blazor-tiered) |
+| Blazor WebApp | – | [`Blazor.WebApp`](./blazor-webapp) |
+
+## Project file
+
+```xml MyCompanyName.MyProjectName.AuthServer.csproj
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+    <PreserveCompilationReferences>true</PreserveCompilationReferences>
+    <UserSecretsId>MyCompanyName.MyProjectName-4681b4fd-151f-4221-84a4-929d86723e4c</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup Condition="Exists('./openiddict.pfx')">
+    <None Remove="openiddict.pfx" />
+    <EmbeddedResource Include="openiddict.pfx">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </EmbeddedResource>
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Serilog.AspNetCore" Version="9.0.0" />
+    <PackageReference Include="Serilog.Sinks.Async" Version="2.1.0" />
+    <PackageReference Include="Microsoft.AspNetCore.DataProtection.StackExchangeRedis" Version="10.0.2" />
+    <PackageReference Include="DistributedLock.Redis" Version="1.1.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Volo.Abp.AspNetCore.Mvc.UI.Theme.LeptonXLite" Version="5.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Autofac\Volo.Abp.Autofac.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Caching.StackExchangeRedis\Volo.Abp.Caching.StackExchangeRedis.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.DistributedLocking\Volo.Abp.DistributedLocking.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.AspNetCore.Serilog\Volo.Abp.AspNetCore.Serilog.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\account\src\Volo.Abp.Account.Web.OpenIddict\Volo.Abp.Account.Web.OpenIddict.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\account\src\Volo.Abp.Account.Application\Volo.Abp.Account.Application.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\account\src\Volo.Abp.Account.HttpApi\Volo.Abp.Account.HttpApi.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.EntityFrameworkCore\MyCompanyName.MyProjectName.EntityFrameworkCore.csproj" />
+  </ItemGroup>
+
+</Project>
+```
+
+| Reference | Why it's here |
+| --- | --- |
+| `Volo.Abp.Account.Web.OpenIddict` | Razor login/consent/error pages + OpenIddict server endpoints. |
+| `Volo.Abp.Account.Application` | Profile / register / password-reset application services. |
+| `Volo.Abp.Account.HttpApi` | HTTP controllers for the Account services (used by tiered clients). |
+| `Volo.Abp.Caching.StackExchangeRedis` | Shared distributed cache so tickets, anti-forgery, etc. survive across replicas. |
+| `Volo.Abp.DistributedLocking` (+ `DistributedLock.Redis`) | Coordination for background tasks / lazy seeding across replicas. |
+| `Microsoft.AspNetCore.DataProtection.StackExchangeRedis` | Persists Data-Protection keys to Redis so cookies issued on one node decrypt on another. |
+| `openiddict.pfx` | Production signing/encryption certificate, embedded only when present. |
+
+<Note>
+The certificate is added to the build conditionally via `<ItemGroup Condition="Exists('./openiddict.pfx')">`. You generate the file at deploy time (or commit a non-secret development one) and the AuthServer will switch from the throw-away development certificate to the real one automatically in non-Development environments — see `PreConfigureServices` below.
+</Note>
+
+## Program.cs
+
+```csharp Program.cs
+public class Program
+{
+    public async static Task<int> Main(string[] args)
+    {
+        Log.Logger = new LoggerConfiguration()
+#if DEBUG
+            .MinimumLevel.Debug()
+#else
+            .MinimumLevel.Information()
+#endif
+            .MinimumLevel.Override("Microsoft", LogEventLevel.Information)
+            .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
+            .Enrich.FromLogContext()
+            .WriteTo.Async(c => c.File("Logs/logs.txt"))
+            .WriteTo.Async(c => c.Console())
+            .CreateLogger();
+
+        try
+        {
+            Log.Information("Starting MyCompanyName.MyProjectName.AuthServer.");
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Host.AddAppSettingsSecretsJson()
+                .UseAutofac()
+                .UseSerilog();
+            await builder.AddApplicationAsync<MyProjectNameAuthServerModule>();
+            var app = builder.Build();
+            await app.InitializeApplicationAsync();
+            await app.RunAsync();
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            if (ex is HostAbortedException) { throw; }
+            Log.Fatal(ex, "MyCompanyName.MyProjectName.AuthServer terminated unexpectedly!");
+            return 1;
+        }
+        finally
+        {
+            Log.CloseAndFlush();
+        }
+    }
+}
+```
+
+## The module class
+
+```csharp
+[DependsOn(
+    typeof(AbpAutofacModule),
+    typeof(AbpCachingStackExchangeRedisModule),
+    typeof(AbpDistributedLockingModule),
+    typeof(AbpAccountWebOpenIddictModule),
+    typeof(AbpAccountApplicationModule),
+    typeof(AbpAccountHttpApiModule),
+    typeof(AbpAspNetCoreMvcUiLeptonXLiteThemeModule),
+    typeof(MyProjectNameEntityFrameworkCoreModule),
+    typeof(AbpAspNetCoreSerilogModule)
+)]
+public class MyProjectNameAuthServerModule : AbpModule
+{
+```
+
+Note what is **not** here: no `MyProjectNameHttpApiModule`, no `MyProjectNameApplicationModule`. The AuthServer never references your business application — its only concerns are identity and authorization.
+
+### PreConfigureServices — production certificate handling
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    var hostingEnvironment = context.Services.GetHostingEnvironment();
+    var configuration = context.Services.GetConfiguration();
+
+    PreConfigure<OpenIddictBuilder>(builder =>
+    {
+        builder.AddValidation(options =>
+        {
+            options.AddAudiences("MyProjectName");
+            options.UseLocalServer();
+            options.UseAspNetCore();
+        });
+    });
+
+    if (!hostingEnvironment.IsDevelopment())
+    {
+        PreConfigure<AbpOpenIddictAspNetCoreOptions>(options =>
+        {
+            options.AddDevelopmentEncryptionAndSigningCertificate = false;
+        });
+
+        PreConfigure<OpenIddictServerBuilder>(serverBuilder =>
+        {
+            serverBuilder.AddProductionEncryptionAndSigningCertificate(
+                "openiddict.pfx",
+                "00000000-0000-0000-0000-000000000000");
+        });
+    }
+}
+```
+
+<Warning>
+The placeholder password `00000000-0000-0000-0000-000000000000` ships in the template — you must replace it (and the certificate itself) before going to production. Treat the password as a secret via user-secrets / environment variables / a vault.
+</Warning>
+
+### ConfigureServices
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    var hostingEnvironment = context.Services.GetHostingEnvironment();
+    var configuration = context.Services.GetConfiguration();
+
+    Configure<AbpLocalizationOptions>(options =>
+    {
+        options.Resources
+            .Get<MyProjectNameResource>()
+            .AddBaseTypes(typeof(AbpUiResource), typeof(AccountResource));
+    });
+
+    Configure<AbpBundlingOptions>(options =>
+    {
+        options.StyleBundles.Configure(
+            LeptonXLiteThemeBundles.Styles.Global,
+            bundle => bundle.AddFiles("/global-styles.css"));
+    });
+
+    Configure<AbpAuditingOptions>(options =>
+    {
+        options.ApplicationName = "AuthServer";
+    });
+
+    Configure<AppUrlOptions>(options =>
+    {
+        options.Applications["MVC"].RootUrl = configuration["App:SelfUrl"];
+        options.RedirectAllowedUrls.AddRange(
+            configuration["App:RedirectAllowedUrls"]?.Split(',') ?? Array.Empty<string>());
+        options.Applications["Angular"].RootUrl = configuration["App:ClientUrl"];
+        options.Applications["Angular"].Urls[AccountUrlNames.PasswordReset] = "account/reset-password";
+    });
+
+    Configure<AbpBackgroundJobOptions>(options =>
+    {
+        options.IsJobExecutionEnabled = false;
+    });
+
+    Configure<AbpDistributedCacheOptions>(options =>
+    {
+        options.KeyPrefix = "MyProjectName:";
+    });
+
+    var dataProtectionBuilder = context.Services
+        .AddDataProtection()
+        .SetApplicationName("MyProjectName");
+
+    if (!hostingEnvironment.IsDevelopment())
+    {
+        var redis = ConnectionMultiplexer.Connect(configuration["Redis:Configuration"]!);
+        dataProtectionBuilder.PersistKeysToStackExchangeRedis(redis, "MyProjectName-Protection-Keys");
+    }
+
+    context.Services.AddSingleton<IDistributedLockProvider>(sp =>
+    {
+        var connection = ConnectionMultiplexer.Connect(configuration["Redis:Configuration"]!);
+        return new RedisDistributedSynchronizationProvider(connection.GetDatabase());
+    });
+
+    context.Services.AddCors(/* ... see below ... */);
+
+    context.Services.Configure<AbpClaimsPrincipalFactoryOptions>(options =>
+    {
+        options.IsDynamicClaimsEnabled = true;
+    });
+}
+```
+
+<AccordionGroup>
+  <Accordion title="Localization base resources" icon="language">
+    The custom `MyProjectNameResource` inherits from `AbpUiResource` and `AccountResource`, so login pages can use brand-specific strings while still resolving framework messages.
+  </Accordion>
+  <Accordion title="Background jobs disabled" icon="ban">
+    The AuthServer should not execute background jobs — those belong in the API or in a dedicated worker. Disabling here prevents two replicas from racing on the queue.
+  </Accordion>
+  <Accordion title="Redis-backed data protection" icon="key">
+    In Development, keys go to the local filesystem. In Production, `PersistKeysToStackExchangeRedis` shares the ring across replicas using the key `MyProjectName-Protection-Keys`. The application name (`SetApplicationName`) is the discriminator — every host that should share cookies must use the same name.
+  </Accordion>
+  <Accordion title="Distributed lock provider" icon="lock">
+    `IDistributedLockProvider` is registered as a singleton against a `RedisDistributedSynchronizationProvider`. ABP uses this for once-only operations such as automatic database seeding when multiple replicas boot together.
+  </Accordion>
+  <Accordion title="Dynamic claims" icon="rotate">
+    `IsDynamicClaimsEnabled = true` lets ABP refresh role and permission claims from the dynamic claim store on each request, so admins do not have to invalidate tokens manually after a permission change.
+  </Accordion>
+</AccordionGroup>
+
+### CORS for tiered clients
+
+```csharp
+context.Services.AddCors(options =>
+{
+    options.AddDefaultPolicy(builder =>
+    {
+        builder
+            .WithOrigins(
+                configuration["App:CorsOrigins"]?
+                    .Split(",", StringSplitOptions.RemoveEmptyEntries)
+                    .Select(o => o.RemovePostFix("/"))
+                    .ToArray() ?? Array.Empty<string>()
+            )
+            .WithAbpExposedHeaders()
+            .SetIsOriginAllowedToAllowWildcardSubdomains()
+            .AllowAnyHeader()
+            .AllowAnyMethod()
+            .AllowCredentials();
+    });
+});
+```
+
+This policy is what lets the Angular SPA on `localhost:4200`, the MVC `Web.Host` on `44302`, the Blazor WASM on `44307`, and the Blazor Server tiered host on `44309` call `/api/account/*` and use the silent-refresh / iframe checks against the AuthServer.
+
+### OnApplicationInitialization
+
+```csharp
+public override void OnApplicationInitialization(ApplicationInitializationContext context)
+{
+    var app = context.GetApplicationBuilder();
+    var env = context.GetEnvironment();
+
+    if (env.IsDevelopment()) app.UseDeveloperExceptionPage();
+    app.UseAbpRequestLocalization();
+    if (!env.IsDevelopment()) app.UseErrorPage();
+
+    app.UseCorrelationId();
+    app.MapAbpStaticAssets();
+    app.UseRouting();
+    app.UseCors();
+    app.UseAuthentication();
+    app.UseAbpOpenIddictValidation();
+
+    if (MultiTenancyConsts.IsEnabled) app.UseMultiTenancy();
+
+    app.UseUnitOfWork();
+    app.UseDynamicClaims();
+    app.UseAuthorization();
+
+    app.UseAuditing();
+    app.UseAbpSerilogEnrichers();
+    app.UseConfiguredEndpoints();
+}
+```
+
+There is **no** `UseSwagger()` here on purpose — the AuthServer's surface is fixed (OpenIddict + Account) and you do not want a Swagger UI hanging off the identity provider.
+
+## appsettings.json
+
+```json appsettings.json
+{
+  "App": {
+    "SelfUrl": "https://localhost:44301",
+    "ClientUrl": "http://localhost:4200",
+    "CorsOrigins": "https://*.MyProjectName.com,http://localhost:4200,https://localhost:44307,https://localhost:44300",
+    "RedirectAllowedUrls": "http://localhost:4200,https://localhost:44302,https://localhost:44307,https://localhost:44309"
+  },
+  "ConnectionStrings": {
+    "Default": "Server=(LocalDb)\\MSSQLLocalDB;Database=MyProjectName;Trusted_Connection=True;TrustServerCertificate=True"
+  },
+  "Redis": {
+    "Configuration": "127.0.0.1"
+  },
+  "StringEncryption": {
+    "DefaultPassPhrase": "gsKnGZ041HLL4IM8"
+  }
+}
+```
+
+| Port | Project |
+| --- | --- |
+| `44301` | **AuthServer** (this project) |
+| `44300` | `HttpApi.Host` (API for tiered setups) |
+| `44302` | `Web.Host` (MVC client) |
+| `44307` | Blazor WebAssembly |
+| `44309` | `Blazor.Server.Tiered` / `Blazor.WebApp.Tiered` |
+| `4200` | Angular SPA |
+
+The `RedirectAllowedUrls` list mirrors the post-logout / post-login redirect URLs each client is allowed to return to.
+
+## File layout
+
+```
+MyCompanyName.MyProjectName.AuthServer/
+├── Pages/
+│   ├── Index.cshtml                # Trivial landing page ("Welcome to the AuthServer")
+│   ├── Index.cshtml.cs
+│   └── _ViewImports.cshtml
+├── Properties/launchSettings.json
+├── wwwroot/
+│   ├── global-styles.css
+│   └── images/
+├── appsettings.json
+├── appsettings.Development.json
+├── abp.resourcemapping.js
+├── package.json
+├── web.config
+├── MyProjectNameBrandingProvider.cs
+├── MyProjectNameAuthServerModule.cs
+└── Program.cs
+```
+
+The login, register, consent and error pages do **not** live in this project — they ship inside `Volo.Abp.Account.Web` / `Volo.Abp.Account.Web.OpenIddict` as embedded resources. Replace or extend them through the standard [Razor Page override](/framework/ui/mvc-razor-pages/customization) mechanism if you need brand-specific UX.
+
+## Endpoints exposed
+
+<CardGroup cols={2}>
+  <Card title="OpenIddict server" icon="key">
+    `/.well-known/openid-configuration`, `/connect/authorize`, `/connect/token`, `/connect/userinfo`, `/connect/logout`, `/connect/introspect`, `/connect/checksession`.
+  </Card>
+  <Card title="Account UI" icon="user">
+    `/Account/Login`, `/Account/Register`, `/Account/ForgotPassword`, `/Account/ResetPassword`, `/Account/Manage`, the `/connect/authorize` consent page.
+  </Card>
+  <Card title="Account HTTP API" icon="plug">
+    `/api/account/register`, `/api/account/my-profile`, `/api/account/send-password-reset-code`, …
+  </Card>
+  <Card title="Diagnostics" icon="heart-pulse">
+    `/health` (if a health-check package is added). No Swagger by design.
+  </Card>
+</CardGroup>
+
+## Related templates
+
+- [HttpApi.Host (HostWithIds)](./http-api-host-with-ids) — the non-tiered alternative that fuses API + IDS.
+- [Web.Host](./web-host) — the MVC client that delegates auth to this host via OIDC.
+- [Blazor.Server.Tiered](./blazor-tiered) — the tiered Blazor Server variant.
+- [DbMigrator](./db-migrator) — seeds the OpenIddict applications / scopes used by every client above.

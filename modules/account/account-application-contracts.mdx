@@ -1,0 +1,399 @@
+---
+title: "Account.Application.Contracts — DTOs and App-Service Interfaces"
+sidebarTitle: "Account.Application.Contracts"
+description: "Reference for Volo.Abp.Account.Application.Contracts — the IAccountAppService, IProfileAppService, IDynamicClaimsAppService contracts plus every DTO, the AccountResource localization, the IsSelfRegistrationEnabled / EnableLocalLogin settings, and the AccountRemoteServiceConsts identity."
+---
+
+## Purpose
+
+`Volo.Abp.Account.Application.Contracts` is the **contract** project for the Account
+module. It defines:
+
+- the three `IApplicationService` interfaces (`IAccountAppService`,
+  `IProfileAppService`, `IDynamicClaimsAppService`),
+- every DTO they accept or return,
+- the `AccountResource` localization resource,
+- the `AccountSettingNames` constants for `IsSelfRegistrationEnabled` and
+  `EnableLocalLogin`,
+- the `AccountRemoteServiceConsts` remote-service identifier,
+- and the localized JSON files under `Volo/Abp/Account/Localization/Resources` that the
+  module ships as embedded resources.
+
+It depends only on `Volo.Abp.Identity.Application.Contracts` (because some DTOs return
+`IdentityUserDto`) — and therefore can be safely referenced from Blazor WebAssembly, MAUI,
+or any other client without dragging server-side code into the client bundle.
+
+Source: [`modules/account/src/Volo.Abp.Account.Application.Contracts/`](https://github.com/abpframework/abp/tree/dev/modules/account/src/Volo.Abp.Account.Application.Contracts).
+
+## Public surface
+
+| Type | File | Role |
+| --- | --- | --- |
+| `AbpAccountApplicationContractsModule` | `AbpAccountApplicationContractsModule.cs` | Module bootstrap. |
+| `IAccountAppService` | `IAccountAppService.cs` | Register, password reset (send/verify/redeem). |
+| `IProfileAppService` | `IProfileAppService.cs` | Get / Update profile, change password. |
+| `IDynamicClaimsAppService` | `IDynamicClaimsAppService.cs` | Refresh the caller's claims. |
+| `RegisterDto` | `RegisterDto.cs` | Self-registration input. |
+| `ProfileDto` | `ProfileDto.cs` | Get-profile output / update-profile output. |
+| `UpdateProfileDto` | `UpdateProfileDto.cs` | Update-profile input. |
+| `ChangePasswordInput` | `ChangePasswordInput.cs` | Change-password input. |
+| `SendPasswordResetCodeDto` | `SendPasswordResetCodeDto.cs` | Trigger an emailed reset link. |
+| `VerifyPasswordResetTokenInput` | `VerifyPasswordResetTokenInput.cs` | Verify a reset token before showing the form. |
+| `ResetPasswordDto` | `ResetPasswordDto.cs` | Redeem a reset token. |
+| `AccountResource` | `Localization/AccountResource.cs` | Localization resource (key `AbpAccount`). |
+| `AccountRemoteServiceConsts` | `AccountRemoteServiceConsts.cs` | Remote-service + module name constants. |
+| `AccountSettingNames` | `Settings/AccountSettingNames.cs` | Setting-name constants. |
+
+## Module bootstrap
+
+```csharp modules/account/src/Volo.Abp.Account.Application.Contracts/Volo/Abp/Account/AbpAccountApplicationContractsModule.cs
+[DependsOn(
+    typeof(AbpIdentityApplicationContractsModule)
+)]
+public class AbpAccountApplicationContractsModule : AbpModule
+{
+    private readonly static OneTimeRunner OneTimeRunner = new OneTimeRunner();
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.AddEmbedded<AbpAccountApplicationContractsModule>();
+        });
+
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Resources
+                .Add<AccountResource>("en")
+                .AddBaseTypes(typeof(AbpValidationResource))
+                .AddVirtualJson("/Volo/Abp/Account/Localization/Resources");
+        });
+
+        Configure<AbpExceptionLocalizationOptions>(options =>
+        {
+            options.MapCodeNamespace("Volo.Account", typeof(AccountResource));
+        });
+    }
+
+    public override void PostConfigureServices(ServiceConfigurationContext context)
+    {
+        OneTimeRunner.Run(() =>
+        {
+            ModuleExtensionConfigurationHelper.ApplyEntityConfigurationToApi(
+                IdentityModuleExtensionConsts.ModuleName,
+                IdentityModuleExtensionConsts.EntityNames.User,
+                getApiTypes: new[] { typeof(ProfileDto) },
+                updateApiTypes: new[] { typeof(UpdateProfileDto) }
+            );
+        });
+    }
+}
+```
+
+Three things happen here:
+
+1. **Embedded JSON localization** — the `Resources/en.json`, `tr.json`, … files are
+   embedded as virtual-file-system entries so the module is fully self-contained.
+2. **Exception code namespace** — `BusinessException(code: "Volo.Account:InvalidEmailAddress")`
+   maps to a localized message in `AccountResource`.
+3. **Extra property surfacing** — `ApplyEntityConfigurationToApi` makes any custom property
+   added to `IdentityUser` via `ObjectExtensionManager` show up on `ProfileDto` /
+   `UpdateProfileDto` so the My-Profile screen can read/write it.
+
+## `IAccountAppService`
+
+```csharp modules/account/src/Volo.Abp.Account.Application.Contracts/Volo/Abp/Account/IAccountAppService.cs
+public interface IAccountAppService : IApplicationService
+{
+    Task<IdentityUserDto> RegisterAsync(RegisterDto input);
+
+    Task SendPasswordResetCodeAsync(SendPasswordResetCodeDto input);
+
+    Task<bool> VerifyPasswordResetTokenAsync(VerifyPasswordResetTokenInput input);
+
+    Task ResetPasswordAsync(ResetPasswordDto input);
+}
+```
+
+Notice the registration call returns the *Identity* `IdentityUserDto` — not a custom
+`AccountUserDto`. The Account module deliberately stays *thin* and reuses Identity's view
+model.
+
+## `IProfileAppService`
+
+```csharp modules/account/src/Volo.Abp.Account.Application.Contracts/Volo/Abp/Account/IProfileAppService.cs
+public interface IProfileAppService : IApplicationService
+{
+    Task<ProfileDto> GetAsync();
+
+    Task<ProfileDto> UpdateAsync(UpdateProfileDto input);
+
+    Task ChangePasswordAsync(ChangePasswordInput input);
+}
+```
+
+All three methods are `[Authorize]`-gated by the server-side implementation (see
+[Application](/modules/account/account-application)).
+
+## `IDynamicClaimsAppService`
+
+```csharp modules/account/src/Volo.Abp.Account.Application.Contracts/Volo/Abp/Account/IDynamicClaimsAppService.cs
+public interface IDynamicClaimsAppService : IApplicationService
+{
+    Task RefreshAsync();
+}
+```
+
+A *Refresh permissions* button calls this so a user that just got a new role / permission
+sees it without re-authenticating.
+
+## DTOs
+
+### `RegisterDto`
+
+```csharp modules/account/src/Volo.Abp.Account.Application.Contracts/Volo/Abp/Account/RegisterDto.cs
+public class RegisterDto : ExtensibleObject
+{
+    [Required]
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxUserNameLength))]
+    public string UserName { get; set; }
+
+    [Required]
+    [EmailAddress]
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxEmailLength))]
+    public string EmailAddress { get; set; }
+
+    [Required]
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxPasswordLength))]
+    [DataType(DataType.Password)]
+    [DisableAuditing]
+    public string Password { get; set; }
+
+    [Required]
+    public string AppName { get; set; }
+}
+```
+
+`ExtensibleObject` means extra properties (`ExtraProperties` dictionary) are first-class
+on this DTO — your registration screen automatically picks up any `ConfigureIdentity` /
+`ConfigureUser` extra property you declared in `*.Domain.Shared`. `[DisableAuditing]`
+keeps the password from being captured in the audit log.
+
+### `ProfileDto`
+
+```csharp modules/account/src/Volo.Abp.Account.Application.Contracts/Volo/Abp/Account/ProfileDto.cs
+public class ProfileDto : ExtensibleObject, IHasConcurrencyStamp
+{
+    public string UserName        { get; set; }
+    public string Email           { get; set; }
+    public string Name            { get; set; }
+    public string Surname         { get; set; }
+    public string PhoneNumber     { get; set; }
+    public bool   IsExternal      { get; set; }
+    public bool   HasPassword     { get; set; }
+    public string ConcurrencyStamp{ get; set; }
+}
+```
+
+`IsExternal` lets the UI hide the *Change password* tab for federated users (LDAP, AAD)
+and `HasPassword` toggles between *Add password* and *Change password*.
+
+### `UpdateProfileDto`
+
+```csharp modules/account/src/Volo.Abp.Account.Application.Contracts/Volo/Abp/Account/UpdateProfileDto.cs
+public class UpdateProfileDto : ExtensibleObject
+{
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxUserNameLength))]
+    public string UserName { get; set; }
+
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxEmailLength))]
+    public string Email { get; set; }
+
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxNameLength))]
+    public string Name { get; set; }
+
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxSurnameLength))]
+    public string Surname { get; set; }
+
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxPhoneNumberLength))]
+    public string PhoneNumber { get; set; }
+
+    public string ConcurrencyStamp { get; set; }
+}
+```
+
+None of the fields are `[Required]`: whether changing `UserName` / `Email` is allowed
+depends on the `Abp.Identity.User.IsUserNameUpdateEnabled` /
+`Abp.Identity.User.IsEmailUpdateEnabled` settings, enforced by
+`ProfileAppService.UpdateAsync`.
+
+### `ChangePasswordInput`
+
+```csharp modules/account/src/Volo.Abp.Account.Application.Contracts/Volo/Abp/Account/ChangePasswordInput.cs
+public class ChangePasswordInput : IValidatableObject
+{
+    [DisableAuditing]
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxPasswordLength))]
+    public string CurrentPassword { get; set; }
+
+    [Required]
+    [DisableAuditing]
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxPasswordLength))]
+    public string NewPassword { get; set; }
+
+    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+    {
+        if (CurrentPassword == NewPassword)
+        {
+            var localizer = validationContext.GetRequiredService<IStringLocalizer<AccountResource>>();
+            yield return new ValidationResult(
+                localizer["NewPasswordSameAsOld"],
+                new[] { nameof(CurrentPassword), nameof(NewPassword) }
+            );
+        }
+    }
+}
+```
+
+`CurrentPassword` is optional — external / passwordless users use the
+`Add password` flow and `ProfileAppService.ChangePasswordAsync` handles that branch via
+`UserManager.AddPasswordAsync`.
+
+### `SendPasswordResetCodeDto`
+
+```csharp modules/account/src/Volo.Abp.Account.Application.Contracts/Volo/Abp/Account/SendPasswordResetCodeDto.cs
+public class SendPasswordResetCodeDto
+{
+    [Required]
+    [EmailAddress]
+    [DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxEmailLength))]
+    public string Email { get; set; }
+
+    [Required]
+    public string AppName { get; set; }
+
+    public string ReturnUrl     { get; set; }
+    public string ReturnUrlHash { get; set; }
+}
+```
+
+`AppName` flows through `IAppUrlProvider` so the link in the email matches the host that
+asked for it ("MVC", "Angular", "Blazor", a custom value, …).
+
+### `VerifyPasswordResetTokenInput` & `ResetPasswordDto`
+
+```csharp modules/account/src/Volo.Abp.Account.Application.Contracts/Volo/Abp/Account/VerifyPasswordResetTokenInput.cs
+public class VerifyPasswordResetTokenInput
+{
+    public Guid   UserId     { get; set; }
+
+    [Required]
+    public string ResetToken { get; set; }
+}
+```
+
+```csharp modules/account/src/Volo.Abp.Account.Application.Contracts/Volo/Abp/Account/ResetPasswordDto.cs
+public class ResetPasswordDto
+{
+    public Guid   UserId     { get; set; }
+
+    [Required]
+    public string ResetToken { get; set; }
+
+    [Required]
+    [DisableAuditing]
+    public string Password   { get; set; }
+}
+```
+
+`VerifyPasswordResetTokenAsync` is a *pre-flight* — the UI calls it before showing the
+password form to avoid the *Enter password, submit, see "token expired"* sequence.
+
+## Localization resource
+
+```csharp modules/account/src/Volo.Abp.Account.Application.Contracts/Volo/Abp/Account/Localization/AccountResource.cs
+[LocalizationResourceName("AbpAccount")]
+public class AccountResource
+{
+}
+```
+
+The resource is empty by design — its content lives in JSON files under
+`Localization/Resources/`. `AbpAccount` is the resource name used by exception localization
+(`Volo.Account:<Code>`) and by `IStringLocalizer<AccountResource>` consumers throughout
+the module.
+
+## Setting names
+
+```csharp modules/account/src/Volo.Abp.Account.Application.Contracts/Volo/Abp/Account/Settings/AccountSettingNames.cs
+public class AccountSettingNames
+{
+    public const string IsSelfRegistrationEnabled = "Abp.Account.IsSelfRegistrationEnabled";
+    public const string EnableLocalLogin          = "Abp.Account.EnableLocalLogin";
+}
+```
+
+Both are read by the server (`AccountAppService.CheckSelfRegistrationAsync`,
+`AccountController.CheckLocalLoginAsync`, `LoginModel.OnPostAsync`) and exposed to clients
+because of `isVisibleToClients: true` in the Application module's setting-definition
+provider.
+
+## Remote service identity
+
+```csharp modules/account/src/Volo.Abp.Account.Application.Contracts/Volo/Abp/Account/AccountRemoteServiceConsts.cs
+public static class AccountRemoteServiceConsts
+{
+    public const string RemoteServiceName = "AbpAccount";
+    public const string ModuleName        = "account";
+}
+```
+
+This is the value carried by `[RemoteService(Name = …)]` on every Account controller and by
+the `AddStaticHttpClientProxies(...)` call in `AbpAccountHttpApiClientModule`.
+
+## Validation localization & exception codes
+
+The contracts module registers exception-code localization for the `Volo.Account` namespace:
+
+```csharp
+Configure<AbpExceptionLocalizationOptions>(options =>
+{
+    options.MapCodeNamespace("Volo.Account", typeof(AccountResource));
+});
+```
+
+So thrown exceptions like `throw new UserFriendlyException(L["Volo.Account:InvalidEmailAddress", email])`
+resolve through `AccountResource`. Common codes used by the module:
+
+| Code (in `AccountResource`) | Thrown by |
+| --- | --- |
+| `Volo.Account:InvalidEmailAddress` | `AccountAppService.GetUserByEmailAsync`. |
+| `SelfRegistrationDisabledMessage` | `AccountAppService.CheckSelfRegistrationAsync`. |
+| `NewPasswordSameAsOld` | `ChangePasswordInput.Validate`. |
+| `Volo.Account:LocalLoginDisabled` | Web layer, when `EnableLocalLogin = false`. |
+
+## Object extensions
+
+Because `RegisterDto`, `ProfileDto`, and `UpdateProfileDto` all inherit `ExtensibleObject`,
+your custom `Department`, `EmployeeId`, … properties propagate automatically. The
+`PostConfigureServices` call in this module calls `ApplyEntityConfigurationToApi(...)` so
+the extra-property metadata reaches the OpenAPI document too.
+
+## What this module deliberately does **not** contain
+
+- No app-service implementations (those live in `Volo.Abp.Account.Application`).
+- No HTTP routes (those live in `Volo.Abp.Account.HttpApi`).
+- No identity store or `IdentityUserManager` references (those are pulled in by the
+  Application module via `AbpIdentityApplicationContractsModule`).
+
+Keeping the contracts surface narrow is what makes this assembly safe to ship to Blazor
+WebAssembly, MAUI, JS / TS code-gen pipelines, and other consumers that must not see the
+server-side dependencies.
+
+## Takeaways
+
+<Card title="A pure contract assembly" icon="signs-post">
+Eight DTOs, three app-service interfaces, one resource, two setting-name constants, two
+remote-service identifiers — that is everything a client needs to talk to the Account
+module. The server-side implementations consume the same types unchanged.
+</Card>

@@ -1,0 +1,311 @@
+---
+title: "Account.HttpApi.Client — Static Client Proxies"
+sidebarTitle: "Account.HttpApi.Client"
+description: "Reference for Volo.Abp.Account.HttpApi.Client — generated static client proxies for IAccountAppService, IProfileAppService, IDynamicClaimsAppService and how to consume them from Blazor, MAUI, or a backend that re-emits the calls."
+---
+
+## Purpose
+
+`Volo.Abp.Account.HttpApi.Client` ships **static client proxies** — generated wrappers
+around `IAccountAppService`, `IProfileAppService`, and `IDynamicClaimsAppService` — that
+forward each method call to the matching HTTP endpoint defined by
+`Volo.Abp.Account.HttpApi`.
+
+When this module is referenced and the host calls
+`AddStaticHttpClientProxies(typeof(AbpAccountApplicationContractsModule).Assembly, …)`, the
+DI container is configured so that resolving `IAccountAppService` no longer returns the
+in-process implementation but the *client proxy* — every call becomes a typed HTTP
+request.
+
+Source: [`modules/account/src/Volo.Abp.Account.HttpApi.Client/`](https://github.com/abpframework/abp/tree/dev/modules/account/src/Volo.Abp.Account.HttpApi.Client).
+
+## Public surface
+
+| Type | File | Role |
+| --- | --- | --- |
+| `AbpAccountHttpApiClientModule` | `Volo/Abp/Account/AbpAccountHttpApiClientModule.cs` | Module bootstrap; calls `AddStaticHttpClientProxies`. |
+| `AccountClientProxy` | `ClientProxies/Volo/Abp/Account/AccountClientProxy.Generated.cs` (+ partial in `AccountClientProxy.cs`) | Wraps `IAccountAppService`. |
+| `ProfileClientProxy` | `ClientProxies/Volo/Abp/Account/ProfileClientProxy.Generated.cs` (+ partial in `ProfileClientProxy.cs`) | Wraps `IProfileAppService`. |
+| `DynamicClaimsClientProxy` | `ClientProxies/Volo/Abp/Account/DynamicClaimsClientProxy.Generated.cs` (+ partial in `DynamicClaimsClientProxy.cs`) | Wraps `IDynamicClaimsAppService`. |
+
+All three proxies are split between an auto-generated `*.Generated.cs` and a hand-written
+empty `partial` that you can extend with custom helpers.
+
+## Module bootstrap
+
+```csharp modules/account/src/Volo.Abp.Account.HttpApi.Client/Volo/Abp/Account/AbpAccountHttpApiClientModule.cs
+[DependsOn(
+    typeof(AbpAccountApplicationContractsModule),
+    typeof(AbpHttpClientModule))]
+public class AbpAccountHttpApiClientModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddStaticHttpClientProxies(typeof(AbpAccountApplicationContractsModule).Assembly,
+            AccountRemoteServiceConsts.RemoteServiceName);
+
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.AddEmbedded<AbpAccountHttpApiClientModule>();
+        });
+    }
+}
+```
+
+Three observations:
+
+1. **Static proxies** — `AddStaticHttpClientProxies` discovers every
+   `IApplicationService` interface in the contracts assembly and binds it to the
+   matching `*ClientProxy` class shipped here. The static proxies are checked-in
+   source files, so there is **no reflection at runtime** — the dispatch is a
+   single virtual method call into `ClientProxyBase<TInterface>.RequestAsync(...)`.
+2. **Remote service identity** — the `AccountRemoteServiceConsts.RemoteServiceName`
+   value ("AbpAccount") flows through the HTTP client factory so the request goes
+   to whatever `RemoteServices.AbpAccount.BaseUrl` is configured in your host's
+   `appsettings.json`. If you don't define `AbpAccount` explicitly, the default
+   `RemoteServices.Default.BaseUrl` is used.
+3. **Embedded VFS** — the module ships JSON files (such as the
+   `client-proxies/account-proxy.js` consumed by the MVC Razor Pages UI) so the host
+   can serve them without an extra build step.
+
+## `AccountClientProxy`
+
+```csharp modules/account/src/Volo.Abp.Account.HttpApi.Client/ClientProxies/Volo/Abp/Account/AccountClientProxy.Generated.cs
+[Dependency(ReplaceServices = true)]
+[ExposeServices(typeof(IAccountAppService), typeof(AccountClientProxy))]
+public partial class AccountClientProxy : ClientProxyBase<IAccountAppService>, IAccountAppService
+{
+    public virtual async Task<IdentityUserDto> RegisterAsync(RegisterDto input)
+    {
+        return await RequestAsync<IdentityUserDto>(nameof(RegisterAsync), new ClientProxyRequestTypeValue
+        {
+            { typeof(RegisterDto), input }
+        });
+    }
+
+    public virtual async Task SendPasswordResetCodeAsync(SendPasswordResetCodeDto input)
+    {
+        await RequestAsync(nameof(SendPasswordResetCodeAsync), new ClientProxyRequestTypeValue
+        {
+            { typeof(SendPasswordResetCodeDto), input }
+        });
+    }
+
+    public virtual async Task<bool> VerifyPasswordResetTokenAsync(VerifyPasswordResetTokenInput input)
+    {
+        return await RequestAsync<bool>(nameof(VerifyPasswordResetTokenAsync), new ClientProxyRequestTypeValue
+        {
+            { typeof(VerifyPasswordResetTokenInput), input }
+        });
+    }
+
+    public virtual async Task ResetPasswordAsync(ResetPasswordDto input)
+    {
+        await RequestAsync(nameof(ResetPasswordAsync), new ClientProxyRequestTypeValue
+        {
+            { typeof(ResetPasswordDto), input }
+        });
+    }
+}
+```
+
+The hand-written partial is empty so customisations are non-conflicting:
+
+```csharp modules/account/src/Volo.Abp.Account.HttpApi.Client/ClientProxies/Volo/Abp/Account/AccountClientProxy.cs
+namespace Volo.Abp.Account;
+
+public partial class AccountClientProxy
+{
+}
+```
+
+### How the dispatch works
+
+- `ClientProxyBase<IAccountAppService>` resolves an `IClientProxyApiDescriptionFinder` on
+  first use to locate the matching action description (`/api/account/register`).
+- `RequestAsync(nameof(RegisterAsync), …)` looks the action up by the *method name*,
+  not by route — so renaming a controller route does not break the proxy.
+- The proxy sets `RemoteServiceName = "AbpAccount"` so the HTTP request uses the matching
+  `RemoteServices.AbpAccount.BaseUrl` block.
+
+### Attribute payload
+
+- `[Dependency(ReplaceServices = true)]` instructs ABP's DI registration to *replace* any
+  existing `IAccountAppService` binding. That is why simply referencing
+  `Volo.Abp.Account.HttpApi.Client` from a host swaps in-proc calls for HTTP calls
+  without any extra wiring.
+- `[ExposeServices(typeof(IAccountAppService), typeof(AccountClientProxy))]` exposes both
+  the interface and the concrete proxy so consumers can either request the interface
+  (preferred) or the concrete type (rarely needed).
+
+## `ProfileClientProxy`
+
+```csharp modules/account/src/Volo.Abp.Account.HttpApi.Client/ClientProxies/Volo/Abp/Account/ProfileClientProxy.Generated.cs
+[Dependency(ReplaceServices = true)]
+[ExposeServices(typeof(IProfileAppService), typeof(ProfileClientProxy))]
+public partial class ProfileClientProxy : ClientProxyBase<IProfileAppService>, IProfileAppService
+{
+    public virtual async Task<ProfileDto> GetAsync()
+    {
+        return await RequestAsync<ProfileDto>(nameof(GetAsync));
+    }
+
+    public virtual async Task<ProfileDto> UpdateAsync(UpdateProfileDto input)
+    {
+        return await RequestAsync<ProfileDto>(nameof(UpdateAsync), new ClientProxyRequestTypeValue
+        {
+            { typeof(UpdateProfileDto), input }
+        });
+    }
+
+    public virtual async Task ChangePasswordAsync(ChangePasswordInput input)
+    {
+        await RequestAsync(nameof(ChangePasswordAsync), new ClientProxyRequestTypeValue
+        {
+            { typeof(ChangePasswordInput), input }
+        });
+    }
+}
+```
+
+`GetAsync` has no body — `RequestAsync<ProfileDto>(nameof(GetAsync))` translates to
+`GET /api/account/my-profile`.
+
+## `DynamicClaimsClientProxy`
+
+```csharp modules/account/src/Volo.Abp.Account.HttpApi.Client/ClientProxies/Volo/Abp/Account/DynamicClaimsClientProxy.Generated.cs
+[Dependency(ReplaceServices = true)]
+[ExposeServices(typeof(IDynamicClaimsAppService), typeof(DynamicClaimsClientProxy))]
+public partial class DynamicClaimsClientProxy : ClientProxyBase<IDynamicClaimsAppService>, IDynamicClaimsAppService
+{
+    public virtual async Task RefreshAsync()
+    {
+        await RequestAsync(nameof(RefreshAsync));
+    }
+}
+```
+
+A single one-shot HTTP `POST /api/account/dynamic-claims/refresh` with no payload.
+
+## How a Blazor WebAssembly host consumes the proxies
+
+<Steps>
+  <Step title="Reference the module">
+    Your Blazor WebAssembly module declares
+    `[DependsOn(typeof(AbpAccountHttpApiClientModule))]`. Transitively that pulls in
+    `AbpAccountApplicationContractsModule` and `AbpHttpClientModule`.
+  </Step>
+  <Step title="Configure remote services">
+    ```json
+    {
+      "RemoteServices": {
+        "Default":    { "BaseUrl": "https://api.example.com/" },
+        "AbpAccount": { "BaseUrl": "https://api.example.com/" }
+      }
+    }
+    ```
+  </Step>
+  <Step title="Inject the interface">
+    Resolve `IAccountAppService` / `IProfileAppService` / `IDynamicClaimsAppService` as
+    usual from DI. Because of `[Dependency(ReplaceServices = true)]`, the resolved instance
+    is the client proxy.
+  </Step>
+  <Step title="Call methods">
+    ```csharp
+    @inject IProfileAppService Profiles
+    @inject IUiMessageService  Messages
+
+    private async Task UpdateNameAsync(string surname)
+    {
+        var profile = await Profiles.GetAsync();
+        profile.Surname = surname;
+        await Profiles.UpdateAsync(ObjectMapper.Map<ProfileDto, UpdateProfileDto>(profile));
+        await Messages.Success(L["Saved"]);
+    }
+    ```
+  </Step>
+</Steps>
+
+## How a MAUI host consumes the proxies
+
+Identical to Blazor WebAssembly, except the host also depends on
+`AbpHttpClientIdentityModelMauiBlazorModule` so every request carries an OIDC bearer
+token harvested from the on-device token store.
+
+## How a server-side micro-service consumes the proxies
+
+When service *Catalog* wants to call *AccountModule*'s `IProfileAppService`, it adds:
+
+```csharp
+[DependsOn(
+    typeof(AbpAccountHttpApiClientModule)
+)]
+public class CatalogServiceModule : AbpModule { … }
+```
+
+and registers a delegating handler that forwards the incoming
+`Authorization: Bearer …` header to the outgoing request — so the *user's* token is used,
+not a client-credentials token. ABP's standard `RemoteServices` configuration block applies.
+
+## Extending the proxies
+
+The hand-written `AccountClientProxy.cs` / `ProfileClientProxy.cs` /
+`DynamicClaimsClientProxy.cs` are empty partials so you can add extra helpers without
+touching the generated file:
+
+```csharp
+public partial class ProfileClientProxy
+{
+    public virtual async Task<string> GetFullNameAsync()
+    {
+        var profile = await GetAsync();
+        return $"{profile.Name} {profile.Surname}".Trim();
+    }
+}
+```
+
+These extras are *only* visible on the concrete proxy type — resolving
+`IProfileAppService` from DI still sees just the interface members.
+
+## Lifecycle
+
+| Step | What happens |
+| --- | --- |
+| `AddStaticHttpClientProxies(...)` | Registers each `*ClientProxy` as the implementation of its interface, replacing any pre-existing registration. |
+| `IServiceProvider.GetRequiredService<IAccountAppService>()` | DI returns the singleton `AccountClientProxy`. |
+| `proxy.RegisterAsync(input)` | The proxy delegates to `ClientProxyBase<>.RequestAsync(...)`. |
+| `RequestAsync(...)` | Resolves the action description, builds an HTTP request, sends it through the named `HttpClient` ("AbpAccount"), and deserializes the response. |
+
+## Cross-cutting concerns
+
+- **Distributed tracing** — Microsoft `HttpClient` factory hooks (`ActivitySource`,
+  `DiagnosticListener`) work transparently because the proxy uses a regular
+  `HttpClient`.
+- **Exception unwrapping** — `Volo.Abp.Http.Client` translates the JSON error response
+  back into a typed `AbpRemoteCallException` (or `UserFriendlyException`).
+- **Auth** — by default, the bearer token attached to the request is whatever
+  `IAccessTokenProvider` returns. In ASP.NET Core, this is sourced from the cookie
+  authentication tickets; in Blazor WASM / MAUI, from the OIDC client.
+
+## Comparison with the dynamic proxies
+
+ABP also ships *dynamic* HTTP client proxies (`AddHttpClientProxy<IAccountAppService>(...)`)
+that build the proxy via runtime IL emission. The Account module uses the **static**
+flavour because:
+
+- Compile-time generation makes Blazor WebAssembly bundles AOT-friendly.
+- The proxy classes are inspectable in your IDE — useful when debugging.
+- They are quicker to dispatch (no `Reflection.Emit` cache lookup).
+
+The static proxies are kept in sync with the controllers by ABP's own code-generator,
+which the maintainers run before each release.
+
+## Takeaways
+
+<Card title="Drop-in HTTP transport" icon="plug">
+Referencing `Volo.Abp.Account.HttpApi.Client` is all it takes to swap an in-proc
+`IAccountAppService` for one that talks to the Account REST API. The three checked-in
+static proxies — `AccountClientProxy`, `ProfileClientProxy`, `DynamicClaimsClientProxy`
+— forward every method to the matching `Volo.Abp.Account.HttpApi` controller without
+runtime reflection.
+</Card>

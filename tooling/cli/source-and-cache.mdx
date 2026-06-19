@@ -1,0 +1,260 @@
+---
+title: "abp get-source / clear-download-cache — source download and cache"
+sidebarTitle: "get-source/cache"
+description: "GetSourceCommand downloads the full source of an ABP module via SourceCodeDownloadService; ClearDownloadCacheCommand evicts the local template ZIP cache under CliPaths.TemplateCache."
+---
+
+## Two cache-related commands
+
+| Command | Class | Effect |
+| --- | --- | --- |
+| `abp get-source <module>` | `GetSourceCommand` | Downloads a module's source code from ABP feeds into an output folder |
+| `abp clear-download-cache` | `ClearDownloadCacheCommand` | Removes every `*.zip` from `CliPaths.TemplateCache` |
+
+Both sit on top of `SourceCodeDownloadService` / `CliPaths` defined in
+`framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/`.
+
+## `abp get-source`
+
+```csharp Volo/Abp/Cli/Commands/GetSourceCommand.cs
+public class GetSourceCommand : IConsoleCommand, ITransientDependency
+{
+    public const string Name = "get-source";
+
+    private readonly SourceCodeDownloadService _sourceCodeDownloadService;
+    public ModuleProjectBuilder ModuleProjectBuilder { get; }
+
+    public ILogger<NewCommand> Logger { get; set; }
+
+    public GetSourceCommand(ModuleProjectBuilder moduleProjectBuilder,
+        SourceCodeDownloadService sourceCodeDownloadService)
+    {
+        _sourceCodeDownloadService = sourceCodeDownloadService;
+        ModuleProjectBuilder = moduleProjectBuilder;
+        Logger = NullLogger<NewCommand>.Instance;
+    }
+}
+```
+
+Note: `Logger` is typed as `ILogger<NewCommand>` rather than `ILogger<GetSourceCommand>` —
+a small naming carry-over from when this code lived next to `NewCommand`. It does not
+change behaviour.
+
+### Execution
+
+```csharp
+public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+{
+    if (commandLineArgs.Target == null)
+    {
+        throw new CliUsageException(
+            "Module name is missing!" + Environment.NewLine + Environment.NewLine + GetUsageInfo()
+        );
+    }
+
+    var version = commandLineArgs.Options.GetOrNull(Options.Version.Short, Options.Version.Long);
+
+    var outputFolder = GetOutPutFolder(commandLineArgs);
+
+    var gitHubAbpLocalRepositoryPath  = commandLineArgs.Options.GetOrNull(Options.GitHubAbpLocalRepositoryPath.Long);
+    if (gitHubAbpLocalRepositoryPath != null)
+    {
+        Logger.LogInformation("GitHub Abp Local Repository Path: " + gitHubAbpLocalRepositoryPath);
+    }
+
+    var gitHubVoloLocalRepositoryPath = commandLineArgs.Options.GetOrNull(Options.GitHubVoloLocalRepositoryPath.Long);
+    if (gitHubVoloLocalRepositoryPath != null)
+    {
+        Logger.LogInformation("GitHub Volo Local Repository Path: " + gitHubVoloLocalRepositoryPath);
+    }
+
+    commandLineArgs.Options.Add(CliConsts.Command, commandLineArgs.Command);
+
+    await _sourceCodeDownloadService.DownloadModuleAsync(
+        commandLineArgs.Target,
+        outputFolder,
+        version,
+        gitHubAbpLocalRepositoryPath,
+        gitHubVoloLocalRepositoryPath,
+        commandLineArgs.Options);
+}
+```
+
+The flow:
+
+1. **Validate target** — `<module-name>` is required, e.g. `Volo.Blogging`.
+2. **Resolve version** — from `-v <version>` or default (`null` → latest).
+3. **Resolve output folder** — see below.
+4. **Capture optional local-repo paths** — when you have ABP / Volo source cloned locally,
+   pass `--abp-path` / `--volo-path` to short-circuit the download and copy from disk.
+5. **Stamp the command name** into the option bag so downstream services know who called
+   them.
+6. **Delegate to `SourceCodeDownloadService.DownloadModuleAsync`** for the actual work.
+
+### Output-folder resolution
+
+```csharp
+private static string GetOutPutFolder(CommandLineArgs commandLineArgs)
+{
+    var outputFolder = commandLineArgs.Options.GetOrNull(
+        Options.OutputFolder.Short, Options.OutputFolder.Long);
+
+    if (outputFolder != null)
+    {
+        if (!Directory.Exists(outputFolder))
+        {
+            Directory.CreateDirectory(outputFolder);
+        }
+        outputFolder = Path.GetFullPath(outputFolder);
+    }
+    else
+    {
+        outputFolder = Directory.GetCurrentDirectory();
+    }
+
+    return outputFolder;
+}
+```
+
+If `-o <folder>` is missing the current working directory is used. Otherwise the directory
+is created on demand and normalized to an absolute path before being handed to the
+download service.
+
+### Options
+
+```csharp
+public static class Options
+{
+    public static class OutputFolder { public const string Short = "o"; public const string Long = "output-folder"; }
+    public static class GitHubAbpLocalRepositoryPath  { public const string Long = "abp-path"; }
+    public static class GitHubVoloLocalRepositoryPath { public const string Long = "volo-path"; }
+    public static class Version { public const string Short = "v"; public const string Long = "version"; }
+    public static class Preview { public const string Long = "preview"; }
+}
+```
+
+### Where source actually comes from
+
+`SourceCodeDownloadService` (in
+`framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/Commands/Services/`) decides between three
+backends based on the module name and the user's credentials:
+
+```mermaid
+flowchart TB
+    A["abp get-source &lt;module&gt;"] --> B{"module name starts with<br/>Volo. (commercial)?"}
+    B -- Yes --> C["Authenticated download from<br/>nuget.abp.io / commercial API"]
+    B -- No  --> D{"--abp-path provided?"}
+    D -- Yes --> E["Copy from local clone"]
+    D -- No  --> F["Download from abp.io public API"]
+    C --> G["Unzip into outputFolder"]
+    E --> G
+    F --> G
+```
+
+The unzipped result is the same folder structure you would find under
+`modules/<module>/` in the upstream monorepo: `src/`, `host/`, `test/`, `*.sln`, ready to
+`dotnet build`.
+
+### Usage
+
+<CodeGroup>
+```bash Latest version into CWD
+abp get-source Volo.Blogging
+```
+
+```bash Specific output folder
+abp get-source Volo.Blogging -o d:\my-project
+```
+
+```bash Pin a version
+abp get-source Volo.Blogging -v 8.3.0
+```
+
+```bash Use local clones
+abp get-source Volo.Blogging --abp-path d:\src\abp --volo-path d:\src\volo
+```
+</CodeGroup>
+
+## `abp clear-download-cache`
+
+```csharp Volo/Abp/Cli/Commands/ClearDownloadCacheCommand.cs
+public class ClearDownloadCacheCommand : IConsoleCommand, ITransientDependency
+{
+    public const string Name = "clear-download-cache";
+
+    public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+    {
+        Logger.LogInformation("Clearing the templates download cache...");
+        foreach (var cacheFile in Directory.GetFiles(CliPaths.TemplateCache, "*.zip"))
+        {
+            Logger.LogInformation($"Deleting {cacheFile}");
+            try
+            {
+                File.Delete(cacheFile);
+            }
+            catch (Exception e)
+            {
+                Logger.LogError(e, $"Could not delete {cacheFile}");
+            }
+        }
+        Logger.LogInformation("Done.");
+        await Task.CompletedTask;
+    }
+}
+```
+
+### What it deletes
+
+`CliPaths.TemplateCache` resolves to a per-user folder, typically:
+
+| OS | Path |
+| --- | --- |
+| Windows | `%USERPROFILE%\.abp\templates\` |
+| Linux | `~/.abp/templates/` |
+| macOS | `~/.abp/templates/` |
+
+Inside that folder the CLI stores one `*.zip` per template-version pair, e.g.
+`app-8.3.0.zip`, `microservice-pro-8.3.0.zip`, `module-8.2.5.zip`. These ZIPs are
+populated by `abp new` and `abp get-source` to avoid hitting `abp.io` on every project
+creation.
+
+### When to run it
+
+- A new release has been published and you want `abp new` to pick the fresh ZIP rather
+  than the cached one with the same version number.
+- A previous download was interrupted and left a corrupt ZIP.
+- The cache has grown large after many version bumps and you want to reclaim disk.
+
+### Error handling
+
+`File.Delete` is wrapped in try/catch per file so that an in-use ZIP (Windows file-lock)
+fails loudly **once** without stopping the rest of the cleanup.
+
+### Usage
+
+```bash
+abp clear-download-cache
+```
+
+There are no options or arguments.
+
+## Why these two are documented together
+
+`get-source` is the producer of cache entries (indirectly, through
+`SourceCodeDownloadService`), and `clear-download-cache` is the cache invalidator. Together
+they give you full control over what is on disk in your `~/.abp/templates/` folder.
+
+If you suspect a "stale source" issue, the canonical fix is:
+
+```bash
+abp clear-download-cache
+abp get-source Volo.Blogging -v 8.3.0
+```
+
+## Related
+
+- [`abp list-modules`](/tooling/cli/list-templates-and-modules) — find the module name to
+  pass to `get-source`.
+- [`abp new`](/framework/cli) — uses the same cache to scaffold projects.
+- [`abp login`](/tooling/cli/login-suite-studio) — required before downloading the
+  commercial modules from `nuget.abp.io`.

@@ -1,0 +1,261 @@
+---
+title: "AbpXxxOptions catalogue"
+sidebarTitle: "Module Options"
+description: "A catalogue of the AbpXxxOptions classes shipped by the ABP framework — what they configure, which assembly they live in, and how they are bound to appsettings.json or Configure<T>(…) calls."
+---
+
+Every cross-cutting concern in ABP is configured by an `IOptions<TOptions>` shaped class whose name follows the pattern `Abp<Subject>Options`. There are **110+** such classes across `framework/src/*`. They are registered by the corresponding `AbpXxxModule.ConfigureServices` method and consumed everywhere via `IOptions<T>` / `IOptionsSnapshot<T>` / `IOptionsMonitor<T>`.
+
+This page is a navigable catalogue: it lists the major options classes by domain, points at the file path inside `framework/src/`, and shows the canonical binding pattern.
+
+## Two binding shapes
+
+There are two ways an `AbpXxxOptions` class is populated:
+
+1. **Code-only** — the consumer calls `Configure<TOptions>(opts => { … })` inside their `AbpModule.ConfigureServices`. Most ABP options classes default to this; they have no `Configure<T>(configuration.GetSection(...))` baked in.
+
+2. **`appsettings.json` section** — the corresponding module reads a named JSON section and calls `Configure<TOptions>(config.GetSection("...."))`. The brokers (`RabbitMq`, `Kafka`, `Redis`) and `ConnectionStrings` work this way. See [Conn Strings](/reference/config/connection-strings) and [appsettings conventions](/reference/config/appsettings-conventions).
+
+```csharp Both flavours
+// Code-only
+Configure<AbpAuditingOptions>(options =>
+{
+    options.IsEnabled = true;
+    options.ApplicationName = "MyApi";
+    options.EntityHistorySelectors.AddAllEntities();
+});
+
+// appsettings.json binding (done automatically by the module)
+Configure<AbpDbConnectionOptions>(configuration);
+Configure<AbpRabbitMqOptions>(opts =>
+    configuration.GetSection("RabbitMQ").Bind(opts));
+```
+
+## Catalogue (by domain)
+
+The full path is relative to `framework/src/`.
+
+### Application bootstrap & DI
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpApplicationCreationOptions` | `Volo.Abp.Core/Volo/Abp/AbpApplicationCreationOptions.cs` | Service-factory selection, plug-in sources, options forwarded to the `IAbpApplication`. |
+| `AbpConfigurationBuilderOptions` | `Volo.Abp.Core/Microsoft/Extensions/Configuration/AbpConfigurationBuilderOptions.cs` | Per-environment `appsettings*.json` discovery, user-secrets, env-var prefixes. |
+| `AbpModuleLifecycleOptions` | `Volo.Abp.Core/Volo/Abp/Modularity/AbpModuleLifecycleOptions.cs` | Ordered list of `IModuleLifecycleContributor` instances. |
+| `AbpVirtualFileSystemOptions` | `Volo.Abp.VirtualFileSystem/Volo/Abp/VirtualFileSystem/AbpVirtualFileSystemOptions.cs` | File providers used for embedded resources. |
+
+### Data access
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpDbConnectionOptions` | `Volo.Abp.Data/Volo/Abp/Data/AbpDbConnectionOptions.cs` | The `ConnectionStrings` dictionary + `Databases` mappings. Bound from configuration. |
+| `AbpDataFilterOptions` | `Volo.Abp.Data/Volo/Abp/Data/AbpDataFilterOptions.cs` | Default-on/off state for `ISoftDelete`, `IMultiTenant`. |
+| `AbpDataSeedOptions` | `Volo.Abp.Data/Volo/Abp/Data/AbpDataSeedOptions.cs` | Ordered list of `IDataSeedContributor`s. |
+| `AbpDbContextOptions` | `Volo.Abp.EntityFrameworkCore/Volo/Abp/EntityFrameworkCore/AbpDbContextOptions.cs` | Per-DbContext `UseSqlServer/UseNpgsql/...` callbacks. |
+| `AbpDbContextRegistrationOptions` | `Volo.Abp.EntityFrameworkCore/.../DependencyInjection/AbpDbContextRegistrationOptions.cs` | Repository / `IDbContextProvider` registration. |
+| `AbpEntityOptions` | `Volo.Abp.EntityFrameworkCore/.../DependencyInjection/AbpEntityOptions.cs` | Per-entity overrides (e.g. default include expressions). |
+| `AbpEfCoreGlobalFilterOptions` | `Volo.Abp.EntityFrameworkCore/.../GlobalFilters/AbpEfCoreGlobalFilterOptions.cs` | Choice between expression filters and DB-function filters. |
+| `AbpModelBuilderConfigurationOptions` | `Volo.Abp.EntityFrameworkCore/.../Modeling/AbpModelBuilderConfigurationOptions.cs` | Schema/table prefix conventions. |
+| `AbpSqliteOptions` | `Volo.Abp.EntityFrameworkCore.Sqlite/Volo/Abp/EntityFrameworkCore/AbpSqliteOptions.cs` | Sqlite-specific defaults (e.g. in-memory mode). |
+| `AbpMongoDbContextOptions` | `Volo.Abp.MongoDB/Volo/Abp/MongoDB/AbpMongoDbContextOptions.cs` | Per-context Mongo client/database wiring. |
+| `AbpMongoDbOptions` | `Volo.Abp.MongoDB/Volo/Abp/MongoDB/AbpMongoDbOptions.cs` | `MongoClientSettings` overrides. |
+| `AbpMongoModelBuilderConfigurationOptions` | `Volo.Abp.MongoDB/Volo/Abp/MongoDB/AbpMongoModelBuilderConfigurationOptions.cs` | Collection naming conventions. |
+| `AbpUnitOfWorkOptions` / `AbpUnitOfWorkDefaultOptions` | `Volo.Abp.Uow/Volo/Abp/Uow/*` | Transaction isolation, default `IsTransactional`, timeout. |
+| `AbpMemoryDbContextRegistrationOptions` | `Volo.Abp.MemoryDb/.../AbpMemoryDbContextRegistrationOptions.cs` | In-memory repository registration. |
+
+### Multi-tenancy
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpMultiTenancyOptions` | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/AbpMultiTenancyOptions.cs` | Master switch (`IsEnabled`) and `DatabaseStyle` (`Single`, `Hybrid`, `MultiDatabase`). |
+| `AbpTenantResolveOptions` | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/AbpTenantResolveOptions.cs` | Ordered list of `ITenantResolveContributor` + fallback tenant. |
+| `AbpDefaultTenantStoreOptions` | `Volo.Abp.MultiTenancy.Abstractions/.../ConfigurationStore/AbpDefaultTenantStoreOptions.cs` | Static tenants for the `DefaultTenantStore`. |
+
+### Auth / Security / Auditing
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpAuditingOptions` | `Volo.Abp.Auditing/Volo/Abp/Auditing/AbpAuditingOptions.cs` | `IsEnabled`, `HideErrors`, `EntityHistorySelectors`, `IgnoredTypes`, `Contributors`. |
+| `AbpSecurityLogOptions` | `Volo.Abp.Security/Volo/Abp/SecurityLog/AbpSecurityLogOptions.cs` | Toggle for `ISecurityLogStore` and identifier scoping. |
+| `AbpClaimsPrincipalFactoryOptions` | `Volo.Abp.Security/Volo/Abp/Security/Claims/AbpClaimsPrincipalFactoryOptions.cs` | `IAbpClaimsPrincipalContributor` chain. |
+| `AbpStringEncryptionOptions` | `Volo.Abp.Security/Volo/Abp/Security/Encryption/AbpStringEncryptionOptions.cs` | Pass-phrase / salt / initialisation vector. Mapped to `StringEncryption` section. |
+| `AbpIdentityClientOptions` | `Volo.Abp.IdentityModel/Volo/Abp/IdentityModel/AbpIdentityClientOptions.cs` | Named `IdentityClientConfiguration` entries used by `IdentityModel.HttpClient` flows. |
+| `AbpSimpleStateCheckerOptions` | `Volo.Abp.Core/Volo/Abp/SimpleStateChecking/AbpSimpleStateCheckerOptions.cs` | `IStateCheckerContributor` chain. |
+
+### Background jobs / workers
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpBackgroundJobOptions` | `Volo.Abp.BackgroundJobs.Abstractions/Volo/Abp/BackgroundJobs/AbpBackgroundJobOptions.cs` | `IsJobExecutionEnabled`, registered job names, retry counts. |
+| `AbpBackgroundJobWorkerOptions` | `Volo.Abp.BackgroundJobs/Volo/Abp/BackgroundJobs/AbpBackgroundJobWorkerOptions.cs` | Worker polling interval / batch size. |
+| `AbpBackgroundWorkerOptions` | `Volo.Abp.BackgroundWorkers/Volo/Abp/BackgroundWorkers/AbpBackgroundWorkerOptions.cs` | Master toggle + workers list. |
+| `AbpHangfireOptions` | `Volo.Abp.HangFire/Volo/Abp/Hangfire/AbpHangfireOptions.cs` | Hangfire server lifecycle. |
+| `AbpHangfirePeriodicBackgroundWorkerAdapterOptions` | `Volo.Abp.BackgroundWorkers.Hangfire/...` | Period scheduling for adapted workers. |
+| `AbpQuartzOptions` | `Volo.Abp.Quartz/Volo/Abp/Quartz/AbpQuartzOptions.cs` | Quartz scheduler properties. |
+| `AbpBackgroundWorkerQuartzOptions` | `Volo.Abp.BackgroundWorkers.Quartz/...` | Quartz adapter selection. |
+| `AbpBackgroundWorkersTickerQOptions` | `Volo.Abp.BackgroundWorkers.TickerQ/...` | TickerQ adapter selection. |
+
+### Eventing / brokers
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpLocalEventBusOptions` | `Volo.Abp.EventBus/Volo/Abp/EventBus/Local/AbpLocalEventBusOptions.cs` | Sync local handler list. |
+| `AbpDistributedEventBusOptions` | `Volo.Abp.EventBus/Volo/Abp/EventBus/Distributed/AbpDistributedEventBusOptions.cs` | Handler `TypeList` + `Outboxes` + `Inboxes` dictionaries. |
+| `AbpEventBusBoxesOptions` | `Volo.Abp.EventBus/.../Distributed/AbpEventBusBoxesOptions.cs` | Outbox/inbox processor timing. |
+| `AbpRabbitMqOptions` | `Volo.Abp.RabbitMQ/Volo/Abp/RabbitMQ/AbpRabbitMqOptions.cs` | Named `RabbitMqConnections`. |
+| `AbpRabbitMqEventBusOptions` | `Volo.Abp.EventBus.RabbitMQ/.../AbpRabbitMqEventBusOptions.cs` | `ConnectionName`, `ClientName`, exchange/queue names. |
+| `AbpKafkaOptions` | `Volo.Abp.Kafka/Volo/Abp/Kafka/AbpKafkaOptions.cs` | `KafkaConnections`, `ConfigureProducer/Consumer/Topic` actions. |
+| `AbpKafkaEventBusOptions` | `Volo.Abp.EventBus.Kafka/.../AbpKafkaEventBusOptions.cs` | Topic name, group id, partition strategy. |
+| `AbpAzureServiceBusOptions` | `Volo.Abp.AzureServiceBus/.../AbpAzureServiceBusOptions.cs` | Service Bus connection strings + sender/receiver options. |
+| `AbpAzureEventBusOptions` | `Volo.Abp.EventBus.Azure/.../AbpAzureEventBusOptions.cs` | Topic/subscription naming. |
+| `AbpDaprEventBusOptions` | `Volo.Abp.EventBus.Dapr/.../AbpDaprEventBusOptions.cs` | Pub/sub component name (default `pubsub`). |
+| `AbpRebusEventBusOptions` | `Volo.Abp.EventBus.Rebus/.../AbpRebusEventBusOptions.cs` | Transport / input-queue / Configure callback. |
+
+### Dapr / distributed locking
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpDaprOptions` | `Volo.Abp.Dapr/Volo/Abp/Dapr/AbpDaprOptions.cs` | `HttpEndpoint`, `GrpcEndpoint`, `DaprApiToken`, `AppApiToken`. |
+| `AbpDistributedLockOptions` | `Volo.Abp.DistributedLocking.Abstractions/.../AbpDistributedLockOptions.cs` | Master switch + key prefix. |
+| `AbpDistributedLockDaprOptions` | `Volo.Abp.DistributedLocking.Dapr/.../AbpDistributedLockDaprOptions.cs` | `StoreName`, `Owner`, `DefaultExpirationTimeout` (2 min default). |
+
+### Caching / hybrid cache
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpDistributedCacheOptions` | `Volo.Abp.Caching/Volo/Abp/Caching/AbpDistributedCacheOptions.cs` | `KeyPrefix`, `GlobalCacheEntryOptions`, `HideErrors`. |
+| `AbpHybridCacheOptions` | `Volo.Abp.Caching/Volo/Abp/Caching/Hybrid/AbpHybridCacheOptions.cs` | L1/L2 boundary settings. |
+
+### HTTP / client / API description
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpHttpClientOptions` | `Volo.Abp.Http.Client/Volo/Abp/Http/Client/AbpHttpClientOptions.cs` | Dynamic-proxy registrations. |
+| `AbpHttpClientBuilderOptions` | `Volo.Abp.Http.Client/.../AbpHttpClientBuilderOptions.cs` | Per-client `IHttpClientBuilder` mutation. |
+| `AbpRemoteServiceOptions` | `Volo.Abp.RemoteServices/.../AbpRemoteServiceOptions.cs` | Named `RemoteServiceConfiguration` (BaseUrl, BasePath). Mapped to `RemoteServices` section. |
+| `AbpApiDescriptionModelOptions` | `Volo.Abp.Http.Abstractions/.../AbpApiDescriptionModelOptions.cs` | Auto-discovery filters for endpoints. |
+
+### JSON / time
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpJsonOptions` | `Volo.Abp.Json.Abstractions/Volo/Abp/Json/AbpJsonOptions.cs` | Default `DateTimeFormat`. |
+| `AbpSystemTextJsonSerializerOptions` | `Volo.Abp.Json.SystemTextJson/.../AbpSystemTextJsonSerializerOptions.cs` | `JsonSerializerOptions` customisation. |
+| `AbpSystemTextJsonSerializerModifiersOptions` | `…/AbpSystemTextJsonSerializerModifiersOptions.cs` | Type-info modifiers (e.g. for proxy classes). |
+| `AbpNewtonsoftJsonSerializerOptions` | `Volo.Abp.Json.Newtonsoft/.../AbpNewtonsoftJsonSerializerOptions.cs` | `JsonSerializerSettings` overrides. |
+| `AbpClockOptions` | `Volo.Abp.Timing/Volo/Abp/Timing/AbpClockOptions.cs` | `Kind` (`Local`/`Utc`/`Unspecified`). |
+| `AbpSequentialGuidGeneratorOptions` | `Volo.Abp.Guids/.../AbpSequentialGuidGeneratorOptions.cs` | Default `DefaultSequentialGuidType` (e.g. `SequentialAtEnd`). |
+
+### Localization
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpLocalizationOptions` | `Volo.Abp.Localization/Volo/Abp/Localization/AbpLocalizationOptions.cs` | `Resources` dictionary, `Languages`, `LanguagesMap`, `DefaultResourceType`. |
+| `AbpRequestLocalizationOptions` | `Volo.Abp.AspNetCore/.../AbpRequestLocalizationOptions.cs` | Wraps `RequestLocalizationOptions` for ABP middleware ordering. |
+| `AbpExceptionLocalizationOptions` | `Volo.Abp.Localization/.../ExceptionHandling/...` | Map exception type → resource. |
+
+### Settings & features (definition stores)
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpSettingOptions` | `Volo.Abp.Settings/Volo/Abp/Settings/AbpSettingOptions.cs` | `Definitions`, `DefinitionProviders` `TypeList`, `ValueProviders` `TypeList`. |
+| `AbpFeatureOptions` | `Volo.Abp.Features/Volo/Abp/Features/AbpFeatureOptions.cs` | `Definitions` `TypeList`, `ValueProviders` `TypeList`. |
+
+See [Static vs Dyn stores](/reference/config/static-vs-dynamic-stores) for the runtime stores that consume these.
+
+### MVC / UI / theming
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpEndpointRouterOptions` | `Volo.Abp.AspNetCore/.../AbpEndpointRouterOptions.cs` | Endpoint conventions added by `UseConfiguredEndpoints`. |
+| `AbpExceptionHandlingOptions` | `Volo.Abp.ExceptionHandling/.../AbpExceptionHandlingOptions.cs` | `SendStackTraceToClients`, `SendExceptionsDetailsToClients`. |
+| `AbpThemingOptions` | `Volo.Abp.AspNetCore.Components.Web.Theming/Theming/AbpThemingOptions.cs` | `DefaultThemeName`, registered `IThemeProvider`s. |
+| `AbpToolbarOptions` (web + components) | `…/AbpToolbarOptions.cs` | Named toolbars + contributors. |
+| `AbpPageToolbarOptions` | `…/PageToolbars/AbpPageToolbarOptions.cs` | Per-Razor-page extra items. |
+| `AbpDatePickerOptions` | `…/TagHelpers/Form/DatePicker/AbpDatePickerOptions.cs` | Date-picker defaults. |
+| `AbpErrorPageOptions` | `…/AbpErrorPageOptions.cs` | Error-page URL pattern. |
+| `AbpNavigationOptions` | `Volo.Abp.UI.Navigation/.../AbpNavigationOptions.cs` | Registered `INavigationProvider` list. |
+| `AbpLayoutHookOptions` | `Volo.Abp.UI/.../LayoutHooks/AbpLayoutHookOptions.cs` | Layout-hook views per `LayoutHookName`. |
+
+### AI / Semantic Kernel
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpAIOptions` | `Volo.Abp.AI.Abstractions/Volo/Abp/AI/AbpAIOptions.cs` | Default provider name + per-provider keys. |
+| `AbpAIWorkspaceOptions` | `Volo.Abp.AI/Volo/Abp/AI/AbpAIWorkspaceOptions.cs` | Workspace-level prompts and `IAIWorkspaceContributor`s. |
+
+### Mail / SMS
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpMailKitOptions` | `Volo.Abp.MailKit/Volo/Abp/MailKit/AbpMailKitOptions.cs` | SMTP timeouts. |
+| `AbpAliyunSmsOptions` | `Volo.Abp.Sms.Aliyun/.../AbpAliyunSmsOptions.cs` | Aliyun access key, sign name, template id. |
+| `AbpTencentCloudSmsOptions` | `Volo.Abp.Sms.TencentCloud/.../AbpTencentCloudSmsOptions.cs` | TencentCloud secret id/key, app id. |
+
+### Validation / mapping
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpValidationOptions` | `Volo.Abp.Validation/Volo/Abp/Validation/AbpValidationOptions.cs` | `Validators` `TypeList`, `IgnoredTypes`. |
+| `AbpAutoMapperOptions` | `Volo.Abp.AutoMapper/.../AbpAutoMapperOptions.cs` | Configurator delegates. |
+
+### CLI
+
+| Class | Path | Configures |
+| --- | --- | --- |
+| `AbpCliOptions` | `Volo.Abp.Cli.Core/Volo/Abp/Cli/AbpCliOptions.cs` | Registered command names and console plug-ins. |
+| `AbpCommandLineOptions` | `Volo.Abp.Cli.Core/.../Args/AbpCommandLineOptions.cs` | Short/long option metadata. |
+| `AbpCliServiceProxyOptions` | `Volo.Abp.Cli.Core/.../ServiceProxying/AbpCliServiceProxyOptions.cs` | Proxy generator pipeline. |
+
+## Anatomy of an options class
+
+ABP follows a strict pattern. Take `AbpAuditingOptions`:
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/AbpAuditingOptions.cs (excerpt)
+public class AbpAuditingOptions
+{
+    /// <summary>Default: true.</summary>
+    public bool HideErrors { get; set; }
+
+    /// <summary>Default: true.</summary>
+    public bool IsEnabled { get; set; }
+
+    /// <summary>Default: null.</summary>
+    public string? ApplicationName { get; set; }
+
+    /// <summary>Default: true.</summary>
+    public bool IsEnabledForAnonymousUsers { get; set; }
+
+    /// <summary>Default: true.</summary>
+    public bool AlwaysLogOnException { get; set; }
+    // …
+}
+```
+
+Patterns you'll see repeated:
+
+- **`TypeList<T>`** for ordered, pluggable contributor lists (`AbpClaimsPrincipalFactoryOptions.Contributors`).
+- **`Dictionary<TKey, TValue>`** with custom key-value classes for named registrations (`RabbitMqConnections`, `KafkaConnections`).
+- **`Action<…>` delegates** for late-binding native client config (`AbpKafkaOptions.ConfigureProducer`).
+- **Auto-derived defaults** via `Func<Type, string>` (`AbpBackgroundJobOptions.GetBackgroundJobName`).
+
+## Binding flow
+
+```mermaid
+flowchart LR
+  A["appsettings.json<br/>+ env + secrets"] --> B["IConfiguration"]
+  B --> C["AbpXxxModule.PreConfigureServices /<br/>ConfigureServices"]
+  C --> D["Configure&lt;AbpXxxOptions&gt;(...)"]
+  D --> E["IOptions / IOptionsSnapshot / IOptionsMonitor"]
+  E --> F["Injected into ABP services<br/>(e.g. AuditingInterceptor)"]
+```
+
+Most options are bound during `ConfigureServices` of the module that owns them; a handful (e.g. `AbpDbConnectionOptions`) are bound by **every** application module by convention so the section is always picked up.
+
+## Related references
+
+- [appsettings conventions](/reference/config/appsettings-conventions) — which sections are bound to which options.
+- [Connection strings](/reference/config/connection-strings) — `AbpDbConnectionOptions` in depth.
+- [Static vs Dyn stores](/reference/config/static-vs-dynamic-stores) — runtime stores layered on top of `AbpSettingOptions` and `AbpFeatureOptions`.
+- [DB Providers](/reference/integrations/database-providers) — the EF/Mongo options families end-to-end.
+- [Brokers](/reference/integrations/message-brokers) — RabbitMQ/Kafka/Azure SB/Dapr options.

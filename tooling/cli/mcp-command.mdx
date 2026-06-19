@@ -1,0 +1,311 @@
+---
+title: "abp mcp — Model Context Protocol server"
+sidebarTitle: "mcp"
+description: "The McpCommand runs a local Model Context Protocol server for AI tools (Claude, Cursor, Continue) backed by ABP.IO. Validates license + organization, performs a server health check, then dispatches to McpServerService."
+---
+
+## Why an MCP command
+
+[Model Context Protocol](https://modelcontextprotocol.io/) is Anthropic's open standard
+for letting LLMs call out to local tools. `abp mcp` exposes the **ABP tooling surface** —
+template generation, module info, version queries, license-aware commercial endpoints — to
+any MCP-compatible client (Claude Desktop, Cursor, Continue, etc.).
+
+It is the only CLI command that requires **both** a valid login **and** an active license.
+
+| Aspect | Value |
+| --- | --- |
+| Command name | `mcp` |
+| Class | `Volo.Abp.Cli.Commands.McpCommand` |
+| Sub-target | `get-config` (print client JSON only) |
+| Telemetry activity | `ActivityNameConsts.AbpCliCommandsMcp` |
+| License check | `IApiKeyService.GetApiKeyOrNullAsync()` + expiry validation |
+
+## Class shape
+
+```csharp Volo/Abp/Cli/Commands/McpCommand.cs
+public class McpCommand : IConsoleCommand, ITransientDependency
+{
+    private const string LogSource = nameof(McpCommand);
+    public const string Name = "mcp";
+
+    private readonly AuthService _authService;
+    private readonly IApiKeyService _apiKeyService;
+    private readonly McpServerService _mcpServerService;
+    private readonly McpHttpClientService _mcpHttpClient;
+    private readonly IMcpLogger _mcpLogger;
+    private readonly ITelemetryService _telemetryService;
+
+    public ILogger<McpCommand> Logger { get; set; }
+
+    public McpCommand(
+        IApiKeyService apiKeyService,
+        AuthService authService,
+        McpServerService mcpServerService,
+        McpHttpClientService mcpHttpClient,
+        IMcpLogger mcpLogger,
+        ITelemetryService telemetryService)
+    {
+        _apiKeyService = apiKeyService;
+        _authService = authService;
+        _mcpServerService = mcpServerService;
+        _mcpHttpClient = mcpHttpClient;
+        _mcpLogger = mcpLogger;
+        _telemetryService = telemetryService;
+        Logger = NullLogger<McpCommand>.Instance;
+    }
+}
+```
+
+Six collaborators, each with a tightly scoped responsibility:
+
+- `AuthService` — same login-info fetcher used by `abp suite`.
+- `IApiKeyService` — resolves the user's commercial license key and its expiry.
+- `McpServerService` — the actual MCP server loop. Reads tool definitions from `abp.io`
+  and exposes them over stdio per the MCP spec.
+- `McpHttpClientService` — wraps the `abp.io` MCP backend endpoints, including the health
+  endpoint used before startup.
+- `IMcpLogger` — a structured logger that writes to stderr only, because stdout is owned
+  by the MCP framed-JSON protocol.
+- `ITelemetryService` — opt-in anonymous telemetry.
+
+## Execution flow
+
+```csharp
+public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+{
+    await ValidateLicenseAsync();
+
+    var option = commandLineArgs.Target;
+
+    if (!string.IsNullOrEmpty(option) && option.Equals("get-config", StringComparison.OrdinalIgnoreCase))
+    {
+        await PrintConfigurationAsync();
+        return;
+    }
+
+    await using var _ = _telemetryService.TrackActivityAsync(ActivityNameConsts.AbpCliCommandsMcp);
+
+    // Check server health before starting - fail if not reachable
+    _mcpLogger.Info(LogSource, "Checking ABP.IO MCP Server connection...");
+    var isHealthy = await _mcpHttpClient.CheckServerHealthAsync();
+
+    if (!isHealthy)
+    {
+        throw new CliUsageException(
+            "Could not connect to ABP.IO MCP Server. " +
+            "The MCP server requires a connection to fetch tool definitions. " +
+            "Please check your internet connection and try again.");
+    }
+
+    _mcpLogger.Info(LogSource, "Starting ABP MCP Server...");
+
+    var cts = new CancellationTokenSource();
+
+    ConsoleCancelEventHandler cancelHandler = (sender, e) =>
+    {
+        e.Cancel = true;
+        _mcpLogger.Info(LogSource, "Shutting down ABP MCP Server...");
+
+        try { cts.Cancel(); }
+        catch (ObjectDisposedException) { /* CTS already disposed */ }
+    };
+
+    Console.CancelKeyPress += cancelHandler;
+
+    try
+    {
+        await _mcpServerService.RunAsync(cts.Token);
+    }
+    catch (OperationCanceledException) { /* Expected when Ctrl+C is pressed */ }
+    catch (Exception ex)
+    {
+        _mcpLogger.Error(LogSource, "Error running MCP server", ex);
+        throw;
+    }
+    finally
+    {
+        Console.CancelKeyPress -= cancelHandler;
+        cts.Dispose();
+    }
+}
+```
+
+```mermaid
+flowchart TB
+    A["abp mcp"] --> B["ValidateLicenseAsync"]
+    B --> C{"Target == get-config?"}
+    C -- Yes --> D["PrintConfigurationAsync"]
+    C -- No --> E["McpHttpClientService.CheckServerHealthAsync"]
+    E --> F{Healthy?}
+    F -- No --> X["CliUsageException"]
+    F -- Yes --> G["McpServerService.RunAsync(ct)"]
+    G --> H{"Ctrl+C?"}
+    H -- Yes --> I["Graceful shutdown"]
+```
+
+### License gate
+
+```csharp
+private async Task ValidateLicenseAsync()
+{
+    var loginInfo = await _authService.GetLoginInfoAsync();
+
+    if (string.IsNullOrEmpty(loginInfo?.Organization))
+    {
+        throw new CliUsageException("Please log in with your account!");
+    }
+
+    var licenseResult = await _apiKeyService.GetApiKeyOrNullAsync();
+
+    if (licenseResult == null || !licenseResult.HasActiveLicense)
+    {
+        var errorMessage = licenseResult?.ErrorMessage ?? "No active license found.";
+        throw new CliUsageException(errorMessage);
+    }
+
+    if (licenseResult.LicenseEndTime.HasValue && licenseResult.LicenseEndTime.Value < DateTime.UtcNow)
+    {
+        throw new CliUsageException("Your license has expired. Please renew your license to use the MCP server.");
+    }
+}
+```
+
+Three explicit failures:
+
+1. Not logged in (`loginInfo?.Organization` empty).
+2. No active license attached to the organization.
+3. License expired.
+
+There is no fallback "free tier" — `abp mcp` is gated behind the commercial subscription.
+
+### Graceful shutdown
+
+The command registers a `Console.CancelKeyPress` handler that swallows the Ctrl+C, cancels
+the `CancellationTokenSource` it passed to `McpServerService.RunAsync`, and lets the
+server unwind cleanly. The handler is detached in `finally` so a second Ctrl+C will
+terminate the process as usual.
+
+## `abp mcp get-config`
+
+The `get-config` sub-target prints a ready-to-paste JSON snippet for MCP clients.
+
+```csharp
+private Task PrintConfigurationAsync()
+{
+    var config = new McpClientConfiguration
+    {
+        McpServers = new Dictionary<string, McpServerConfig>
+        {
+            ["abp"] = new McpServerConfig
+            {
+                Command = "abp",
+                Args = new List<string> { "mcp" },
+                Env = new Dictionary<string, string>()
+            }
+        }
+    };
+
+    var json = JsonSerializer.Serialize(config, new JsonSerializerOptions
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    });
+
+    Console.WriteLine(json);
+
+    return Task.CompletedTask;
+}
+```
+
+Output:
+
+```json
+{
+  "mcpServers": {
+    "abp": {
+      "command": "abp",
+      "args": [ "mcp" ],
+      "env": {}
+    }
+  }
+}
+```
+
+This is precisely the shape Claude Desktop expects in `claude_desktop_config.json` and
+Cursor expects in `~/.cursor/mcp.json`.
+
+## Usage
+
+<CodeGroup>
+```bash Run the local MCP server
+abp mcp
+```
+
+```bash Print MCP client config for AI tools
+abp mcp get-config
+```
+</CodeGroup>
+
+The `get-config` form **does not start a server** — it just prints. License validation
+still runs first, however.
+
+## Setting up an MCP client
+
+1. `abp login <user>` if not already signed in.
+2. Confirm an active license: `abp mcp get-config` should succeed (no error before the JSON
+   is printed).
+3. Paste the JSON into the relevant client config file.
+4. Restart the AI tool — it will spawn `abp mcp` as a subprocess on first tool invocation.
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant C as Claude / Cursor
+    participant M as abp mcp (subprocess)
+    participant API as abp.io MCP backend
+
+    U->>C: "Generate a CRUD page for Book"
+    C->>M: spawn "abp mcp" (stdio)
+    M->>API: GET /mcp/health
+    API-->>M: 200 OK
+    M->>API: fetch tool definitions
+    API-->>M: tools.json
+    C->>M: tools/list
+    M-->>C: list of tools
+    C->>M: tools/call generate_crud_page {entity}
+    M->>API: dispatch
+    API-->>M: result
+    M-->>C: framed JSON response
+    C-->>U: explanation + file diffs
+```
+
+## Failure messages
+
+<AccordionGroup>
+<Accordion title='"Please log in with your account!"'>
+You either ran `abp logout`, never ran `abp login`, or the organization on your token is
+empty. Run `abp login <user> -o <org>`.
+</Accordion>
+
+<Accordion title='"No active license found." / custom error'>
+`IApiKeyService.GetApiKeyOrNullAsync()` could not find an active license for your account.
+Surface message comes from the backend.
+</Accordion>
+
+<Accordion title='"Your license has expired."'>
+`LicenseEndTime < UtcNow`. Renew at `commercial.abp.io` and re-login.
+</Accordion>
+
+<Accordion title='"Could not connect to ABP.IO MCP Server."'>
+The pre-flight `CheckServerHealthAsync()` failed. Either you are offline or the backend is
+down. The MCP server cannot start without fetching tool definitions, so it bails early.
+</Accordion>
+</AccordionGroup>
+
+## Related
+
+- [`abp login` / `login-info` / `logout`](/tooling/cli/login-suite-studio) — the auth
+  state that `abp mcp` consumes.
+- [`abp suite`](/tooling/cli/login-suite-studio) — same license model; complementary
+  workflow for GUI-driven CRUD generation.

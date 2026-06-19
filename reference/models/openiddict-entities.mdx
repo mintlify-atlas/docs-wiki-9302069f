@@ -1,0 +1,191 @@
+---
+title: "OpenIddict entities"
+sidebarTitle: "OpenIddict entities"
+description: "Reference for the four ABP OpenIddict aggregate roots — OpenIddictApplication, OpenIddictAuthorization, OpenIddictScope and OpenIddictToken — and the ABP store/manager wiring on top of openiddict-core."
+icon: "key"
+keywords:
+  - "OpenIddictApplication"
+  - "OpenIddictAuthorization"
+  - "OpenIddictScope"
+  - "OpenIddictToken"
+  - "AbpApplicationManager"
+  - "AbpAuthorizationManager"
+  - "AbpScopeManager"
+  - "AbpTokenManager"
+  - "TokenCleanupService"
+---
+
+`Volo.Abp.OpenIddict.Domain` wraps the [openiddict-core](https://github.com/openiddict/openiddict-core) data model in ABP aggregate roots so the OAuth 2.0 / OpenID Connect server can be administered with the same repositories, multi-tenant filters and audit pipeline as the rest of an ABP solution.
+
+Sources: [`modules/openiddict/src/Volo.Abp.OpenIddict.Domain/Volo/Abp/OpenIddict/`](https://github.com/abpframework/abp/tree/dev/modules/openiddict/src/Volo.Abp.OpenIddict.Domain/Volo/Abp/OpenIddict).
+
+## Aggregate map
+
+```mermaid
+flowchart LR
+    A[OpenIddictApplication] -- 0..* --> Z[OpenIddictAuthorization]
+    A -- 0..* --> T[OpenIddictToken]
+    Z -- 0..* --> T
+    S[OpenIddictScope]
+```
+
+Every aggregate is keyed by `Guid Id`. Applications and Scopes are **full-audited**; Authorizations and Tokens are lightweight `AggregateRoot<Guid>` records because they are written at high volume by the token endpoint and pruned by `TokenCleanupService`.
+
+## `OpenIddictApplication`
+
+[`Applications/OpenIddictApplication.cs`](https://github.com/abpframework/abp/blob/dev/modules/openiddict/src/Volo.Abp.OpenIddict.Domain/Volo/Abp/OpenIddict/Applications/OpenIddictApplication.cs):
+
+```csharp
+public class OpenIddictApplication : FullAuditedAggregateRoot<Guid>
+```
+
+Stores OAuth/OIDC client registrations. All free-form string properties hold JSON serialised by `AbpApplicationManager` / `AbpOpenIddictApplicationStore`.
+
+| Property | Type | Purpose |
+| --- | --- | --- |
+| `ApplicationType` | `string` | `"web"` or `"native"` (FAPI). |
+| `ClientId` | `string` | OAuth `client_id`. Unique. |
+| `ClientSecret` | `string` | Hashed / encrypted by the active password hasher. |
+| `ClientType` | `string` | `"confidential"` or `"public"`. |
+| `ConsentType` | `string` | `"explicit"`, `"implicit"`, `"external"`, `"systematic"`. |
+| `DisplayName` / `DisplayNames` | `string` / `string` | Default + JSON of culture→name. |
+| `JsonWebKeySet` | `string` | Inline JWKS for private-key JWT auth. |
+| `Permissions` | `string` | JSON array of OAuth permissions (`Endpoints.Token`, `Scopes.OpenId`, …). |
+| `PostLogoutRedirectUris` | `string` | JSON array. |
+| `Properties` | `string` | Free-form JSON bag (used by openiddict for misc settings). |
+| `RedirectUris` | `string` | JSON array. |
+| `Requirements` | `string` | JSON array (`Features.ProofKeyForCodeExchange`, …). |
+| `Settings` | `string` | JSON object with custom token lifetimes per response type. |
+| `FrontChannelLogoutUri` | `string` | OIDC RP-Initiated logout. |
+| `ClientUri` | `string` | Homepage shown on consent screens. |
+| `LogoUri` | `string` | Shown on consent screens. |
+
+`AbpApplicationManager` is the application-facing API; it inherits from openiddict's `OpenIddictApplicationManager<TApplication>` and adds ABP-specific helpers (`SetLogoUriAsync`, `SetClientUriAsync`).
+
+## `OpenIddictAuthorization`
+
+[`Authorizations/OpenIddictAuthorization.cs`](https://github.com/abpframework/abp/blob/dev/modules/openiddict/src/Volo.Abp.OpenIddict.Domain/Volo/Abp/OpenIddict/Authorizations/OpenIddictAuthorization.cs):
+
+```csharp
+public class OpenIddictAuthorization : AggregateRoot<Guid>
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `ApplicationId` | `Guid?` | FK to `OpenIddictApplication.Id`. |
+| `CreationDate` | `DateTime?` | `[DisableDateTimeNormalization]` — stored verbatim. |
+| `Properties` | `string` | JSON bag. |
+| `Scopes` | `string` | JSON array of granted scope names. |
+| `Status` | `string` | `"valid"`, `"revoked"`, `"redeemed"`. |
+| `Subject` | `string` | OIDC `sub` claim (usually the user id, but can be a client). |
+| `Type` | `string` | `"permanent"` or `"ad-hoc"`. |
+
+Authorisations represent a persisted consent or refresh-token-eligible session. They are linked 1..* with `OpenIddictToken`.
+
+## `OpenIddictScope`
+
+[`Scopes/OpenIddictScope.cs`](https://github.com/abpframework/abp/blob/dev/modules/openiddict/src/Volo.Abp.OpenIddict.Domain/Volo/Abp/OpenIddict/Scopes/OpenIddictScope.cs):
+
+```csharp
+public class OpenIddictScope : FullAuditedAggregateRoot<Guid>
+```
+
+| Property | Type |
+| --- | --- |
+| `Description` / `Descriptions` | `string` / `string` (JSON culture map) |
+| `DisplayName` / `DisplayNames` | `string` / `string` |
+| `Name` | `string` — unique scope name (`profile`, `email`, `MyApi`). |
+| `Properties` | `string` (JSON) |
+| `Resources` | `string` (JSON array of `aud` values mapped to the scope) |
+
+## `OpenIddictToken`
+
+[`Tokens/OpenIddictToken.cs`](https://github.com/abpframework/abp/blob/dev/modules/openiddict/src/Volo.Abp.OpenIddict.Domain/Volo/Abp/OpenIddict/Tokens/OpenIddictToken.cs):
+
+```csharp
+public class OpenIddictToken : AggregateRoot<Guid>
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `ApplicationId` | `Guid?` | FK to `OpenIddictApplication`. |
+| `AuthorizationId` | `Guid?` | FK to `OpenIddictAuthorization`. |
+| `CreationDate` / `ExpirationDate` / `RedemptionDate` | `DateTime?` | `[DisableDateTimeNormalization]`. |
+| `Payload` | `string` | Reference-token only; encrypted token body. |
+| `Properties` | `string` | JSON bag. |
+| `ReferenceId` | `string` | Hashed reference id (lookup column). |
+| `Status` | `string` | `"valid"`, `"revoked"`, `"redeemed"`, `"inactive"`. |
+| `Subject` | `string` | `sub`. |
+| `Type` | `string` | `"access_token"`, `"id_token"`, `"refresh_token"`, `"device_code"`, `"user_code"`. |
+
+Pruning is handled by [`TokenCleanupService`](https://github.com/abpframework/abp/blob/dev/modules/openiddict/src/Volo.Abp.OpenIddict.Domain/Volo/Abp/OpenIddict/Tokens/TokenCleanupService.cs) which is invoked on the schedule defined by `TokenCleanupOptions.CleanupPeriod` from the `TokenCleanupBackgroundWorker`.
+
+## ABP stores and managers
+
+ABP wires three layers between openiddict-core and the database:
+
+```mermaid
+flowchart TB
+    Manager[AbpApplicationManager / AbpAuthorizationManager / AbpScopeManager / AbpTokenManager] --> Store
+    Store[AbpOpenIddictApplicationStore<br/>AbpOpenIddictAuthorizationStore<br/>AbpOpenIddictScopeStore<br/>AbpOpenIddictTokenStore] --> Repo
+    Repo[IOpenIddict*Repository] --> EF[(EF Core / MongoDB)]
+    Store -. cache .-> Cache[AbpOpenIddict*Cache : IDistributedCache]
+```
+
+| Component | File |
+| --- | --- |
+| `AbpApplicationManager` | `Applications/AbpApplicationManager.cs` |
+| `AbpAuthorizationManager` | `Authorizations/AbpAuthorizationManager.cs` |
+| `AbpScopeManager` | `Scopes/AbpScopeManager.cs` |
+| `AbpTokenManager` | `Tokens/AbpTokenManager.cs` |
+| `AbpOpenIddictStoreBase` (shared) | `AbpOpenIddictStoreBase.cs` |
+| `AbpOpenIddictCacheBase` (shared) | `AbpOpenIddictCacheBase.cs` |
+| `AbpOpenIddictIdentifierConverter` | `AbpOpenIddictIdentifierConverter.cs` — translates between `string` ids (openiddict surface) and `Guid` (ABP aggregates). |
+
+`AbpOpenIddictStoreOptions` exposes `RevokeOpenIddictTokenOnFailedAuthorization` and other knobs.
+
+## Model DTOs
+
+For each aggregate the module ships a corresponding **model class** that openiddict-core consumes:
+
+| Aggregate | Model | Purpose |
+| --- | --- | --- |
+| `OpenIddictApplication` | `OpenIddictApplicationModel` | Surface returned by `AbpOpenIddictApplicationStore.InstantiateAsync`. |
+| `OpenIddictAuthorization` | `OpenIddictAuthorizationModel` | |
+| `OpenIddictScope` | `OpenIddictScopeModel` | |
+| `OpenIddictToken` | `OpenIddictTokenModel` | |
+
+Extension classes (`OpenIddictApplicationExtensions`, …) provide the bidirectional `ToEntity()` / `ToModel()` mappers used by the stores.
+
+## EF Core mapping conventions
+
+| Class | SQL table | Notes |
+| --- | --- | --- |
+| `OpenIddictApplication` | `AbpOpenIddictApplications` | Unique on `ClientId`. |
+| `OpenIddictAuthorization` | `AbpOpenIddictAuthorizations` | Indexed by `(ApplicationId, Status, Subject, Type)`. |
+| `OpenIddictScope` | `AbpOpenIddictScopes` | Unique on `Name`. |
+| `OpenIddictToken` | `AbpOpenIddictTokens` | Unique on `ReferenceId`; indexed by `(ApplicationId, Status, Subject, Type)`. |
+
+Connection-string prefix defaults to the `AbpOpenIddict` constant defined in [`AbpOpenIddictDbProperties.cs`](https://github.com/abpframework/abp/blob/dev/modules/openiddict/src/Volo.Abp.OpenIddict.Domain/Volo/Abp/OpenIddict/AbpOpenIddictDbProperties.cs).
+
+## Background workers
+
+[`TokenCleanupBackgroundWorker`](https://github.com/abpframework/abp/blob/dev/modules/openiddict/src/Volo.Abp.OpenIddict.Domain/Volo/Abp/OpenIddict/Tokens/TokenCleanupBackgroundWorker.cs) periodically calls `TokenCleanupService.PruneAsync` which:
+
+1. Deletes expired `OpenIddictToken` rows.
+2. Deletes `OpenIddictAuthorization` rows whose tokens have all been pruned.
+
+The worker is registered with `AbpBackgroundWorkerOptions` via `AbpOpenIddictDomainModule`.
+
+## Data seeding
+
+`OpenIddictDataSeedContributorBase` is the recommended base class for an application-level data seeder that creates the standard scopes (`openid`, `profile`, `roles`) and the platform-specific applications. See solution templates under [`templates/app/`](https://github.com/abpframework/abp/tree/dev/templates/app) for full examples — the `*OpenIddictDataSeedContributor.cs` shipped with each template inherits from it.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Entities & aggregates" icon="cube" href="./entities-and-aggregates" />
+  <Card title="Identity entities" icon="user-shield" href="./identity-entities" />
+  <Card title="Legacy IdentityServer entities" icon="clock-rotate-left" href="./identityserver-entities" />
+  <Card title="Account endpoints" icon="lock" href="../api/account-endpoints" />
+</CardGroup>

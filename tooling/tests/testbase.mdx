@@ -1,0 +1,400 @@
+---
+title: "Volo.Abp.TestBase — Integrated Test Host for ABP Modules"
+sidebarTitle: "TestBase"
+description: "AbpIntegratedTest<TStartupModule>, AbpAsyncIntegratedTest, AbpTestBaseModule, the AbpTestBaseWithServiceProvider helpers, and the AbpTestBase fixture conventions (Shouldly extensions, ICanLogOnObject, TestCounter) shipped under framework/test/AbpTestBase."
+---
+
+## Purpose
+
+`Volo.Abp.TestBase` is the headless fixture that boots an ABP application **without** any
+ASP.NET Core pipeline. You give it a `TStartupModule`, it builds a `ServiceCollection`,
+runs `AddApplication<TModule>` (the same call your `Program.cs` makes), creates a scope, and
+exposes `ServiceProvider` so individual tests can resolve services exactly as they would at
+runtime.
+
+Two flavours ship in the same package:
+
+| Type | Lifecycle hook | Use for |
+| --- | --- | --- |
+| `AbpIntegratedTest<TStartupModule>` | Synchronous constructor + `Dispose` | xUnit fixtures where async init isn't needed. |
+| `AbpAsyncIntegratedTest<TStartupModule>` | `InitializeAsync` / `DisposeAsync` (xUnit's `IAsyncLifetime`) | Tests that need async module init or DB seeding. |
+
+The companion project [`framework/test/AbpTestBase`](https://github.com/abpframework/abp/tree/dev/framework/test/AbpTestBase)
+adds Shouldly helpers and the `ICanLogOnObject` marker but does **not** ship as a NuGet —
+it's referenced as a project by every ABP test assembly.
+
+<Info>
+  All sources live in
+  [`framework/src/Volo.Abp.TestBase/Volo/Abp/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.TestBase/Volo/Abp).
+  The csproj multi-targets `netstandard2.0;netstandard2.1;net8.0;net9.0;net10.0` so older
+  module test projects can still consume it.
+</Info>
+
+## `AbpTestBaseModule`
+
+The module declaration is intentionally empty — it exists so consumers can `[DependsOn]` it
+to compose a test-specific module chain without dragging Autofac or ASP.NET Core in.
+
+```csharp Volo/Abp/AbpTestBaseModule.cs
+using Volo.Abp.Modularity;
+
+namespace Volo.Abp;
+
+public class AbpTestBaseModule : AbpModule
+{
+
+}
+```
+
+Typical use in a test host module:
+
+```csharp
+[DependsOn(
+    typeof(MyDomainModule),
+    typeof(AbpAutofacModule),       // bring real Autofac so interceptors work
+    typeof(AbpTestBaseModule)       // marker for "this graph is for tests"
+)]
+public class MyDomainTestModule : AbpModule { /* register fakes / in-memory DB */ }
+```
+
+## `AbpTestBaseWithServiceProvider` — the resolver mixin
+
+Both `AbpIntegratedTest` and the ASP.NET Core variants inherit from this small base class so
+test methods get terse `GetRequiredService<T>()` / `GetService<T>()` accessors instead of
+calling into `ServiceProvider` every line.
+
+```csharp Volo/Abp/AbpTestBaseWithServiceProvider.cs
+public abstract class AbpTestBaseWithServiceProvider
+{
+    protected IServiceProvider ServiceProvider { get; set; } = default!;
+
+    protected virtual T? GetService<T>() => ServiceProvider.GetService<T>();
+
+    protected virtual T GetRequiredService<T>() where T : notnull
+        => ServiceProvider.GetRequiredService<T>();
+
+    protected virtual T? GetKeyedServices<T>(object? serviceKey)
+        => ServiceProvider.GetKeyedService<T>(serviceKey);
+
+    protected virtual T GetRequiredKeyedService<T>(object? serviceKey) where T : notnull
+        => ServiceProvider.GetRequiredKeyedService<T>(serviceKey);
+}
+```
+
+The keyed-service overloads land on .NET 8+ — the package still multi-targets
+`netstandard2.0`, so be aware these will throw at runtime under .NET Framework consumers.
+
+## `AbpIntegratedTest<TStartupModule>`
+
+This is the synchronous workhorse. Its constructor runs the full ABP startup pipeline once
+per test fixture instance.
+
+```csharp Volo/Abp/Testing/AbpIntegratedTest.cs
+public abstract class AbpIntegratedTest<TStartupModule>
+    : AbpTestBaseWithServiceProvider, IDisposable
+    where TStartupModule : IAbpModule
+{
+    protected IAbpApplication Application { get; }
+    protected IServiceProvider RootServiceProvider { get; }
+    protected IServiceScope TestServiceScope { get; }
+
+    protected AbpIntegratedTest()
+    {
+        var services = CreateServiceCollection();
+
+        BeforeAddApplication(services);
+
+        var application = services.AddApplication<TStartupModule>(SetAbpApplicationCreationOptions);
+        Application = application;
+
+        AfterAddApplication(services);
+
+        RootServiceProvider = CreateServiceProvider(services);
+        TestServiceScope = RootServiceProvider.CreateScope();
+
+        application.Initialize(TestServiceScope.ServiceProvider);
+        ServiceProvider = Application.ServiceProvider;
+
+        AfterInitialize();
+    }
+    // ...
+}
+```
+
+### Lifecycle hooks
+
+Each hook is `virtual` and `protected`, so a derived fixture can splice in setup at any
+phase without forking the constructor:
+
+| Hook | Phase | What you typically do |
+| --- | --- | --- |
+| `CreateServiceCollection()` | Before anything | Pre-seed `IServiceCollection` (rare). |
+| `BeforeAddApplication(IServiceCollection)` | Before `AddApplication<TModule>` | Swap a real service for a fake. Important: registrations placed here are visible to the **module** during `ConfigureServices`. |
+| `SetAbpApplicationCreationOptions(AbpApplicationCreationOptions)` | While constructing the application | Set `PlugInSources`, override `EnvironmentName`, mute conventional registrars. |
+| `AfterAddApplication(IServiceCollection)` | Right after `AddApplication` | Last chance to mutate registrations before the provider is built — anything you replace here wins because ABP modules have already run. |
+| `CreateServiceProvider(IServiceCollection)` | Provider build | Defaults to `services.BuildServiceProviderFromFactory()` so Autofac (when referenced) takes over. |
+| `AfterInitialize()` | After `Initialize` returns | Resolve required services and stash them on fixture fields. |
+
+The base `Dispose` is symmetric — it shuts the application down, disposes the scope, then
+disposes the root provider:
+
+```csharp
+public virtual void Dispose()
+{
+    Application.Shutdown();
+    TestServiceScope.Dispose();
+    if (RootServiceProvider is IDisposable disposable)
+    {
+        disposable.Dispose();
+    }
+    Application.Dispose();
+}
+```
+
+### Minimal xUnit fixture
+
+```csharp
+public class IdentityServiceTests : AbpIntegratedTest<MyDomainTestModule>
+{
+    private readonly IIdentityUserAppService _users;
+
+    public IdentityServiceTests()
+    {
+        _users = GetRequiredService<IIdentityUserAppService>();
+    }
+
+    [Fact]
+    public async Task Should_Create_User()
+    {
+        var dto = await _users.CreateAsync(new IdentityUserCreateDto { /* ... */ });
+        dto.UserName.ShouldBe("alice");
+    }
+}
+```
+
+xUnit instantiates `IdentityServiceTests` per test method by default, so the ABP application
+is built **and torn down** for every `[Fact]`. If that's too slow, hoist the fixture into a
+class-level `IClassFixture<>` or share it via a `CollectionDefinition`. ABP's own tests do
+not — they accept the cost in exchange for hard isolation.
+
+## `AbpAsyncIntegratedTest<TStartupModule>` — the async sibling
+
+Same shape, but the lifecycle is split between `InitializeAsync` and `DisposeAsync` so xUnit
+v2's `IAsyncLifetime` can drive it.
+
+```csharp Volo/Abp/Testing/AbpAsyncIntegratedTest.cs
+public virtual async Task InitializeAsync()
+{
+    var services = await CreateServiceCollectionAsync();
+
+    await BeforeAddApplicationAsync(services);
+    var application = await services.AddApplicationAsync<TStartupModule>(
+        await SetAbpApplicationCreationOptionsAsync());
+    await AfterAddApplicationAsync(services);
+
+    RootServiceProvider = await CreateServiceProviderAsync(services);
+    TestServiceScope = RootServiceProvider.CreateScope();
+    await application.InitializeAsync(TestServiceScope.ServiceProvider);
+    ServiceProvider = application.ServiceProvider;
+    Application = application;
+
+    await InitializeServicesAsync();
+}
+```
+
+`InitializeServicesAsync` is the async cousin of `AfterInitialize` — override it to do
+database migrations, dispatch initial events, or wait for background workers.
+
+<Warning>
+  Don't mix the two base classes. If you inherit `AbpAsyncIntegratedTest` **and** xUnit
+  picks the type as `IClassFixture`, you must implement `IAsyncLifetime` on the test class
+  itself — xUnit doesn't auto-detect the base class implementation through the fixture
+  interface unless the fixture type declares it directly.
+</Warning>
+
+## The `Testing.Utils` namespace
+
+The package ships a tiny but useful counter that integration tests use to assert "this
+event handler fired exactly N times" without a mocking framework.
+
+```csharp Volo/Abp/Testing/Utils/TestCounter.cs
+public class TestCounter : ITestCounter, ISingletonDependency
+{
+    private readonly Dictionary<string, int> _values = new();
+
+    public int Increment(string name) => Add(name, 1);
+    public int Decrement(string name) => Add(name, -1);
+
+    public int Add(string name, int count)
+    {
+        lock (_values)
+        {
+            var newValue = _values.GetOrDefault(name) + count;
+            _values[name] = newValue;
+            return newValue;
+        }
+    }
+
+    public int GetValue(string name)
+    {
+        lock (_values)
+        {
+            return _values.GetOrDefault(name);
+        }
+    }
+
+    public void ResetCount(string name)
+    {
+        lock (_values)
+        {
+            _values[name] = 0;
+        }
+    }
+}
+```
+
+Because `TestCounter` is registered via `ISingletonDependency`, the same instance is shared
+across every scope inside one `AbpIntegratedTest` — perfect for assertions like:
+
+```csharp
+GetRequiredService<ITestCounter>().GetValue("UserCreated").ShouldBe(1);
+```
+
+## The `AbpTestBase` companion project
+
+Sitting in `framework/test/AbpTestBase`, this project is **never published to NuGet**. Every
+ABP test project references it as `<ProjectReference>`. It contributes two things.
+
+### `ICanLogOnObject` — capture log lines on a test target
+
+```csharp Volo/Abp/TestBase/Logging/ICanLogOnObject.cs
+public interface ICanLogOnObject
+{
+    List<string> Logs { get; }
+}
+```
+
+Tests implement this on a fake service so they can assert against its log output instead of
+plumbing a custom `ILogger` adapter. It is conventionally combined with the
+`NullLogger<T>` plus a small `TestLogger<T>` that writes to `Logs`.
+
+### Shouldly extensions for `IServiceCollection`
+
+```csharp Microsoft/Extensions/DependencyInjection/ServiceCollectionShouldlyExtensions.cs
+public static void ShouldContainTransient(this IServiceCollection services,
+    Type serviceType, Type implementationType = null)
+{
+    var serviceDescriptor = services.FirstOrDefault(s => s.ServiceType == serviceType);
+
+    serviceDescriptor.ShouldNotBeNull();
+    serviceDescriptor.ImplementationType.ShouldBe(implementationType ?? serviceType);
+    serviceDescriptor.ImplementationFactory.ShouldBeNull();
+    serviceDescriptor.ImplementationInstance.ShouldBeNull();
+    serviceDescriptor.Lifetime.ShouldBe(ServiceLifetime.Transient);
+}
+```
+
+The full set:
+
+- `ShouldContainTransient(serviceType, implType?)`
+- `ShouldContainTransientImplementationFactory(serviceType)`
+- `ShouldContainSingleton(serviceType, implType?)`
+- `ShouldContainScoped(serviceType, implType?)`
+- `ShouldContain(serviceType, implType, lifetime)`
+- `ShouldNotContainService(serviceType)`
+
+These are how the ABP framework itself verifies that conventional registrars produced the
+right `ServiceDescriptor`. Example from the framework's own tests:
+
+```csharp
+[Fact]
+public void Should_Register_With_Default_Lifetime()
+{
+    var services = new ServiceCollection();
+    services.AddType(typeof(MyTransientService));
+
+    services.ShouldContainTransient(typeof(MyTransientService));
+}
+```
+
+## Fixture conventions used inside the ABP repo
+
+A consistent pattern across `framework/test`, `modules/*/test`, and `templates/*/test`:
+
+1. **One "TestBase" project per module.** It defines `XyzTestBaseModule` (depending on the
+   subject module plus `AbpAutofacModule` + `AbpTestBaseModule`) and an abstract
+   `XyzTestBase<TStartupModule>` that inherits `AbpIntegratedTest<TStartupModule>` and
+   overrides `SetAbpApplicationCreationOptions` to attach an in-memory configuration:
+
+   ```csharp
+   protected override void SetAbpApplicationCreationOptions(AbpApplicationCreationOptions options)
+   {
+       options.Services.ReplaceConfiguration(BuildConfiguration());
+   }
+   ```
+
+2. **Per-provider test hosts.** For modules with multiple persistence providers (EF Core,
+   MongoDB), `XyzEntityFrameworkCoreTestModule` and `XyzMongoDbTestModule` each replace the
+   data-access registrations. The abstract test class is generic — e.g.
+   `IdentityUserAppService_Tests<TStartupModule>` — and two concrete subclasses pin the
+   provider.
+
+3. **Faking `IClock` and the current user.** Tests typically register `FakeClock` and
+   `FakeCurrentUser` as singletons in `AfterAddApplication`. ABP exposes the
+   `IFakeDateTimeProvider`-style hook via `IClock`; replacing it removes flakiness from
+   anything that uses `IClock.Now`:
+
+   ```csharp
+   protected override void AfterAddApplication(IServiceCollection services)
+   {
+       services.AddSingleton<IClock, FakeClock>();
+   }
+   ```
+
+   `FakeClock` is a tiny test double — set `Now = DateTime.UtcNow` once in the fixture, and
+   every audit field, every entity creation timestamp, and every background worker
+   computation becomes deterministic.
+
+4. **No global state.** Because `Dispose` calls `Application.Shutdown()` followed by
+   `Application.Dispose()`, static caches inside the module (e.g.
+   `PermissionDefinitionManager`) are released. If a fixture leaks state across tests it's
+   almost always because user code is holding the `IAbpApplication` outside the scope.
+
+## Configuration / `appsettings.json`
+
+`AbpIntegratedTest` does not implicitly load any configuration source — that's by design,
+because tests should be hermetic. If your module reads `IConfiguration`, register one
+explicitly:
+
+```csharp
+protected override void SetAbpApplicationCreationOptions(AbpApplicationCreationOptions options)
+{
+    options.Services.ReplaceConfiguration(
+        new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string>
+            {
+                ["ConnectionStrings:Default"] = "Data Source=:memory:",
+                ["App:SelfUrl"] = "https://localhost"
+            })
+            .Build());
+}
+```
+
+This is exactly what the ABP-template tests do — see `templates/app/aspnet-core/...Test/Base`.
+
+## When to prefer `AbpWebApplicationFactoryIntegratedTest`
+
+If your test needs to fire HTTP requests through controllers, middleware, or the dynamic
+client proxy stack, `Volo.Abp.TestBase` alone isn't enough — you want
+[`Volo.Abp.AspNetCore.TestBase`](/tooling/tests/aspnetcore-testbase). It builds the same
+ABP application **inside** an ASP.NET Core test server, so `HttpClient` calls hit your
+controllers without sockets.
+
+## Related
+
+- [Web TestBase](/tooling/tests/aspnetcore-testbase) — for controller/integration tests.
+- [Performance Test Harness](/tooling/tests/perf-test-harness) — JMeter plans, the
+  WithAbp / WithoutAbp baseline apps, and the DistEvents demo.
+- [Modularity](/framework/core/modularity) — how `AddApplication<TModule>` wires the graph.
+- [Dependency Injection](/framework/core/dependency-injection) — what
+  `ITransientDependency` / `ISingletonDependency` / `IScopedDependency` actually do.

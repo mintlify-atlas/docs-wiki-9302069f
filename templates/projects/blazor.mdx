@@ -1,0 +1,294 @@
+---
+title: "Blazor (WebAssembly host)"
+description: "Reference for the Blazor project — ABP's minimal ASP.NET Core static host that serves the Blazor WebAssembly client and renders the App.razor root."
+icon: "atom"
+keywords: ["abp", "blazor wasm", "Blazor host", "WebAssembly", "App.razor", "render mode"]
+---
+
+The `Blazor` project is the **static host** for ABP's **Blazor WebAssembly** application template. It is intentionally tiny: it does not depend on the application services, EF Core, or any business modules. Its only job is to:
+
+- Serve the WASM payload (`_framework/blazor.web.js` and friends) over HTTPS,
+- Render the `App.razor` root document so that interactive components light up on the client,
+- Bundle the LeptonX Lite WASM theme styles.
+
+All actual application logic lives in the **`Blazor.Client`** project (the WebAssembly assembly), which this host loads as `AdditionalAssemblies`.
+
+<Info>
+Source: `templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Blazor/`. The sibling project `MyCompanyName.MyProjectName.Blazor.Client` is the actual WASM client and is *not* documented on this page.
+</Info>
+
+## When you get this project
+
+`abp new` generates this project when you select Blazor WebAssembly (`-u blazor`). It is paired with `HttpApi.Host` (or `HttpApi.HostWithIds`) that exposes the API and the identity provider. Note that this is a Blazor **Web App** style host that uses the unified `RazorComponents` pipeline introduced in .NET 8 / 9 / 10 — not the older standalone WASM host.
+
+## Project file
+
+```xml MyCompanyName.MyProjectName.Blazor.csproj
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Serilog.AspNetCore" Version="9.0.0" />
+    <PackageReference Include="Serilog.Sinks.Async" Version="2.1.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly.Server" Version="10.0.2" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Autofac\Volo.Abp.Autofac.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.AspNetCore.Mvc.UI.Bundling\Volo.Abp.AspNetCore.Mvc.UI.Bundling.csproj" />
+    <PackageReference Include="Volo.Abp.AspNetCore.Components.WebAssembly.LeptonXLiteTheme.Bundling" Version="5.0.0" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Blazor.Client\MyCompanyName.MyProjectName.Blazor.Client.csproj" />
+  </ItemGroup>
+
+</Project>
+```
+
+| Reference | Purpose |
+| --- | --- |
+| `Microsoft.AspNetCore.Components.WebAssembly.Server` | Serves the WASM payload and supports debugging. |
+| `Volo.Abp.Autofac` | Autofac container (still useful in the WASM host for prerender + server-side services). |
+| `Volo.Abp.AspNetCore.Mvc.UI.Bundling` | ABP bundling pipeline (used to assemble theme CSS). |
+| `Volo.Abp.AspNetCore.Components.WebAssembly.LeptonXLiteTheme.Bundling` | LeptonX Lite WASM theme stylesheet bundle. |
+| `MyCompanyName.MyProjectName.Blazor.Client` | The actual WASM client assembly (contains all routes and components). |
+
+There are no Identity / TenantManagement / OpenIddict references here — they belong on the API host.
+
+## Program.cs
+
+```csharp Program.cs
+public class Program
+{
+    public async static Task<int> Main(string[] args)
+    {
+        Log.Logger = new LoggerConfiguration()
+#if DEBUG
+            .MinimumLevel.Debug()
+#else
+            .MinimumLevel.Information()
+#endif
+            .MinimumLevel.Override("Microsoft", LogEventLevel.Information)
+            .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
+            .Enrich.FromLogContext()
+            .WriteTo.Async(c => c.File("Logs/logs.txt"))
+            .WriteTo.Async(c => c.Console())
+            .CreateLogger();
+
+        try
+        {
+            Log.Information("Starting web host.");
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Host.AddAppSettingsSecretsJson()
+                .UseAutofac()
+                .UseSerilog();
+            await builder.AddApplicationAsync<MyProjectNameBlazorModule>();
+            var app = builder.Build();
+            await app.InitializeApplicationAsync();
+            await app.RunAsync();
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            if (ex is HostAbortedException) { throw; }
+            Log.Fatal(ex, "Host terminated unexpectedly!");
+            return 1;
+        }
+        finally { Log.CloseAndFlush(); }
+    }
+}
+```
+
+The exact same `Program.cs` shape as the web hosts on this site. The interesting part is the module.
+
+## The module class
+
+```csharp MyProjectNameBlazorModule.cs
+[DependsOn(
+    typeof(AbpAutofacModule),
+    typeof(AbpAspNetCoreMvcUiBundlingModule),
+    typeof(AbpAspNetCoreComponentsWebAssemblyLeptonXLiteThemeBundlingModule)
+)]
+public class MyProjectNameBlazorModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        //https://github.com/dotnet/aspnetcore/issues/52530
+        Configure<RouteOptions>(options =>
+        {
+            options.SuppressCheckForUnhandledSecurityMetadata = true;
+        });
+
+        // Add services to the container.
+        context.Services.AddRazorComponents()
+            .AddInteractiveWebAssemblyComponents();
+    }
+
+    public override void OnApplicationInitialization(ApplicationInitializationContext context)
+    {
+        var env = context.GetEnvironment();
+        var app = context.GetApplicationBuilder();
+
+        if (env.IsDevelopment())
+        {
+            app.UseWebAssemblyDebugging();
+        }
+        else
+        {
+            app.UseHsts();
+        }
+
+        app.UseHttpsRedirection();
+        app.MapAbpStaticAssets();
+        app.UseRouting();
+        app.UseAntiforgery();
+
+        app.UseConfiguredEndpoints(builder =>
+        {
+            builder.MapRazorComponents<App>()
+                .AddInteractiveWebAssemblyRenderMode()
+                .AddAdditionalAssemblies(
+                    WebAppAdditionalAssembliesHelper.GetAssemblies<MyProjectNameBlazorClientModule>());
+        });
+    }
+}
+```
+
+Notable lines:
+
+- `SuppressCheckForUnhandledSecurityMetadata = true` works around an ASP.NET Core issue (dotnet/aspnetcore#52530) where security metadata attached to component endpoints can be reported as "unhandled". Because all authorization happens in the API, this metadata is intentionally absent on the host.
+- `AddInteractiveWebAssemblyComponents()` enables the WASM render mode globally.
+- `MapRazorComponents<App>()` mounts `App.razor` as the root document.
+- `AddAdditionalAssemblies(...)` is the bridge between the host and the client: it walks `MyProjectNameBlazorClientModule`'s dependency graph and registers every module assembly so component routing finds your pages.
+- `UseWebAssemblyDebugging()` enables WASM debugging on dev only.
+
+### Render-mode topology
+
+| Component | Render mode | Where it executes |
+| --- | --- | --- |
+| `<HeadOutlet>` in `App.razor` | `InteractiveWebAssembly` (prerender: false) | Browser |
+| `<Routes>` in `App.razor` | `InteractiveWebAssembly` (prerender: false) | Browser |
+| MVC / Razor Pages | – | Server (none in this project) |
+| Static assets | – | Server |
+
+Prerender is intentionally disabled (`prerender: false`) to keep the host stateless — the page shell is served, then the WASM runtime takes over and renders everything client-side.
+
+## App.razor
+
+```razor App.razor
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>MyCompanyName.MyProjectName.Blazor</title>
+    <base href="/" />
+
+    <link href="global.css" rel="stylesheet" />
+    <link href="main.css" rel="stylesheet" />
+    <link href="MyCompanyName.MyProjectName.Blazor.Client.styles.css" rel="stylesheet" />
+
+    <!-- PWA -->
+    <link href="manifest.json" rel="manifest" />
+    <link rel="apple-touch-icon" sizes="512x512" href="icon-512.png" />
+    <link rel="apple-touch-icon" sizes="192x192" href="icon-192.png" />
+
+    <HeadOutlet @rendermode="new InteractiveWebAssemblyRenderMode(prerender: false)" />
+</head>
+
+<body class="abp-application-layout bg-light">
+    <script src="_framework/blazor.web.js"></script>
+
+    <div id="ApplicationContainer">
+        <div class="spinner">
+            <div class="double-bounce1"></div>
+            <div class="double-bounce2"></div>
+        </div>
+
+        <Routes @rendermode="new InteractiveWebAssemblyRenderMode(prerender: false)" />
+    </div>
+
+    <script src="global.js"></script>
+
+    <!-- PWA -->
+    <script>
+        if ('serviceWorker' in navigator) {
+            navigator.serviceWorker.register('service-worker.js');
+        }
+    </script>
+</body>
+</html>
+```
+
+Highlights:
+
+- The `<base href="/" />` is required for client-side routing.
+- The CSS isolation file (`MyCompanyName.MyProjectName.Blazor.Client.styles.css`) is emitted by the build of the client project; it bundles per-component scoped CSS.
+- The `<HeadOutlet>` lets `PageTitle`/`HeadContent` components in the client project influence `<head>`.
+- The `<div id="ApplicationContainer">` and the bouncing spinner produce a loading state during the first WASM download.
+- The PWA bits (manifest, icons, service worker) are toggleable via the `--pwa` flag at `abp new`.
+
+## _Imports.razor
+
+```razor _Imports.razor
+@using System.Net.Http
+@using System.Net.Http.Json
+@using Microsoft.AspNetCore.Components.Forms
+@using Microsoft.AspNetCore.Components.Routing
+@using Microsoft.AspNetCore.Components.Web
+@using static Microsoft.AspNetCore.Components.Web.RenderMode
+@using Microsoft.AspNetCore.Components.Web.Virtualization
+@using Microsoft.JSInterop
+@using MyCompanyName.MyProjectName.Blazor.Client
+```
+
+The `using static …RenderMode` makes `InteractiveWebAssembly` reachable without a namespace qualifier in templates.
+
+## File layout
+
+```
+MyCompanyName.MyProjectName.Blazor/
+├── Properties/launchSettings.json
+├── App.razor                     # Root document (above)
+├── _Imports.razor                # Global Razor usings (above)
+├── MyProjectNameBlazorModule.cs  # The module (above)
+└── Program.cs                    # Entry point (above)
+```
+
+That is the **entire** project. The actual UI — routes, layout, login, navigation menus, components — lives in the sibling `Blazor.Client` project.
+
+## How it pairs with other projects
+
+```
+Browser ──HTTPS──▶ Blazor (this host)         ◀── serves App.razor + _framework/*
+                       │
+WASM client (Blazor.Client) ──HTTPS+JWT──▶ HttpApi.HostWithIds (or HttpApi.Host + AuthServer)
+```
+
+| Pair | Single-tenant non-tiered | Tiered |
+| --- | --- | --- |
+| This host | `Blazor` | `Blazor` |
+| API + IDS | [`HttpApi.HostWithIds`](./http-api-host-with-ids) | `HttpApi.Host` + [`AuthServer`](./auth-server) |
+| DB seeding | [`DbMigrator`](./db-migrator) | [`DbMigrator`](./db-migrator) |
+
+## Comparison to the server-rendered variants
+
+If interactivity needs to happen on the server (because you need server-side EF Core access from components, want a single binary deploy, or cannot ship a 3-5 MB WASM payload to your users) pick a different template:
+
+| Variant | Render mode | EF Core in component? | This page |
+| --- | --- | --- | --- |
+| `Blazor` (WebAssembly) | Interactive WebAssembly | No, calls API | *here* |
+| `Blazor.Server` | Interactive Server | Yes, in-proc | [Blazor.Server](./blazor-server) |
+| `Blazor.WebApp` | Server + auto-WebAssembly | Yes for prerender | [Blazor.WebApp](./blazor-webapp) |
+| `Blazor.Server.Tiered` | Interactive Server | No, calls API | [Blazor.Server.Tiered](./blazor-tiered) |
+
+## Related templates
+
+- [Blazor.Server](./blazor-server) — server-rendered Blazor in a single process.
+- [Blazor.WebApp](./blazor-webapp) — Blazor Web App with mixed render modes.
+- [HttpApi.HostWithIds](./http-api-host-with-ids) — API + IDS used by this WASM host.
+- [DbMigrator](./db-migrator) — seeds the `MyProjectName_Blazor` OpenIddict client.

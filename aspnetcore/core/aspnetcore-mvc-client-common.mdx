@@ -1,0 +1,362 @@
+---
+title: "Volo.Abp.AspNetCore.Mvc.Client.Common — Shared Web Client"
+sidebarTitle: "Client Common"
+description: "Shared remote-service client helpers for tiered ABP apps: static HTTP proxies and remote permission, feature, setting, language and localization providers."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Mvc.Client.Common` is the **shared base** that both
+[`Volo.Abp.AspNetCore.Mvc.Client`](/aspnetcore/core/aspnetcore-mvc-client) (server-rendered
+tiered MVC apps) and the Blazor WASM/Server clients depend on. It contains:
+
+- Auto-generated static HTTP proxies for the three `AbpMvcClient` application services.
+- A `RemoteXxx` implementation for every cross-cutting provider that needs to fetch data
+  from the HTTP API instead of a local store.
+- The helper that calculates the per-user configuration cache key and the dynamic-claims
+  refresh contributor.
+
+```csharp
+namespace Volo.Abp.AspNetCore.Mvc.Client;
+
+[DependsOn(
+    typeof(AbpHttpClientModule),
+    typeof(AbpAspNetCoreMvcContractsModule),
+    typeof(AbpCachingModule),
+    typeof(AbpLocalizationModule),
+    typeof(AbpAuthorizationModule),
+    typeof(AbpFeaturesModule),
+    typeof(AbpVirtualFileSystemModule)
+)]
+public class AbpAspNetCoreMvcClientCommonModule : AbpModule
+{
+    public const string RemoteServiceName = "AbpMvcClient";
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddStaticHttpClientProxies(
+            typeof(AbpAspNetCoreMvcContractsModule).Assembly, RemoteServiceName);
+
+        Configure<AbpVirtualFileSystemOptions>(o => o.FileSets.AddEmbedded<AbpAspNetCoreMvcClientCommonModule>());
+
+        Configure<AbpLocalizationOptions>(o =>
+            o.GlobalContributors.Add<RemoteLocalizationContributor>());
+
+        context.Services.AddTransient<AbpApplicationConfigurationClientProxy>();
+        context.Services.AddTransient<AbpTenantClientProxy>();
+
+        var abpClaimsPrincipalFactoryOptions = context.Services.ExecutePreConfiguredActions<AbpClaimsPrincipalFactoryOptions>();
+        if (abpClaimsPrincipalFactoryOptions.IsRemoteRefreshEnabled)
+        {
+            context.Services.AddTransient<RemoteDynamicClaimsPrincipalContributor>();
+            context.Services.AddTransient<RemoteDynamicClaimsPrincipalContributorCache>();
+        }
+    }
+}
+```
+
+<Note>
+The remote-service name `"AbpMvcClient"` is what `RemoteServiceConfigurationDictionary`
+matches when you configure `services.AddHttpClient` endpoints in `appsettings.json`. If
+you don't define a named entry, the static proxies fall back to the `Default` remote
+service.
+</Note>
+
+## Generated client proxies
+
+`AddStaticHttpClientProxies(...)` scans the contracts assembly and turns every
+`IApplicationService` annotated with `RemoteService` into a strongly typed HTTP client.
+The three first-class proxies are:
+
+### `AbpApplicationConfigurationClientProxy`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+[ExposeServices(typeof(IAbpApplicationConfigurationAppService),
+                typeof(AbpApplicationConfigurationClientProxy))]
+public partial class AbpApplicationConfigurationClientProxy
+    : ClientProxyBase<IAbpApplicationConfigurationAppService>, IAbpApplicationConfigurationAppService
+{
+    public virtual async Task<ApplicationConfigurationDto> GetAsync(
+        ApplicationConfigurationRequestOptions options)
+    {
+        return await RequestAsync<ApplicationConfigurationDto>(nameof(GetAsync),
+            new ClientProxyRequestTypeValue
+            {
+                { typeof(ApplicationConfigurationRequestOptions), options }
+            });
+    }
+}
+```
+
+A hand-written partial alongside it tags the proxy with `[RemoteService(false)]` so it
+does not re-expose itself as a controller, and `[DisableConventionalRegistration]` so DI
+only sees the generated registration.
+
+### `AbpApplicationLocalizationClientProxy`
+
+Same shape — wraps `IAbpApplicationLocalizationAppService.GetAsync(input)`. Used by
+`MvcCachedApplicationConfigurationClient` to fetch only the dynamic localization delta.
+
+### `AbpTenantClientProxy`
+
+Wraps `IAbpTenantAppService`. Note its namespace is **`Pages.Abp.MultiTenancy.ClientProxies`**
+— that's the auto-generated namespace, kept stable for backward compatibility.
+
+| Proxy                                          | Wraps                                            | Used by                                                |
+| ---------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------ |
+| `AbpApplicationConfigurationClientProxy`       | `IAbpApplicationConfigurationAppService`         | `MvcCachedApplicationConfigurationClient`              |
+| `AbpApplicationLocalizationClientProxy`        | `IAbpApplicationLocalizationAppService`          | `MvcCachedApplicationConfigurationClient` (localization fetch) |
+| `AbpTenantClientProxy`                         | `IAbpTenantAppService`                           | `MvcRemoteTenantStore`                                  |
+
+## `ICachedApplicationConfigurationClient`
+
+The contract every remote provider depends on. The MVC module supplies the implementation:
+
+```csharp
+public interface ICachedApplicationConfigurationClient
+{
+    Task<ApplicationConfigurationDto> GetAsync();
+    ApplicationConfigurationDto Get();
+}
+```
+
+## Remote providers
+
+Every provider follows the same pattern: take `ICachedApplicationConfigurationClient`,
+read the relevant dictionary out of the cached `ApplicationConfigurationDto`.
+
+| Service                                                              | Replaces                                  | Looks up                                       |
+| -------------------------------------------------------------------- | ----------------------------------------- | ---------------------------------------------- |
+| `RemotePermissionChecker : IPermissionChecker`                       | local permission store                    | `Auth.GrantedPolicies`                         |
+| `RemoteFeatureChecker : FeatureCheckerBase`                          | local feature store                       | `Features.Values`                              |
+| `RemoteSettingProvider : ISettingProvider`                           | DB-backed settings                        | `Setting.Values`                               |
+| `RemoteLanguageProvider : ILanguageProvider`                         | static language list                      | `Localization.Languages`                       |
+| `RemoteLocalizationContributor : ILocalizationResourceContributor`   | DB localization                           | `Localization.Resources`/`Localization.Values` |
+| `RemoteExternalLocalizationStore : IExternalLocalizationStore`       | DB external localization                  | `Localization.Resources`                       |
+
+### `RemotePermissionChecker`
+
+```csharp
+public class RemotePermissionChecker : IPermissionChecker, ITransientDependency
+{
+    public async Task<bool> IsGrantedAsync(string name)
+    {
+        var configuration = await ConfigurationClient.GetAsync();
+        return configuration.Auth.GrantedPolicies.ContainsKey(name);
+    }
+
+    public async Task<bool> IsGrantedAsync(ClaimsPrincipal? claimsPrincipal, string name)
+    {
+        // This provider always works for the current principal.
+        return await IsGrantedAsync(name);
+    }
+}
+```
+
+Because the configuration dump already filters policies down to the **current user**, this
+checker ignores the explicit `ClaimsPrincipal` argument — there's no per-user dimension to
+query against.
+
+### `RemoteSettingProvider`
+
+```csharp
+public async Task<string?> GetOrNullAsync(string name)
+{
+    var configuration = await ConfigurationClient.GetAsync();
+    return configuration.Setting.Values.GetOrDefault(name);
+}
+
+public async Task<List<SettingValue>> GetAllAsync()
+{
+    var configuration = await ConfigurationClient.GetAsync();
+    return configuration.Setting.Values
+        .Select(s => new SettingValue(s.Key, s.Value)).ToList();
+}
+```
+
+### `RemoteFeatureChecker`
+
+```csharp
+public override async Task<string?> GetOrNullAsync(string name)
+{
+    var configuration = await ConfigurationClient.GetAsync();
+    return configuration.Features.Values.GetOrDefault(name);
+}
+```
+
+### `RemoteLanguageProvider`
+
+```csharp
+public async Task<IReadOnlyList<LanguageInfo>> GetLanguagesAsync()
+{
+    var configuration = await ConfigurationClient.GetAsync();
+    return configuration.Localization.Languages;
+}
+```
+
+### `RemoteLocalizationContributor`
+
+Registered as a **global** `ILocalizationResourceContributor` so any
+`AbpLocalizationOptions.Resources` lookup falls through to the remote dictionary when no
+local text is available. The contributor is `IsDynamic => true`, which keeps localization
+caches refreshable.
+
+```csharp
+public class RemoteLocalizationContributor : ILocalizationResourceContributor
+{
+    public bool IsDynamic => true;
+
+    public virtual void Fill(string cultureName, Dictionary<string, LocalizedString> dictionary)
+    {
+        // cultureName is not used because remote localization can only
+        // be done in the current culture.
+        FillInternal(_resource.ResourceName, dictionary);
+    }
+
+    public virtual Task<IEnumerable<string>> GetSupportedCulturesAsync()
+    {
+        // This contributor does not know all the supported cultures
+        // by the remote localization resource, and it is not needed on the client side.
+        return Task.FromResult((IEnumerable<string>)Array.Empty<string>());
+    }
+}
+```
+
+Walks `BaseResources` recursively so inheritance set up on the server (for example
+`IdentityResource → AbpUiResource → DefaultResource`) is preserved on the client.
+
+### `RemoteExternalLocalizationStore`
+
+Implements the **external** localization store contract (used by management UIs that need
+the list of resources/keys to be edited). Returns resources only for names that are **not**
+already in `AbpLocalizationOptions.Resources`, so it never shadows compile-time resources:
+
+```csharp
+public virtual async Task<string[]> GetResourceNamesAsync()
+{
+    var configurationDto = await ConfigurationClient.GetAsync();
+    return configurationDto.Localization.Resources.Keys
+        .Where(x => !LocalizationOptions.Resources.ContainsKey(x))
+        .ToArray();
+}
+```
+
+## Cache helpers
+
+### `MvcCachedApplicationConfigurationClientHelper`
+
+```csharp
+public virtual async Task<string> CreateCacheKeyAsync(Guid? userId)
+{
+    var appVersion = await ApplicationVersionCache.GetOrAddAsync(
+        MvcCachedApplicationVersionCacheItem.CacheKey,
+        () => Task.FromResult(new MvcCachedApplicationVersionCacheItem(Guid.NewGuid().ToString("N"))))
+        ?? new MvcCachedApplicationVersionCacheItem(Guid.NewGuid().ToString("N"));
+
+    var userKey = userId?.ToString("N") ?? "Anonymous";
+    return $"ApplicationConfiguration_{appVersion.Version}_{userKey}_{CultureInfo.CurrentUICulture.Name}";
+}
+```
+
+Used by both the MVC and Blazor caches so the key layout is identical across tiers.
+
+### `MvcCachedApplicationVersionCacheItem`
+
+```csharp
+public class MvcCachedApplicationVersionCacheItem
+{
+    public const string CacheKey = "Mvc_Application_Version";
+    public string Version { get; set; }
+    public MvcCachedApplicationVersionCacheItem(string version) { Version = version; }
+}
+```
+
+Single Guid that gates the whole configuration cache. Wiping it via
+`CurrentApplicationConfigurationCacheResetEventData()` (no UserId) invalidates everything
+in one round-trip.
+
+## Dynamic claims refresh
+
+If `AbpClaimsPrincipalFactoryOptions.IsRemoteRefreshEnabled` is true, the module registers
+two more services:
+
+| Type                                              | Role                                                                                  |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `RemoteDynamicClaimsPrincipalContributor`         | Hooks into `IAbpClaimsPrincipalFactory.CreateDynamicAsync` to refresh stale claims    |
+| `RemoteDynamicClaimsPrincipalContributorCache`    | Caches the refreshed claim set; calls the remote refresh URL when expired             |
+
+```csharp
+public class RemoteDynamicClaimsPrincipalContributorCache
+    : RemoteDynamicClaimsPrincipalContributorCacheBase<RemoteDynamicClaimsPrincipalContributorCache>
+{
+    public const string HttpClientName = nameof(RemoteDynamicClaimsPrincipalContributorCache);
+
+    protected async override Task RefreshAsync(Guid userId, Guid? tenantId = null)
+    {
+        try
+        {
+            var client = HttpClientFactory.CreateClient(HttpClientName);
+            var requestMessage = new HttpRequestMessage(HttpMethod.Post,
+                AbpClaimsPrincipalFactoryOptions.Value.RemoteRefreshUrl);
+            await HttpClientAuthenticator.Authenticate(new RemoteServiceHttpClientAuthenticateContext(
+                client, requestMessage, new RemoteServiceConfiguration("/"), string.Empty));
+            var response = await client.SendAsync(requestMessage);
+            response.EnsureSuccessStatusCode();
+        }
+        catch (Exception e)
+        {
+            Logger.LogWarning(e, $"Failed to refresh remote claims for user: {userId}");
+            // Treat refresh failure as a cache-bust to avoid serving stale claims.
+            await ApplicationConfigurationDtoCache.RemoveAsync(
+                await CacheHelper.CreateCacheKeyAsync(CurrentUser.Id));
+            throw;
+        }
+    }
+}
+```
+
+A named HTTP client (`RemoteDynamicClaimsPrincipalContributorCache`) is used so you can
+attach the same OIDC / OpenIddict bearer token configuration used by the rest of the
+remote services.
+
+## Embedded resources
+
+The module embeds itself into the virtual file system:
+
+```csharp
+Configure<AbpVirtualFileSystemOptions>(o =>
+    o.FileSets.AddEmbedded<AbpAspNetCoreMvcClientCommonModule>());
+```
+
+so consumer apps can override its bundled assets through the standard VFS overlay chain.
+
+## Module dependency chart
+
+```mermaid
+flowchart TD
+    Common["AbpAspNetCoreMvcClientCommonModule"]
+    Common --> Http["AbpHttpClientModule"]
+    Common --> Contracts["AbpAspNetCoreMvcContractsModule"]
+    Common --> Cache["AbpCachingModule"]
+    Common --> Localization["AbpLocalizationModule"]
+    Common --> Auth["AbpAuthorizationModule"]
+    Common --> Features["AbpFeaturesModule"]
+    Common --> Vfs["AbpVirtualFileSystemModule"]
+```
+
+<Tip>
+Both Blazor (`Volo.Abp.AspNetCore.Components.WebAssembly`) and MVC (`Volo.Abp.AspNetCore.Mvc.Client`)
+sit on top of this module. Anything you customise here — for example replacing
+`RemoteSettingProvider` with one that overlays UI-only settings — applies to every client tier.
+</Tip>
+
+## Related pages
+
+<Card title="Volo.Abp.AspNetCore.Mvc.Client" href="/aspnetcore/core/aspnetcore-mvc-client">
+  Server-rendered MVC tier built on these primitives.
+</Card>
+
+<Card title="Volo.Abp.AspNetCore.Mvc.Contracts" href="/aspnetcore/core/aspnetcore-mvc-contracts">
+  DTOs and `IApplicationService` contracts these proxies implement.
+</Card>

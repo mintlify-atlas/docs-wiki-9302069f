@@ -1,0 +1,365 @@
+---
+title: "Volo.Abp.AspNetCore.Bundling core pipeline"
+sidebarTitle: "Bundling Core"
+description: "BundleManagerBase, IBundler, the in-memory bundle cache and the bundle-on-the-fly pipeline that turns IBundleContributor output into wwwroot/__bundles/*.js and *.css for ABP MVC apps."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Bundling` is the framework-side **runtime engine** that turns abstract
+[`IBundleContributor`](/aspnetcore/bundling/mvc-ui-bundling-abstractions) declarations into
+real, minified `js` / `css` files served from the dynamic file provider under
+`wwwroot/__bundles/`. It sits one layer below the MVC-specific
+[`BundleManager`](/aspnetcore/bundling/mvc-ui-bundling) and is reused by Blazor/MAUI bundling
+modules.
+
+The pipeline is intentionally minimal:
+
+1. Resolve the contributor chain for a `BundleConfiguration` (including base bundles and registered extensions).
+2. Run `PreConfigureBundleAsync` → `ConfigureBundleAsync` → `PostConfigureBundleAsync` on each contributor against a fresh `BundleConfigurationContext`.
+3. Collect dynamic resources (those that vary per-request, e.g. localized scripts) by also calling `ConfigureDynamicResourcesAsync`.
+4. Group the resulting `BundleFile` list into runs of local files separated by external URLs; bundle each local run via the `IBundler` for the asset type.
+5. Cache the bundled output by MD5(file list) in an `IBundleCache` and stream it through `IDynamicFileProvider`. File-system watchers invalidate the cache on disk changes.
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreMvcUiBundlingAbstractionsModule),
+    typeof(AbpMinifyModule),
+    typeof(AbpVirtualFileSystemModule)
+)]
+public class AbpAspNetCoreBundlingModule : AbpModule
+{
+}
+```
+
+It depends on the abstractions (contributors, options, `BundleFile`), [`AbpMinifyModule`](/aspnetcore/bundling/minify) for the actual `IJavascriptMinifier` / `ICssMinifier` work, and the virtual file system module which exposes `IDynamicFileProvider`.
+
+## Public surface
+
+<CardGroup cols={2}>
+  <Card title="IBundleManager" icon="cube">Read API for resolving bundle output files at request time.</Card>
+  <Card title="BundleManagerBase" icon="layer-group">Abstract base implementing the contributor pipeline, caching and dynamic-file emission.</Card>
+  <Card title="IBundler" icon="boxes-packing">Strategy interface (per file extension) that produces a `BundleResult` from a `BundlerContext`.</Card>
+  <Card title="IBundleCache" icon="database">Concurrent dictionary of `BundleCacheItem`s keyed by the cache-busted relative path.</Card>
+</CardGroup>
+
+| Type | Kind | Lifetime | Notes |
+| --- | --- | --- | --- |
+| `IBundleManager` | interface | — | Two methods: `GetStyleBundleFilesAsync(string)`, `GetScriptBundleFilesAsync(string)`. |
+| `BundleManagerBase` | abstract class | — | Hosts the pipeline. Subclasses decide bundling/minification mode and the source `IFileProvider`. |
+| `IBundler` | interface | — | Per-file-extension bundler. Two members: `FileExtension`, `Bundle(IBundlerContext)`. |
+| `IBundlerContext` / `BundlerContext` | interface / class | — | DTO passed to bundlers: relative path, content files, minification flag. |
+| `BundleResult` | class | — | Single string `Content` returned by an `IBundler`. |
+| `BundlerBase` | abstract class | — | Convenience base reading files via `IFileProvider`, running an `IMinifier` when asked. |
+| `IScriptBundler` / `IStyleBundler` | marker interfaces | — | Strongly-typed selectors that DI uses to inject the JS/CSS bundler implementations. |
+| `IBundleCache` / `BundleCache` | interface / class | `ISingletonDependency` | Wraps `ConcurrentDictionary<string, BundleCacheItem>`. |
+| `BundleCacheItem` | class | — | Holds the produced `List<BundleFile>` and the list of `IDisposable` change-token registrations used to invalidate the cache. |
+
+## `IBundleManager`
+
+```csharp
+public interface IBundleManager
+{
+    Task<IReadOnlyList<BundleFile>> GetStyleBundleFilesAsync(string bundleName);
+    Task<IReadOnlyList<BundleFile>> GetScriptBundleFilesAsync(string bundleName);
+}
+```
+
+Returned `BundleFile`s are either:
+
+- a **local** path (`/__bundles/Global.<md5>.js`) that will be served by the dynamic file
+  provider middleware, or
+- an **external** absolute URL passed straight through to a `<script>` / `<link>` tag.
+
+The tag helpers in [`Volo.Abp.AspNetCore.Mvc.UI.Bundling`](/aspnetcore/bundling/mvc-ui-bundling) render these files; the manager itself never writes to `HttpResponse`.
+
+## `BundleManagerBase` — the pipeline
+
+```csharp
+public abstract class BundleManagerBase : IBundleManager
+{
+    protected readonly AbpBundlingOptions Options;
+    protected readonly AbpBundleContributorOptions ContributorOptions;
+    protected readonly IScriptBundler ScriptBundler;
+    protected readonly IStyleBundler StyleBundler;
+    protected readonly IServiceProvider ServiceProvider;
+    protected readonly IDynamicFileProvider DynamicFileProvider;
+    protected readonly IBundleCache BundleCache;
+
+    public virtual async Task<IReadOnlyList<BundleFile>> GetStyleBundleFilesAsync(string bundleName)
+        => await GetBundleFilesAsync(Options.StyleBundles, bundleName, StyleBundler);
+
+    public virtual async Task<IReadOnlyList<BundleFile>> GetScriptBundleFilesAsync(string bundleName)
+        => await GetBundleFilesAsync(Options.ScriptBundles, bundleName, ScriptBundler);
+
+    public abstract bool IsBundlingEnabled();
+    protected abstract bool IsMinficationEnabled();
+    protected abstract IFileProvider GetFileProvider();
+}
+```
+
+### Contributor resolution
+
+`GetContributors(bundles, bundleName)` walks the configured `BundleConfiguration`, recursively pulling contributors from `BaseBundles` first so a derived bundle correctly inherits its parents:
+
+```csharp
+protected virtual void AddContributorsWithBaseBundles(List<IBundleContributor> contributors,
+    BundleConfigurationCollection bundles, string bundleName)
+{
+    var bundleConfiguration = bundles.Get(bundleName);
+
+    foreach (var baseBundleName in bundleConfiguration.BaseBundles)
+    {
+        AddContributorsWithBaseBundles(contributors, bundles, baseBundleName); // recursive
+    }
+
+    var selfContributors = bundleConfiguration.Contributors.GetAll();
+    if (selfContributors.Any())
+    {
+        contributors.AddRange(selfContributors);
+    }
+}
+```
+
+After resolution, `AbpBundleContributorOptions.Extensions(contributorType)` is consulted for each contributor; if extensions exist (registered by other modules to add files to a third-party contributor) they are spliced into the list right after the original. This is the mechanism modules like `Theme.Shared` use to extend `JQueryScriptContributor` etc. without forking it.
+
+### Three-phase configure
+
+```csharp
+foreach (var contributor in contributors) await contributor.PreConfigureBundleAsync(context);
+foreach (var contributor in contributors) await contributor.ConfigureBundleAsync(context);
+foreach (var contributor in contributors) await contributor.PostConfigureBundleAsync(context);
+```
+
+Each phase iterates the **entire** contributor list before moving to the next, so contributors can rely on `Pre` having run everywhere first (used, for example, by RTL/LTR contributors that swap CSS files in `PostConfigure`).
+
+`ConfigureDynamicResourcesAsync` is run separately on the same contributors with a fresh
+`BundleConfigurationContext`. The result is **never** bundled — those files are appended verbatim to the output. Themes use this for files that legitimately differ per request (per-culture chunks, per-tenant overrides).
+
+### Cache & emit
+
+When bundling is enabled (see `BundlingMode` below), the local-files runs are turned into a single cache entry:
+
+```csharp
+var bundleRelativePath =
+    Options.BundleFolderName.EnsureEndsWith('/') +
+    bundleName + "." + bundleFiles.JoinAsString("|").ToMd5() + "." + bundler.FileExtension;
+
+return BundleCache.GetOrAdd(bundleRelativePath, () =>
+{
+    var cacheValue = new BundleCacheItem(new List<BundleFile> { new BundleFile("/" + bundleRelativePath) });
+    WatchChanges(cacheValue, bundleFiles, bundleRelativePath);
+
+    var bundleResult = bundler.Bundle(
+        new BundlerContext(bundleRelativePath, bundleFiles, IsMinficationEnabled()));
+
+    SaveBundleResult(bundleRelativePath, bundleResult);
+    return cacheValue;
+});
+```
+
+The cache key embeds the **MD5 of the joined file list**, so any contributor change (adding/removing files) produces a different URL — automatic cache-busting at the browser level.
+
+`SaveBundleResult` pushes the bytes through `IDynamicFileProvider.AddOrUpdate(new InMemoryFileInfo(...))` under `/wwwroot/<bundleRelativePath>`. The `wwwroot/` prefix is a hard-coded compatibility shim — there is a `TODO` in the source acknowledging this.
+
+### File-watch invalidation
+
+```csharp
+var watchDisposeHandle = GetFileProvider().Watch(file).RegisterChangeCallback(_ =>
+{
+    cacheValue.WatchDisposeHandles.ForEach(h => h.Dispose());
+    cacheValue.WatchDisposeHandles.Clear();
+    BundleCache.Remove(bundleRelativePath);
+    DynamicFileProvider.Delete("/wwwroot/" + bundleRelativePath);
+}, null);
+```
+
+The first change to **any** input file disposes every watch handle, removes the cache entry, and deletes the dynamic file. The next request re-bundles. This is the same mechanism that makes development-time auto-refresh work without an explicit `Reload`.
+
+## `BundlingMode`
+
+```csharp
+public enum BundlingMode
+{
+    None,           // No bundling or minification
+    Auto,           // None in Development, BundleAndMinify otherwise
+    Bundle,         // Bundle, but do not minify
+    BundleAndMinify // Bundle + run minifier
+}
+```
+
+The concrete `BundleManager` in the MVC package maps this enum against `IWebHostEnvironment.IsDevelopment()` so a single `Mode = BundlingMode.Auto` does the expected thing in every environment.
+
+## `AbpBundlingOptions`
+
+The contract surface for application authors:
+
+```csharp
+public class AbpBundlingOptions
+{
+    public BundleConfigurationCollection StyleBundles { get; }
+    public BundleConfigurationCollection ScriptBundles { get; }
+    public HashSet<string> MinificationIgnoredFiles { get; }
+    public string BundleFolderName { get; } = "__bundles";
+    public BundlingMode Mode { get; set; } = BundlingMode.Auto;
+    public bool DeferScriptsByDefault { get; set; }
+    public List<string> DeferScripts { get; }
+    public bool PreloadStylesByDefault { get; set; }
+    public List<string> PreloadStyles { get; }
+    public AbpBundlingGlobalAssetsOptions GlobalAssets { get; set; }
+    public BundleParameterDictionary Parameters { get; set; }
+}
+```
+
+| Property | Default | Meaning |
+| --- | --- | --- |
+| `StyleBundles` / `ScriptBundles` | empty | Named bundles. Configured with `Add("Name", b => b.AddContributors(typeof(X)))`. |
+| `MinificationIgnoredFiles` | empty | Files whose contents are appended verbatim even when minification is on. |
+| `BundleFolderName` | `__bundles` | Folder under `/wwwroot/` where generated bundle files live. |
+| `Mode` | `Auto` | See enum table above. |
+| `DeferScriptsByDefault` / `DeferScripts` | `false` / empty | Whether to emit `defer` on `<script>` tags either globally or per-bundle. |
+| `PreloadStylesByDefault` / `PreloadStyles` | `false` / empty | Whether to emit `<link rel="preload">` style hints. |
+| `GlobalAssets` | new | See below — collapses every contributor in two well-known bundles into single `/global.js` and `/global.css` files at boot. |
+| `Parameters` | new | Free-form `Dictionary<string,string>` (with `InteractiveAuto` strongly-typed) used by contributors that need a config switch from outside. |
+
+### `AbpBundlingGlobalAssetsOptions`
+
+```csharp
+public class AbpBundlingGlobalAssetsOptions
+{
+    public bool Enabled { get; set; }
+    public string? GlobalStyleBundleName { get; set; }
+    public string? GlobalScriptBundleName { get; set; }
+    public string JavaScriptFileName { get; set; } = "global.js";
+    public string CssFileName { get; set; } = "global.css";
+}
+```
+
+When enabled, `AbpAspNetCoreMvcUiBundlingModule.OnApplicationInitializationAsync` resolves the named bundles and concatenates each into a single `wwwroot/global.{js,css}` file. Useful for serving the entire app shell out of a CDN.
+
+## `BundleFile`
+
+```csharp
+public class BundleFile : IEquatable<BundleFile>, IComparable<BundleFile>
+{
+    public string FileName { get; }
+    public bool IsExternalFile { get; }
+
+    public BundleFile(string fileName)
+    {
+        FileName = fileName;
+        IsExternalFile = fileName.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                         fileName.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public BundleFile(string fileName, bool isExternalFile) { ... }
+
+    public static implicit operator BundleFile(string fileName) => new BundleFile(fileName);
+}
+```
+
+The implicit `string → BundleFile` operator is the reason contributors can still write
+`context.Files.AddIfNotContains("/libs/jquery/jquery.js")` — the legacy signature is preserved without a separate overload.
+
+Externals never enter the bundler. The `BundleManagerBase` pipeline detects them and emits them as **standalone** entries, preserving their position in the contributor-defined order.
+
+## `IBundler`, `BundlerContext`, `BundleResult`
+
+```csharp
+public interface IBundler
+{
+    string FileExtension { get; }
+    BundleResult Bundle(IBundlerContext context);
+}
+
+public class BundlerContext : IBundlerContext
+{
+    public string BundleRelativePath { get; }
+    public IReadOnlyList<string> ContentFiles { get; }
+    public bool IsMinificationEnabled { get; }
+}
+
+public class BundleResult
+{
+    public string Content { get; }
+}
+```
+
+`IBundler.FileExtension` is concatenated into the cache key (so a `.js` and `.css` bundle with identical input lists still produce distinct cache entries). The concrete `ScriptBundler` and `StyleBundler` live in the MVC bundling package — see [MVC Bundling](/aspnetcore/bundling/mvc-ui-bundling).
+
+## `IBundleCache` / `BundleCache`
+
+```csharp
+public class BundleCache : IBundleCache, ISingletonDependency
+{
+    private readonly ConcurrentDictionary<string, BundleCacheItem> _cache;
+
+    public BundleCacheItem GetOrAdd(string bundleName, Func<BundleCacheItem> factory)
+        => _cache.GetOrAdd(bundleName, factory);
+
+    public bool Remove(string bundleName)
+        => _cache.TryRemove(bundleName, out _);
+}
+```
+
+The cache is **process-local**. There is no Redis-backed implementation — bundles are cheap to rebuild on cold start. The cache key (with embedded MD5) is what makes browser-side caching safe.
+
+## How `AbpBundleContributorOptions` extends contributors
+
+```csharp
+public class AbpBundleContributorOptions
+{
+    public ConcurrentDictionary<Type, BundleContributorCollection> AllExtensions { get; }
+
+    public BundleContributorCollection Extensions<TContributor>()
+        => Extensions(typeof(TContributor));
+
+    public BundleContributorCollection Extensions(Type contributorType)
+        => AllExtensions.GetOrAdd(contributorType, _ => new BundleContributorCollection());
+}
+```
+
+Example: the Account module wants to inject an extra script every time `JQueryScriptContributor` is part of a bundle. It calls:
+
+```csharp
+Configure<AbpBundleContributorOptions>(options =>
+{
+    options.Extensions<JQueryScriptContributor>().Add<MyJQueryPluginContributor>();
+});
+```
+
+`BundleManagerBase.GetContributors` then splices `MyJQueryPluginContributor` (and any of its own dependencies) right after every occurrence of `JQueryScriptContributor` in the resolved list, **without** modifying the original bundle definition.
+
+## Subclass contract
+
+Concrete subclasses (`BundleManager` for MVC, blazor equivalents) only have to implement three hooks:
+
+```csharp
+public abstract bool IsBundlingEnabled();
+protected abstract bool IsMinficationEnabled();
+protected abstract IFileProvider GetFileProvider();
+```
+
+…and optionally override the protected `GetBundleFilesAsync` / `GetDynamicResourcesAsync` to inject per-request behavior (the MVC implementation uses this to register every emitted file with [`IWebRequestResources`](/aspnetcore/bundling/mvc-ui-bundling) so duplicate `<script>` tags are suppressed across multiple tag helpers in the same view).
+
+<Tip>
+The `BundleManagerBase` is intentionally framework-agnostic — it knows nothing about
+`IWebHostEnvironment`, MVC, or Razor. The same engine is reused by the
+`Volo.Abp.AspNetCore.Components.WebAssembly.Theming.Bundling` and `MauiBlazor.Bundling` modules,
+which feed it Blazor-flavored options and a different `IFileProvider`.
+</Tip>
+
+## Lifetime summary
+
+| Service | Lifetime |
+| --- | --- |
+| `IBundleCache` (`BundleCache`) | Singleton |
+| `IBundler` (`ScriptBundler`, `StyleBundler`) | Transient (MVC package) |
+| `IBundleManager` (`BundleManager`) | Transient |
+| `IBundleContributor` implementations | Transient (instantiated via `Activator.CreateInstance`) |
+
+The `Activator.CreateInstance` path means contributors **must have a public parameterless
+constructor** — they are intentionally not DI-resolved, because they need to be cheap to
+create per-request and share no state.

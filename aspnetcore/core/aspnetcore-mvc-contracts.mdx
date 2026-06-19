@@ -1,0 +1,333 @@
+---
+title: "Volo.Abp.AspNetCore.Mvc.Contracts — Shared Wire DTOs"
+sidebarTitle: "MVC Contracts"
+description: "Shared application-configuration, localization and tenant DTOs that flow between ABP MVC servers and HTTP/Blazor clients via the AbpMvcClient service."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Mvc.Contracts` is a **dependency-light, wire-only package**. It contains
+no controllers, no middleware and no DI registrations — only the public DTOs and application
+service interfaces that the ABP MVC host exposes through the `AbpMvcClient` remote service.
+Both the server (`Volo.Abp.AspNetCore.Mvc`) and every client tier
+(`Volo.Abp.AspNetCore.Mvc.Client.Common`, Blazor, Angular's CSharp proxies, MAUI, etc.)
+reference these contracts so the two sides agree on the shape of the
+`/api/abp/application-configuration` and `/api/abp/multi-tenancy/tenants` payloads.
+
+```csharp
+namespace Volo.Abp.AspNetCore.Mvc;
+
+[DependsOn(typeof(AbpDddApplicationContractsModule))]
+public class AbpAspNetCoreMvcContractsModule : AbpModule
+{
+}
+```
+
+<Note>
+The only module dependency is `AbpDddApplicationContractsModule` — the package brings
+`IApplicationService`, `EntityDto`, `IHasExtraProperties` etc. with it but stays free of
+ASP.NET Core, Autofac and HTTP-client references. Everything is `[Serializable]` so it is
+safe to cache the DTOs with `IDistributedCache<ApplicationConfigurationDto>`.
+</Note>
+
+## Application service contracts
+
+Two `IApplicationService` interfaces define the public API surface that
+`Volo.Abp.AspNetCore.Mvc.Client.Common` consumes via generated static client proxies.
+
+### `IAbpApplicationConfigurationAppService`
+
+```csharp
+public interface IAbpApplicationConfigurationAppService : IApplicationService
+{
+    Task<ApplicationConfigurationDto> GetAsync(ApplicationConfigurationRequestOptions options);
+}
+```
+
+`GET /api/abp/application-configuration?IncludeLocalizationResources=…` returns the full
+configuration snapshot used to hydrate the client's current user, current tenant, granted
+policies, feature values, setting values, localization texts, languages, time-zone, clock
+kind and object-extension metadata. The request options control whether the heavy
+`Localization.Values` dictionary is included (clients now turn it off and use the dedicated
+localization endpoint instead).
+
+### `IAbpApplicationLocalizationAppService`
+
+```csharp
+public interface IAbpApplicationLocalizationAppService : IApplicationService
+{
+    Task<ApplicationLocalizationDto> GetAsync(ApplicationLocalizationRequestDto input);
+}
+```
+
+`GET /api/abp/application-localization?CultureName=…&OnlyDynamics=…` returns the localization
+texts for a single culture. The `OnlyDynamics` flag asks the server to skip static, virtual-file-system
+resources (which the client already has embedded) and to return only resources contributed at
+runtime — most importantly the dynamic resources synced from the Language Management module.
+
+### `IAbpTenantAppService`
+
+```csharp
+namespace Volo.Abp.AspNetCore.Mvc.MultiTenancy;
+
+public interface IAbpTenantAppService : IApplicationService
+{
+    Task<FindTenantResultDto> FindTenantByNameAsync(string name);
+    Task<FindTenantResultDto> FindTenantByIdAsync(Guid id);
+}
+```
+
+Used by `MvcRemoteTenantStore` (in the MVC client package) to translate a normalized tenant
+name or id into a `TenantConfiguration` without exposing the tenant management table itself.
+
+### `IApplicationConfigurationContributor`
+
+Server-side extension hook (the interface lives in contracts so client-side libraries can
+add the same kind of contributor when running inside the host application):
+
+```csharp
+public interface IApplicationConfigurationContributor
+{
+    Task ContributeAsync(ApplicationConfigurationContributorContext context);
+}
+
+public class AbpApplicationConfigurationOptions
+{
+    public List<IApplicationConfigurationContributor> Contributors { get; } = new();
+}
+
+public class ApplicationConfigurationContributorContext : IServiceProviderAccessor
+{
+    public IServiceProvider ServiceProvider { get; }
+    public ApplicationConfigurationDto ApplicationConfiguration { get; }
+}
+```
+
+Register contributors via `Configure<AbpApplicationConfigurationOptions>(o => o.Contributors.Add(new MyContributor()))`
+to inject extra data into `ApplicationConfigurationDto.ExtraProperties` before the response
+is serialized.
+
+## The root configuration DTO
+
+`ApplicationConfigurationDto` is the aggregate that every client hydrates from. It implements
+`IHasExtraProperties`, so modules can attach arbitrary key/value data through contributors
+without bumping the contract version.
+
+```csharp
+[Serializable]
+public class ApplicationConfigurationDto : IHasExtraProperties
+{
+    public ApplicationLocalizationConfigurationDto Localization { get; set; }
+    public ApplicationAuthConfigurationDto Auth { get; set; }
+    public ApplicationSettingConfigurationDto Setting { get; set; }
+    public CurrentUserDto CurrentUser { get; set; }
+    public ApplicationFeatureConfigurationDto Features { get; set; }
+    public ApplicationGlobalFeatureConfigurationDto GlobalFeatures { get; set; }
+    public MultiTenancyInfoDto MultiTenancy { get; set; }
+    public CurrentTenantDto CurrentTenant { get; set; }
+    public TimingDto Timing { get; set; }
+    public ClockDto Clock { get; set; }
+    public ObjectExtensionsDto ObjectExtensions { get; set; }
+    public ExtraPropertyDictionary ExtraProperties { get; set; }
+}
+```
+
+All sub-DTOs are initialised in the constructor so consumers never have to null-check the
+sections.
+
+## DTO catalogue
+
+### Localization
+
+| Type                                       | Notable members                                                                                       |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| `ApplicationLocalizationConfigurationDto`  | `Values`, `Resources`, `Languages`, `CurrentCulture`, `DefaultResourceName`, `LanguagesMap`, `LanguageFilesMap` |
+| `ApplicationLocalizationDto`               | `Resources`, `CurrentCulture` (returned by the dedicated localization endpoint)                       |
+| `ApplicationLocalizationRequestDto`        | `[Required] CultureName`, `OnlyDynamics`                                                              |
+| `ApplicationLocalizationResourceDto`       | `Texts`, `BaseResources`                                                                              |
+| `CurrentCultureDto`                        | `Name`, `DisplayName`, `EnglishName`, `NativeName`, `IsRightToLeft`, `DateTimeFormat`, `Create()`     |
+| `DateTimeFormatDto`                        | `CalendarAlgorithmType`, `ShortDatePattern`, `FullDateTimePattern`, `ShortTimePattern`, …             |
+
+```csharp
+[Serializable]
+public class ApplicationLocalizationConfigurationDto
+{
+    /// <summary>Not filled when ApplicationConfigurationRequestOptions.IncludeLocalizationResources is false.</summary>
+    public Dictionary<string, Dictionary<string, string>> Values { get; set; }
+
+    /// <summary>Filled by the client from AbpApplicationLocalizationAppService – not by GetAsync().</summary>
+    public Dictionary<string, ApplicationLocalizationResourceDto> Resources { get; set; } = new();
+
+    public List<LanguageInfo> Languages { get; set; }
+    public CurrentCultureDto CurrentCulture { get; set; }
+    public string? DefaultResourceName { get; set; }
+    public Dictionary<string, List<NameValue>> LanguagesMap { get; set; }
+    public Dictionary<string, List<NameValue>> LanguageFilesMap { get; set; }
+}
+```
+
+`CurrentCultureDto.Create()` is a convenience factory that snapshots `CultureInfo.CurrentUICulture`
+into the wire DTO — this is how the server builds its current-culture response.
+
+### Auth, settings, features
+
+| Type                                         | Shape                                                       |
+| -------------------------------------------- | ----------------------------------------------------------- |
+| `ApplicationAuthConfigurationDto`            | `Dictionary<string, bool> GrantedPolicies`                  |
+| `ApplicationSettingConfigurationDto`         | `Dictionary<string, string?> Values`                        |
+| `ApplicationFeatureConfigurationDto`         | `Dictionary<string, string?> Values`                        |
+| `ApplicationGlobalFeatureConfigurationDto`   | `HashSet<string> EnabledFeatures`                           |
+
+These dictionaries back `RemotePermissionChecker`, `RemoteSettingProvider` and `RemoteFeatureChecker`
+on the client tier.
+
+### Current user
+
+```csharp
+[Serializable]
+public class CurrentUserDto
+{
+    public bool IsAuthenticated { get; set; }
+    public Guid? Id { get; set; }
+    public Guid? TenantId { get; set; }
+    public Guid? ImpersonatorUserId { get; set; }
+    public Guid? ImpersonatorTenantId { get; set; }
+    public string? ImpersonatorUserName { get; set; }
+    public string? ImpersonatorTenantName { get; set; }
+    public string? UserName { get; set; }
+    public string? Name { get; set; }
+    public string? SurName { get; set; }
+    public string? Email { get; set; }
+    public bool EmailVerified { get; set; }
+    public string? PhoneNumber { get; set; }
+    public bool PhoneNumberVerified { get; set; }
+    public string[] Roles { get; set; } = default!;
+    public string? SessionId { get; set; }
+}
+```
+
+### Multi-tenancy
+
+```csharp
+namespace Volo.Abp.AspNetCore.Mvc.MultiTenancy;
+
+public class MultiTenancyInfoDto { public bool IsEnabled { get; set; } }
+
+public class CurrentTenantDto
+{
+    public Guid?  Id { get; set; }
+    public string? Name { get; set; }
+    public bool   IsAvailable { get; set; }
+}
+
+[Serializable]
+public class FindTenantResultDto
+{
+    public bool   Success { get; set; }
+    public Guid?  TenantId { get; set; }
+    public string? Name { get; set; }
+    public string? NormalizedName { get; set; }
+    public bool   IsActive { get; set; }
+}
+```
+
+### Time & clock
+
+```csharp
+public class TimingDto       { public TimeZone TimeZone { get; set; } }
+public class TimeZone        { public IanaTimeZone Iana { get; set; } public WindowsTimeZone Windows { get; set; } }
+public class IanaTimeZone    { public string? TimeZoneName { get; set; } }
+public class WindowsTimeZone { public string? TimeZoneId  { get; set; } }
+public class ClockDto        { public string  Kind { get; set; } = default!; }
+```
+
+`ClockDto.Kind` carries either `Unspecified`, `Local` or `Utc` to mirror `IClock.Kind` on the
+server.
+
+### Cache invalidation event
+
+```csharp
+/// This event is used to invalidate current user's cached configuration.
+public class CurrentApplicationConfigurationCacheResetEventData
+{
+    public Guid? UserId { get; set; }
+
+    public CurrentApplicationConfigurationCacheResetEventData() { }
+    public CurrentApplicationConfigurationCacheResetEventData(Guid? userId) => UserId = userId;
+}
+```
+
+Distributed event published by the server when permissions, features or settings change for a
+user (or, with `UserId == null`, for the whole application). The MVC client listens for it
+via `MvcCurrentApplicationConfigurationCacheResetEventHandler`.
+
+## Object-extension DTOs
+
+The `ObjectExtending` namespace mirrors the runtime `ObjectExtensionManager` so that JS/TS,
+Blazor and CSharp clients can rebuild dynamic property metadata at startup. Every type is
+plain-data and `[Serializable]`.
+
+| Type                                  | Purpose                                                                 |
+| ------------------------------------- | ----------------------------------------------------------------------- |
+| `ObjectExtensionsDto`                 | Root: `Dictionary<string, ModuleExtensionDto> Modules`, `Dictionary<string, ExtensionEnumDto> Enums` |
+| `ModuleExtensionDto`                  | Per-module: `Dictionary<string, EntityExtensionDto> Entities`, plus `ConfigurationExtensions` |
+| `EntityExtensionDto`                  | Per-entity: properties keyed by name + `Configuration` extras           |
+| `ExtensionPropertyDto`                | `Type`, `TypeSimple`, `DisplayName`, `Api`, `UI`, `Attributes`, `Configuration`, `DefaultValue`, `Policy` |
+| `ExtensionPropertyApiDto`             | Container for `OnGet`, `OnCreate`, `OnUpdate` visibility flags          |
+| `ExtensionPropertyApiGetDto` / `ApiCreateDto` / `ApiUpdateDto` | Per-operation visibility/required toggles                |
+| `ExtensionPropertyUiDto`              | `OnTable`, `OnCreateForm`, `OnEditForm`, `Lookup`                       |
+| `ExtensionPropertyUiTableDto` / `UiFormDto` / `UiLookupDto` | UI hints (visible, default value, lookup URL, …)         |
+| `ExtensionPropertyAttributeDto`       | One CLR validation attribute (`Type`, `Config`)                         |
+| `ExtensionPropertyPolicyDto`          | `Permission`, `Feature`, `GlobalFeature` containers                     |
+| `ExtensionPropertyPermissionPolicyDto`, `ExtensionPropertyFeaturePolicyDto`, `ExtensionPropertyGlobalFeaturePolicyDto` | Policy entries used by the UI to hide/disable inputs |
+| `ExtensionEnumDto` / `ExtensionEnumFieldDto` | Enum metadata used by the UI to render dropdowns                 |
+| `LocalizableStringDto`                | `Name`, `Resource` — points to a localization resource + key            |
+
+<Tip>
+Clients deserialize `ObjectExtensionsDto` once at start-up and translate it back into local
+`ObjectExtensionManager` registrations. This is what powers the **Generate UI columns / form
+fields** behaviour you see in the Identity, Tenant Management and Saas modules.
+</Tip>
+
+## Request shaping
+
+`ApplicationConfigurationRequestOptions` is the only knob on `GetAsync`:
+
+```csharp
+public class ApplicationConfigurationRequestOptions
+{
+    /// <summary>Set false to skip the expensive Localization.Values payload.</summary>
+    public bool IncludeLocalizationResources { get; set; } = true;
+}
+```
+
+The Blazor and MVC client packages call `GetAsync(new(){ IncludeLocalizationResources = false })`
+and then fetch the texts separately through `IAbpApplicationLocalizationAppService`, which lets
+them cache static resources locally and only re-fetch the dynamic delta.
+
+## Server / client wiring
+
+```mermaid
+flowchart LR
+    Server["Volo.Abp.AspNetCore.Mvc\n(server)"] -->|exposes| Contracts["Volo.Abp.AspNetCore.Mvc.Contracts\n(DTOs + interfaces)"]
+    Contracts -->|consumed by| ClientCommon["Volo.Abp.AspNetCore.Mvc.Client.Common\n(static proxies)"]
+    ClientCommon --> MvcClient["Volo.Abp.AspNetCore.Mvc.Client"]
+    ClientCommon --> BlazorClient["Volo.Abp.AspNetCore.Components.WebAssembly.*"]
+```
+
+The auto-generated proxies live in `Volo.Abp.AspNetCore.Mvc.Client.Common` and use this
+package's interfaces as the type parameter for `ClientProxyBase<T>`.
+
+## Related pages
+
+<Card title="Volo.Abp.AspNetCore.Mvc.Client" href="/aspnetcore/core/aspnetcore-mvc-client">
+  Server-side client integration that hydrates the configuration cache via these contracts.
+</Card>
+
+<Card title="Volo.Abp.AspNetCore.Mvc.Client.Common" href="/aspnetcore/core/aspnetcore-mvc-client-common">
+  Generated static HTTP proxies for the three application services described above.
+</Card>
+
+<Card title="Volo.Abp.AspNetCore.Mvc" href="/aspnetcore/core/aspnetcore-mvc">
+  Server-side MVC module that implements these contracts.
+</Card>

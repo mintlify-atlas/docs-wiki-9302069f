@@ -1,0 +1,443 @@
+---
+title: "Volo.Abp.Caching"
+sidebarTitle: "Caching"
+description: "Strongly-typed wrappers around Microsoft.Extensions.Caching.Distributed — multi-tenant key normalization, optional unit-of-work isolation, batch operations, and pluggable serialization."
+---
+
+## Purpose
+
+`Volo.Abp.Caching` wraps `Microsoft.Extensions.Caching.Distributed.IDistributedCache` so each
+**cache item type** in your codebase is represented by its own injectable, typed cache. Instead
+of passing string keys and `byte[]` through ASP.NET's primitive interface, you inject
+`IDistributedCache<BookCacheItem>` and get methods that take typed keys and return typed
+values. Around that, the module adds:
+
+- **Multi-tenant key prefixing** — every key is rewritten to include the current tenant id so
+  two tenants cannot read each other's cached entries.
+- **Unit-of-work isolation** — when `considerUow=true`, writes go into an in-memory dictionary
+  attached to the active unit of work and are only flushed to the underlying cache on commit.
+- **Batch operations** (`GetMany`, `SetMany`, `RemoveMany`, …) backed by
+  `ICacheSupportsMultipleItems` when the provider supports it (Redis), with sequential
+  fallbacks otherwise.
+- **Pluggable serialization** through `IDistributedCacheSerializer` — by default
+  `Utf8JsonDistributedCacheSerializer` over `IJsonSerializer`.
+- **A separate `HybridCache` integration** that layers Microsoft's in-memory L1 cache over the
+  same `IDistributedCache` L2.
+
+## Module composition
+
+```csharp framework/src/Volo.Abp.Caching/Volo/Abp/Caching/AbpCachingModule.cs
+public class AbpCachingModule : AbpModule
+{
+    // Registers MemoryDistributedCache as the default IDistributedCache fallback,
+    // wires AbpHybridCache services, and binds AbpDistributedCacheOptions from configuration.
+    ...
+}
+```
+
+If no other distributed cache provider is configured (e.g.
+[`Volo.Abp.Caching.StackExchangeRedis`](./redis-cache)), ABP keeps the in-process
+`MemoryDistributedCache` fallback that ships with `Microsoft.Extensions.Caching.Distributed` —
+single-machine, single-instance only.
+
+## Options — `AbpDistributedCacheOptions`
+
+```csharp framework/src/Volo.Abp.Caching/Volo/Abp/Caching/AbpDistributedCacheOptions.cs
+public class AbpDistributedCacheOptions
+{
+    public bool HideErrors { get; set; } = true;
+    public string KeyPrefix { get; set; }
+    public DistributedCacheEntryOptions GlobalCacheEntryOptions { get; set; }
+    public List<Func<string, DistributedCacheEntryOptions?>> CacheConfigurators { get; set; }
+
+    public AbpDistributedCacheOptions()
+    {
+        CacheConfigurators = new List<Func<string, DistributedCacheEntryOptions?>>();
+        GlobalCacheEntryOptions = new DistributedCacheEntryOptions();
+        KeyPrefix = "";
+    }
+
+    public void ConfigureCache<TCacheItem>(DistributedCacheEntryOptions? options) { ... }
+    public void ConfigureCache(Type cacheItemType, DistributedCacheEntryOptions? options) { ... }
+    public void ConfigureCache(string cacheName, DistributedCacheEntryOptions? options)
+    {
+        CacheConfigurators.Add(name => cacheName != name ? null : options);
+    }
+}
+```
+
+| Option | Effect |
+| --- | --- |
+| `HideErrors` | When `true`, errors from the underlying cache are logged but not rethrown. Per-call `hideErrors` overrides this default. |
+| `KeyPrefix` | Prepended to every key — useful to share a Redis instance across several apps without collisions. |
+| `GlobalCacheEntryOptions` | Used when no per-cache `CacheConfigurators` entry matches. |
+| `CacheConfigurators` | Per-cache-name (or per-type) `DistributedCacheEntryOptions` factories — called once per cache during construction. |
+
+The `ConfigureCache(string, ...)` overload is the underlying primitive; the typed/`Type`
+overloads route through `CacheNameAttribute.GetCacheName` to derive a stable cache name.
+
+## Cache naming — `CacheNameAttribute`
+
+```csharp framework/src/Volo.Abp.Caching/Volo/Abp/Caching/CacheNameAttribute.cs
+[AttributeUsage(AttributeTargets.Class | AttributeTargets.Interface | AttributeTargets.Struct)]
+public class CacheNameAttribute : Attribute
+{
+    public string Name { get; }
+    public CacheNameAttribute(string name) { Name = Check.NotNull(name, nameof(name)); }
+
+    public static string GetCacheName<TCacheItem>() => GetCacheName(typeof(TCacheItem));
+
+    public static string GetCacheName(Type cacheItemType)
+    {
+        var attr = cacheItemType.GetCustomAttributes(true).OfType<CacheNameAttribute>().FirstOrDefault();
+        if (attr != null) return attr.Name;
+        return cacheItemType.FullName!.RemovePostFix("CacheItem")!;
+    }
+}
+```
+
+By convention, naming a class `BookCacheItem` yields the cache name `MyApp.Books.BookCache` —
+the trailing `Item` is stripped to make Redis keys shorter. Override with
+`[CacheName("Books")]` for stable cross-version keys.
+
+## Multi-tenant keys — `IDistributedCacheKeyNormalizer`
+
+```csharp framework/src/Volo.Abp.Caching/Volo/Abp/Caching/DistributedCacheKeyNormalizer.cs
+public class DistributedCacheKeyNormalizer : IDistributedCacheKeyNormalizer, ITransientDependency
+{
+    public virtual string NormalizeKey(DistributedCacheKeyNormalizeArgs args)
+    {
+        var normalizedKey = $"c:{args.CacheName},k:{DistributedCacheOptions.KeyPrefix}{args.Key}";
+
+        if (!args.IgnoreMultiTenancy && CurrentTenant.Id.HasValue)
+        {
+            normalizedKey = $"t:{CurrentTenant.Id.Value},{normalizedKey}";
+        }
+
+        return normalizedKey;
+    }
+}
+```
+
+For tenant `8f1e…`, cache item `BookStore.BookCache`, key `42`, prefix `"v1:"`, the final Redis
+key becomes:
+
+```
+t:8f1e...,c:BookStore.BookCache,k:v1:42
+```
+
+To opt a cache out of the tenant prefix, decorate the cache-item type with
+`[IgnoreMultiTenancy]`. `DistributedCache<TCacheItem,TCacheKey>.SetDefaultOptions` reads the
+attribute:
+
+```csharp framework/src/Volo.Abp.Caching/Volo/Abp/Caching/DistributedCache.cs
+protected virtual void SetDefaultOptions()
+{
+    CacheName = CacheNameAttribute.GetCacheName(typeof(TCacheItem));
+    IgnoreMultiTenancy = typeof(TCacheItem).IsDefined(typeof(IgnoreMultiTenancyAttribute), true);
+    DefaultCacheOptions = GetDefaultCacheEntryOptions();
+}
+```
+
+## Typed cache — `IDistributedCache<TCacheItem>` / `<TCacheItem, TCacheKey>`
+
+```csharp framework/src/Volo.Abp.Caching/Volo/Abp/Caching/IDistributedCache.cs
+public interface IDistributedCache<TCacheItem> : IDistributedCache<TCacheItem, string>
+    where TCacheItem : class
+{
+    IDistributedCache<TCacheItem, string> InternalCache { get; }
+}
+
+public interface IDistributedCache<TCacheItem, TCacheKey>
+    where TCacheItem : class
+{
+    TCacheItem? Get(TCacheKey key, bool? hideErrors = null, bool considerUow = false);
+    Task<TCacheItem?> GetAsync(TCacheKey key, bool? hideErrors = null,
+        bool considerUow = false, CancellationToken token = default);
+    KeyValuePair<TCacheKey, TCacheItem?>[] GetMany(IEnumerable<TCacheKey> keys, ...);
+    Task<KeyValuePair<TCacheKey, TCacheItem?>[]> GetManyAsync(...);
+    TCacheItem? GetOrAdd(TCacheKey key, Func<TCacheItem> factory,
+        Func<DistributedCacheEntryOptions>? optionsFactory = null, ...);
+    Task<TCacheItem?> GetOrAddAsync(TCacheKey key, Func<Task<TCacheItem>> factory, ...);
+    // Set / SetMany / Refresh / Remove / and their *Async pairs …
+}
+```
+
+The two-arg generic lets you choose a key shape other than `string` (composite keys are common —
+`(Guid TenantId, Guid UserId)` works as long as `ToString()` is stable).
+
+## `DistributedCache<TCacheItem, TCacheKey>`
+
+The concrete implementation that backs every typed cache:
+
+```csharp framework/src/Volo.Abp.Caching/Volo/Abp/Caching/DistributedCache.cs
+public class DistributedCache<TCacheItem, TCacheKey> : IDistributedCache<TCacheItem, TCacheKey>
+    where TCacheItem : class
+    where TCacheKey : notnull
+{
+    public const string UowCacheName = "AbpDistributedCache";
+    ...
+    public DistributedCache(
+        IOptions<AbpDistributedCacheOptions> distributedCacheOption,
+        IDistributedCache cache,
+        ICancellationTokenProvider cancellationTokenProvider,
+        IDistributedCacheSerializer serializer,
+        IDistributedCacheKeyNormalizer keyNormalizer,
+        IServiceScopeFactory serviceScopeFactory,
+        IUnitOfWorkManager unitOfWorkManager)
+    { ... }
+}
+```
+
+### Get → Add → Set: `GetOrAddAsync`
+
+The canonical "memoize" call, double-checked under a `SemaphoreSlim`:
+
+```csharp framework/src/Volo.Abp.Caching/Volo/Abp/Caching/DistributedCache.cs
+public virtual async Task<TCacheItem?> GetOrAddAsync(
+    TCacheKey key,
+    Func<Task<TCacheItem>> factory,
+    Func<DistributedCacheEntryOptions>? optionsFactory = null,
+    bool? hideErrors = null,
+    bool considerUow = false,
+    CancellationToken token = default)
+{
+    token = CancellationTokenProvider.FallbackToProvider(token);
+    var value = await GetAsync(key, hideErrors, considerUow, token);
+    if (value != null) return value;
+
+    using (await SyncSemaphore.LockAsync(token))
+    {
+        value = await GetAsync(key, hideErrors, considerUow, token);
+        if (value != null) return value;
+
+        value = await factory();
+
+        if (ShouldConsiderUow(considerUow))
+        {
+            var uowCache = GetUnitOfWorkCache();
+            if (uowCache.TryGetValue(key, out var item)) item.SetValue(value);
+            else uowCache.Add(key, new UnitOfWorkCacheItem<TCacheItem>(value));
+        }
+
+        await SetAsync(key, value, optionsFactory?.Invoke(), hideErrors, considerUow, token);
+    }
+    return value;
+}
+```
+
+Properties of this implementation:
+
+- **Single in-process invocation of `factory` per key** — the semaphore + the post-acquire
+  `GetAsync` recheck prevent two callers from both running the factory.
+- **The semaphore is per-instance**, not global. Because the typed cache is registered as
+  scoped, two HTTP requests for the same cache item *will* race past each other; the safety
+  net here is "do not call factory twice for the same caller", not distributed cooperation.
+  Use [`framework/cross/distributed-locking`](./distributed-locking) when you need cross-node
+  exclusion.
+
+## Unit-of-work isolation
+
+```csharp framework/src/Volo.Abp.Caching/Volo/Abp/Caching/UnitOfWorkCacheItem.cs
+[Serializable]
+public class UnitOfWorkCacheItem<TValue> where TValue : class
+{
+    public bool IsRemoved { get; set; }
+    public TValue? Value { get; set; }
+    ...
+    public UnitOfWorkCacheItem<TValue> SetValue(TValue value) { Value = value; IsRemoved = false; return this; }
+    public UnitOfWorkCacheItem<TValue> RemoveValue() { Value = null; IsRemoved = true; return this; }
+}
+```
+
+When `considerUow = true`, every `Set`, `Remove`, and `GetOrAdd` write goes into a dictionary
+keyed by the unit-of-work, not directly to the cache provider. Reads look in the dictionary
+first. On `UnitOfWork.Complete()`, the entries are flushed; on rollback, they are discarded.
+
+This is the right setting for caches whose contents need to stay consistent with database
+writes inside the same transaction (cache is only updated if and when the transaction commits).
+
+## Batch operations — `ICacheSupportsMultipleItems`
+
+```csharp framework/src/Volo.Abp.Caching/Volo/Abp/Caching/ICacheSupportsMultipleItems.cs
+public interface ICacheSupportsMultipleItems
+{
+    byte[]?[] GetMany(IEnumerable<string> keys);
+    Task<byte[]?[]> GetManyAsync(IEnumerable<string> keys, CancellationToken token = default);
+    void SetMany(IEnumerable<KeyValuePair<string, byte[]>> items, DistributedCacheEntryOptions options);
+    Task SetManyAsync(IEnumerable<KeyValuePair<string, byte[]>> items,
+        DistributedCacheEntryOptions options, CancellationToken token = default);
+    void RefreshMany(IEnumerable<string> keys);
+    Task RefreshManyAsync(IEnumerable<string> keys, CancellationToken token = default);
+    void RemoveMany(IEnumerable<string> keys);
+    Task RemoveManyAsync(IEnumerable<string> keys, CancellationToken token = default);
+}
+```
+
+The `DistributedCache` implementation tests the underlying cache for `ICacheSupportsMultipleItems`
+and uses the batched method; otherwise it falls back to a sequential loop
+(`GetManyFallback`, `SetManyFallback`). The Redis integration documented in
+[`framework/cross/redis-cache`](./redis-cache) supplies the only built-in implementation.
+
+## Serialization — `IDistributedCacheSerializer`
+
+```csharp framework/src/Volo.Abp.Caching/Volo/Abp/Caching/IDistributedCacheSerializer.cs
+public interface IDistributedCacheSerializer
+{
+    byte[] Serialize<T>(T obj);
+    T Deserialize<T>(byte[] bytes);
+}
+```
+
+The default implementation delegates to `IJsonSerializer` (System.Text.Json or Newtonsoft —
+see [`framework/cross/json`](./json)):
+
+```csharp framework/src/Volo.Abp.Caching/Volo/Abp/Caching/Utf8JsonDistributedCacheSerializer.cs
+public class Utf8JsonDistributedCacheSerializer : IDistributedCacheSerializer, ITransientDependency
+{
+    protected IJsonSerializer JsonSerializer { get; }
+    public Utf8JsonDistributedCacheSerializer(IJsonSerializer jsonSerializer) => JsonSerializer = jsonSerializer;
+
+    public byte[] Serialize<T>(T obj)
+        => Encoding.UTF8.GetBytes(JsonSerializer.Serialize(obj!));
+    public T Deserialize<T>(byte[] bytes)
+        => (T)JsonSerializer.Deserialize(typeof(T), Encoding.UTF8.GetString(bytes));
+}
+```
+
+This means cache payloads inherit the same JSON conventions (`camelCase`, DateTime
+normalization, custom converters) as the rest of the application — the same `BookCacheItem`
+round-trips identically over HTTP, message queues, and the distributed cache.
+
+## Pipeline summary
+
+```mermaid
+flowchart TB
+    Caller["IDistributedCache&lt;BookCacheItem&gt;"] --> Norm[DistributedCacheKeyNormalizer]
+    Norm -->|"t:..,c:..,k:.."| Inner[IDistributedCache]
+    Caller --> Ser[IDistributedCacheSerializer]
+    Ser -->|"byte[]"| Inner
+    Caller -->|considerUow=true| Uow[(UnitOfWorkCacheItem&lt;T&gt; map)]
+    Uow -->|commit| Inner
+```
+
+## HybridCache integration
+
+ABP also wraps Microsoft's `HybridCache` (in-memory L1 + distributed L2) with the same typed
+generics and unit-of-work isolation:
+
+```csharp framework/src/Volo.Abp.Caching/Volo/Abp/Caching/Hybrid/AbpHybridCacheOptions.cs
+public class AbpHybridCacheOptions
+{
+    public bool HideErrors { get; set; } = true;
+    public string KeyPrefix { get; set; }
+    public HybridCacheEntryOptions GlobalHybridCacheEntryOptions { get; set; }
+    public List<Func<string, HybridCacheEntryOptions?>> CacheConfigurators { get; set; }
+
+    public void ConfigureCache<TCacheItem>(HybridCacheEntryOptions? options) { ... }
+}
+```
+
+```csharp framework/src/Volo.Abp.Caching/Volo/Abp/Caching/Hybrid/AbpHybridCache.cs
+public class AbpHybridCache<TCacheItem> : IHybridCache<TCacheItem> where TCacheItem : class
+{
+    public IHybridCache<TCacheItem, string> InternalCache { get; }
+    public AbpHybridCache(IHybridCache<TCacheItem, string> internalCache) { ... }
+
+    public virtual Task<TCacheItem?> GetOrCreateAsync(string key, Func<Task<TCacheItem>> factory,
+        Func<HybridCacheEntryOptions>? optionsFactory = null, bool? hideErrors = null,
+        bool considerUow = false, CancellationToken token = default)
+        => InternalCache.GetOrCreateAsync(key, factory, optionsFactory, hideErrors, considerUow, token);
+
+    public virtual Task SetAsync(string key, TCacheItem value, HybridCacheEntryOptions? options = null,
+        bool? hideErrors = null, bool considerUow = false, CancellationToken token = default)
+        => InternalCache.SetAsync(key, value, options, hideErrors, considerUow, token);
+
+    public virtual Task RemoveAsync(string key, bool? hideErrors = null, bool considerUow = false,
+        CancellationToken token = default)
+        => InternalCache.RemoveAsync(key, hideErrors, considerUow, token);
+
+    public virtual Task RemoveManyAsync(IEnumerable<string> keys, bool? hideErrors = null,
+        bool considerUow = false, CancellationToken token = default)
+        => InternalCache.RemoveManyAsync(keys, hideErrors, considerUow, token);
+}
+```
+
+`AbpHybridCache<TCacheItem, TCacheKey>` mirrors the two-arg `DistributedCache` shape — same
+`CacheName` resolution, same multi-tenant key normalization, same UoW logic. The L1 layer is
+provided by `Microsoft.Extensions.Caching.Hybrid.HybridCache`, configured via DI in your host.
+
+## Authoring a cache item
+
+```csharp
+[CacheName("Books")]                       // optional — stable key for cross-version reads
+public class BookCacheItem
+{
+    public Guid Id { get; set; }
+    public string Name { get; set; } = default!;
+    public decimal Price { get; set; }
+}
+
+public class BookAppService : ApplicationService, IBookAppService
+{
+    private readonly IDistributedCache<BookCacheItem, Guid> _cache;
+    private readonly IBookRepository _repo;
+
+    public BookAppService(IDistributedCache<BookCacheItem, Guid> cache, IBookRepository repo)
+    {
+        _cache = cache; _repo = repo;
+    }
+
+    public async Task<BookDto> GetAsync(Guid id)
+    {
+        var item = await _cache.GetOrAddAsync(id,
+            async () =>
+            {
+                var book = await _repo.GetAsync(id);
+                return ObjectMapper.Map<Book, BookCacheItem>(book);
+            },
+            () => new DistributedCacheEntryOptions
+            {
+                AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(10)
+            });
+
+        return ObjectMapper.Map<BookCacheItem, BookDto>(item!);
+    }
+}
+```
+
+Configuring sane defaults once:
+
+```csharp
+Configure<AbpDistributedCacheOptions>(options =>
+{
+    options.KeyPrefix = "BookStore:";
+    options.GlobalCacheEntryOptions = new DistributedCacheEntryOptions
+    {
+        SlidingExpiration = TimeSpan.FromMinutes(5)
+    };
+
+    options.ConfigureCache<BookCacheItem>(new DistributedCacheEntryOptions
+    {
+        AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(10)
+    });
+});
+```
+
+## Choosing between `IDistributedCache<T>` and `IHybridCache<T>`
+
+| Concern | `IDistributedCache<TCacheItem>` | `IHybridCache<TCacheItem>` |
+| --- | --- | --- |
+| Storage tiers | One — the configured `IDistributedCache` (memory, Redis, …). | Two — in-process memory + the same `IDistributedCache`. |
+| Stampede control across processes | Best with [`distributed locking`](./distributed-locking). | Built-in via `HybridCache`'s `GetOrCreateAsync`. |
+| Hot path latency | One network hop. | Mostly nanoseconds; falls back to one hop on miss. |
+| Multi-instance invalidation | Consumers `Refresh` / `Remove` on the shared cache. | Same; the L1 entry expires by its own policy. |
+| Multi-tenancy | Built-in via `DistributedCacheKeyNormalizer`. | Built-in via the same normalizer. |
+| Unit-of-work isolation | `considerUow=true`. | `considerUow=true`. |
+
+<Tip>
+A common mistake is to treat the typed cache as a hash table — using `GetAsync(key)`,
+mutating the returned object, and forgetting to `SetAsync` it back. Cache items returned by
+the serializer are *fresh deserialized copies*; mutating them does not propagate. Either
+treat them as immutable DTOs or pair every mutation with a `SetAsync`.
+</Tip>

@@ -1,0 +1,264 @@
+---
+title: "Vendored Third-Party Libraries"
+sidebarTitle: "3rd Party Libs"
+description: "Inventory of the ~40 @abp/* npm packs that wrap public third-party libraries (jQuery, Bootstrap, Select2, DataTables, SweetAlert2, Prism, …) and how their abp.resourcemapping.js files plumb them into wwwroot/libs."
+---
+
+Most folders under [`npm/packs`](https://github.com/abpframework/abp/tree/dev/npm/packs) are
+not ABP code — they are thin wrappers around a single public npm library. Each wrapper has
+exactly three responsibilities:
+
+1. Pin the upstream library to a SemVer range that the framework has tested against.
+2. Sit inside the ABP Lerna workspace so its own version travels with the framework release
+   train.
+3. Carry an `abp.resourcemapping.js` file describing which files from `node_modules/<lib>/`
+   should land where under `wwwroot/libs/` when the consumer runs `abp install-libs`.
+
+The third item is the only piece of glue that exists. The first two are bookkeeping.
+
+## The mapping convention
+
+Every `abp.resourcemapping.js` exports a `module.exports.mappings` object whose keys and values
+use two tokens the bundling pipeline understands:
+
+| Token | Resolves to |
+| --- | --- |
+| `@node_modules/...` | `node_modules/...` in the host application. |
+| `@libs/...` | `wwwroot/libs/...` in the host application. |
+
+A canonical four-line mapping —
+[`packs/bootstrap-datepicker/abp.resourcemapping.js`](https://github.com/abpframework/abp/blob/dev/npm/packs/bootstrap-datepicker/abp.resourcemapping.js):
+
+```js packs/bootstrap-datepicker/abp.resourcemapping.js
+module.exports = {
+    mappings: {
+        "@node_modules/bootstrap-datepicker/dist/js/bootstrap-datepicker.min.js":  "@libs/bootstrap-datepicker/",
+        "@node_modules/bootstrap-datepicker/dist/css/bootstrap-datepicker.min.css": "@libs/bootstrap-datepicker/",
+        "@node_modules/bootstrap-datepicker/dist/css/bootstrap-datepicker.css.map": "@libs/bootstrap-datepicker/",
+        "@node_modules/bootstrap-datepicker/dist/locales/*.*":                      "@libs/bootstrap-datepicker/locales/"
+    }
+}
+```
+
+After `npm install` + `abp install-libs`, every listed file is copied to its destination and
+the Bundling & Minification subsystem can reference them by their `/libs/bootstrap-datepicker/...`
+URL.
+
+## Full inventory
+
+Every wrapper at `npm/packs/` v10.1.0. Versions are the upstream lib ranges as declared in
+each pack's `package.json`.
+
+### Core / forms / data display
+
+| `@abp/*` pack | Wraps | Range | Notes |
+| --- | --- | --- | --- |
+| [`@abp/jquery`](https://github.com/abpframework/abp/tree/dev/npm/packs/jquery) | `jquery` | `~3.7.1` | Adds `src/abp.jquery.js` with `abp.message._showMessage` jQuery overrides + `$.fn.findWithSelf` extension. |
+| [`@abp/bootstrap`](https://github.com/abpframework/abp/tree/dev/npm/packs/bootstrap) | `bootstrap` | `^5.3.8` | Brings Bootstrap 5 CSS + the bundle JS. |
+| [`@abp/popper.js`](https://github.com/abpframework/abp/tree/dev/npm/packs/popper.js) | `@popperjs/core` | `^2.11.8` | Bootstrap-tooltip positioning. Older alias kept for backwards compat with the Bootstrap 4 era. |
+| [`@abp/font-awesome`](https://github.com/abpframework/abp/tree/dev/npm/packs/font-awesome) | `@fortawesome/fontawesome-free` | `^7.0.1` | Free icon set; commercial themes opt in to Pro packs. |
+| [`@abp/flag-icon-css`](https://github.com/abpframework/abp/tree/dev/npm/packs/flag-icon-css) | `flag-icon-css` | `^4.1.7` | Legacy CSS flag set. |
+| [`@abp/flag-icons`](https://github.com/abpframework/abp/tree/dev/npm/packs/flag-icons) | `flag-icons` | `7.5.0` | Replacement (renamed upstream). Both ship side-by-side for migration. |
+| [`@abp/lodash`](https://github.com/abpframework/abp/tree/dev/npm/packs/lodash) | `lodash` | `^4.17.21` | General-purpose helpers. |
+
+### Form inputs & validation
+
+| Pack | Wraps | Range | Notes |
+| --- | --- | --- | --- |
+| [`@abp/select2`](https://github.com/abpframework/abp/tree/dev/npm/packs/select2) | `select2` | `^4.0.13` | Searchable dropdowns. |
+| [`@abp/jquery-validation`](https://github.com/abpframework/abp/tree/dev/npm/packs/jquery-validation) | `jquery-validation` | `^1.21.0` | Underlies `$form.valid()`. |
+| [`@abp/jquery-validation-unobtrusive`](https://github.com/abpframework/abp/tree/dev/npm/packs/jquery-validation-unobtrusive) | `jquery-validation-unobtrusive` | `^4.0.0` | Bridges ASP.NET MVC's `data-val-*` attributes into the jquery-validation engine. |
+| [`@abp/jquery-form`](https://github.com/abpframework/abp/tree/dev/npm/packs/jquery-form) | `jquery-form` | `^4.3.0` | AJAX form posting; required by `$.fn.abpAjaxForm`. |
+| [`@abp/zxcvbn`](https://github.com/abpframework/abp/tree/dev/npm/packs/zxcvbn) | `zxcvbn` | `^4.4.2` | Password-strength meter on identity registration. |
+
+### Pickers & date / time
+
+| Pack | Wraps | Range | Notes |
+| --- | --- | --- | --- |
+| [`@abp/bootstrap-datepicker`](https://github.com/abpframework/abp/tree/dev/npm/packs/bootstrap-datepicker) | `bootstrap-datepicker` | `^1.10.1` | Underlies `abp.libs.bootstrapDatepicker`. |
+| [`@abp/bootstrap-daterangepicker`](https://github.com/abpframework/abp/tree/dev/npm/packs/bootstrap-daterangepicker) | `bootstrap-daterangepicker` | `^3.1.0` | Underlies `abp.libs.bootstrapDateRangePicker`. |
+| [`@abp/moment`](https://github.com/abpframework/abp/tree/dev/npm/packs/moment) | `moment` | `^2.30.1` | Required by the daterangepicker and CMS Kit's relative-time formatter. |
+| [`@abp/luxon`](https://github.com/abpframework/abp/tree/dev/npm/packs/luxon) | `luxon` | `^3.7.2` | Used by parts of the framework that prefer immutable date types. |
+| [`@abp/timeago`](https://github.com/abpframework/abp/tree/dev/npm/packs/timeago) | `timeago` | `^1.6.7` | "x minutes ago" formatting. |
+
+### Tables
+
+| Pack | Wraps | Range | Notes |
+| --- | --- | --- | --- |
+| [`@abp/datatables.net`](https://github.com/abpframework/abp/tree/dev/npm/packs/datatables.net) | `datatables.net` | `^2.3.4` | Core DataTables. |
+| [`@abp/datatables.net-bs4`](https://github.com/abpframework/abp/tree/dev/npm/packs/datatables.net-bs4) | `datatables.net-bs4` | `^2.3.4` | Bootstrap 4 styling — legacy. |
+| [`@abp/datatables.net-bs5`](https://github.com/abpframework/abp/tree/dev/npm/packs/datatables.net-bs5) | `datatables.net-bs5` | `^2.3.4` | Bootstrap 5 styling — pulled by Theme Shared by default. |
+
+### Alerts, scrolling, carousels
+
+| Pack | Wraps | Range | Notes |
+| --- | --- | --- | --- |
+| [`@abp/sweetalert2`](https://github.com/abpframework/abp/tree/dev/npm/packs/sweetalert2) | `sweetalert2` | `^11.23.0` | Implements `abp.message.*` in Theme Shared. |
+| [`@abp/malihu-custom-scrollbar-plugin`](https://github.com/abpframework/abp/tree/dev/npm/packs/malihu-custom-scrollbar-plugin) | `malihu-custom-scrollbar-plugin` | `^3.1.5` | Custom scrollbar in the docs sidebar and other long lists. |
+| [`@abp/owl.carousel`](https://github.com/abpframework/abp/tree/dev/npm/packs/owl.carousel) | `owl.carousel` | `^2.3.4` | Blogging hero strip. |
+| [`@abp/star-rating-svg`](https://github.com/abpframework/abp/tree/dev/npm/packs/star-rating-svg) | `star-rating-svg` | `^3.5.0` | Backs CMS Kit's rating widget. |
+
+### Editors & content
+
+| Pack | Wraps | Range | Notes |
+| --- | --- | --- | --- |
+| [`@abp/codemirror`](https://github.com/abpframework/abp/tree/dev/npm/packs/codemirror) | `codemirror` | `^5.65.1` | CMS Kit page / template raw editor. |
+| [`@abp/markdown-it`](https://github.com/abpframework/abp/tree/dev/npm/packs/markdown-it) | `markdown-it` | `^14.1.0` | Server-rendered preview pipeline (CMS Kit, Docs). |
+| [`@abp/tui-editor`](https://github.com/abpframework/abp/tree/dev/npm/packs/tui-editor) | `@toast-ui/editor` + `@toast-ui/editor-plugin-code-syntax-highlight` | `~10.1.0` | Custom pack: bundles `src/*.*` (the framework's pre-built TOAST UI distribution) into `/libs/tui-editor/`. Also brings `@abp/prismjs` to power code-block highlighting. |
+| [`@abp/slugify`](https://github.com/abpframework/abp/tree/dev/npm/packs/slugify) | `slugify` | `^1.6.6` | Title → URL slug helper. |
+| [`@abp/uppy`](https://github.com/abpframework/abp/tree/dev/npm/packs/uppy) | `uppy` | `^5.1.2` | File / image upload widget. |
+| [`@abp/cropperjs`](https://github.com/abpframework/abp/tree/dev/npm/packs/cropperjs) | `cropperjs` | `^1.6.2` | Avatar / image crop dialogs. |
+| [`@abp/jstree`](https://github.com/abpframework/abp/tree/dev/npm/packs/jstree) | `jstree` | `^3.3.17` | Hierarchical pickers (menus). |
+
+### Code highlighting & docs
+
+| Pack | Wraps | Range | Notes |
+| --- | --- | --- | --- |
+| [`@abp/prismjs`](https://github.com/abpframework/abp/tree/dev/npm/packs/prismjs) | `prismjs` | `^1.30.0` | Doc reader + CMS Kit + blogging post detail. Depends on `@abp/clipboard` for the "Copy" affordance. |
+| [`@abp/highlight.js`](https://github.com/abpframework/abp/tree/dev/npm/packs/highlight.js) | `@highlightjs/cdn-assets` | `~11.11.1` | CMS Kit public-side alternative to Prism. |
+| [`@abp/anchor-js`](https://github.com/abpframework/abp/tree/dev/npm/packs/anchor-js) | `anchor-js` | `^5.0.0` | Heading-anchor links in the docs reader. |
+| [`@abp/clipboard`](https://github.com/abpframework/abp/tree/dev/npm/packs/clipboard) | `clipboard` | `^2.0.11` | clipboard.js for "Copy code" buttons. |
+| [`@abp/qrcode`](https://github.com/abpframework/abp/tree/dev/npm/packs/qrcode) | (in-house) | n/a | Has its own `src/*` payload — vendored QR generator. Maps `src/*.*` → `/libs/qrcode/`. |
+
+### Charts, real-time, framework integrations
+
+| Pack | Wraps | Range | Notes |
+| --- | --- | --- | --- |
+| [`@abp/chart.js`](https://github.com/abpframework/abp/tree/dev/npm/packs/chart.js) | `chart.js` | `^4.5.0` | Identity / Audit dashboard charts. |
+| [`@abp/signalr`](https://github.com/abpframework/abp/tree/dev/npm/packs/signalr) | `@microsoft/signalr` | `~9.0.6` | Real-time notifications. |
+| [`@abp/vue`](https://github.com/abpframework/abp/tree/dev/npm/packs/vue) | `vue` | `~2.6.12` | Legacy — used by a handful of templates. |
+| [`@abp/vee-validate`](https://github.com/abpframework/abp/tree/dev/npm/packs/vee-validate) | `vee-validate` | `~3.4.4` | Vue forms validation. Depends on `@abp/vue`. |
+
+## Mapping patterns
+
+A handful of recurring patterns explain almost every mapping file in the tree:
+
+### Pattern 1 — single library, dist only
+
+```js packs/lodash/abp.resourcemapping.js (typical)
+module.exports = {
+    mappings: {
+        "@node_modules/lodash/lodash.min.js": "@libs/lodash/"
+    }
+}
+```
+
+Used by lodash, moment, anchor-js, clipboard, owl.carousel — anything whose upstream
+distribution is a single file.
+
+### Pattern 2 — dist folder with CSS, JS and locales
+
+```js packs/bootstrap-datepicker/abp.resourcemapping.js
+module.exports = {
+    mappings: {
+        "@node_modules/bootstrap-datepicker/dist/js/bootstrap-datepicker.min.js":   "@libs/bootstrap-datepicker/",
+        "@node_modules/bootstrap-datepicker/dist/css/bootstrap-datepicker.min.css": "@libs/bootstrap-datepicker/",
+        "@node_modules/bootstrap-datepicker/dist/css/bootstrap-datepicker.css.map": "@libs/bootstrap-datepicker/",
+        "@node_modules/bootstrap-datepicker/dist/locales/*.*":                      "@libs/bootstrap-datepicker/locales/"
+    }
+}
+```
+
+Used by all date pickers, Select2, DataTables, SweetAlert2.
+
+### Pattern 3 — renamed namespace
+
+```js packs/highlight.js/abp.resourcemapping.js
+module.exports = {
+    mappings: {
+        "@node_modules/@highlightjs/cdn-assets/highlight.min.js":      "@libs/highlight.js/",
+        "@node_modules/@highlightjs/cdn-assets/styles/*.*":            "@libs/highlight.js/styles/",
+        "@node_modules/@highlightjs/cdn-assets/styles/base16/*.*":     "@libs/highlight.js/styles/base16/"
+    }
+}
+```
+
+Upstream is `@highlightjs/cdn-assets`, but the consumer cares about the conventional name
+`highlight.js`. The mapping renames at copy time.
+
+### Pattern 4 — in-house source
+
+```js packs/qrcode/abp.resourcemapping.js
+module.exports = {
+    mappings: {
+        "@node_modules/@abp/qrcode/src/*.*": "@libs/qrcode/"
+    }
+}
+```
+
+Used by `@abp/core`, `@abp/jquery`, `@abp/qrcode` and `@abp/tui-editor`: the pack itself owns
+the `src/` files; the resource mapping just copies them across.
+
+## Composite chains
+
+Several packs depend on other `@abp/*` packs, not just the public library. The chains are:
+
+```text
+@abp/datatables.net-bs5  ──> @abp/datatables.net  ──> @abp/jquery  ──> @abp/core ──> @abp/utils
+@abp/jquery-validation-unobtrusive ──> @abp/jquery-validation ──> @abp/jquery
+@abp/jquery-form          ──> @abp/jquery
+@abp/jstree, @abp/timeago, @abp/star-rating-svg
+                         ──> @abp/jquery
+@abp/prismjs              ──> @abp/clipboard + @abp/core
+@abp/tui-editor           ──> @abp/jquery + @abp/prismjs
+@abp/vee-validate         ──> @abp/vue
+```
+
+Two practical consequences:
+
+1. Installing `@abp/datatables.net-bs5` always gives you `@abp/jquery`. You never have to list
+   both.
+2. If you write your own pack that re-uses Theme Shared's modal manager, declare
+   `@abp/aspnetcore.mvc.ui.theme.shared` and let the transitive chain pull jQuery, jquery-form,
+   datatables, sweetalert2 etc.
+
+## Why wrap?
+
+You may wonder why ABP doesn't just declare the upstream packages in the `Theme.Shared`
+`package.json` directly. The wrappers exist for four reasons:
+
+| Reason | Why it matters |
+| --- | --- |
+| Renaming | `@highlightjs/cdn-assets` → `/libs/highlight.js/` is what the C# bundler expects. |
+| Version pinning | A central place to bump a library version across the entire framework — bump `@abp/select2` once, every dependent pack inherits. |
+| File picking | Most libs ship dozens of files in `dist/`. The mapping picks only the ones ABP needs, saving disk space in consumer apps. |
+| Versioning the contract | If an upstream library changes its file layout (`/dist/js/lib.min.js` becomes `/dist/lib.js`), the mapping file absorbs the change without consumers noticing. |
+
+## Updating a vendored library
+
+When the framework team needs to bump a vendored library, the workflow is:
+
+1. Edit the upstream range in the pack's `package.json`
+   (e.g. `"select2": "^4.0.13"` → `"^4.1.0"`).
+2. Run `yarn install` at `npm/` so Yarn updates `yarn.lock`.
+3. If the upstream layout changed, update `abp.resourcemapping.js`.
+4. Run the affected NuGet projects' Demo apps to verify the bundle still loads.
+5. Cut a framework release — Lerna will bump the pack to the next `10.x.y` and republish it.
+
+The bulk-update script
+[`package-update-script.js`](https://github.com/abpframework/abp/blob/dev/npm/package-update-script.js)
+automates the first two steps for many packs at once.
+
+## Inspecting a wrapper
+
+Each pack folder typically contains four files at most:
+
+```text
+npm/packs/<lib>/
+├── README.md                 — boilerplate ABP description
+├── package.json              — name, deps, version (auto-managed by Lerna)
+├── abp.resourcemapping.js    — file copy rules
+└── src/                      — only when the wrapper has its own JS (core, jquery, qrcode, tui-editor)
+```
+
+If you ever need to know *exactly* which files the framework expects from an upstream library,
+the `abp.resourcemapping.js` is the authoritative answer — it's not a documentation artifact,
+it's the input the gulpfile pipeline reads at install time.
+
+## See also
+
+- [MVC Pack Overview](/frontend/mvc/overview) — start here for the catalog map.
+- [Theme Shared Pack](/frontend/mvc/theme-shared) — the umbrella that pulls 15 of these
+  vendored packs by default.
+- [Docs Pack](/frontend/mvc/docs-pack) — example of a module pack that lists exactly the
+  vendored libs its reader needs.

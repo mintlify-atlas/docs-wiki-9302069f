@@ -1,0 +1,329 @@
+---
+title: "Account.Web.OpenIddict — OpenIddict-Aware Login Overrides"
+sidebarTitle: "Account.Web.OpenIddict"
+description: "Reference for Volo.Abp.Account.Web.OpenIddict — the module that hosts an OpenIddictSupportedLoginModel subclass replacing the stock LoginModel so the Account UI handles authorization-endpoint round-trips, Windows authentication, and tenant resolution from the OpenIddict request."
+---
+
+## Purpose
+
+`Volo.Abp.Account.Web.OpenIddict` is a **drop-in replacement** for the Account module's
+`LoginModel` that knows how to participate in an OpenIddict authorization-code flow:
+
+- it parses the `OpenIddictRequest` out of the incoming `returnUrl`,
+- pre-fills `LoginInput.UserNameOrEmailAddress` from the `login_hint` query parameter,
+- switches the current tenant based on the `__tenant` parameter,
+- handles the *Cancel* button by replaying the original authorization request with
+  `Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme)` so the OpenIddict
+  pipeline emits a proper `access_denied` response,
+- short-circuits external-login to Windows-auth when the IIS-integrated scheme is hit.
+
+Everything else — registration, profile management, password reset, the user menu — is
+inherited from `Volo.Abp.Account.Web` unchanged.
+
+Source: [`modules/account/src/Volo.Abp.Account.Web.OpenIddict/`](https://github.com/abpframework/abp/tree/dev/modules/account/src/Volo.Abp.Account.Web.OpenIddict).
+
+## Public surface
+
+| Type | File | Role |
+| --- | --- | --- |
+| `AbpAccountWebOpenIddictModule` | `AbpAccountWebOpenIddictModule.cs` | Module bootstrap. |
+| `OpenIddictSupportedLoginModel` | `Pages/Account/OpenIddictSupportedLoginModel.cs` | Subclass of `LoginModel`, exposed in place of the parent via `[ExposeServices(typeof(LoginModel))]`. |
+
+That is the entire public surface — every other behaviour is inherited.
+
+## Module bootstrap
+
+```csharp modules/account/src/Volo.Abp.Account.Web.OpenIddict/AbpAccountWebOpenIddictModule.cs
+[DependsOn(
+    typeof(AbpAccountWebModule),
+    typeof(AbpOpenIddictAspNetCoreModule)
+)]
+public class AbpAccountWebOpenIddictModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<IMvcBuilder>(mvcBuilder =>
+        {
+            mvcBuilder.AddApplicationPartIfNotExists(typeof(AbpAccountWebOpenIddictModule).Assembly);
+        });
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.AddEmbedded<AbpAccountWebOpenIddictModule>();
+        });
+    }
+}
+```
+
+Two side-effects:
+
+1. **`AddApplicationPartIfNotExists`** registers this assembly with MVC so the
+   `OpenIddictSupportedLoginModel` page handler is discovered.
+2. **`AddEmbedded<AbpAccountWebOpenIddictModule>()`** registers any embedded resources
+   shipped by the module (typically additional `.cshtml` partials, JS bundles, or
+   error-page overrides).
+
+Note the dependency on `AbpOpenIddictAspNetCoreModule` — that is what brings
+`AbpOpenIddictRequestHelper`, `OpenIddictServerAspNetCoreDefaults`, and the OpenIddict
+ASP.NET Core integration into scope.
+
+## How the replacement happens
+
+```csharp modules/account/src/Volo.Abp.Account.Web.OpenIddict/Pages/Account/OpenIddictSupportedLoginModel.cs
+[ExposeServices(typeof(LoginModel))]
+public class OpenIddictSupportedLoginModel : LoginModel
+{
+    …
+}
+```
+
+`[ExposeServices(typeof(LoginModel))]` tells ABP's DI registration to expose this concrete
+type as `LoginModel`. Combined with the standard
+`[Dependency(ReplaceServices = true)]` behaviour of `Volo.Abp.AspNetCore`'s page-model
+discovery, this means **the Razor Pages runtime instantiates
+`OpenIddictSupportedLoginModel` whenever the URL `/Account/Login` is requested** —
+without you having to touch the `.cshtml` view.
+
+## Constructor
+
+```csharp
+protected AbpOpenIddictRequestHelper OpenIddictRequestHelper { get; }
+
+public OpenIddictSupportedLoginModel(
+    IAuthenticationSchemeProvider schemeProvider,
+    IOptions<AbpAccountOptions> accountOptions,
+    IOptions<IdentityOptions> identityOptions,
+    IdentityDynamicClaimsPrincipalContributorCache identityDynamicClaimsPrincipalContributorCache,
+    AbpOpenIddictRequestHelper openIddictRequestHelper,
+    IWebHostEnvironment webHostEnvironment)
+    : base(schemeProvider, accountOptions, identityOptions,
+           identityDynamicClaimsPrincipalContributorCache, webHostEnvironment)
+{
+    OpenIddictRequestHelper = openIddictRequestHelper;
+}
+```
+
+`AbpOpenIddictRequestHelper` decodes the encrypted state blob carried by the
+`returnUrl` (typically `/connect/authorize/callback?…&request_id=…`) into a fully
+materialised `OpenIddictRequest`.
+
+## `OnGetAsync` — pre-fill from authorization request
+
+```csharp
+public async override Task<IActionResult> OnGetAsync()
+{
+    LoginInput = new LoginInputModel();
+
+    var request = await OpenIddictRequestHelper.GetFromReturnUrlAsync(ReturnUrl);
+    if (request?.ClientId != null)
+    {
+        // TODO: Find a proper cancel way.
+        // ShowCancelButton = true;
+
+        LoginInput.UserNameOrEmailAddress = request.LoginHint;
+
+        //TODO: Reference AspNetCore MultiTenancy module and use options to get the tenant key!
+        var tenant = request.GetParameter(TenantResolverConsts.DefaultTenantKey)?.ToString();
+        if (!string.IsNullOrEmpty(tenant))
+        {
+            CurrentTenant.Change(Guid.Parse(tenant));
+            Response.Cookies.Append(TenantResolverConsts.DefaultTenantKey, tenant);
+        }
+    }
+
+    return await base.OnGetAsync();
+}
+```
+
+Three effects:
+
+| Trigger | Effect |
+| --- | --- |
+| `request.LoginHint` is present | Username field is pre-filled. |
+| `request.GetParameter("__tenant")` is present | `ICurrentTenant.Change(...)` switches the tenant for the current pipeline **and** writes the tenant cookie so subsequent requests stay tenant-correct. |
+| `request.ClientId` is null | The page degrades gracefully to the OSS `LoginModel.OnGetAsync` behaviour. |
+
+## `OnPostAsync` — handle the *Cancel* button
+
+```csharp
+public async override Task<IActionResult> OnPostAsync(string action)
+{
+    if (action == "Cancel")
+    {
+        var request = await OpenIddictRequestHelper.GetFromReturnUrlAsync(ReturnUrl);
+
+        var transaction = HttpContext.GetOpenIddictServerTransaction();
+        if (request?.ClientId != null && transaction != null)
+        {
+            transaction.EndpointType = OpenIddictServerEndpointType.Authorization;
+            transaction.Request      = request;
+
+            var notification = new OpenIddictServerEvents.ValidateAuthorizationRequestContext(transaction);
+            transaction.SetProperty(typeof(OpenIddictServerEvents.ValidateAuthorizationRequestContext).FullName!, notification);
+
+            return Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+        }
+
+        return Redirect("~/");
+    }
+
+    return await base.OnPostAsync(action);
+}
+```
+
+The clever bit is the rehydration of the OpenIddict server transaction so the
+`Forbid(...)` call emits an `access_denied` response *to the original client* — i.e. the
+client sees a normal OAuth2 error redirect instead of a Razor Pages 403.
+
+## `OnPostExternalLogin` — Windows authentication
+
+```csharp
+public async override Task<IActionResult> OnPostExternalLogin(string provider)
+{
+    if (AccountOptions.WindowsAuthenticationSchemeName == provider)
+        return await ProcessWindowsLoginAsync();
+
+    return await base.OnPostExternalLogin(provider);
+}
+```
+
+When the configured `AbpAccountOptions.WindowsAuthenticationSchemeName` (default
+`"Windows"`) matches the requested external scheme, the page kicks off a Windows-auth
+challenge instead of redirecting to an OIDC provider.
+
+### Windows-auth helper
+
+```csharp
+protected virtual async Task<IActionResult> ProcessWindowsLoginAsync()
+{
+    var result = await HttpContext.AuthenticateAsync(AccountOptions.WindowsAuthenticationSchemeName);
+    if (result.Succeeded)
+    {
+        var props = new AuthenticationProperties()
+        {
+            RedirectUri = Url.Page("./Login", pageHandler: "ExternalLoginCallback",
+                                   values: new { ReturnUrl, ReturnUrlHash }),
+            Items =
+            {
+                { "LoginProvider", AccountOptions.WindowsAuthenticationSchemeName }
+            }
+        };
+
+        var id = new ClaimsIdentity(AccountOptions.WindowsAuthenticationSchemeName);
+        id.AddClaim(new Claim(ClaimTypes.NameIdentifier,
+            result.Principal.FindFirstValue(ClaimTypes.PrimarySid)));
+        id.AddClaim(new Claim(ClaimTypes.Name,
+            result.Principal.FindFirstValue(ClaimTypes.Name)));
+
+        await HttpContext.SignInAsync(IdentityConstants.ExternalScheme,
+            new ClaimsPrincipal(id), props);
+
+        return Redirect(props.RedirectUri!);
+    }
+
+    return Challenge(AccountOptions.WindowsAuthenticationSchemeName);
+}
+```
+
+The method bridges an IIS-issued Windows principal into Microsoft Identity's
+`IdentityConstants.ExternalScheme` cookie so the subsequent
+`OnGetExternalLoginCallback` handler can call
+`SignInManager.ExternalLoginSignInAsync(...)` and end up at the same place as a Google or
+Microsoft account login.
+
+## End-to-end OpenIddict round-trip
+
+<Steps>
+  <Step title="Client redirects to /connect/authorize">
+    OpenIddict serializes the request, stores it under a `request_id`, and bounces the
+    browser to `/Account/Login?ReturnUrl=/connect/authorize/callback?request_id=…`.
+  </Step>
+  <Step title="Account login page renders">
+    `OpenIddictSupportedLoginModel.OnGetAsync` decodes the request, pre-fills the
+    username (`login_hint`), switches the tenant (`__tenant`), and falls through to the
+    base `OnGetAsync` to render the form.
+  </Step>
+  <Step title="User submits credentials">
+    `LoginModel.OnPostAsync` (inherited) calls `SignInManager.PasswordSignInAsync`,
+    writes an `IdentitySecurityLog`, invalidates the dynamic-claims cache, and redirects
+    back to `ReturnUrl`.
+  </Step>
+  <Step title="OpenIddict completes the round-trip">
+    The browser hits `/connect/authorize/callback`. OpenIddict resolves the request, sees
+    that the current principal matches the requested scopes, and issues the code/token.
+  </Step>
+  <Step title="User clicks Cancel">
+    If the user instead clicks *Cancel*, `OpenIddictSupportedLoginModel.OnPostAsync`
+    triggers `Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme)` which
+    causes OpenIddict to redirect the browser back to the client with
+    `error=access_denied`.
+  </Step>
+</Steps>
+
+## Why this is a *separate module*
+
+ABP's commercial templates target two server-side identity stacks:
+
+- **OpenIddict** (default since v6) — modelled by this module.
+- **IdentityServer (legacy)** — modelled by `Volo.Abp.Account.Web.IdentityServer`.
+
+Both modules apply the same trick: they ship a `[ExposeServices(typeof(LoginModel))]`
+subclass that handles the protocol-specific request rehydration. By keeping the two
+stacks in separate modules, an application can pick exactly one and not drag in the
+other's runtime dependencies.
+
+## Customising the OpenIddict login
+
+Override `OpenIddictSupportedLoginModel` once more in your own host:
+
+```csharp
+[ExposeServices(typeof(LoginModel))]
+public class MyTenantBrandedLoginModel : OpenIddictSupportedLoginModel
+{
+    public MyTenantBrandedLoginModel(
+        IAuthenticationSchemeProvider s,
+        IOptions<AbpAccountOptions> a,
+        IOptions<IdentityOptions> i,
+        IdentityDynamicClaimsPrincipalContributorCache c,
+        AbpOpenIddictRequestHelper r,
+        IWebHostEnvironment e)
+        : base(s, a, i, c, r, e) { }
+
+    public string TenantLogoUrl { get; private set; }
+
+    public override async Task<IActionResult> OnGetAsync()
+    {
+        var result = await base.OnGetAsync();
+        if (CurrentTenant.Id.HasValue)
+            TenantLogoUrl = await GetTenantLogoAsync(CurrentTenant.Id.Value);
+        return result;
+    }
+}
+```
+
+Because of how `[ExposeServices]` works, *your* class wins over both
+`OpenIddictSupportedLoginModel` and the OSS `LoginModel` without altering any
+`.cshtml` file.
+
+## Related types & namespaces
+
+- `Volo.Abp.OpenIddict.AbpOpenIddictRequestHelper` — decodes the authorization request.
+- `OpenIddict.Server.OpenIddictServerEvents.ValidateAuthorizationRequestContext` — the
+  notification dispatched on *Cancel*.
+- `Microsoft.AspNetCore.Identity.SignInManager<IdentityUser>` — used by the base
+  `LoginModel`.
+- `Volo.Abp.MultiTenancy.ICurrentTenant` — switched when a `__tenant` query parameter is
+  present.
+
+## Takeaways
+
+<Card title="One module, one override" icon="lock">
+`Volo.Abp.Account.Web.OpenIddict` is a focused module that adds one capability — making
+the Account login page co-operate with an OpenIddict authorization request — by
+subclassing `LoginModel` and registering the subclass under
+`[ExposeServices(typeof(LoginModel))]`. Everything else in the Account UI is reused
+unchanged.
+</Card>

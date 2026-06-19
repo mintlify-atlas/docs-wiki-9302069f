@@ -1,0 +1,110 @@
+---
+title: "In‑memory BLOB provider"
+sidebarTitle: "In‑memory"
+description: "Volo.Abp.BlobStoring.Memory stores blobs in a process‑local ConcurrentDictionary — for tests and demos only."
+---
+
+`Volo.Abp.BlobStoring.Memory` is the throw‑away provider. Every blob lives in a `ConcurrentDictionary<string, byte[]>` keyed by `{tenantId}_{blobName}_{containerName}`. There is no persistence, no compression, and no eviction — restart the process and the data is gone. Use it for unit and integration tests, sample apps, and the occasional in‑memory fixture; never in production.
+
+## Public surface
+
+| Type | Role |
+| --- | --- |
+| `AbpBlobStoringMemoryModule` | `[DependsOn(typeof(AbpBlobStoringModule))]` — empty module; the provider is registered by `ITransientDependency` convention. |
+| `MemoryBlobProvider` | `BlobProviderBase, ITransientDependency` implementation. Holds the dictionary as an **instance** field, so each transient instance starts fresh. |
+| `MemoryBlobContainerConfigurationExtensions` | `UseMemory(this BlobContainerConfiguration)` — single static helper, no per‑provider configuration class. |
+
+There is no `AbpBlobStoringMemoryOptions`, no `MemoryBlobProviderConfiguration`, no naming normalizer, and no client factory — by design.
+
+## NuGet dependency
+
+| Package | Purpose |
+| --- | --- |
+| `Volo.Abp.BlobStoring` | Core abstractions; nothing else. |
+
+## Configuration
+
+`UseMemory` simply assigns the `ProviderType`:
+
+```csharp
+public static BlobContainerConfiguration UseMemory(this BlobContainerConfiguration containerConfiguration)
+{
+    containerConfiguration.ProviderType = typeof(MemoryBlobProvider);
+    return containerConfiguration;
+}
+```
+
+```csharp
+Configure<AbpBlobStoringOptions>(options =>
+{
+    options.Containers.ConfigureDefault(container =>
+    {
+        container.UseMemory();
+    });
+});
+```
+
+## Storage model
+
+```csharp
+public class MemoryBlobProvider : BlobProviderBase, ITransientDependency
+{
+    protected ConcurrentDictionary<string, byte[]> MemoryStore { get; }
+    protected ICurrentTenant CurrentTenant  { get; }
+
+    public MemoryBlobProvider(ICurrentTenant currentTenant)
+    {
+        MemoryStore = new ConcurrentDictionary<string, byte[]>();
+        CurrentTenant = currentTenant;
+    }
+
+    protected virtual string GetCacheKey(BlobProviderArgs args)
+    {
+        return $"{CurrentTenant.Id}_{args.BlobName}_{args.ContainerName}";
+    }
+}
+```
+
+Two important consequences of this layout:
+
+1. **Per‑instance state.** `MemoryBlobProvider` is registered as `ITransientDependency`, so every resolution constructs a fresh `MemoryStore`. The DI container, however, caches transients only for the duration of the dependency graph being built — in practice ABP resolves the provider once per call into `IBlobContainer` and the dictionary is gone after the call. If you need state to survive across calls you must **re‑register** `MemoryBlobProvider` as a singleton in tests:
+
+   ```csharp
+   context.Services.Replace(ServiceDescriptor.Singleton<MemoryBlobProvider, MemoryBlobProvider>());
+   context.Services.Replace(ServiceDescriptor.Singleton<IBlobProvider>(sp => sp.GetRequiredService<MemoryBlobProvider>()));
+   ```
+
+2. **Tenant isolation is part of the key, not part of the container config.** Even when `BlobContainerConfiguration.IsMultiTenant` is `false`, the provider's cache key still includes `CurrentTenant.Id` — but in that case the upstream `BlobContainer.GetTenantIdOrNull()` returns `null`, so the key collapses to `"_blob_container"` and the data is shared across tenants.
+
+## Save / read semantics
+
+```csharp
+public override async Task SaveAsync(BlobProviderSaveArgs args)
+{
+    var cacheKey = GetCacheKey(args);
+
+    using var buffer = new MemoryStream();
+    await args.BlobStream.CopyToAsync(buffer);
+    var bytes = buffer.ToArray();
+
+    if (!args.OverrideExisting)
+    {
+        if (!MemoryStore.TryAdd(cacheKey, bytes))
+            throw new BlobAlreadyExistsException(...);
+    }
+    else
+    {
+        MemoryStore.AddOrUpdate(cacheKey, bytes, (_, __) => bytes);
+    }
+}
+```
+
+* `SaveAsync` materialises the input stream to a `byte[]` — every blob lives entirely on the managed heap. Large blobs (> 85 KB) end up on the LOH.
+* `DeleteAsync` returns `MemoryStore.TryRemove(...)` directly — `true` only if the key existed.
+* `GetOrNullAsync` returns a fresh read‑only `MemoryStream` over the stored bytes, so the caller cannot mutate the cache.
+
+## When to use
+
+* **Unit and integration tests** — pair `UseMemory` with the singleton trick above and assert against blob bytes without provisioning anything.
+* **Sample applications** and demos that ship as a single console binary.
+* **Never** in production: no persistence, no eviction, unbounded memory growth.

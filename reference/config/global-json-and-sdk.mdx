@@ -1,0 +1,213 @@
+---
+title: ".NET SDK pinning and tooling"
+sidebarTitle: "SDK Pinning"
+description: "How abpframework/abp pins the .NET SDK with global.json, picks language version via common.props/Directory.Build.props, and runs no per-repo dotnet tools — what to mirror in downstream solutions."
+---
+
+The ABP repository is multi-solution (`framework/`, `modules/*`, `templates/*`, `npm/`, `source-code/`) and every solution must compile against the same .NET SDK. ABP achieves this with a **single repo-root `global.json`** and a small set of MSBuild property files that are imported by every `.csproj`.
+
+This page documents the actual SDK pinning and tooling story as it stands in the repository today: the `global.json` contents, the `LangVersion` / `TargetFramework` matrix derived from `common.props` and `common.test.props`, and the (deliberate) absence of a repo-local `dotnet-tools.json` manifest.
+
+## `global.json` at the repository root
+
+The root `global.json` pins the SDK that all solutions in the repo must use:
+
+```json global.json
+{
+  "sdk": {
+    "version": "10.0.100",
+    "rollForward": "latestFeature"
+  }
+}
+```
+
+Two settings drive the behaviour:
+
+| Property | Value | Effect |
+| --- | --- | --- |
+| `sdk.version` | `10.0.100` | The minimum SDK to use. |
+| `sdk.rollForward` | `latestFeature` | Use the highest installed `10.0.x` (any patch/feature level), but never roll to `10.1.x` or `11.0.x`. |
+
+`latestFeature` keeps CI deterministic across patch releases while still letting contributors install whatever GA service update they prefer. For a downstream solution mirroring ABP, the same shape works:
+
+```json global.json (downstream)
+{
+  "sdk": {
+    "version": "10.0.100",
+    "rollForward": "latestFeature"
+  }
+}
+```
+
+<Tip>If you generate solutions from the ABP CLI/Studio, the template scaffold drops an equivalent `global.json` next to the `.sln`/`.slnx`.</Tip>
+
+## Where the target framework comes from
+
+ABP does **not** set `<TargetFramework>` in `common.props`. Each leaf `.csproj` declares its target explicitly so a single library can target multiple frameworks where needed. The repo-wide MSBuild property files only declare language-level concerns:
+
+```xml common.props (repo root)
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Version>10.1.0</Version>
+    <LeptonXVersion>5.1.0</LeptonXVersion>
+    <NoWarn>$(NoWarn);CS1591;CS0436</NoWarn>
+    <PackageIconUrl>https://abp.io/assets/abp_nupkg.png</PackageIconUrl>
+    <PackageProjectUrl>https://abp.io/</PackageProjectUrl>
+    <PackageLicenseExpression>LGPL-3.0-only</PackageLicenseExpression>
+    <RepositoryType>git</RepositoryType>
+    <RepositoryUrl>https://github.com/abpframework/abp/</RepositoryUrl>
+    <PackageReadmeFile>NuGet.md</PackageReadmeFile>
+    <PackageTags>aspnetcore boilerplate framework web best-practices angular maui blazor mvc csharp webapp</PackageTags>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <AllowedOutputExtensionsInPackageBuildOutputFolder>
+      $(AllowedOutputExtensionsInPackageBuildOutputFolder);.pdb
+    </AllowedOutputExtensionsInPackageBuildOutputFolder>
+  </PropertyGroup>
+  <!-- … -->
+</Project>
+```
+
+```xml common.test.props (repo root)
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <NoWarn>$(NoWarn);CS1591;CS0436</NoWarn>
+    <GenerateRuntimeConfigurationFiles>true</GenerateRuntimeConfigurationFiles>
+    <GenerateAssemblyConfigurationAttribute>false</GenerateAssemblyConfigurationAttribute>
+    <GenerateAssemblyCompanyAttribute>false</GenerateAssemblyCompanyAttribute>
+    <GenerateAssemblyProductAttribute>false</GenerateAssemblyProductAttribute>
+  </PropertyGroup>
+</Project>
+```
+
+Key consequences of using `LangVersion=latest` together with SDK `10.0.100`:
+
+- C# compiles at the **highest stable** version supported by the pinned SDK — currently C# 14.
+- `<Nullable>` is set per-project (most `framework/src/*` are nullable-enabled; the `templates/` are mixed).
+- The `Version` property in `common.props` (10.1.0 above) is the **package version** stamped into every NuGet package the deploy pipeline produces. See [Central Pkgs](/reference/config/directory-packages-and-versions).
+
+### Target framework matrix
+
+The matrix below is observed from `framework/test` and `framework/src` representative `.csproj` files:
+
+| Project class | TargetFramework | LangVersion |
+| --- | --- | --- |
+| `framework/src/Volo.Abp.Core/*` | `net10.0` | `latest` (C# 14) |
+| `framework/src/Volo.Abp.AspNetCore.*` | `net10.0` | `latest` |
+| `framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor*` | `net10.0-ios; net10.0-android; net10.0-maccatalyst; net10.0-windows` (multi) | `latest` |
+| `framework/src/Volo.Abp.Cli.Core` | `net10.0` | `latest` |
+| `framework/src/Volo.Abp.AspNetCore.Components.WebAssembly.*` | `net10.0` | `latest` |
+| `framework/test/AbpTestBase` | `net10.0` | `latest` |
+| `templates/wpf/aspnet-core/**/*.csproj` | `net10.0-windows` | `latest` |
+| `templates/app/aspnet-core/**/*.csproj` | `net10.0` | `latest` |
+
+Solutions like `templates/maui/aspnet-core` and the Blazor MAUI variants are the only ones using TFM monikers beyond `net10.0`; everything else converges on a single moniker.
+
+## `Directory.Build.props` — test-project detection
+
+The repo-wide `Directory.Build.props` is intentionally minimal. It only opt-ins test projects into `coverlet.collector` so they emit coverage data:
+
+```xml Directory.Build.props
+<Project>
+  <PropertyGroup>
+    <IsTestProject Condition="$(MSBuildProjectFullPath.Contains('test'))
+                              and ($(MSBuildProjectName.EndsWith('.Tests'))
+                                   or $(MSBuildProjectName.EndsWith('.TestBase')))">true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Condition="'$(IsTestProject)' == 'true'" Include="coverlet.collector">
+      <Version Condition="$(MSBuildProjectFullPath.Contains('templates'))">6.0.4</Version>
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+</Project>
+```
+
+Because `Directory.Build.props` is **automatically imported by every `.csproj` between the file and the repo root**, every test project gets `coverlet.collector` without an explicit reference. The `templates/` carve-out pins a specific version so generated downstream solutions are reproducible.
+
+## No `.config/dotnet-tools.json`
+
+Unlike many .NET monorepos, ABP does **not** ship a `.config/dotnet-tools.json` manifest. Tooling is intentionally kept out-of-band:
+
+| Concern | How ABP does it | Notes |
+| --- | --- | --- |
+| `dotnet ef` migrations | Listed via `Microsoft.EntityFrameworkCore.Tools` `PackageVersion` in `Directory.Packages.props` (10.0.2) and added as a per-project `PackageReference` where migrations are run. | No local tool manifest. |
+| NuGet packing | Uses repo-local `nupkg/pack.ps1` driving `dotnet pack -c Release --no-build`. | No `dotnet nuget` tool wrapping. |
+| NuGet pushing | Uses `tools/nuget/nuget.exe` (an explicit nuget.exe checked in) for some operations and `dotnet nuget push` from `nupkg/push_packages.ps1` for others. | See [Publish](/reference/build/nuget-and-npm-publishing). |
+| Code generation | The ABP CLI is itself a `dotnet tool` (`Volo.Abp.Cli`), but installed globally — not locally. | See `framework/src/Volo.Abp.Cli.Core`. |
+| Suite (commercial) | Installed on-demand by `SuiteCommand` in the CLI, not by a `dotnet-tools.json` entry. | See `framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/Commands/SuiteCommand.cs`. |
+
+If your downstream repo wants reproducible tool versions, add your own `.config/dotnet-tools.json` next to your solution — ABP's choice not to ship one is a *repo* policy, not a framework constraint.
+
+## How CI consumes the pin
+
+`.github/workflows/build-and-test.yml` does **not** rely on `global.json` alone — it explicitly asks `actions/setup-dotnet` for the same major version:
+
+```yaml .github/workflows/build-and-test.yml
+- uses: actions/setup-dotnet@master
+  with:
+    dotnet-version: 10.0.x
+- name: Build All
+  run: ./build-all.ps1
+  working-directory: ./build
+  shell: pwsh
+```
+
+This belt-and-braces approach guarantees that:
+
+1. The setup action installs **a** 10.0.x SDK.
+2. `global.json` then selects **the highest** 10.0.x available (`rollForward: latestFeature`).
+3. Every `dotnet build` in `build-all.ps1` sees the same SDK.
+
+```mermaid
+flowchart LR
+  A[".github/workflows/build-and-test.yml"] --> B["actions/setup-dotnet<br/>dotnet-version: 10.0.x"]
+  B --> C["./build/build-all.ps1"]
+  C --> D["dotnet build (solution N)"]
+  E["repo-root global.json<br/>10.0.100 latestFeature"] -.resolves SDK.-> D
+  F["common.props<br/>LangVersion=latest<br/>Version=10.1.0"] -.imported.-> D
+  G["Directory.Build.props<br/>IsTestProject + coverlet"] -.imported.-> D
+  H["Directory.Packages.props<br/>central versions"] -.imported.-> D
+```
+
+## How downstream solutions inherit ABP's pinning
+
+When the ABP CLI scaffolds a new solution, it emits a `global.json` whose `sdk.version` is read from the locally-installed CLI's bundled metadata. The scaffolded files mirror the repo's layered approach:
+
+- `global.json` — pins the .NET SDK.
+- `common.props` — sets `LangVersion`, the app's own `Version`, and `<AbpProjectType>app</AbpProjectType>`:
+
+  ```xml templates/app/aspnet-core/common.props
+  <Project>
+    <PropertyGroup>
+      <LangVersion>latest</LangVersion>
+      <Version>1.0.0</Version>
+      <NoWarn>$(NoWarn);CS1591</NoWarn>
+      <AbpProjectType>app</AbpProjectType>
+    </PropertyGroup>
+    <!-- Razor view warning suppression and abppkg cleanup -->
+  </Project>
+  ```
+
+- `NuGet.Config` — pins package sources.
+- `Directory.Build.props` (sometimes) — imports `common.props` automatically.
+
+The `<AbpProjectType>` value is read by ABP tooling and Studio to know whether the solution is an `app`, `module`, or `microservice`.
+
+## Practical checklist for downstream repos
+
+1. Copy a `global.json` shape like the one above and pin `sdk.version` to the major you support.
+2. Add a `common.props` with at minimum `<LangVersion>latest</LangVersion>` and your `<Version>` so the deploy pipeline can read/write a single source of truth.
+3. Keep `<TargetFramework>` per-project; **do not** centralise it. ABP's pattern allows MAUI/Blazor variants to coexist.
+4. If you need reproducible tools, add `.config/dotnet-tools.json` — ABP doesn't, because tool ownership is global (CLI / Studio / Suite).
+5. Wire CI with `actions/setup-dotnet` + the same major SDK as your `global.json`, and let `rollForward: latestFeature` absorb patch updates.
+
+## Related references
+
+- [Central package versions](/reference/config/directory-packages-and-versions) — the `Directory.Packages.props` story.
+- [Build CI](/reference/build/build-pipelines) — how `build-and-test.yml` invokes the build scripts.
+- [Solution layout](/reference/build/solution-and-csproj-layout) — where each solution lives and how `common.props` is shared.
+- [Publish](/reference/build/nuget-and-npm-publishing) — how the `Version` in `common.props` becomes a package version.

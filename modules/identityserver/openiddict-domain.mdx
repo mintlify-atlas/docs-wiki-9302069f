@@ -1,0 +1,473 @@
+---
+title: "OpenIddict Domain Layer"
+description: "Domain entities, repository interfaces, ABP stores, distributed caches and managers exposed by Volo.Abp.OpenIddict.Domain — the foundation of ABP's OAuth/OIDC server."
+icon: "database"
+keywords: ["Volo.Abp.OpenIddict.Domain", "OpenIddictApplication", "OpenIddictAuthorization", "OpenIddictScope", "OpenIddictToken", "AbpApplicationManager", "AbpOpenIddictStoreBase", "TokenCleanupService"]
+---
+
+The `Volo.Abp.OpenIddict.Domain` package is the heart of the OpenIddict module. It defines the **persisted aggregate roots**, the **repository interfaces**, the **store/cache/manager** implementations that plug into OpenIddict-core, and the **token cleanup** infrastructure.
+
+This page walks through the package layer by layer, with direct citations from the source under `modules/openiddict/src/Volo.Abp.OpenIddict.Domain/`.
+
+## Module class
+
+```csharp
+[DependsOn(
+    typeof(AbpDddDomainModule),
+    typeof(AbpIdentityDomainModule),
+    typeof(AbpOpenIddictDomainSharedModule),
+    typeof(AbpDistributedLockingAbstractionsModule),
+    typeof(AbpCachingModule),
+    typeof(AbpGuidsModule)
+)]
+public class AbpOpenIddictDomainModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        AddOpenIddictCore(context.Services);
+    }
+    // ...
+}
+```
+
+`AddOpenIddictCore` calls `services.AddOpenIddict().AddCore(...)` and substitutes the four entities, four stores and four managers — see [openiddict-module](./openiddict-module) for the full snippet.
+
+In `OnApplicationInitializationAsync` it conditionally registers `TokenCleanupBackgroundWorker` if `TokenCleanupOptions.IsCleanupEnabled` is true.
+
+In `PostConfigureServices` it applies object-extension entity configuration to both the persisted entity (`OpenIddictApplication`) and the runtime model (`OpenIddictApplicationModel`) for each of the four aggregates.
+
+## Aggregate roots
+
+### `OpenIddictApplication`
+
+`FullAuditedAggregateRoot<Guid>` — clients (relying parties).
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `ApplicationType` | `string` | `web` / `native`. Max 50 chars (`OpenIddictApplicationConsts.ApplicationTypeMaxLength`). |
+| `ClientId` | `string` | OAuth `client_id`. Indexed. Max 100 chars. |
+| `ClientSecret` | `string` | Hashed by `AbpApplicationManager` for confidential clients. |
+| `ClientType` | `string` | `confidential` / `public`. Max 50 chars. |
+| `ConsentType` | `string` | `explicit` / `implicit` / `external` / `systematic`. Max 50 chars. |
+| `DisplayName` | `string` | Human-readable name. |
+| `DisplayNames` | `string` | Localized display names — JSON object. |
+| `JsonWebKeySet` | `string` | JWKS serialized as JSON; cached by `OpenIddictApplicationExtensions.JsonWebKeySetCache`. |
+| `Permissions` | `string` | OpenIddict permission strings — JSON array. |
+| `PostLogoutRedirectUris` | `string` | JSON array. |
+| `Properties` | `string` | Arbitrary properties bag — JSON object. |
+| `RedirectUris` | `string` | JSON array. |
+| `Requirements` | `string` | JSON array. |
+| `Settings` | `string` | JSON object (token lifetime overrides, etc.). |
+| `FrontChannelLogoutUri` | `string` | Front-channel logout URI (ABP-added). |
+| `ClientUri` | `string` | Client home page URI (ABP-added). |
+| `LogoUri` | `string` | Client logo URI (ABP-added). |
+
+`OpenIddictApplicationExtensions.ToEntity()` / `ToModel()` map between the persisted entity and the `OpenIddictApplicationModel` consumed by OpenIddict-core.
+
+### `OpenIddictAuthorization`
+
+`AggregateRoot<Guid>` — long-lived consent records.
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `ApplicationId` | `Guid?` | FK to `OpenIddictApplication`. |
+| `CreationDate` | `DateTime?` | UTC; `[DisableDateTimeNormalization]`. |
+| `Properties` | `string` | JSON object. |
+| `Scopes` | `string` | JSON array. |
+| `Status` | `string` | `valid` / `revoked`. Max 50 chars. |
+| `Subject` | `string` | The user id. Max 400 chars. |
+| `Type` | `string` | `permanent` / `ad-hoc`. Max 50 chars. |
+
+### `OpenIddictScope`
+
+`FullAuditedAggregateRoot<Guid>` — OAuth scopes (API resources).
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `Name` | `string` | Unique scope name. Indexed. Max 200 chars. |
+| `DisplayName` | `string` | Human-readable name. |
+| `DisplayNames` | `string` | JSON object. |
+| `Description` | `string` | Free-text description. |
+| `Descriptions` | `string` | Localized descriptions — JSON object. |
+| `Resources` | `string` | Audiences this scope grants — JSON array. |
+| `Properties` | `string` | JSON object. |
+
+### `OpenIddictToken`
+
+`AggregateRoot<Guid>` — every issued token / code is persisted here.
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `ApplicationId` | `Guid?` | FK to `OpenIddictApplication`. |
+| `AuthorizationId` | `Guid?` | FK to `OpenIddictAuthorization`. |
+| `CreationDate` | `DateTime?` | UTC. |
+| `ExpirationDate` | `DateTime?` | UTC. |
+| `Payload` | `string` | Reference-token payload, optionally encrypted. |
+| `Properties` | `string` | JSON object. |
+| `RedemptionDate` | `DateTime?` | When an authorization code/refresh token was redeemed. |
+| `ReferenceId` | `string` | Hash/identifier for reference tokens. Indexed. Max 100 chars. |
+| `Status` | `string` | `valid` / `redeemed` / `revoked` / `inactive`. Max 50 chars. |
+| `Subject` | `string` | User id. Max 400 chars. |
+| `Type` | `string` | `access_token`, `refresh_token`, `authorization_code`, `device_code`, … |
+
+## Repository interfaces
+
+Every aggregate has a repository derived from `IBasicRepository<TEntity, Guid>` with **extra finder methods** that the ABP stores call into. The interfaces live next to the entities.
+
+```csharp
+public interface IOpenIddictApplicationRepository : IBasicRepository<OpenIddictApplication, Guid>
+{
+    Task<List<OpenIddictApplication>> GetListAsync(string sorting, int skipCount, int maxResultCount,
+        string filter = null, CancellationToken cancellationToken = default);
+    Task<long> GetCountAsync(string filter = null, CancellationToken cancellationToken = default);
+
+    Task<OpenIddictApplication> FindByClientIdAsync(string clientId,
+        CancellationToken cancellationToken = default);
+
+    Task<List<OpenIddictApplication>> FindByPostLogoutRedirectUriAsync(string address,
+        CancellationToken cancellationToken = default);
+
+    Task<List<OpenIddictApplication>> FindByRedirectUriAsync(string address,
+        CancellationToken cancellationToken = default);
+
+    Task<List<OpenIddictApplication>> ListAsync(int? count, int? offset,
+        CancellationToken cancellationToken = default);
+}
+```
+
+The same shape applies to:
+
+| Interface | Extra methods |
+| --- | --- |
+| `IOpenIddictAuthorizationRepository` | `FindAsync(subject, client, status, type, scopes)`, `FindBySubjectAsync`, `PruneAsync(threshold)`, `DeleteManyByApplicationIdAsync`. |
+| `IOpenIddictScopeRepository` | `FindByNameAsync`, `FindByNamesAsync`, `FindByResourceAsync`. |
+| `IOpenIddictTokenRepository` | `FindAsync(subject, client, status, type)`, `FindByAuthorizationIdAsync`, `FindByReferenceIdAsync`, `FindBySubjectAsync`, `PruneAsync`, `DeleteManyByApplicationIdAsync`, `DeleteManyByAuthorizationIdAsync`. |
+
+These finders are implemented twice — once in EF Core ([openiddict-ef-core](./openiddict-ef-core)) and once in MongoDB ([openiddict-mongodb](./openiddict-mongodb)).
+
+## Stores: `AbpOpenIddictStoreBase<TRepository>`
+
+All four stores share a small base class with the cross-cutting plumbing:
+
+```csharp
+public abstract class AbpOpenIddictStoreBase<TRepository>
+    where TRepository : IRepository
+{
+    protected TRepository                              Repository                  { get; }
+    protected IUnitOfWorkManager                       UnitOfWorkManager           { get; }
+    protected IGuidGenerator                           GuidGenerator               { get; }
+    protected AbpOpenIddictIdentifierConverter         IdentifierConverter         { get; }
+    protected IOpenIddictDbConcurrencyExceptionHandler ConcurrencyExceptionHandler { get; }
+    protected IOptions<AbpOpenIddictStoreOptions>      StoreOptions                { get; }
+
+    protected virtual Guid   ConvertIdentifierFromString(string identifier);
+    protected virtual string ConvertIdentifierToString(Guid identifier);
+
+    protected virtual string WriteStream(Action<Utf8JsonWriter> action);          // JSON serialization helper
+    protected virtual Task<string> WriteStreamAsync(Func<Utf8JsonWriter, Task> f);
+}
+```
+
+Key responsibilities each `AbpOpenIddict*Store` solves on top of this base:
+
+- **Guid ↔ string id conversion** through `AbpOpenIddictIdentifierConverter`.
+- **Concurrency exception translation** — repository-level `AbpDbConcurrencyException` is converted into OpenIddict's `OpenIddictExceptions.ConcurrencyException` via `IOpenIddictDbConcurrencyExceptionHandler` (EF Core and Mongo each provide their own implementation).
+- **Transactional cascade deletes** — for example `AbpOpenIddictApplicationStore.DeleteAsync` opens a new transactional UoW, deletes related tokens, then deletes the application:
+
+```csharp
+public virtual async ValueTask DeleteAsync(OpenIddictApplicationModel application, CancellationToken cancellationToken)
+{
+    Check.NotNull(application, nameof(application));
+    try
+    {
+        using (var uow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: true,
+                   isolationLevel: StoreOptions.Value.DeleteIsolationLevel))
+        {
+            await TokenRepository.DeleteManyByApplicationIdAsync(application.Id, cancellationToken: cancellationToken);
+            await Repository.DeleteAsync(application.Id, cancellationToken: cancellationToken);
+            await uow.CompleteAsync(cancellationToken);
+        }
+    }
+    catch (AbpDbConcurrencyException e)
+    {
+        Logger.LogException(e);
+        await ConcurrencyExceptionHandler.HandleAsync(e);
+        throw new OpenIddictExceptions.ConcurrencyException(e.Message, e.InnerException);
+    }
+}
+```
+
+### `AbpOpenIddictApplicationStore` implements `IAbpOpenIdApplicationStore`
+
+The ABP-specific store interface adds three getters for the ABP-only application fields:
+
+```csharp
+public interface IAbpOpenIdApplicationStore : IOpenIddictApplicationStore<OpenIddictApplicationModel>
+{
+    ValueTask<string> GetFrontChannelLogoutUriAsync(OpenIddictApplicationModel application,
+        CancellationToken cancellationToken = default);
+
+    ValueTask<string> GetClientUriAsync(OpenIddictApplicationModel application,
+        CancellationToken cancellationToken = default);
+
+    ValueTask<string> GetLogoUriAsync(OpenIddictApplicationModel application,
+        CancellationToken cancellationToken = default);
+}
+```
+
+### Store method tables (per aggregate)
+
+The application store implements the full `IOpenIddictApplicationStore<>` surface. The most relevant methods are:
+
+| Method | What it does |
+| --- | --- |
+| `CountAsync` | Counts via `IOpenIddictApplicationRepository.GetCountAsync`. |
+| `CreateAsync` | `InsertAsync(model.ToEntity(), autoSave: true)`. |
+| `DeleteAsync` | Cascades to tokens, then deletes (transactional UoW). |
+| `FindByIdAsync` / `FindByClientIdAsync` | Repository finders → `.ToModel()`. |
+| `FindByRedirectUriAsync` / `FindByPostLogoutRedirectUriAsync` | `IAsyncEnumerable` enumeration over JSON-string `Contains`. |
+| `GetAsync<TState, TResult>` | Returns `default` (the OpenIddict generic queryable contract is not supported on top of an ABP repository). |
+| `GetClientIdAsync`, `GetClientSecretAsync`, … | Plain property accessors. |
+| `UpdateAsync` | Fetches existing entity, applies `model.ToEntity(existing)`, `UpdateAsync(autoSave: true)`. |
+| `ListAsync` | Pagination via repository's `ListAsync(count, offset)`. |
+| ABP extras: `GetFrontChannelLogoutUriAsync`, `GetClientUriAsync`, `GetLogoUriAsync` | Return the three ABP-only properties. |
+
+`AbpOpenIddictAuthorizationStore`, `AbpOpenIddictScopeStore` and `AbpOpenIddictTokenStore` follow the same pattern — see source for the exhaustive method list.
+
+## Distributed caches
+
+Each store has a sibling distributed-cache wrapper (`AbpOpenIddict*Cache`) derived from `AbpOpenIddictCacheBase<TEntity, TModel, TStore>`. They sit **in front of** the store, transparently caching the most expensive lookups:
+
+```csharp
+public class AbpOpenIddictApplicationCache :
+    AbpOpenIddictCacheBase<OpenIddictApplication, OpenIddictApplicationModel,
+        IOpenIddictApplicationStore<OpenIddictApplicationModel>>,
+    IOpenIddictApplicationCache<OpenIddictApplicationModel>,
+    ITransientDependency
+{
+    public virtual async ValueTask<OpenIddictApplicationModel> FindByClientIdAsync(
+        string clientId, CancellationToken cancellationToken)
+    {
+        Check.NotNullOrEmpty(clientId, nameof(clientId));
+        return await Cache.GetOrAddAsync($"{nameof(FindByClientIdAsync)}_{clientId}", async () =>
+        {
+            var application = await Store.FindByClientIdAsync(clientId, cancellationToken);
+            if (application != null)
+            {
+                await AddAsync(application, cancellationToken);
+            }
+            return application;
+        }, token: cancellationToken);
+    }
+    // ...
+}
+```
+
+| Cache | Cache keys |
+| --- | --- |
+| `AbpOpenIddictApplicationCache` | `FindByIdAsync_{id}`, `FindByClientIdAsync_{clientId}`, `FindByRedirectUriAsync_{uri}`, `FindByPostLogoutRedirectUriAsync_{uri}`. |
+| `AbpOpenIddictAuthorizationCache` | `FindByIdAsync_{id}`, plus per-subject lookups. |
+| `AbpOpenIddictScopeCache` | `FindByIdAsync_{id}`, `FindByNameAsync_{name}`, `FindByNamesAsync_{namesHash}`, `FindByResourceAsync_{resource}`. |
+| `AbpOpenIddictTokenCache` | `FindByIdAsync_{id}`, `FindByReferenceIdAsync_{ref}`, `FindByAuthorizationIdAsync_{authId}`. |
+
+The cache is opt-out: `OpenIddictCoreOptions.DisableEntityCaching` (configured via `PreConfigure<OpenIddictCoreBuilder>(b => b.DisableEntityCaching())`) bypasses it entirely.
+
+## Managers
+
+ABP subclasses each `OpenIddict*Manager<TModel>` from openiddict-core to integrate the ABP-only fields and the cache invalidation flow.
+
+### `AbpApplicationManager`
+
+```csharp
+public class AbpApplicationManager : OpenIddictApplicationManager<OpenIddictApplicationModel>, IAbpApplicationManager
+{
+    protected AbpOpenIddictIdentifierConverter IdentifierConverter { get; }
+
+    public async override ValueTask UpdateAsync(OpenIddictApplicationModel application,
+        CancellationToken cancellationToken = default)
+    {
+        if (!Options.CurrentValue.DisableEntityCaching)
+        {
+            var entity = await Store.FindByIdAsync(
+                IdentifierConverter.ToString(application.Id), cancellationToken);
+            if (entity != null)
+            {
+                await Cache.RemoveAsync(entity, cancellationToken);
+            }
+        }
+        await base.UpdateAsync(application, cancellationToken);
+    }
+
+    public async override ValueTask PopulateAsync(OpenIddictApplicationDescriptor descriptor,
+        OpenIddictApplicationModel application, CancellationToken cancellationToken = default)
+    {
+        await base.PopulateAsync(descriptor, application, cancellationToken);
+        if (descriptor is AbpApplicationDescriptor model)
+        {
+            if (!application.FrontChannelLogoutUri.IsNullOrWhiteSpace())
+            {
+                if (!Uri.TryCreate(application.FrontChannelLogoutUri, UriKind.Absolute, out var uri)
+                    || IsImplicitFileUri(uri))
+                {
+                    throw new ArgumentException(OpenIddictResources.GetResourceString("ID0214"));
+                }
+                model.FrontChannelLogoutUri = uri;
+            }
+            model.ClientUri = application.ClientUri;
+            model.LogoUri   = application.LogoUri;
+        }
+    }
+    // GetFrontChannelLogoutUriAsync, GetClientUriAsync, GetLogoUriAsync — delegate to IAbpOpenIdApplicationStore
+}
+```
+
+`IAbpApplicationManager` is registered separately (as a scoped alias for `IOpenIddictApplicationManager`) so calling code can inject the ABP flavour and get the extra accessors without casting.
+
+### Companion managers
+
+- `AbpAuthorizationManager` — only forces cache invalidation on update; reuses base behavior otherwise.
+- `AbpScopeManager`         — same pattern (override `UpdateAsync` for cache eviction).
+- `AbpTokenManager`         — same pattern.
+
+`AbpApplicationDescriptor` extends `OpenIddictApplicationDescriptor` with three URIs (`FrontChannelLogoutUri`, `ClientUri`, `LogoUri`). When you call `ApplicationManager.PopulateAsync(...)` with an `AbpApplicationDescriptor`, those propagate to the persisted entity.
+
+## Data seeding base class
+
+```csharp
+public abstract class OpenIddictDataSeedContributorBase
+{
+    protected IConfiguration                   Configuration                  { get; }
+    protected IOpenIddictApplicationRepository OpenIddictApplicationRepository { get; }
+    protected IAbpApplicationManager           ApplicationManager             { get; }
+    protected IOpenIddictScopeRepository       OpenIddictScopeRepository      { get; }
+    protected IOpenIddictScopeManager          ScopeManager                   { get; }
+
+    protected virtual Task CreateScopesAsync(OpenIddictScopeDescriptor scope);
+
+    protected virtual Task CreateOrUpdateApplicationAsync(
+        string applicationType,
+        string name,
+        string type,
+        string consentType,
+        string displayName,
+        string secret,
+        List<string> grantTypes,
+        List<string> scopes,
+        List<string> redirectUris = null,
+        List<string> postLogoutRedirectUris = null,
+        // ...
+    );
+}
+```
+
+Solution templates derive a `OpenIddictDataSeedContributor : OpenIddictDataSeedContributorBase, IDataSeedContributor, ITransientDependency` to register your default `client_credentials`, `password`, MVC/Angular/Blazor and Swagger clients on first run.
+
+## Token cleanup pipeline
+
+```csharp
+public class TokenCleanupService : ITransientDependency
+{
+    protected TokenCleanupOptions            CleanupOptions       { get; }
+    protected IOpenIddictTokenManager        TokenManager         { get; }
+    protected IOpenIddictAuthorizationManager AuthorizationManager { get; }
+
+    public virtual async Task CleanAsync()
+    {
+        Logger.LogInformation("Start cleanup.");
+
+        if (!CleanupOptions.DisableTokenPruning)
+        {
+            var threshold = DateTimeOffset.UtcNow - CleanupOptions.MinimumTokenLifespan;
+            try { await TokenManager.PruneAsync(threshold); }
+            catch (Exception ex) { Logger.LogException(ex); }
+        }
+
+        if (!CleanupOptions.DisableAuthorizationPruning)
+        {
+            var threshold = DateTimeOffset.UtcNow - CleanupOptions.MinimumAuthorizationLifespan;
+            try { await AuthorizationManager.PruneAsync(threshold); }
+            catch (Exception ex) { Logger.LogException(ex); }
+        }
+    }
+}
+```
+
+The background worker hosts this service under a distributed lock:
+
+```csharp
+public class TokenCleanupBackgroundWorker : AsyncPeriodicBackgroundWorkerBase
+{
+    protected IAbpDistributedLock DistributedLock { get; }
+
+    protected async override Task DoWorkAsync(PeriodicBackgroundWorkerContext workerContext)
+    {
+        await using var handle = await DistributedLock.TryAcquireAsync(nameof(TokenCleanupBackgroundWorker));
+        if (handle != null)
+        {
+            await workerContext.ServiceProvider
+                .GetRequiredService<TokenCleanupService>()
+                .CleanAsync();
+        }
+    }
+}
+```
+
+## `Domain.Shared` constants
+
+The `Domain.Shared` package contains:
+
+| Type | Purpose |
+| --- | --- |
+| `AbpOpenIddictDomainSharedModule` | Registers the localization resource and exception code namespace mapping. |
+| `OpenIddictApplicationConsts` | `ApplicationTypeMaxLength`, `ClientIdMaxLength`, `ConsentTypeMaxLength`, `ClientTypeMaxLength` — all defaulting to 50 or 100. Public/static and writable — you can lengthen them at startup. |
+| `OpenIddictAuthorizationConsts` | `StatusMaxLength`, `SubjectMaxLength`, `TypeMaxLength`. |
+| `OpenIddictScopeConsts` | `NameMaxLength`. |
+| `OpenIddictTokenConsts` | `ReferenceIdMaxLength`, `StatusMaxLength`, `SubjectMaxLength`, `TypeMaxLength`. |
+| `OpenIddictErrorCodes` | Placeholder for business exception codes. |
+| `OpenIddictSecurityLogActionConsts` | Strings used when writing identity security log entries. |
+| `OpenIddictSecurityLogIdentityConsts` | The `"OpenIddict"` identity tag for security log entries. |
+| `OpenIddictModuleExtensionConsts` | Module / entity names used by ABP object extensions. |
+| `AbpOpenIddictResource` | Localization resource. |
+
+`AbpOpenIddictQueryableExtensions` adds helpful extension methods over `IAsyncEnumerable<T>` used by the stores.
+
+## Identifier converter
+
+```csharp
+public class AbpOpenIddictIdentifierConverter
+{
+    public virtual Guid   FromString(string identifier);
+    public virtual string ToString(Guid identifier);
+}
+```
+
+It's overridable — derive your own if you want a different `Guid.TryParse` strategy (for example to accept `N` format only).
+
+## Configuration: `AbpOpenIddictStoreOptions`
+
+```csharp
+public class AbpOpenIddictStoreOptions
+{
+    /// <summary>
+    /// Isolation level used by the new unit of work that the stores
+    /// open around cascading deletes.
+    /// </summary>
+    public IsolationLevel DeleteIsolationLevel { get; set; } = IsolationLevel.RepeatableRead;
+}
+```
+
+If your SQL engine doesn't like `RepeatableRead` for delete cascades, change it here:
+
+```csharp
+Configure<AbpOpenIddictStoreOptions>(options =>
+{
+    options.DeleteIsolationLevel = IsolationLevel.ReadCommitted;
+});
+```
+
+## What's next
+
+- [openiddict-ef-core](./openiddict-ef-core) — physical table layout, indexes, EF Core LINQ.
+- [openiddict-mongodb](./openiddict-mongodb) — collection layout, Mongo repository LINQ.
+- [openiddict-aspnetcore](./openiddict-aspnetcore) — controllers, claims pipeline, OpenIddict-server wiring.
+- [openiddict-pro-domain](./openiddict-pro-domain) — what's available on top of the OSS domain in the commercial Pro module.

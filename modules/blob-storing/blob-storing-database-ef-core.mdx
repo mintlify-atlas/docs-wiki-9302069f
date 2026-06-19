@@ -1,0 +1,338 @@
+---
+title: "BLOB Storing Database Provider EF Core Integration"
+sidebarTitle: "BLOB DB EF"
+description: "Reference for Volo.Abp.BlobStoring.Database.EntityFrameworkCore — DbContext, model mappings, and EF Core repository implementations."
+---
+
+The **`Volo.Abp.BlobStoring.Database.EntityFrameworkCore`** package provides the Entity Framework Core data access layer for the [Database BLOB Storing provider](./blob-storing-database-domain.mdx). It ships:
+
+* `BlobStoringDbContext` — a dedicated `AbpDbContext` for BLOB rows.
+* `BlobStoringDbContextModelCreatingExtensions.ConfigureBlobStoring()` — the fluent mappings for `DatabaseBlob` and `DatabaseBlobContainer`.
+* `EfCoreDatabaseBlobRepository` / `EfCoreDatabaseBlobContainerRepository` — the EF Core repository implementations consumed by `DatabaseBlobProvider`.
+
+It depends on `BlobStoringDatabaseDomainModule` (entities + provider) and `AbpEntityFrameworkCoreModule` (EF Core integration).
+
+## Module: `BlobStoringDatabaseEntityFrameworkCoreModule`
+
+```csharp
+[DependsOn(
+    typeof(BlobStoringDatabaseDomainModule),
+    typeof(AbpEntityFrameworkCoreModule)
+)]
+public class BlobStoringDatabaseEntityFrameworkCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<BlobStoringDbContext>(options =>
+        {
+            options.AddRepository<DatabaseBlobContainer, EfCoreDatabaseBlobContainerRepository>();
+            options.AddRepository<DatabaseBlob, EfCoreDatabaseBlobRepository>();
+        });
+    }
+}
+```
+
+`AddAbpDbContext` registers the context with the EF Core integration. `AddRepository<TEntity, TRepository>()` binds the EF Core implementations to the `IDatabaseBlob*Repository` contracts.
+
+## Connection string
+
+The context is decorated with `[ConnectionStringName(AbpBlobStoringDatabaseDbProperties.ConnectionStringName)]` (`"AbpBlobStoring"`). The `AbpDbConnectionOptions` lookup falls back to the `Default` connection string when no dedicated one is configured.
+
+```json
+{
+  "ConnectionStrings": {
+    "Default": "Server=.;Database=MyApp;Trusted_Connection=True;TrustServerCertificate=True",
+    "AbpBlobStoring": "Server=.;Database=Blobs;Trusted_Connection=True;TrustServerCertificate=True"
+  }
+}
+```
+
+<Tip>
+Pointing `AbpBlobStoring` at a separate database keeps BLOB content out of your main schema and makes it easy to back up or archive independently.
+</Tip>
+
+## `IBlobStoringDbContext`
+
+The interface lets you re-target the repositories at a *consuming* `DbContext` (the common pattern when you merge the BLOB tables into your application database):
+
+```csharp
+[ConnectionStringName(AbpBlobStoringDatabaseDbProperties.ConnectionStringName)]
+public interface IBlobStoringDbContext : IEfCoreDbContext
+{
+    DbSet<DatabaseBlobContainer> BlobContainers { get; }
+
+    DbSet<DatabaseBlob> Blobs { get; }
+}
+```
+
+## `BlobStoringDbContext`
+
+```csharp
+[ConnectionStringName(AbpBlobStoringDatabaseDbProperties.ConnectionStringName)]
+public class BlobStoringDbContext
+    : AbpDbContext<BlobStoringDbContext>, IBlobStoringDbContext
+{
+    public DbSet<DatabaseBlobContainer> BlobContainers { get; set; }
+
+    public DbSet<DatabaseBlob> Blobs { get; set; }
+
+    public BlobStoringDbContext(DbContextOptions<BlobStoringDbContext> options)
+        : base(options)
+    {
+    }
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+
+        builder.ConfigureBlobStoring();
+    }
+}
+```
+
+The context is fully self-contained: it inherits `AbpDbContext<T>` (filter conventions for soft delete, multi-tenancy, extra properties, etc.) and calls `ConfigureBlobStoring()` so the entity mappings are applied.
+
+## Model mappings
+
+`BlobStoringDbContextModelCreatingExtensions.ConfigureBlobStoring()` is the single place that maps both aggregate roots. It also calls `ConfigureByConvention()` and `ApplyObjectExtensionMappings()` so audit/multi-tenancy columns and the `IObjectExtensions` columns are projected onto the tables.
+
+```csharp
+public static class BlobStoringDbContextModelCreatingExtensions
+{
+    public static void ConfigureBlobStoring(this ModelBuilder builder)
+    {
+        Check.NotNull(builder, nameof(builder));
+
+        builder.Entity<DatabaseBlobContainer>(b =>
+        {
+            b.ToTable(
+                AbpBlobStoringDatabaseDbProperties.DbTablePrefix + "BlobContainers",
+                AbpBlobStoringDatabaseDbProperties.DbSchema);
+
+            b.ConfigureByConvention();
+
+            b.Property(p => p.Name).IsRequired().HasMaxLength(DatabaseContainerConsts.MaxNameLength);
+
+            b.HasMany<DatabaseBlob>().WithOne().HasForeignKey(p => p.ContainerId);
+
+            b.HasIndex(x => new { x.TenantId, x.Name });
+
+            b.ApplyObjectExtensionMappings();
+        });
+
+        builder.Entity<DatabaseBlob>(b =>
+        {
+            b.ToTable(
+                AbpBlobStoringDatabaseDbProperties.DbTablePrefix + "Blobs",
+                AbpBlobStoringDatabaseDbProperties.DbSchema);
+
+            b.ConfigureByConvention();
+
+            b.Property(p => p.ContainerId).IsRequired();
+            b.Property(p => p.Name).IsRequired().HasMaxLength(DatabaseBlobConsts.MaxNameLength);
+            b.Property(p => p.Content).HasMaxLength(DatabaseBlobConsts.MaxContentLength);
+
+            b.HasOne<DatabaseBlobContainer>().WithMany().HasForeignKey(p => p.ContainerId);
+
+            b.HasIndex(x => new { x.TenantId, x.ContainerId, x.Name });
+
+            b.ApplyObjectExtensionMappings();
+        });
+
+        builder.TryConfigureObjectExtensions<BlobStoringDbContext>();
+    }
+}
+```
+
+### Generated tables
+
+| Table | Columns | Indexes |
+| --- | --- | --- |
+| `AbpBlobContainers` | `Id`, `TenantId`, `Name (NVARCHAR(128))`, audit columns, `ExtraProperties`, `ConcurrencyStamp` | `(TenantId, Name)` |
+| `AbpBlobs` | `Id`, `TenantId`, `ContainerId`, `Name (NVARCHAR(256))`, `Content (VARBINARY(MAX))`, audit columns, `ExtraProperties`, `ConcurrencyStamp` | `(TenantId, ContainerId, Name)` |
+
+The foreign key on `DatabaseBlob.ContainerId` is declared without a navigation property; cascading is left to the provider default (typically `Cascade` on SQL Server).
+
+<Warning>
+The `Content` column maps as `VARBINARY(MAX)` (or the equivalent for your provider). For very large files prefer external BLOB storage providers (FileSystem, S3, Azure, Aliyun) instead of growing the database row size.
+</Warning>
+
+## Integrating with the host `DbContext`
+
+The recommended pattern is **not** to register `BlobStoringDbContext` directly. Instead, expose `IBlobStoringDbContext` from your host `DbContext` and call `ConfigureBlobStoring()`:
+
+```csharp
+[ReplaceDbContext(typeof(IBlobStoringDbContext))]
+[ConnectionStringName("Default")]
+public class MyAppDbContext : AbpDbContext<MyAppDbContext>, IBlobStoringDbContext
+{
+    public DbSet<DatabaseBlobContainer> BlobContainers { get; set; }
+    public DbSet<DatabaseBlob> Blobs { get; set; }
+
+    public MyAppDbContext(DbContextOptions<MyAppDbContext> options) : base(options) { }
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+
+        builder.ConfigureBlobStoring();
+        // ... your own mappings ...
+    }
+}
+```
+
+`[ReplaceDbContext(typeof(IBlobStoringDbContext))]` redirects the BLOB repositories to your `MyAppDbContext`. This lets the BLOB tables live in your application database while the `EfCoreDatabaseBlob*Repository` implementations keep working unmodified.
+
+The host `BlobStoring.Database.Host.ConsoleApp` sample inside this repository uses exactly this pattern:
+
+```csharp
+public class BlobStoringHostDbContext
+    : AbpDbContext<BlobStoringHostDbContext>, IBlobStoringDbContext
+{
+    public DbSet<DatabaseBlobContainer> BlobContainers { get; set; }
+    public DbSet<DatabaseBlob> Blobs { get; set; }
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+
+        builder.ConfigureBlobStoring();
+    }
+}
+```
+
+## Repository: `EfCoreDatabaseBlobContainerRepository`
+
+```csharp
+public class EfCoreDatabaseBlobContainerRepository
+    : EfCoreRepository<IBlobStoringDbContext, DatabaseBlobContainer, Guid>,
+      IDatabaseBlobContainerRepository
+{
+    public EfCoreDatabaseBlobContainerRepository(
+        IDbContextProvider<IBlobStoringDbContext> dbContextProvider)
+        : base(dbContextProvider)
+    {
+    }
+
+    public virtual async Task<DatabaseBlobContainer> FindAsync(
+        string name, CancellationToken cancellationToken = default)
+    {
+        return await (await GetDbSetAsync())
+            .FirstOrDefaultAsync(x => x.Name == name, GetCancellationToken(cancellationToken));
+    }
+}
+```
+
+* Inherits from `EfCoreRepository<IBlobStoringDbContext, DatabaseBlobContainer, Guid>` so all `IBasicRepository`/`IRepository` operations work out of the box.
+* `FindAsync(string name)` is a simple equality lookup. Because the model declares a composite index `(TenantId, Name)`, EF Core picks the index regardless of the current tenant filter.
+
+## Repository: `EfCoreDatabaseBlobRepository`
+
+```csharp
+public class EfCoreDatabaseBlobRepository
+    : EfCoreRepository<IBlobStoringDbContext, DatabaseBlob, Guid>,
+      IDatabaseBlobRepository
+{
+    public EfCoreDatabaseBlobRepository(
+        IDbContextProvider<IBlobStoringDbContext> dbContextProvider)
+        : base(dbContextProvider) { }
+
+    public virtual async Task<DatabaseBlob> FindAsync(
+        Guid containerId, string name, CancellationToken cancellationToken = default)
+    {
+        return (await GetDbSetAsync())
+            .FirstOrDefault(x => x.ContainerId == containerId && x.Name == name);
+    }
+
+    public virtual async Task<bool> ExistsAsync(
+        Guid containerId, string name, CancellationToken cancellationToken = default)
+    {
+        return await (await GetDbSetAsync())
+            .AnyAsync(
+                x => x.ContainerId == containerId && x.Name == name,
+                GetCancellationToken(cancellationToken));
+    }
+
+    public virtual async Task<bool> DeleteAsync(
+        Guid containerId, string name,
+        bool autoSave = false,
+        CancellationToken cancellationToken = default)
+    {
+        var blob = await FindAsync(containerId, name, cancellationToken);
+        if (blob == null)
+        {
+            return false;
+        }
+
+        await base.DeleteAsync(blob, autoSave,
+            cancellationToken: GetCancellationToken(cancellationToken));
+        return true;
+    }
+}
+```
+
+| Method | Strategy |
+| --- | --- |
+| `FindAsync(containerId, name)` | `FirstOrDefault` against the `(TenantId, ContainerId, Name)` index. |
+| `ExistsAsync(containerId, name)` | Translates to `SELECT 1` via `AnyAsync` so the binary content is never read. |
+| `DeleteAsync(containerId, name)` | Materialises the row, calls the base `DeleteAsync(entity, autoSave)`, returns `false` if no match. |
+
+<Note>
+`DatabaseBlobProvider` always passes `autoSave: true` to insert/update/delete operations so changes are committed even when no ambient Unit of Work exists.
+</Note>
+
+## Migrations
+
+The package does not ship pre-built migrations. Add a migration in your EF Core project after referencing `BlobStoringDatabaseEntityFrameworkCoreModule`:
+
+```bash
+dotnet ef migrations add Added_BlobStoring_Tables
+dotnet ef database update
+```
+
+If your host uses `[ReplaceDbContext(typeof(IBlobStoringDbContext))]`, run the migration against your host `DbContext` so the `AbpBlobContainers` / `AbpBlobs` tables appear alongside your application's tables.
+
+## DbContextFactory for design-time tools
+
+Design-time tools (Add-Migration / dotnet ef) need a `IDesignTimeDbContextFactory<T>`. The sample inside the BLOB Storing host shows the minimal shape:
+
+```csharp
+public class BlobStoringHostDbContextFactory
+    : IDesignTimeDbContextFactory<BlobStoringHostDbContext>
+{
+    public BlobStoringHostDbContext CreateDbContext(string[] args)
+    {
+        var configuration = BuildConfiguration();
+
+        var builder = new DbContextOptionsBuilder<BlobStoringHostDbContext>()
+            .UseSqlServer(configuration.GetConnectionString("Default"));
+
+        return new BlobStoringHostDbContext(builder.Options);
+    }
+}
+```
+
+## Testing
+
+The integration tests in this repository (`Volo.Abp.BlobStoring.Database.EntityFrameworkCore.Tests`) cover the EF Core repositories against SQLite, including container creation, BLOB overwrite, and existence checks. Use them as a reference when wiring custom integrations:
+
+```csharp
+[Fact]
+public async Task Should_Create_And_Get_Blob()
+{
+    await _blobContainer.SaveAsync("test.txt", Encoding.UTF8.GetBytes("hello"));
+    var bytes = await _blobContainer.GetAllBytesAsync("test.txt");
+    Encoding.UTF8.GetString(bytes).ShouldBe("hello");
+}
+```
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Domain layer" icon="boxes-stacked" href="./blob-storing-database-domain.mdx">
+    Entities, repositories and the database BLOB provider.
+  </Card>
+  <Card title="MongoDB implementation" icon="leaf" href="./blob-storing-database-mongodb.mdx">
+    Equivalent integration for document databases.
+  </Card>
+</CardGroup>

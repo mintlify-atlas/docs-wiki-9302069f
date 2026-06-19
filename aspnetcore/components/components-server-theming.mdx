@@ -1,0 +1,213 @@
+---
+title: "Server Theming — Blazor Server Bundles and Component Bundle Manager"
+sidebarTitle: "Server Theming"
+description: "Volo.Abp.AspNetCore.Components.Server.Theming registers the Blazor.Global script/style bundles, the BlazorServerComponentBundleManager, and ties Bootstrap, FontAwesome, Blazorise and Abp.css together for Blazor Server hosts."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Components.Server.Theming` is the host-bundling layer for **Blazor Server**.
+It provides:
+
+- The `Blazor.Global` script/style bundle definitions registered with the standard ABP bundling
+  pipeline (`Volo.Abp.AspNetCore.Mvc.UI.Bundling`).
+- Script and style **contributors** that enumerate the framework's standard CSS/JS dependencies
+  (Bootstrap, FontAwesome, Blazorise, ABP CSS, `blazor.server.js`, `authentication-state-listener.js`).
+- A `BlazorServerComponentBundleManager` that lets Razor components query the rendered bundle for
+  resolved files.
+
+Source:
+[`framework/src/Volo.Abp.AspNetCore.Components.Server.Theming/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Components.Server.Theming).
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreComponentsServerModule),
+    typeof(AbpAspNetCoreMvcUiPackagesModule),
+    typeof(AbpAspNetCoreComponentsWebThemingModule),
+    typeof(AbpAspNetCoreMvcUiBundlingModule)
+)]
+public class AbpAspNetCoreComponentsServerThemingModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpBundlingOptions>(options =>
+        {
+            options.StyleBundles.Add(BlazorStandardBundles.Styles.Global, bundle =>
+            {
+                bundle.AddContributors(typeof(BlazorGlobalStyleContributor));
+            });
+
+            options.ScriptBundles.Add(BlazorStandardBundles.Scripts.Global, bundle =>
+            {
+                bundle.AddContributors(typeof(BlazorGlobalScriptContributor));
+            });
+        });
+    }
+}
+```
+
+| Dependency | Why |
+| --- | --- |
+| `AbpAspNetCoreComponentsServerModule` | Host services (`AddServerSideBlazor`, endpoint mapping). |
+| `AbpAspNetCoreMvcUiPackagesModule` | NPM-style asset packages (Bootstrap, FontAwesome, …). |
+| `AbpAspNetCoreComponentsWebThemingModule` | Theming abstractions (`ITheme`, `IComponentBundleManager`). |
+| `AbpAspNetCoreMvcUiBundlingModule` | The standard `AbpBundlingOptions` and rendering tag helpers. |
+
+## Bundle names
+
+```csharp
+public class BlazorStandardBundles
+{
+    public static class Styles
+    {
+        public static string Global = "Blazor.Global";
+    }
+
+    public static class Scripts
+    {
+        public static string Global = "Blazor.Global";
+    }
+}
+```
+
+A theme renders these into `_Host.cshtml` via the standard tag helpers:
+
+```html
+<abp-style-bundle name="@BlazorStandardBundles.Styles.Global" />
+<abp-script-bundle name="@BlazorStandardBundles.Scripts.Global" />
+```
+
+Themes can append theme-specific files to either bundle from their own module via
+`AbpBundlingOptions.StyleBundles.Configure(BlazorStandardBundles.Styles.Global, bundle => bundle.AddFiles("/themes/lepton/site.css"));`.
+
+## Script contributor
+
+```csharp
+public class BlazorGlobalScriptContributor : BundleContributor
+{
+    public override void ConfigureBundle(BundleConfigurationContext context)
+    {
+        var options = context.ServiceProvider
+            .GetRequiredService<IOptions<AbpAspNetCoreComponentsWebOptions>>().Value;
+
+        if (!options.IsBlazorWebApp)
+        {
+            context.Files.AddIfNotContains("/_framework/blazor.server.js");
+        }
+
+        context.Files.AddIfNotContains("/_content/Volo.Abp.AspNetCore.Components.Web/libs/abp/js/abp.js");
+        context.Files.AddIfNotContains("/_content/Volo.Abp.AspNetCore.Components.Web/libs/abp/js/authentication-state-listener.js");
+    }
+}
+```
+
+The `IsBlazorWebApp` check is important: in a Blazor Web App (.NET 8+) the host script is
+`blazor.web.js`, included by `<script src="_framework/blazor.web.js">` in the App component
+instead of the bundle.
+
+## Style contributor
+
+```csharp
+[DependsOn(
+    typeof(BootstrapStyleContributor),
+    typeof(FontAwesomeStyleContributor)
+)]
+public class BlazorGlobalStyleContributor : BundleContributor
+{
+    public override void ConfigureBundle(BundleConfigurationContext context)
+    {
+        context.Files.AddIfNotContains("/_content/Volo.Abp.AspNetCore.Components.Web/libs/abp/css/abp.css");
+        context.Files.AddIfNotContains("/_content/Blazorise/blazorise.css");
+        context.Files.AddIfNotContains("/_content/Blazorise.Bootstrap5/blazorise.bootstrap5.css");
+        context.Files.AddIfNotContains("/_content/Blazorise.Snackbar/blazorise.snackbar.css");
+        context.Files.AddIfNotContains("/_content/Volo.Abp.BlazoriseUI/volo.abp.blazoriseui.css");
+    }
+}
+```
+
+The `[DependsOn(...)]` attribute here uses the **bundling**-specific `DependsOn` semantics: it
+means *the Bootstrap and FontAwesome style files must be emitted before mine*. This guarantees the
+familiar CSS-cascade order regardless of how the theme assembles the bundle.
+
+| Stylesheet | Source | Why it ships |
+| --- | --- | --- |
+| `bootstrap` (via DependsOn) | `Volo.Abp.AspNetCore.Mvc.UI.Packages.Bootstrap` | Base layout primitives. |
+| `fontawesome` (via DependsOn) | `Volo.Abp.AspNetCore.Mvc.UI.Packages.FontAwesome` | Icons used across all themes. |
+| `abp.css` | `Volo.Abp.AspNetCore.Components.Web` | ABP utility classes (RTL flips, alerts, validation states). |
+| `blazorise.css` + `blazorise.bootstrap5.css` | Blazorise NPM packages | Component library used by `BlazoriseUI`. |
+| `blazorise.snackbar.css` | Blazorise.Snackbar | Toast notifications used by `BlazoriseUiNotificationService`. |
+| `volo.abp.blazoriseui.css` | `Volo.Abp.BlazoriseUI` | ABP-specific Blazorise tweaks (e.g. modal alignment fixes). |
+
+## `BlazorServerComponentBundleManager`
+
+```csharp
+public class BlazorServerComponentBundleManager : IComponentBundleManager, ITransientDependency
+{
+    protected IBundleManager BundleManager { get; }
+
+    public virtual async Task<IReadOnlyList<string>> GetStyleBundleFilesAsync(string bundleName)
+        => (await BundleManager.GetStyleBundleFilesAsync(bundleName))
+                .Select(f => f.FileName).ToList();
+
+    public virtual async Task<IReadOnlyList<string>> GetScriptBundleFilesAsync(string bundleName)
+        => (await BundleManager.GetScriptBundleFilesAsync(bundleName))
+                .Select(f => f.FileName).ToList();
+}
+```
+
+In **Server** mode, `IComponentBundleManager` simply forwards to the standard MVC bundle manager —
+both run in-process. (In WebAssembly the implementation is a stub because the WASM bundle is
+prebuilt by the host project.)
+
+## Wiring from a theme
+
+A theme typically uses these to add its own files:
+
+```csharp
+public class MyThemeBundlingContributor : IBundleContributor
+{
+    public void ConfigureScriptBundle(ScriptBundleConfigurationContext context)
+        => context.Files.AddIfNotContains("/themes/mytheme/site.js");
+
+    public void ConfigureStyleBundle(StyleBundleConfigurationContext context)
+        => context.Files.AddIfNotContains("/themes/mytheme/site.css");
+}
+
+// in the theme module
+Configure<AbpBundlingOptions>(options =>
+{
+    options.StyleBundles
+        .Configure(BlazorStandardBundles.Styles.Global, bundle => bundle.AddContributors(typeof(MyThemeBundlingContributor)));
+
+    options.ScriptBundles
+        .Configure(BlazorStandardBundles.Scripts.Global, bundle => bundle.AddContributors(typeof(MyThemeBundlingContributor)));
+});
+```
+
+## Differences vs WASM/MAUI bundling
+
+| Capability | Server | WebAssembly | MAUI Blazor |
+| --- | --- | --- | --- |
+| Bundle rendering | At request time via `IBundleManager` | At publish-time into `wwwroot/global.css/.js` | At app-start into the app data dir |
+| `IComponentBundleManager` impl | Forwards to standard bundle manager | Returns empty list (no per-request resolution) | Same as WASM |
+| `IsBlazorWebApp` flag effect | Skip `_blazor.js` in bundle, skip endpoint mapping | Skip auth URL override | n/a |
+| Host script | `blazor.server.js` or `blazor.web.js` | `blazor.webassembly.js` | `blazor.webview.js` |
+
+## Next steps
+
+<CardGroup cols={2}>
+<Card title="WebAssembly Theming" icon="cube" href="/aspnetcore/components/components-webassembly-theming">
+Equivalent bundle for the WASM client.
+</Card>
+<Card title="WASM Bundling" icon="package" href="/aspnetcore/components/components-webassembly-theming-bundling">
+The lower-level bundling abstractions module.
+</Card>
+<Card title="Web Theming" icon="palette" href="/aspnetcore/components/components-web-theming">
+`ITheme`, `IThemeManager`, layouts, page toolbars.
+</Card>
+<Card title="Components Server" icon="server" href="/aspnetcore/components/components-server">
+The host module that registers SSB and the endpoint pipeline.
+</Card>
+</CardGroup>

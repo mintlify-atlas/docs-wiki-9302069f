@@ -1,0 +1,254 @@
+---
+title: "Central package versions & version stamping"
+sidebarTitle: "Central Pkgs"
+description: "How abpframework/abp centralizes all NuGet package versions in Directory.Packages.props, groups metadata in common.props, and stamps the framework version into every produced package."
+---
+
+ABP uses .NET 8+ **central package management** (CPM). Every NuGet `PackageReference` in `framework/`, `modules/`, `templates/`, and `source-code/` is **versionless** at the `.csproj` level — the version lives in a single `Directory.Packages.props` at the repo root.
+
+This page documents that file, how it interacts with `common.props`, and how the deploy pipeline rewrites the version stamp at release time.
+
+## `Directory.Packages.props` — central package management on
+
+CPM is opted into at the root:
+
+```xml Directory.Packages.props (excerpt)
+<Project>
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <CentralPackageFloatingVersionsEnabled>true</CentralPackageFloatingVersionsEnabled>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 200+ PackageVersion entries -->
+  </ItemGroup>
+</Project>
+```
+
+Two switches drive the behaviour:
+
+| Property | Effect |
+| --- | --- |
+| `ManagePackageVersionsCentrally` | Forces every project to consume versions from this file instead of its own `.csproj`. |
+| `CentralPackageFloatingVersionsEnabled` | Allows `PackageVersion` entries to use floating-version wildcards (e.g. `[10.0.*,11.0.0)`). ABP does not use them today, but the switch is on to allow future preview-RC flow. |
+
+### What lives in `Directory.Packages.props`
+
+Every dependency, including transitive ones whose version ABP wants to pin, gets a `PackageVersion` entry. The file is grouped loosely by vendor / framework — there are no XML comments separating the groups, but you can recognise them visually:
+
+```xml Directory.Packages.props (representative excerpt)
+<PackageVersion Include="Autofac" Version="8.4.0" />
+<PackageVersion Include="Autofac.Extensions.DependencyInjection" Version="10.0.0" />
+<PackageVersion Include="Autofac.Extras.DynamicProxy" Version="7.1.0" />
+<PackageVersion Include="AutoMapper" Version="14.0.0" />
+<PackageVersion Include="Asp.Versioning.Mvc" Version="8.1.0" />
+
+<PackageVersion Include="Azure.Identity" Version="1.14.2" />
+<PackageVersion Include="Azure.Messaging.ServiceBus" Version="7.20.1" />
+<PackageVersion Include="Azure.Storage.Blobs" Version="12.25.0" />
+<PackageVersion Include="AWSSDK.S3" Version="4.0.7.2" />
+<PackageVersion Include="Aliyun.OSS.SDK.NetCore" Version="2.14.1" />
+
+<PackageVersion Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.2" />
+<PackageVersion Include="Microsoft.AspNetCore.Authentication.OpenIdConnect" Version="10.0.2" />
+<PackageVersion Include="Microsoft.EntityFrameworkCore" Version="10.0.2" />
+<PackageVersion Include="Microsoft.EntityFrameworkCore.SqlServer" Version="10.0.2" />
+<PackageVersion Include="Microsoft.Extensions.Caching.StackExchangeRedis" Version="10.0.2" />
+
+<PackageVersion Include="MongoDB.Driver" Version="3.5.2" />
+<PackageVersion Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.0" />
+<PackageVersion Include="Pomelo.EntityFrameworkCore.MySql" Version="9.0.0" />
+<PackageVersion Include="MySql.EntityFrameworkCore" Version="10.0.1" />
+<PackageVersion Include="Oracle.EntityFrameworkCore" Version="10.23.26000" />
+<PackageVersion Include="Devart.Data.Oracle.EFCore" Version="11.0.0.9" />
+
+<PackageVersion Include="OpenIddict.Abstractions" Version="7.2.0" />
+<PackageVersion Include="OpenIddict.Server.AspNetCore" Version="7.2.0" />
+<PackageVersion Include="OpenIddict.Validation.AspNetCore" Version="7.2.0" />
+<PackageVersion Include="IdentityServer4" Version="4.1.2" />
+
+<PackageVersion Include="Confluent.Kafka" Version="2.11.1" />
+<PackageVersion Include="RabbitMQ.Client" Version="7.1.2" />
+<PackageVersion Include="Rebus" Version="8.8.0" />
+<PackageVersion Include="Dapr.AspNetCore" Version="1.16.0" />
+<PackageVersion Include="Dapr.Client" Version="1.16.0" />
+
+<PackageVersion Include="Serilog.AspNetCore" Version="9.0.0" />
+<PackageVersion Include="Serilog.Sinks.Console" Version="6.0.0" />
+<PackageVersion Include="Serilog.Sinks.File" Version="7.0.0" />
+
+<PackageVersion Include="xunit" Version="2.9.3" />
+<PackageVersion Include="Shouldly" Version="4.3.0" />
+<PackageVersion Include="NSubstitute" Version="5.3.0" />
+<PackageVersion Include="coverlet.collector" Version="6.0.4" />
+<PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+
+<PackageVersion Include="ModelContextProtocol" Version="0.5.0-preview.1" />
+<PackageVersion Include="Microsoft.SemanticKernel" Version="1.67.1" />
+```
+
+A few patterns are worth calling out:
+
+- **Microsoft.* runtime packages** are pinned to the same patch level (`10.0.2`) so all of ABP ships against one CLR-side release.
+- **Microsoft.EntityFrameworkCore** stays on `10.0.2`, but each *provider* pins to its own line — `Npgsql.EntityFrameworkCore.PostgreSQL=10.0.0`, `Pomelo.EntityFrameworkCore.MySql=9.0.0`, `MySql.EntityFrameworkCore=10.0.1`, `Oracle.EntityFrameworkCore=10.23.26000`, `Devart.Data.Oracle.EFCore=11.0.0.9`. ABP cannot pick a single provider version because each vendor releases on its own cadence.
+- **`coverlet.collector`** appears here *and* in `Directory.Build.props`, where the templates-only carve-out repeats the version to keep generated solutions reproducible.
+
+### Versionless `PackageReference` in projects
+
+Every leaf project consumes these by name only:
+
+```xml framework/src/Volo.Abp.EntityFrameworkCore.SqlServer/Volo.Abp.EntityFrameworkCore.SqlServer.csproj
+<PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" />
+<PackageReference Include="Microsoft.Data.SqlClient" />
+```
+
+If you try to add `Version="..."` on a `PackageReference` while `ManagePackageVersionsCentrally` is on, NuGet errors out — keeping the central file authoritative.
+
+## `common.props` — package metadata grouping
+
+`common.props` (root) is shared by every framework/module package. It supplies the **NuGet package metadata** that would otherwise be duplicated in every `.csproj`:
+
+```xml common.props (root, package-relevant excerpt)
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Version>10.1.0</Version>                  <!-- ★ stamped into every package -->
+    <LeptonXVersion>5.1.0</LeptonXVersion>     <!-- referenced by templates -->
+    <NoWarn>$(NoWarn);CS1591;CS0436</NoWarn>
+    <PackageIconUrl>https://abp.io/assets/abp_nupkg.png</PackageIconUrl>
+    <PackageProjectUrl>https://abp.io/</PackageProjectUrl>
+    <PackageLicenseExpression>LGPL-3.0-only</PackageLicenseExpression>
+    <RepositoryType>git</RepositoryType>
+    <RepositoryUrl>https://github.com/abpframework/abp/</RepositoryUrl>
+    <PackageReadmeFile>NuGet.md</PackageReadmeFile>
+    <PackageTags>aspnetcore boilerplate framework web best-practices angular maui blazor mvc csharp webapp</PackageTags>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <AllowedOutputExtensionsInPackageBuildOutputFolder>
+      $(AllowedOutputExtensionsInPackageBuildOutputFolder);.pdb
+    </AllowedOutputExtensionsInPackageBuildOutputFolder>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="..\..\NuGet.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.SourceLink.GitHub">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+  <!-- abppkg/.abppkg.analyze.json content pack rules omitted -->
+</Project>
+```
+
+The important pieces:
+
+| Property / Item | Why it matters |
+| --- | --- |
+| `<Version>10.1.0</Version>` | The package version stamped into every `nupkg`. The deploy pipeline edits this value before packing. |
+| `<LeptonXVersion>` | Captured as a project-level property so Razor/Blazor templates can reference the LeptonX theme version. |
+| `<GenerateDocumentationFile>` | Every package ships an XML doc file. |
+| `Microsoft.SourceLink.GitHub` | Every package gets SourceLink so debuggers can step into ABP source on Source Server. |
+| `.abppkg` / `.abppkg.analyze.json` | Each module ships its `*.abppkg` (the ABP package descriptor) into the `content/` folder of the produced `nupkg`. Studio uses this descriptor to render dependency graphs. |
+
+### `common.test.props`
+
+Test projects pull a leaner set of properties via `common.test.props`:
+
+```xml common.test.props
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <NoWarn>$(NoWarn);CS1591;CS0436</NoWarn>
+    <GenerateRuntimeConfigurationFiles>true</GenerateRuntimeConfigurationFiles>
+    <GenerateAssemblyConfigurationAttribute>false</GenerateAssemblyConfigurationAttribute>
+    <GenerateAssemblyCompanyAttribute>false</GenerateAssemblyCompanyAttribute>
+    <GenerateAssemblyProductAttribute>false</GenerateAssemblyProductAttribute>
+  </PropertyGroup>
+</Project>
+```
+
+No `<Version>` — test projects aren't packaged. The runtime-config file is forced on so xUnit can find dependency-injection probing paths.
+
+### `configureawait.props`
+
+Release builds opt into Fody's `ConfigureAwait.Fody` weaver so every `await` is rewritten to `ConfigureAwait(false)`:
+
+```xml configureawait.props
+<Project>
+  <ItemGroup Condition="'$(Configuration)' == 'Release'">
+    <PackageReference Include="ConfigureAwait.Fody" PrivateAssets="All" />
+    <PackageReference Include="Fody">
+      <PrivateAssets>All</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+</Project>
+```
+
+Both Fody packages are versioned in `Directory.Packages.props`:
+
+```xml Directory.Packages.props
+<PackageVersion Include="ConfigureAwait.Fody" Version="3.3.2" />
+<PackageVersion Include="Fody" Version="6.9.3" />
+```
+
+## How the version stamp is rewritten at release time
+
+ABP doesn't ship a dedicated `NuGetPackageVersionStamper` tool. Instead, the release pipeline edits `common.props` in place. Look at `deploy/1-fetch-and-build.ps1`:
+
+```powershell deploy/1-fetch-and-build.ps1 (excerpt)
+$commonPropsFilePath = resolve-path "../common.props"
+$commonPropsXmlCurrent = [xml](Get-Content $commonPropsFilePath)
+$currentVersion = $commonPropsXmlCurrent.Project.PropertyGroup.Version.Trim()
+
+if (!$newVersion)
+{
+    $newVersion = Read-Host "Current version is '$currentVersion'. Enter the new version (empty for no change)"
+    if($newVersion -eq "") { $newVersion = $currentVersion }
+}
+
+if ($newVersion -ne $currentVersion){
+    $commonPropsXmlCurrent.Project.PropertyGroup.Version = $newVersion
+    $commonPropsXmlCurrent.Save( $commonPropsFilePath )
+    # …
+}
+```
+
+This is the only "stamping" step — everything downstream simply reads `common.props` again:
+
+```mermaid
+flowchart LR
+  A["Operator runs<br/>deploy/_run_all.ps1"] --> B["1-fetch-and-build.ps1<br/>rewrites common.props/Version"]
+  B --> C["build-all-release.ps1<br/>dotnet build -c Release"]
+  C --> D["2-nuget-pack.ps1<br/>nupkg/pack.ps1<br/>dotnet pack --no-build"]
+  D --> E["3-nuget-push.ps1<br/>push_packages.ps1"]
+  D --> F["4/5 npm publish<br/>npm/publish-mvc.ps1<br/>npm/publish-ng.ps1"]
+  G["common.props<br/>Version=X.Y.Z"] -.read by.-> C
+  G -.read by.-> D
+```
+
+So the "version stamper" is the combination of:
+
+1. `deploy/1-fetch-and-build.ps1` — single source of truth update.
+2. `common.props` — single source of truth value.
+3. MSBuild — propagating `Version` into `PackageVersion`, `AssemblyVersion`, and `FileVersion` at pack time.
+
+NPM packages are versioned separately by `npm/publish-utils.js` (read by `publish-mvc.ps1` / `publish-ng.ps1`); see [Publish](/reference/build/nuget-and-npm-publishing).
+
+## NuGet sources
+
+`NuGet.Config` at the repo root is just the regular NuGet feed config; nothing ABP-specific is required. Templates ship their own `NuGet.Config` that adds the ABP commercial feed when applicable.
+
+## Practical guidance for downstream solutions
+
+1. **Mirror the structure**: turn on `ManagePackageVersionsCentrally` and create your own `Directory.Packages.props`. If you reference ABP, you only declare ABP packages once — Microsoft and third-party transitive versions still come from your file.
+2. **Don't fight ABP's pinned versions**. If you reference `Volo.Abp.EntityFrameworkCore.SqlServer`, ABP has already declared `Microsoft.EntityFrameworkCore.SqlServer=10.0.2` transitively; pin to a compatible version in your own central file or omit it and let NuGet resolve.
+3. **Stamp your own `Version`**. Put it in your own `common.props`/`Directory.Build.props` so a single edit at release time updates every output package.
+4. **Pin EF Core provider versions per provider**. ABP does this because each provider releases independently — your downstream solution will hit the same realities.
+
+## Related references
+
+- [SDK Pinning](/reference/config/global-json-and-sdk) — `LangVersion`, `global.json`, and target framework story.
+- [Module Options](/reference/config/abp-module-options) — runtime configuration vs build-time configuration.
+- [Solution layout](/reference/build/solution-and-csproj-layout) — where each solution lives.
+- [Publish](/reference/build/nuget-and-npm-publishing) — end-to-end nupkg / npm publishing.
+- [Build CI](/reference/build/build-pipelines) — how CI rebuilds with the latest patch versions.

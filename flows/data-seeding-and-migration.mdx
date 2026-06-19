@@ -1,0 +1,679 @@
+---
+title: "Data Seeding and Database Migration in ABP Framework"
+sidebarTitle: "Data Seeding"
+description: "Trace the DbMigrator template, IDataSeeder, contributor pipeline, runtime tenant migrations, and the AppliedDatabaseMigrationsEto event."
+---
+
+ABP separates *schema* migration (creating tables, applying EF Core migrations) from *data* seeding (inserting reference rows, the initial admin user, OpenIddict applications, demo content). The canonical entry point is the `*.DbMigrator` console project the application template ships; it bootstraps the ABP runtime, walks every `IMyProjectNameDbSchemaMigrator`, then invokes `IDataSeeder` which fans out to every registered `IDataSeedContributor`. For multi-tenant apps the same flow runs once per tenant. This page traces both paths using the real classes in `framework/src/Volo.Abp.Data`, the EF Core runtime migrator, and the template project under `templates/app/aspnet-core`.
+
+## Sequence overview
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Cmd as dotnet run (DbMigrator)
+    participant Prog as Program
+    participant Host as IHost
+    participant Svc as DbMigratorHostedService
+    participant Abp as AbpApplicationFactory
+    participant Mod as MyProjectNameDbMigratorModule
+    participant Migrator as MyProjectNameDbMigrationService
+    participant Schema as IMyProjectNameDbSchemaMigrator
+    participant Seeder as IDataSeeder
+    participant Contrib as IdentityDataSeedContributor
+    participant Tenant as ITenantRepository
+    participant CurT as ICurrentTenant
+    participant Bus as IDistributedEventBus
+    participant Runtime as EfCoreRuntimeDatabaseMigratorBase
+    participant Handler as EfCoreDatabaseMigrationEventHandlerBase
+
+    Cmd->>Prog: Main(args)
+    Prog->>Host: AddHostedService<DbMigratorHostedService>
+    Host->>Svc: StartAsync
+    Svc->>Abp: CreateAsync<MyProjectNameDbMigratorModule>(opts)
+    Abp->>Mod: ConfigureServices / module pipeline
+    Abp-->>Svc: IAbpApplication
+    Svc->>Abp: InitializeAsync
+    Svc->>Migrator: MigrateAsync()
+    Migrator->>Schema: MigrateAsync (host db)
+    Migrator->>Seeder: SeedAsync(new DataSeedContext(null))
+    Seeder->>Contrib: SeedAsync(context)
+    Migrator->>Tenant: GetListAsync(includeDetails: true)
+    loop each tenant
+        Migrator->>CurT: Change(tenant.Id)
+        Migrator->>Schema: MigrateAsync (tenant db)
+        Migrator->>Seeder: SeedAsync(new DataSeedContext(tenant.Id))
+    end
+
+    Note over Runtime,Handler: Runtime, in regular hosts
+    Runtime->>Bus: PublishAsync(AppliedDatabaseMigrationsEto)
+    Bus-->>Handler: HandleEventAsync(ApplyDatabaseMigrationsEto)
+    Handler->>CurT: Change(tenantId)
+    Handler->>Schema: MigrateDatabaseSchemaAsync
+    Handler->>Bus: PublishAsync(AppliedDatabaseMigrationsEto)
+```
+
+Two timelines coexist: the **batch** path runs from the `*.DbMigrator` project before deployment, and the **runtime** path is triggered by `EfCoreRuntimeDatabaseMigratorBase` whenever a regular host detects pending migrations or whenever a `TenantCreatedEto` is observed. Both reuse the same `IDataSeeder`/`IDataSeedContributor` chain.
+
+## Stages at a glance
+
+| Stage | File | Function | Purpose |
+| --- | --- | --- | --- |
+| 1. Console host | `templates/.../DbMigrator/Program.cs` | `Main` | Build Serilog + `IHostBuilder` |
+| 2. Hosted service | `templates/.../DbMigrator/DbMigratorHostedService.cs` | `StartAsync` | Create ABP app, run migration service |
+| 3. Module wiring | `templates/.../DbMigrator/MyProjectNameDbMigratorModule.cs` | `[DependsOn]` chain | Bring in EF Core + Application Contracts |
+| 4. Migration service | `templates/.../Domain/Data/MyProjectNameDbMigrationService.cs` | `MigrateAsync` | Orchestrate schema + seed, host then tenants |
+| 5. Schema migrators | `IMyProjectNameDbSchemaMigrator.cs` (template) | `MigrateAsync` | Per-DbContext EF Core migrator |
+| 6. Data seeder | `framework/.../DataSeeder.cs` | `SeedAsync(DataSeedContext)` | Walk contributors via DI |
+| 7. Contributor | `modules/identity/.../IdentityDataSeedContributor.cs` | `SeedAsync` | Insert admin user/role |
+| 8. Context bag | `framework/.../DataSeedContext.cs` | `WithProperty` | Pass tenant + custom params |
+| 9. Runtime migrator | `framework/.../EfCoreRuntimeDatabaseMigratorBase.cs` | `CheckAndApplyDatabaseMigrationsAsync` | Detect pending migrations on host startup |
+| 10. Cross-host fan-out | `framework/.../AppliedDatabaseMigrationsEto.cs` + `ApplyDatabaseMigrationsEto.cs` | distributed events | Coordinate per-tenant migration across services |
+
+## Stage 1 — The DbMigrator console host
+
+The template's `Program.cs` is intentionally minimal — Serilog setup plus a default host that contains exactly one hosted service:
+
+```csharp
+class Program
+{
+    static async Task Main(string[] args)
+    {
+        Log.Logger = new LoggerConfiguration()
+            .MinimumLevel.Information()
+            .MinimumLevel.Override("Microsoft", LogEventLevel.Warning)
+            .MinimumLevel.Override("Volo.Abp", LogEventLevel.Warning)
+            // ...
+            .Enrich.FromLogContext()
+            .WriteTo.Async(c => c.File("Logs/logs.txt"))
+            .WriteTo.Async(c => c.Console())
+            .CreateLogger();
+
+        await CreateHostBuilder(args).RunConsoleAsync();
+    }
+
+    public static IHostBuilder CreateHostBuilder(string[] args) =>
+        Host.CreateDefaultBuilder(args)
+            .AddAppSettingsSecretsJson()
+            .ConfigureLogging((context, logging) => logging.ClearProviders())
+            .ConfigureServices((hostContext, services) =>
+            {
+                services.AddHostedService<DbMigratorHostedService>();
+            });
+}
+```
+
+The console runs to completion: `RunConsoleAsync` returns when the hosted service calls `IHostApplicationLifetime.StopApplication()` from inside `StartAsync`.
+
+## Stage 2 — DbMigratorHostedService bootstraps the ABP runtime
+
+`DbMigratorHostedService` is the bridge between the generic host and an ABP application. From the template:
+
+```csharp
+public class DbMigratorHostedService : IHostedService
+{
+    private readonly IHostApplicationLifetime _hostApplicationLifetime;
+    private readonly IConfiguration _configuration;
+
+    public DbMigratorHostedService(IHostApplicationLifetime hostApplicationLifetime, IConfiguration configuration)
+    {
+        _hostApplicationLifetime = hostApplicationLifetime;
+        _configuration = configuration;
+    }
+
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        using (var application = await AbpApplicationFactory.CreateAsync<MyProjectNameDbMigratorModule>(options =>
+        {
+           options.Services.ReplaceConfiguration(_configuration);
+           options.UseAutofac();
+           options.Services.AddLogging(c => c.AddSerilog());
+           options.AddDataMigrationEnvironment();
+        }))
+        {
+            await application.InitializeAsync();
+
+            await application
+                .ServiceProvider
+                .GetRequiredService<MyProjectNameDbMigrationService>()
+                .MigrateAsync();
+
+            await application.ShutdownAsync();
+
+            _hostApplicationLifetime.StopApplication();
+        }
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+```
+
+<Note>
+The `options.AddDataMigrationEnvironment()` call sets a marker that `AbpDataMigrationEnvironmentExtensions` exposes through `IAbpHostEnvironment.IsDataMigration()`. Modules can check this flag to skip work that is irrelevant during migration — for example, OpenIddict client registration code conditionally seeds only when this flag is true.
+</Note>
+
+The `using` block guarantees `application.ShutdownAsync()` runs even if the migration throws; `_hostApplicationLifetime.StopApplication()` then signals the generic host to terminate.
+
+## Stage 3 — The migrator module
+
+`MyProjectNameDbMigratorModule` pulls in the application contracts and EF Core modules:
+
+```csharp
+[DependsOn(
+    typeof(AbpAutofacModule),
+    typeof(AbpCachingStackExchangeRedisModule),
+    typeof(MyProjectNameEntityFrameworkCoreModule),
+    typeof(MyProjectNameApplicationContractsModule)
+    )]
+public class MyProjectNameDbMigratorModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpDistributedCacheOptions>(options => { options.KeyPrefix = "MyProjectName:"; });
+    }
+}
+```
+
+Three notable choices:
+
+| Decision | Why |
+| --- | --- |
+| `AbpAutofacModule` | Some seed contributors (notably OpenIddict) rely on Autofac's property injection |
+| `MyProjectNameEntityFrameworkCoreModule` | Brings the real `DbContext` + EF Core providers |
+| `MyProjectNameApplicationContractsModule` (not the Application module) | Pulls in DTOs and permission definitions without exposing app services — the migrator does not handle HTTP traffic |
+
+## Stage 4 — MyProjectNameDbMigrationService orchestrates schema + seed
+
+The interesting code lives in `MyProjectNameDbMigrationService` (located under the Domain layer of the template). The body is small enough to read top-to-bottom:
+
+```csharp
+public class MyProjectNameDbMigrationService : ITransientDependency
+{
+    private readonly IDataSeeder _dataSeeder;
+    private readonly IEnumerable<IMyProjectNameDbSchemaMigrator> _dbSchemaMigrators;
+    private readonly ITenantRepository _tenantRepository;
+    private readonly ICurrentTenant _currentTenant;
+
+    public async Task MigrateAsync()
+    {
+        var initialMigrationAdded = AddInitialMigrationIfNotExist();
+        if (initialMigrationAdded)
+        {
+            return;
+        }
+
+        Logger.LogInformation("Started database migrations...");
+
+        await MigrateDatabaseSchemaAsync();
+        await SeedDataAsync();
+
+        Logger.LogInformation($"Successfully completed host database migrations.");
+
+        var tenants = await _tenantRepository.GetListAsync(includeDetails: true);
+
+        var migratedDatabaseSchemas = new HashSet<string>();
+        foreach (var tenant in tenants)
+        {
+            using (_currentTenant.Change(tenant.Id))
+            {
+                if (tenant.ConnectionStrings.Any())
+                {
+                    var tenantConnectionStrings = tenant.ConnectionStrings
+                        .Select(x => x.Value)
+                        .ToList();
+
+                    if (!migratedDatabaseSchemas.IsSupersetOf(tenantConnectionStrings))
+                    {
+                        await MigrateDatabaseSchemaAsync(tenant);
+                        migratedDatabaseSchemas.AddIfNotContains(tenantConnectionStrings);
+                    }
+                }
+
+                await SeedDataAsync(tenant);
+            }
+
+            Logger.LogInformation($"Successfully completed {tenant.Name} tenant database migrations.");
+        }
+
+        Logger.LogInformation("Successfully completed all database migrations.");
+        Logger.LogInformation("You can safely end this process...");
+    }
+}
+```
+
+Reading the algorithm:
+
+<Steps>
+<Step title="Bootstrap initial migration">
+`AddInitialMigrationIfNotExist` checks for the EF Core `Migrations` folder. If there isn't one (a freshly-scaffolded app), the migrator shells out to the ABP CLI: `abp create-migration-and-run-migrator`. The migration service then exits — the user is expected to re-run it after the CLI finishes.
+</Step>
+<Step title="Host schema + seed">
+`MigrateDatabaseSchemaAsync()` (no tenant arg) iterates every registered `IMyProjectNameDbSchemaMigrator` and asks it to migrate. `SeedDataAsync()` then runs the seeder once.
+</Step>
+<Step title="Per-tenant pass">
+`ITenantRepository.GetListAsync(includeDetails: true)` returns each tenant with its connection strings. The current tenant is swapped via `_currentTenant.Change(tenant.Id)` so DI-resolved repositories (which read from `ICurrentTenant`) talk to the right database.
+</Step>
+<Step title="Connection-string deduplication">
+`migratedDatabaseSchemas` is a `HashSet<string>` that records connection strings already migrated. Tenants sharing a database with another tenant skip the schema step but still receive seed data — important because each tenant gets its own row in tenant-scoped tables.
+</Step>
+</Steps>
+
+The seed call carries explicit credentials so the admin password can be customised:
+
+```csharp
+private async Task SeedDataAsync(Tenant? tenant = null)
+{
+    Logger.LogInformation($"Executing {(tenant == null ? "host" : tenant.Name + " tenant")} database seed...");
+
+    await _dataSeeder.SeedAsync(new DataSeedContext(tenant?.Id)
+        .WithProperty(IdentityDataSeedContributor.AdminEmailPropertyName, IdentityDataSeedContributor.AdminEmailDefaultValue)
+        .WithProperty(IdentityDataSeedContributor.AdminPasswordPropertyName, IdentityDataSeedContributor.AdminPasswordDefaultValue)
+    );
+}
+```
+
+## Stage 5 — Schema migrators per DbContext
+
+`IMyProjectNameDbSchemaMigrator` lives in the Domain layer of the template; the EF Core layer provides one implementation:
+
+```csharp
+// templates/.../Domain/Data/IMyProjectNameDbSchemaMigrator.cs
+public interface IMyProjectNameDbSchemaMigrator
+{
+    Task MigrateAsync();
+}
+```
+
+The EF Core implementation simply calls `dbContext.Database.MigrateAsync()` for the host DbContext. Modules contribute additional implementations when they own their own database — for example a separate `LoggingDbContext` in a microservice scenario.
+
+`MigrateDatabaseSchemaAsync(tenant)` iterates every registered `IMyProjectNameDbSchemaMigrator`:
+
+```csharp
+private async Task MigrateDatabaseSchemaAsync(Tenant? tenant = null)
+{
+    Logger.LogInformation(
+        $"Migrating schema for {(tenant == null ? "host" : tenant.Name + " tenant")} database...");
+
+    foreach (var migrator in _dbSchemaMigrators)
+    {
+        await migrator.MigrateAsync();
+    }
+}
+```
+
+Because the call happens inside the `_currentTenant.Change(tenant.Id)` scope (when seeding tenant DBs), each migrator's DbContext resolves the tenant-specific connection string via `IConnectionStringResolver`.
+
+## Stage 6 — IDataSeeder fans out to contributors
+
+The seeding contract from [`IDataSeeder.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Data/Volo/Abp/Data/IDataSeeder.cs) and [`IDataSeedContributor.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Data/Volo/Abp/Data/IDataSeedContributor.cs) is intentionally trivial:
+
+```csharp
+public interface IDataSeeder
+{
+    Task SeedAsync(DataSeedContext context);
+}
+
+public interface IDataSeedContributor
+{
+    Task SeedAsync(DataSeedContext context);
+}
+```
+
+[`DataSeeder`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Data/Volo/Abp/Data/DataSeeder.cs) is the default implementation. It iterates the registered contributor types from `AbpDataSeedOptions`:
+
+```csharp
+public class DataSeeder : IDataSeeder, ITransientDependency
+{
+    protected IServiceScopeFactory ServiceScopeFactory { get; }
+    protected AbpDataSeedOptions Options { get; }
+
+    [UnitOfWork]
+    public virtual async Task SeedAsync(DataSeedContext context)
+    {
+        using (var scope = ServiceScopeFactory.CreateScope())
+        {
+            if (context.Properties.ContainsKey(DataSeederExtensions.SeedInSeparateUow))
+            {
+                var manager = scope.ServiceProvider.GetRequiredService<IUnitOfWorkManager>();
+                foreach (var contributorType in Options.Contributors)
+                {
+                    var options = context.Properties.TryGetValue(DataSeederExtensions.SeedInSeparateUowOptions, out var uowOptions)
+                        ? (AbpUnitOfWorkOptions) uowOptions!
+                        : new AbpUnitOfWorkOptions();
+                    var requiresNew = context.Properties.TryGetValue(DataSeederExtensions.SeedInSeparateUowRequiresNew, out var obj) && (bool) obj!;
+
+                    using (var uow = manager.Begin(options, requiresNew))
+                    {
+                        var contributor = (IDataSeedContributor)scope.ServiceProvider.GetRequiredService(contributorType);
+                        await contributor.SeedAsync(context);
+                        await uow.CompleteAsync();
+                    }
+                }
+            }
+            else
+            {
+                foreach (var contributorType in Options.Contributors)
+                {
+                    var contributor = (IDataSeedContributor)scope.ServiceProvider.GetRequiredService(contributorType);
+                    await contributor.SeedAsync(context);
+                }
+            }
+        }
+    }
+}
+```
+
+Two modes:
+
+<CardGroup cols={2}>
+<Card title="Single UoW (default)" icon="layer-group">
+The `[UnitOfWork]` attribute on `SeedAsync` wraps the entire contributor loop in one transaction. If any contributor throws, all earlier work rolls back. Suitable for small to medium seed sets.
+</Card>
+<Card title="Per-contributor UoW" icon="diagram-project">
+Triggered by `seeder.SeedInSeparateUowAsync(...)` — see [`DataSeederExtensions.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Data/Volo/Abp/Data/DataSeederExtensions.cs). Each contributor runs in its own `IUnitOfWork`. Useful when one contributor's failure should not poison the others, or when contributors must commit before the next runs.
+</Card>
+</CardGroup>
+
+```csharp
+public static class DataSeederExtensions
+{
+    public const string SeedInSeparateUow = "__SeedInSeparateUow";
+    public const string SeedInSeparateUowOptions = "__SeedInSeparateUowOptions";
+    public const string SeedInSeparateUowRequiresNew = "__SeedInSeparateUowRequiresNew";
+
+    public static Task SeedAsync(this IDataSeeder seeder, Guid? tenantId = null)
+    {
+        return seeder.SeedAsync(new DataSeedContext(tenantId));
+    }
+
+    public static Task SeedInSeparateUowAsync(this IDataSeeder seeder, Guid? tenantId = null, AbpUnitOfWorkOptions? options = null, bool requiresNew = false)
+    {
+        var context = new DataSeedContext(tenantId);
+        context.WithProperty(SeedInSeparateUow, true);
+        context.WithProperty(SeedInSeparateUowOptions, options);
+        context.WithProperty(SeedInSeparateUowRequiresNew, requiresNew);
+        return seeder.SeedAsync(context);
+    }
+}
+```
+
+`Options.Contributors` is a `TypeList<IDataSeedContributor>` — modules register their contributors via `Configure<AbpDataSeedOptions>(options => options.Contributors.Add<MyContributor>())`. From [`DataSeedContributorList.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Data/Volo/Abp/Data/DataSeedContributorList.cs):
+
+```csharp
+public class DataSeedContributorList : TypeList<IDataSeedContributor>
+{
+}
+```
+
+The list preserves insertion order, so contributors registered earlier (by core modules) run before contributors registered later (by your application). Identity registers first; OpenIddict registers after Identity; your application's `MyAppDataSeedContributor` registers last.
+
+## Stage 7 — A real contributor: IdentityDataSeedContributor
+
+The Identity module's contributor is the canonical example because every ABP app uses it:
+
+```csharp
+public class IdentityDataSeedContributor : IDataSeedContributor, ITransientDependency
+{
+    public const string AdminEmailPropertyName = "AdminEmail";
+    public const string AdminEmailDefaultValue = "admin@abp.io";
+    public const string AdminUserNamePropertyName = "AdminUserName";
+    public const string AdminUserNameDefaultValue = "admin";
+    public const string AdminPasswordPropertyName = "AdminPassword";
+    public const string AdminPasswordDefaultValue = "1q2w3E*";
+
+    protected IIdentityDataSeeder IdentityDataSeeder { get; }
+
+    public IdentityDataSeedContributor(IIdentityDataSeeder identityDataSeeder)
+    {
+        IdentityDataSeeder = identityDataSeeder;
+    }
+
+    public virtual Task SeedAsync(DataSeedContext context)
+    {
+        return IdentityDataSeeder.SeedAsync(
+            context?[AdminEmailPropertyName] as string ?? AdminEmailDefaultValue,
+            context?[AdminPasswordPropertyName] as string ?? AdminPasswordDefaultValue,
+            context?.TenantId,
+            context?[AdminUserNamePropertyName] as string ?? AdminUserNameDefaultValue
+        );
+    }
+}
+```
+
+Two patterns to learn from:
+
+<Tip>
+Contributors expose their **property keys as public constants**. That is how `MyProjectNameDbMigrationService.SeedDataAsync` was able to call `WithProperty(IdentityDataSeedContributor.AdminEmailPropertyName, ...)` without any string magic. Custom contributors should do the same so callers can override defaults safely.
+</Tip>
+
+<Note>
+The contributor delegates to `IIdentityDataSeeder` (an idempotent service) rather than doing the inserts itself. That layering means `IIdentityDataSeeder` can also be called from integration tests or admin tooling without re-implementing the seed-contributor wiring.
+</Note>
+
+## Stage 8 — DataSeedContext as a property bag
+
+The context is a typed property bag — a tenant id plus a free-form dictionary:
+
+```csharp
+public class DataSeedContext
+{
+    public Guid? TenantId { get; set; }
+
+    public object? this[string name] {
+        get => Properties.GetOrDefault(name);
+        set => Properties[name] = value;
+    }
+
+    [NotNull]
+    public Dictionary<string, object?> Properties { get; }
+
+    public DataSeedContext(Guid? tenantId = null)
+    {
+        TenantId = tenantId;
+        Properties = new Dictionary<string, object?>();
+    }
+
+    public virtual DataSeedContext WithProperty(string key, object? value)
+    {
+        Properties[key] = value;
+        return this;
+    }
+}
+```
+
+`WithProperty` returns the same instance, making it chainable. Contributors should treat the dictionary as the only inter-contributor communication channel: a contributor can set `context["__SeededAdminUserId"] = userId` and a later contributor can use that id without re-querying the database.
+
+## Stage 9 — Runtime migration with EfCoreRuntimeDatabaseMigratorBase
+
+In a regular host (not the DbMigrator), pending migrations are applied on application startup via `EfCoreRuntimeDatabaseMigratorBase<TDbContext>` ([`framework/.../Migrations/EfCoreRuntimeDatabaseMigratorBase.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.EntityFrameworkCore/Volo/Abp/EntityFrameworkCore/Migrations/EfCoreRuntimeDatabaseMigratorBase.cs)):
+
+```csharp
+public virtual async Task CheckAndApplyDatabaseMigrationsAsync()
+{
+    await TryAsync(LockAndApplyDatabaseMigrationsAsync);
+}
+
+protected virtual async Task LockAndApplyDatabaseMigrationsAsync()
+{
+    Logger.LogInformation($"Trying to acquire the distributed lock for database migration: {DatabaseName}.");
+
+    var schemaMigrated = false;
+
+    await using (var handle = await DistributedLock.TryAcquireAsync("DatabaseMigration_" + DatabaseName))
+    {
+        if (handle is null) return;
+
+        using (CurrentTenant.Change(null))
+        {
+            using (var uow = UnitOfWorkManager.Begin(requiresNew: true, isTransactional: false))
+            {
+                var dbContext = await ServiceProvider
+                    .GetRequiredService<IDbContextProvider<TDbContext>>()
+                    .GetDbContextAsync();
+
+                var pendingMigrations = await dbContext
+                    .Database
+                    .GetPendingMigrationsAsync();
+
+                if (pendingMigrations.Any())
+                {
+                    await dbContext.Database.MigrateAsync();
+                    schemaMigrated = true;
+                }
+
+                await uow.CompleteAsync();
+            }
+        }
+
+        await SeedAsync();
+
+        if (schemaMigrated || AlwaysSeedTenantDatabases)
+        {
+            await DistributedEventBus.PublishAsync(
+                new AppliedDatabaseMigrationsEto
+                {
+                    DatabaseName = DatabaseName,
+                    TenantId = null
+                }
+            );
+        }
+    }
+}
+```
+
+Three guarantees come together here:
+
+| Concern | Mechanism |
+| --- | --- |
+| Only one host migrates at a time | `IAbpDistributedLock.TryAcquireAsync("DatabaseMigration_" + DatabaseName)` |
+| Schema migration is non-transactional | `UnitOfWorkManager.Begin(requiresNew: true, isTransactional: false)` — EF Core migrations cannot run inside a user transaction |
+| Cross-host notification | `DistributedEventBus.PublishAsync(new AppliedDatabaseMigrationsEto { DatabaseName, TenantId = null })` |
+
+`TryAsync` wraps the call with retry — up to 3 attempts with random back-off (5–15 seconds) — because transient connection failures during deployment are common.
+
+## Stage 10 — Distributed migration events
+
+The two events declared in `Volo.Abp.Data` are at the heart of multi-service migration. From [`ApplyDatabaseMigrationsEto.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Data/Volo/Abp/Data/ApplyDatabaseMigrationsEto.cs):
+
+```csharp
+[Serializable]
+[EventName("abp.data.apply_database_migrations")]
+public class ApplyDatabaseMigrationsEto : EtoBase
+{
+    public Guid? TenantId { get; set; }
+    public string DatabaseName { get; set; } = default!;
+}
+```
+
+And [`AppliedDatabaseMigrationsEto.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Data/Volo/Abp/Data/AppliedDatabaseMigrationsEto.cs):
+
+```csharp
+[Serializable]
+[EventName("abp.data.applied_database_migrations")]
+public class AppliedDatabaseMigrationsEto
+{
+    public string DatabaseName { get; set; } = default!;
+    public Guid? TenantId { get; set; }
+}
+```
+
+In a microservice deployment each service owns its own database, but tenants are managed centrally. When the tenant management service publishes `ApplyDatabaseMigrationsEto`, every service hosting an `EfCoreDatabaseMigrationEventHandlerBase<TDbContext>` (which implements `IDistributedEventHandler<ApplyDatabaseMigrationsEto>`, `IDistributedEventHandler<TenantCreatedEto>`, and `IDistributedEventHandler<TenantConnectionStringUpdatedEto>`) reacts to the event:
+
+```csharp
+public virtual async Task HandleEventAsync(ApplyDatabaseMigrationsEto eventData)
+{
+    if (eventData.DatabaseName != DatabaseName)
+    {
+        return;
+    }
+
+    var schemaMigrated = false;
+    try
+    {
+        schemaMigrated = await MigrateDatabaseSchemaAsync(eventData.TenantId);
+        await SeedAsync(eventData.TenantId);
+
+        if (schemaMigrated)
+        {
+            await DistributedEventBus.PublishAsync(
+                new AppliedDatabaseMigrationsEto
+                {
+                    DatabaseName = DatabaseName,
+                    TenantId = eventData.TenantId
+                }
+            );
+        }
+    }
+    catch (Exception ex)
+    {
+        await HandleErrorOnApplyDatabaseMigrationAsync(eventData, ex);
+    }
+}
+```
+
+This is how ABP coordinates **tenant database creation across services**: when an administrator creates a new tenant in the tenant-management service, that service publishes `ApplyDatabaseMigrationsEto`, each downstream service migrates its own slice of the tenant's database, and acknowledges by publishing `AppliedDatabaseMigrationsEto`. A subscriber on the tenant management side can then mark the tenant as "ready".
+
+## DbMigrator vs runtime migrator — when to use which
+
+<CardGroup cols={2}>
+<Card title="DbMigrator project" icon="terminal">
+- Run **once per deployment** before bringing up the new application version
+- Guaranteed sequencing — host first, then tenants, then exit
+- Friendly to CI/CD pipelines (`dotnet run --project ...DbMigrator`)
+- No need for distributed locks; the console is the only writer
+</Card>
+<Card title="EfCoreRuntimeDatabaseMigratorBase" icon="bolt">
+- Embedded inside regular hosts; runs at startup
+- Coordinated via `IAbpDistributedLock`
+- Idempotent — runs only when pending migrations are detected (unless `AlwaysSeedTenantDatabases = true`)
+- Publishes `AppliedDatabaseMigrationsEto` so other services can react
+</Card>
+</CardGroup>
+
+The two patterns are complementary: most ABP apps use the DbMigrator console for "big" changes (production deployments) and rely on `EfCoreRuntimeDatabaseMigratorBase` for the "small" path — new tenants created at runtime.
+
+## End-to-end timeline
+
+For a fresh deployment of a multi-tenant app with two tenants (`acme`, `globex`) sharing a single database:
+
+1. CI runs `dotnet run --project src/MyApp.DbMigrator`.
+2. `Program.Main` builds the host; `DbMigratorHostedService.StartAsync` constructs the ABP application with `MyProjectNameDbMigratorModule`.
+3. `application.InitializeAsync` runs every module's `OnApplicationInitialization`; `AbpDataMigrationEnvironmentExtensions.IsDataMigration()` returns `true`.
+4. `MigrateAsync` calls `MigrateDatabaseSchemaAsync()` → every `IMyProjectNameDbSchemaMigrator.MigrateAsync()` runs `dbContext.Database.MigrateAsync()`.
+5. `SeedDataAsync()` calls `_dataSeeder.SeedAsync(new DataSeedContext(null).WithProperty(...))`.
+6. `DataSeeder.SeedAsync` opens a UoW, then iterates `Options.Contributors`: `IdentityDataSeedContributor`, `OpenIddictDataSeedContributor`, application-specific contributors.
+7. `_tenantRepository.GetListAsync(includeDetails: true)` returns `[acme, globex]`.
+8. For `acme`: `_currentTenant.Change(acme.Id)`. Schema migration runs (connection string seen for the first time → executed). `SeedDataAsync(acme)` runs the contributor chain again with `TenantId = acme.Id`.
+9. For `globex`: `_currentTenant.Change(globex.Id)`. Schema migration is **skipped** because `acme.ConnectionStrings` already covered this database. `SeedDataAsync(globex)` runs.
+10. `MigrateAsync` returns; `application.ShutdownAsync()` runs; `_hostApplicationLifetime.StopApplication()` causes `RunConsoleAsync` to return.
+
+When a third tenant is added later via the running tenant management host:
+
+1. The host publishes `ApplyDatabaseMigrationsEto { TenantId = newTenant.Id, DatabaseName = "Default" }`.
+2. Each service subscribed via `EfCoreDatabaseMigrationEventHandlerBase` runs schema migration for the new tenant (under an `IAbpDistributedLock`), then seeds.
+3. Each service publishes `AppliedDatabaseMigrationsEto` so the tenant management service can flip the tenant's state to "ready".
+
+## Practical guidance
+
+<Warning>
+The `[UnitOfWork]` on `DataSeeder.SeedAsync` wraps *all* contributors in one transaction. A single failing contributor rolls everything back — including changes made by earlier contributors. For very long seed pipelines, prefer `seeder.SeedInSeparateUowAsync(...)` so partial progress survives a failure.
+</Warning>
+
+<Note>
+`AbpDataSeedOptions.Contributors` preserves registration order. Always register foundational contributors (Identity, OpenIddict) before application-specific contributors that depend on them — otherwise your contributor may run before the admin user exists.
+</Note>
+
+<Tip>
+`DataSeedContext.WithProperty` is the idiomatic way to pass tenant-specific overrides. Define a `public const string` for every property key your contributor reads so callers do not have to remember strings. The Identity contributor's `AdminEmailPropertyName` / `AdminPasswordPropertyName` pattern is the reference.
+</Tip>
+
+## Related flows
+
+<CardGroup cols={2}>
+<Card title="Application Startup" icon="rocket" href="/flows/application-startup">
+See how `application.InitializeAsync` runs each module's `OnApplicationInitialization`, which is what triggers `EfCoreRuntimeDatabaseMigratorBase` in regular hosts.
+</Card>
+<Card title="Event Bus Flow" icon="tower-broadcast" href="/flows/distributed-event-publishing">
+The cross-host migration coordination relies on the distributed event bus; `ApplyDatabaseMigrationsEto` and `AppliedDatabaseMigrationsEto` use the same outbox/inbox pipeline as any other event.
+</Card>
+</CardGroup>

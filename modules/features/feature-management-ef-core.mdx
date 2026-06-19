@@ -1,0 +1,293 @@
+---
+title: "Volo.Abp.FeatureManagement.EntityFrameworkCore"
+sidebarTitle: "EF Core"
+description: "EF Core DbContext, model conventions, and repository implementations that persist feature values and dynamic feature definitions to a relational database."
+---
+
+## What this package provides
+
+`Volo.Abp.FeatureManagement.EntityFrameworkCore` is the EF Core persistence backend for the
+[domain layer](/modules/features/feature-management-domain). It contributes:
+
+- `FeatureManagementDbContext` (+ the `IFeatureManagementDbContext` slice interface)
+- `ModelBuilder.ConfigureFeatureManagement()` — opt-in conventions any host `DbContext` can call
+- EF Core repository implementations of `IFeatureValueRepository`,
+  `IFeatureDefinitionRecordRepository`, and `IFeatureGroupDefinitionRecordRepository`
+- A `DependsOn(AbpEntityFrameworkCoreModule)` module that wires the lot
+
+The MongoDB equivalent module lives next to this one in the same module family; the rest of the
+documentation reads identically.
+
+## Module class
+
+```csharp Volo/Abp/FeatureManagement/EntityFrameworkCore/AbpFeatureManagementEntityFrameworkCoreModule.cs
+[DependsOn(
+    typeof(AbpFeatureManagementDomainModule),
+    typeof(AbpEntityFrameworkCoreModule)
+)]
+public class AbpFeatureManagementEntityFrameworkCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<FeatureManagementDbContext>(options =>
+        {
+            options.AddRepository<FeatureGroupDefinitionRecord,
+                EfCoreFeatureGroupDefinitionRecordRepository>();
+            options.AddRepository<FeatureDefinitionRecord,
+                EfCoreFeatureDefinitionRecordRepository>();
+            options.AddDefaultRepositories<IFeatureManagementDbContext>();
+
+            options.AddRepository<FeatureValue, EfCoreFeatureValueRepository>();
+        });
+    }
+}
+```
+
+`AddDefaultRepositories<IFeatureManagementDbContext>()` registers a generic `IRepository<TEntity>`
+for every aggregate exposed by the slice interface, and the three explicit `AddRepository<…>` calls
+override `IFeatureValueRepository`, `IFeatureDefinitionRecordRepository`, and
+`IFeatureGroupDefinitionRecordRepository` so the specific lookups resolve to the EF Core
+implementations below.
+
+## `FeatureManagementDbContext`
+
+```csharp Volo/Abp/FeatureManagement/EntityFrameworkCore/FeatureManagementDbContext.cs
+[IgnoreMultiTenancy]
+[ConnectionStringName(AbpFeatureManagementDbProperties.ConnectionStringName)]
+public class FeatureManagementDbContext
+    : AbpDbContext<FeatureManagementDbContext>, IFeatureManagementDbContext
+{
+    public DbSet<FeatureGroupDefinitionRecord> FeatureGroups { get; set; }
+    public DbSet<FeatureDefinitionRecord> Features { get; set; }
+    public DbSet<FeatureValue> FeatureValues { get; set; }
+
+    public FeatureManagementDbContext(DbContextOptions<FeatureManagementDbContext> options)
+        : base(options) { }
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+        builder.ConfigureFeatureManagement();
+    }
+}
+```
+
+<Note>
+`[IgnoreMultiTenancy]` is intentional. `FeatureValue` is **not** an `IMultiTenant` entity — the
+"tenant" dimension is captured by `(ProviderName = "T", ProviderKey = tenantId)` rows instead.
+Marking the context tenancy-ignored stops EF Core's tenant filter from adding a redundant WHERE
+clause and keeps cross-scope reads possible.
+</Note>
+
+`[ConnectionStringName]` lets the host route this module to its own connection string via
+`AbpDbConnectionOptions` — the default value is `"AbpFeatureManagement"`.
+
+### Embedding tables in your existing DbContext
+
+Most production hosts replace this DbContext with an app-wide one and call
+`ConfigureFeatureManagement()` from inside `OnModelCreating`:
+
+```csharp
+[ReplaceDbContext(typeof(IFeatureManagementDbContext))]
+public class MyAppDbContext : AbpDbContext<MyAppDbContext>, IFeatureManagementDbContext
+{
+    public DbSet<FeatureGroupDefinitionRecord> FeatureGroups { get; set; }
+    public DbSet<FeatureDefinitionRecord> Features { get; set; }
+    public DbSet<FeatureValue> FeatureValues { get; set; }
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+        builder.ConfigureFeatureManagement();
+    }
+}
+```
+
+`[ReplaceDbContext]` ensures repositories resolving `IFeatureManagementDbContext` get the
+consolidated DbContext.
+
+## Model conventions
+
+`ConfigureFeatureManagement()` applies the table mappings, length constraints, and indices:
+
+```csharp Volo/Abp/FeatureManagement/EntityFrameworkCore/FeatureManagementDbContextModelCreatingExtensions.cs
+public static void ConfigureFeatureManagement(this ModelBuilder builder)
+{
+    if (builder.IsTenantOnlyDatabase())
+    {
+        return;
+    }
+
+    builder.Entity<FeatureValue>(b =>
+    {
+        b.ToTable(AbpFeatureManagementDbProperties.DbTablePrefix + "FeatureValues",
+            AbpFeatureManagementDbProperties.DbSchema);
+
+        b.ConfigureByConvention();
+
+        b.Property(x => x.Name).HasMaxLength(FeatureValueConsts.MaxNameLength).IsRequired();
+        b.Property(x => x.Value).HasMaxLength(FeatureValueConsts.MaxValueLength).IsRequired();
+        b.Property(x => x.ProviderName).HasMaxLength(FeatureValueConsts.MaxProviderNameLength);
+        b.Property(x => x.ProviderKey).HasMaxLength(FeatureValueConsts.MaxProviderKeyLength);
+
+        b.HasIndex(x => new { x.Name, x.ProviderName, x.ProviderKey }).IsUnique();
+
+        b.ApplyObjectExtensionMappings();
+    });
+
+    builder.Entity<FeatureGroupDefinitionRecord>(b =>
+    {
+        b.ToTable(AbpFeatureManagementDbProperties.DbTablePrefix + "FeatureGroups",
+            AbpFeatureManagementDbProperties.DbSchema);
+
+        b.ConfigureByConvention();
+        b.Property(x => x.Name).HasMaxLength(FeatureGroupDefinitionRecordConsts.MaxNameLength).IsRequired();
+        b.Property(x => x.DisplayName).HasMaxLength(FeatureGroupDefinitionRecordConsts.MaxDisplayNameLength).IsRequired();
+
+        b.HasIndex(x => new { x.Name }).IsUnique();
+        b.ApplyObjectExtensionMappings();
+    });
+
+    builder.Entity<FeatureDefinitionRecord>(b =>
+    {
+        b.ToTable(AbpFeatureManagementDbProperties.DbTablePrefix + "Features",
+            AbpFeatureManagementDbProperties.DbSchema);
+
+        b.ConfigureByConvention();
+        b.Property(x => x.GroupName).HasMaxLength(FeatureGroupDefinitionRecordConsts.MaxNameLength).IsRequired();
+        b.Property(x => x.Name).HasMaxLength(FeatureDefinitionRecordConsts.MaxNameLength).IsRequired();
+        b.Property(x => x.ParentName).HasMaxLength(FeatureDefinitionRecordConsts.MaxNameLength);
+        b.Property(x => x.DisplayName).HasMaxLength(FeatureDefinitionRecordConsts.MaxDisplayNameLength).IsRequired();
+        b.Property(x => x.Description).HasMaxLength(FeatureDefinitionRecordConsts.MaxDescriptionLength);
+        b.Property(x => x.DefaultValue).HasMaxLength(FeatureDefinitionRecordConsts.MaxDefaultValueLength);
+        b.Property(x => x.AllowedProviders).HasMaxLength(FeatureDefinitionRecordConsts.MaxAllowedProvidersLength);
+        b.Property(x => x.ValueType).HasMaxLength(FeatureDefinitionRecordConsts.MaxValueTypeLength);
+
+        b.HasIndex(x => new { x.Name }).IsUnique();
+        b.HasIndex(x => new { x.GroupName });
+        b.ApplyObjectExtensionMappings();
+    });
+
+    builder.TryConfigureObjectExtensions<FeatureManagementDbContext>();
+}
+```
+
+### Tables
+
+| Table | Aggregate | Indices |
+| --- | --- | --- |
+| `AbpFeatureValues` | `FeatureValue` | Unique `(Name, ProviderName, ProviderKey)` |
+| `AbpFeatureGroups` | `FeatureGroupDefinitionRecord` | Unique `(Name)` |
+| `AbpFeatures` | `FeatureDefinitionRecord` | Unique `(Name)` + non-unique `(GroupName)` |
+
+A couple of subtleties:
+
+- **Tenant-only databases skip the configuration entirely.** `IsTenantOnlyDatabase()` is a marker
+  ABP applies in separated-schema setups where tenant DBs hold only tenant data — feature tables
+  belong on the host DB in that topology.
+- **Object extensions are mapped** on all three entities so a host can append columns through
+  `ObjectExtensionManager` without subclassing.
+- **`ValueType` is stored as a string** with the serializer key — `FeatureDefinitionSerializer` and
+  `StringValueTypeSerializer` translate to/from the runtime `IStringValueType` instances.
+
+## Repositories
+
+| Interface | Implementation |
+| --- | --- |
+| `IFeatureValueRepository` | `EfCoreFeatureValueRepository` |
+| `IFeatureDefinitionRecordRepository` | `EfCoreFeatureDefinitionRecordRepository` |
+| `IFeatureGroupDefinitionRecordRepository` | `EfCoreFeatureGroupDefinitionRecordRepository` |
+
+### `EfCoreFeatureValueRepository`
+
+```csharp Volo/Abp/FeatureManagement/EntityFrameworkCore/EfCoreFeatureValueRepository.cs
+public class EfCoreFeatureValueRepository
+    : EfCoreRepository<IFeatureManagementDbContext, FeatureValue, Guid>, IFeatureValueRepository
+{
+    public virtual async Task<FeatureValue> FindAsync(
+        string name, string providerName, string providerKey,
+        CancellationToken cancellationToken = default)
+    {
+        return await (await GetDbSetAsync())
+            .OrderBy(x => x.Id)
+            .FirstOrDefaultAsync(
+                s => s.Name == name && s.ProviderName == providerName && s.ProviderKey == providerKey,
+                GetCancellationToken(cancellationToken));
+    }
+
+    public virtual async Task<List<FeatureValue>> FindAllAsync(
+        string name, string providerName, string providerKey,
+        CancellationToken cancellationToken = default)
+    {
+        return await (await GetDbSetAsync())
+            .Where(s => s.Name == name && s.ProviderName == providerName && s.ProviderKey == providerKey)
+            .ToListAsync(GetCancellationToken(cancellationToken));
+    }
+
+    public virtual async Task<List<FeatureValue>> GetListAsync(
+        string providerName, string providerKey,
+        CancellationToken cancellationToken = default)
+    {
+        return await (await GetDbSetAsync())
+            .Where(s => s.ProviderName == providerName && s.ProviderKey == providerKey)
+            .ToListAsync(GetCancellationToken(cancellationToken));
+    }
+
+    public virtual async Task DeleteAsync(
+        string providerName, string providerKey,
+        CancellationToken cancellationToken = default)
+    {
+        await DeleteAsync(
+            s => s.ProviderName == providerName && s.ProviderKey == providerKey,
+            cancellationToken: GetCancellationToken(cancellationToken));
+    }
+}
+```
+
+The bulk `DeleteAsync(providerName, providerKey)` is what `FeatureManager.DeleteAsync` and
+`FeatureAppService.DeleteAsync` call when the host wipes every override for a tenant —
+for example after assigning the tenant to a different edition.
+
+### Definition-record repositories
+
+`EfCoreFeatureDefinitionRecordRepository` and `EfCoreFeatureGroupDefinitionRecordRepository`
+implement the same interfaces consumed by `FeatureDynamicInitializer` / `StaticFeatureSaver`. They
+upsert code-defined feature definitions into `AbpFeatures` / `AbpFeatureGroups` at startup, and
+`DynamicFeatureDefinitionStore` reads from them on cache-miss.
+
+## Migration story
+
+Hosts that follow the ABP startup templates already include `FeatureManagementDbContext` in their
+consolidated `*MigrationsDbContext`:
+
+```csharp
+public class MyAppMigrationsDbContext : AbpDbContext<MyAppMigrationsDbContext>
+{
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+        builder.ConfigureFeatureManagement();
+        // …other modules
+    }
+}
+```
+
+Running `dotnet ef migrations add InitialFeatureManagement` then produces three CREATE TABLEs
+(`AbpFeatureValues`, `AbpFeatureGroups`, `AbpFeatures`) plus their indices.
+
+## Multi-tenancy
+
+`FeatureValue` is not `IMultiTenant`. Tenant-scoped values are stored as rows with
+`ProviderName = "T"` (the `TenantFeatureValueProvider.ProviderName` constant) and
+`ProviderKey = tenantId.ToString()`. That's why the DbContext applies `[IgnoreMultiTenancy]`: the
+tenant filter shouldn't interfere with reads that intentionally span the host + every tenant row
+during fallback resolution.
+
+For separated-database multi-tenancy ABP keeps `AbpFeatureValues` on the **host** database — the
+rows belonging to each tenant live there too, scoped by `(ProviderName, ProviderKey)`.
+
+## Where to go next
+
+- App service & DTOs: [`Volo.Abp.FeatureManagement.Application`](/modules/features/feature-management-application)
+- Domain contracts: [`Volo.Abp.FeatureManagement.Domain`](/modules/features/feature-management-domain)
+- Framework abstractions: [`Volo.Abp.Features`](/framework/core/features)

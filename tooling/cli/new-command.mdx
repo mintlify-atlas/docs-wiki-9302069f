@@ -1,0 +1,399 @@
+---
+title: "abp new — NewCommand and the project template pipeline"
+sidebarTitle: "new"
+description: "Every flag of `abp new`, how ProjectCreationCommandBase decodes them into a ProjectBuildArgs, how TemplateInfoProvider resolves the template name, and what TemplateProjectBuilder does after the zip is unpacked: install-libs, bundling, initial migrations, Angular configuration."
+---
+
+`abp new` is the canonical CLI verb: every solution generated from an official ABP startup
+template starts with it. The command's job is small in concept — pick a template, download
+it, unzip it into the output folder — but in practice it orchestrates a multi-step
+post-creation pipeline that runs `abp install-libs`, `abp bundle`, EF Core migrations and
+Angular schematics depending on which template was chosen.
+
+| Aspect | Value |
+| --- | --- |
+| Command name | `new` |
+| Class | `Volo.Abp.Cli.Commands.NewCommand` |
+| Base class | `Volo.Abp.Cli.Commands.ProjectCreationCommandBase` |
+| Lifetime | Transient (`ITransientDependency`) |
+| Telemetry activity | `AbpCliCommandsNewSolution` or `AbpCliCommandsNewModule` |
+| Builder | `Volo.Abp.Cli.ProjectBuilding.TemplateProjectBuilder` |
+| Template lookup | `Volo.Abp.Cli.ProjectBuilding.ITemplateInfoProvider` → `TemplateInfoProvider` |
+
+## What you can pass
+
+`NewCommand.GetUsageInfo()` is the canonical reference for the surface area. The table
+below enumerates every flag accepted by the command — the short forms and long forms come
+straight from the nested `Options` classes in `ProjectCreationCommandBase`.
+
+| Flag | Argument | Default | What it does |
+| --- | --- | --- | --- |
+| `-t` / `--template` | `<template-name>` | resolved by `TemplateInfoProvider.GetDefaultAsync()` (`app` or `app-pro`) | Pick a template; see the [template name table](#template-resolution-and-the-template-store). |
+| `-u` / `--ui` | `<ui-framework>` | template-specific | Pick the UI: `mvc`, `angular`, `blazor`, `blazor-server`, `blazor-webapp`, `none`. |
+| `-m` / `--mobile` | `<mobile-framework>` | template-specific | `none`, `react-native`, `maui`. |
+| `-d` / `--database-provider` | `<db-provider>` | template-specific | `ef`, `mongodb`. |
+| `-o` / `--output-folder` | `<path>` | current working directory | Where to extract the zip. |
+| `-v` / `--version` | `<version>` | latest stable | Pin a specific ABP version. |
+| `--preview` | — | off | Use the latest pre-release version. Requires a preview CLI in release builds. |
+| `-ts` / `--template-source` | `<source>` | abp.io | Local folder or HTTP source for the template zip. |
+| `-csf` / `--create-solution-folder` | `<bool>` | `true` | Wrap the solution in a folder named after the project. |
+| `-cs` / `--connection-string` | `<conn-str>` | template default | Override the DB connection string in `appsettings.json`. |
+| `--dbms` | `<dbms>` | template default | Override the DBMS (e.g. `mysql`, `postgresql`, `sqlserver`, `oracle`, `oracle-devart`, `sqlite`). |
+| `--theme` | `<name>` | `leptonx-lite` (open-source) / `leptonx` (pro) | Pick a UI theme. `basic` and `lepton` are also supported. |
+| `--theme-style` | `<style>` | `system` | `system` / `dim` / `light` / `dark`. Only honoured for `LeptonX`. |
+| `--tiered` | — | off | Generate the tiered variant of the template. |
+| `--no-ui` | — | off | Module-only build for the `module` template. |
+| `--no-random-port` | — | off | Use the template's default ports instead of randomising. |
+| `--separate-auth-server` | — | off | Generate an authoritative `AuthServer` host project. |
+| `--local-framework-ref --abp-path` | `<path>` | off | Replace NuGet refs with local `ProjectReference`s into a checkout of `abpframework/abp`. |
+| `--volo-path` | `<path>` | off | Same for `volosoft/abp.io.commercial`. |
+| `-sib` / `--skip-installing-libs` | — | off | Do not run `abp install-libs` after creation. |
+| `-sb` / `--skip-bundling` | — | off | Do not run `abp bundle` after Blazor WASM creation. |
+| `-sc` / `--skip-cache` | — | off | Bypass the template cache; always re-download from the server. |
+| `-tv` / `--trust-version` | — | off | Trust the user-supplied `--version` and skip validation. |
+| `--main-solution` / `-ms` | `<path>` | discovered | For the microservice-service template: where the host solution lives. |
+| `--with-public-website` | — | off | Generate a public-facing web site alongside the admin UI. |
+| `-pwa` | — | off | Enable PWA support (Angular UI only). |
+| `--no-open` | — | off | Do not open the generated solution's documentation page when finished. |
+
+<Note>
+The booleans listed above as "off / on" are detected by `commandLineArgs.Options.ContainsKey(...)`
+on the long form. The valued flags are read with
+`commandLineArgs.Options.GetOrNull(Options.Foo.Short, Options.Foo.Long)`, so either form
+works.
+</Note>
+
+## Constructor — every collaborator at a glance
+
+```csharp
+public NewCommand(
+    ConnectionStringProvider connectionStringProvider,
+    SolutionPackageVersionFinder solutionPackageVersionFinder,
+    ICmdHelper cmdHelper,
+    IInstallLibsService installLibsService,
+    CliService cliService,
+    AngularPwaSupportAdder angularPwaSupportAdder,
+    InitialMigrationCreator initialMigrationCreator,
+    ThemePackageAdder themePackageAdder,
+    ILocalEventBus eventBus,
+    IBundlingService bundlingService,
+    ITemplateInfoProvider templateInfoProvider,
+    TemplateProjectBuilder templateProjectBuilder,
+    AngularThemeConfigurer angularThemeConfigurer,
+    CliVersionService cliVersionService,
+    ITelemetryService telemetryService)
+```
+
+| Collaborator | Role |
+| --- | --- |
+| `ConnectionStringProvider` | Reads `-cs` / `--connection-string` and validates the value. |
+| `SolutionPackageVersionFinder` | Used by the base class to detect the currently installed ABP version when `--version` is omitted. |
+| `ICmdHelper` | Wrapper for shelling out (`dotnet`, `npm`, `npx`, `git`). |
+| `IInstallLibsService` | Drives the post-creation `install-libs` step. |
+| `CliService` | Self-reference used to invoke other verbs from inside `new`. |
+| `AngularPwaSupportAdder` | Adds `@angular/pwa` schematics when `-pwa` is passed. |
+| `InitialMigrationCreator` | Runs `dotnet ef migrations add Initial` for the migrator project. |
+| `ThemePackageAdder` | Switches the theme packages when `--theme` differs from the template default. |
+| `ILocalEventBus` | Publishes `ProjectPostRequirementsCheckedEvent` so add-ons can react to warnings. |
+| `IBundlingService` | Drives the post-creation `bundle` step for Blazor WASM. |
+| `ITemplateInfoProvider` | Maps a template name (string) onto a concrete `TemplateInfo`. |
+| `TemplateProjectBuilder` | Downloads the zip, runs build pipeline steps, returns the resulting in-memory zip. |
+| `AngularThemeConfigurer` | Patches `angular.json` to reference the right theme bundle. |
+| `CliVersionService` | Detects the current CLI version (used to gate `--preview`). |
+| `ITelemetryService` | Wraps execution in `AbpCliCommandsNewSolution` / `AbpCliCommandsNewModule`. |
+
+## The full `ExecuteAsync` flow
+
+```csharp
+public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+{
+    var projectName = NamespaceHelper.NormalizeNamespace(commandLineArgs.Target);
+    if (string.IsNullOrWhiteSpace(projectName))
+    {
+        throw new CliUsageException("Project name is missing!"
+            + Environment.NewLine + Environment.NewLine + GetUsageInfo());
+    }
+
+    ProjectNameValidator.Validate(projectName);
+
+    Logger.LogInformation("Creating your project...");
+    Logger.LogInformation("Project name: " + projectName);
+
+    var template = commandLineArgs.Options.GetOrNull(Options.Template.Short, Options.Template.Long);
+    if (template != null)
+    {
+        Logger.LogInformation("Template: " + template);
+    }
+    else
+    {
+        template = (await TemplateInfoProvider.GetDefaultAsync()).Name;
+    }
+
+    var isTiered = commandLineArgs.Options.ContainsKey(Options.Tiered.Long);
+    if (isTiered)
+    {
+        Logger.LogInformation("Tiered: yes");
+    }
+
+    var projectArgs = await GetProjectBuildArgsAsync(commandLineArgs, template, projectName);
+
+    await CheckCreatingRequirements(projectArgs);
+
+    var result = await TemplateProjectBuilder.BuildAsync(projectArgs);
+
+    var activityName = ActivityNameConsts.AbpCliCommandsNewSolution;
+    if (ModuleTemplateBase.IsModuleTemplate(template))
+    {
+        activityName = ActivityNameConsts.AbpCliCommandsNewModule;
+    }
+    await _telemetryService.AddActivityAsync(activityName, o =>
+    {
+        o[ActivityPropertyNames.CreationTool] = AbpTool.OldCli;
+        o[ActivityPropertyNames.Template] = template;
+    });
+
+    ExtractProjectZip(result, projectArgs.OutputFolder);
+
+    Logger.LogInformation($"'{projectName}' has been successfully created to '{projectArgs.OutputFolder}'");
+
+    await CheckCreatedRequirements(projectArgs);
+
+    await CreateOpenIddictPfxFilesAsync(projectArgs);
+    await RunGraphBuildForMicroserviceServiceTemplate(projectArgs);
+    await CreateInitialMigrationsAsync(projectArgs);
+
+    await ConfigureAngularAfterMicroserviceServiceCreatedAsync(projectArgs, template);
+
+    var skipInstallLibs = commandLineArgs.Options.ContainsKey(Options.SkipInstallingLibs.Long)
+                       || commandLineArgs.Options.ContainsKey(Options.SkipInstallingLibs.Short);
+    if (!skipInstallLibs)
+    {
+        await RunInstallLibsForWebTemplateAsync(projectArgs);
+        ConfigureAngularJsonForThemeSelection(projectArgs);
+    }
+
+    var skipBundling = commandLineArgs.Options.ContainsKey(Options.SkipBundling.Long)
+                    || commandLineArgs.Options.ContainsKey(Options.SkipBundling.Short);
+    if (!skipBundling)
+    {
+        await RunBundleInternalAsync(projectArgs);
+    }
+
+    await ConfigurePwaSupportForAngular(projectArgs);
+
+    if (!commandLineArgs.Options.ContainsKey(Options.NoOpenWebPage.Long))
+    {
+        OpenRelatedWebPage(projectArgs, template, isTiered, commandLineArgs);
+    }
+}
+```
+
+### Phase 1 — argument validation
+
+`commandLineArgs.Target` is the positional project name. `NamespaceHelper.NormalizeNamespace`
+strips the extension (`.csproj`, `.sln`) and trims whitespace, then
+`ProjectNameValidator.Validate` rejects invalid C# identifiers, reserved words, paths with
+`..` segments and names that collide with template marker tokens.
+
+### Phase 2 — template resolution
+
+If `--template` is omitted, `TemplateInfoProvider.GetDefaultAsync()` chooses between `app`
+and `app-pro` based on whether a valid Pro license is detected:
+
+```csharp
+// framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/ProjectBuilding/TemplateInfoProvider.cs
+public async Task<TemplateInfo> GetDefaultAsync()
+{
+    var defaultTemplateName = await CheckProLicenseAsync()
+        ? AppProTemplate.TemplateName
+        : AppTemplate.TemplateName;
+    return Get(defaultTemplateName);
+}
+```
+
+### Phase 3 — build args via `GetProjectBuildArgsAsync`
+
+This is the meat of the option decoding. The base method (`ProjectCreationCommandBase`)
+reads every flag and folds the result into a `ProjectBuildArgs` value object. The decoded
+properties include `Version`, `Preview`, `DatabaseProvider`, `ConnectionString`,
+`DatabaseManagementSystem`, `UiFramework`, `PublicWebSite`, `MobileApp`, `TemplateSource`,
+`CreateSolutionFolder`, `OutputFolderRoot`, `SolutionName`, `Theme`, `ThemeStyle`,
+`Tiered`, `Pwa`, `LocalFrameworkRef`, `GitHubAbpLocalRepositoryPath` and
+`GitHubVoloLocalRepositoryPath`.
+
+For the microservice-service template, `GetProjectBuildArgsAsync` additionally resolves the
+host solution path: `-ms` is honoured if provided, otherwise the command searches the
+output folder for a `*.sln` / `*.slnx`. If none is found it throws
+`CliUsageException("This command should be run inside a folder that contains a microservice solution!")`.
+
+### Phase 4 — `TemplateProjectBuilder.BuildAsync`
+
+`TemplateProjectBuilder` downloads the template archive from the resolved
+`ISourceCodeStore` (`AbpIoSourceCodeStore` by default; switches to a local folder when
+`-ts` is used), runs the `ProjectBuildPipeline` for the selected template, and returns a
+`ProjectBuildResult` containing the in-memory zip. The pipeline steps are template-defined;
+typical entries are `TemplateProjectRenameStep`, `TemplateRandomSslPortStep`,
+`UpdateNuGetConfigStep`, `RandomizeAuthServerPassPhraseStep`, `RandomizeStringEncryptionStep`
+and `RemoveUnnecessaryPortsStep`.
+
+### Phase 5 — extraction
+
+`ExtractProjectZip(result, projectArgs.OutputFolder)` walks the in-memory zip with
+`SharpZipLib` and writes each entry under `OutputFolder`. Existing files are overwritten
+silently.
+
+### Phase 6 — post-creation pipeline
+
+After extraction, `NewCommand` runs a sequence of conditional steps:
+
+| Method | When | Purpose |
+| --- | --- | --- |
+| `CheckCreatedRequirements` | Always | Probes optional infra (Redis on `127.0.0.1`) and publishes a `ProjectPostRequirementsCheckedEvent` listing any missing dependencies. |
+| `CreateOpenIddictPfxFilesAsync` | When the template ships an AuthServer | Generates the signing/encryption PFX files used by OpenIddict. |
+| `RunGraphBuildForMicroserviceServiceTemplate` | Microservice-service template only | Runs a graph build so the new service compiles against the host. |
+| `CreateInitialMigrationsAsync` | EF Core templates | Calls `InitialMigrationCreator` to run `dotnet ef migrations add Initial`. |
+| `ConfigureAngularAfterMicroserviceServiceCreatedAsync` | Angular + microservice-service | Generates a service-specific Angular library via `npx ng g @abp/ng.schematics:create-lib`. |
+| `RunInstallLibsForWebTemplateAsync` | Unless `-sib`/`--skip-installing-libs` | Runs `abp install-libs` for MVC/Razor Pages/Blazor Server projects. |
+| `ConfigureAngularJsonForThemeSelection` | Angular UI | Patches `angular.json` so the chosen theme is preloaded. |
+| `RunBundleInternalAsync` | Unless `-sb`/`--skip-bundling` (Blazor WASM only) | Runs `abp bundle` to refresh `index.html` style/script bundles. |
+| `ConfigurePwaSupportForAngular` | Angular + `-pwa` | Installs `@angular/pwa` schematics. |
+| `OpenRelatedWebPage` | Unless `--no-open` | Opens the matching getting-started doc page in the default browser. |
+
+### Phase 7 — telemetry tagging
+
+After `BuildAsync` returns and **before** extraction, the command records the activity:
+
+| Template family | Activity name |
+| --- | --- |
+| `module` / `module-pro` | `AbpCliCommandsNewModule` |
+| Anything else | `AbpCliCommandsNewSolution` |
+
+Both activities tag `CreationTool = AbpTool.OldCli` and `Template = <name>`.
+
+## Template resolution and the template store
+
+`TemplateInfoProvider.Get(name)` is a hard-coded switch over the 11 supported template
+names; an unknown name throws. The full list:
+
+| Template name | Class | Family |
+| --- | --- | --- |
+| `app` | `AppTemplate` | DDD layered application (open-source) |
+| `app-pro` | `AppProTemplate` | DDD layered application (Pro) |
+| `app-nolayers` | `AppNoLayersTemplate` | Single-project app (open-source) |
+| `app-nolayers-pro` | `AppNoLayersProTemplate` | Single-project app (Pro) |
+| `module` | `ModuleTemplate` | Application module (open-source) |
+| `module-pro` | `ModuleProTemplate` | Application module (Pro) |
+| `microservice-pro` | `MicroserviceProTemplate` | Microservice host solution (Pro) |
+| `microservice-service-pro` | `MicroserviceServiceProTemplate` | Single microservice service (Pro) |
+| `console` | `ConsoleTemplate` | Console application |
+| `wpf` | `WpfTemplate` | WPF desktop application |
+| `maui` | `MauiTemplate` | MAUI cross-platform mobile/desktop |
+
+`ISourceCodeStore` (default implementation `AbpIoSourceCodeStore`) is responsible for
+materialising the template zip. By default it goes through:
+
+1. On-disk cache at `CliPaths.TemplateCache` keyed by `(templateName, version)`. Skipped
+   when `-sc`/`--skip-cache` is passed or when `AbpCliOptions.CacheTemplates` is `false`.
+2. `templates.abp.io` HTTPS endpoint. The exact URL is built from `CliUrls`.
+3. When `-ts <path>` is used, the local folder takes precedence over the HTTPS source.
+
+## `ProjectCreationCommandBase` — shared options
+
+`NewCommand` shares its full options surface with sibling commands like `add-module --new`,
+because those commands also build templates. The complete inner option map of the base
+class is:
+
+```csharp
+public static class Options
+{
+    public static class Template
+    {
+        public const string Short = "t";
+        public const string Long = "template";
+    }
+
+    public static class DatabaseProvider
+    {
+        public const string Short = "d";
+        public const string Long = "database-provider";
+    }
+
+    public static class DatabaseManagementSystem
+    {
+        public const string Short = "dbms";
+        public const string Long = "database-management-system";
+    }
+
+    public static class OutputFolder
+    {
+        public const string Short = "o";
+        public const string Long = "output-folder";
+    }
+
+    public static class GitHubAbpLocalRepositoryPath { public const string Long = "abp-path"; }
+    public static class GitHubVoloLocalRepositoryPath { public const string Long = "volo-path"; }
+
+    public static class Version { public const string Short = "v"; public const string Long = "version"; }
+    public static class UiFramework { public const string Short = "u"; public const string Long = "ui"; }
+    public static class Mobile { public const string Short = "m"; public const string Long = "mobile"; }
+    public static class PublicWebSite { public const string Long = "with-public-website"; }
+    public static class TemplateSource { public const string Short = "ts"; public const string Long = "template-source"; }
+    public static class ConnectionString { public const string Short = "cs"; public const string Long = "connection-string"; }
+    public static class CreateSolutionFolder { public const string Short = "csf"; public const string Long = "create-solution-folder"; }
+    public static class SkipInstallingLibs { public const string Short = "sib"; public const string Long = "skip-installing-libs"; }
+    public static class SkipBundling { public const string Short = "sb"; public const string Long = "skip-bundling"; }
+    public static class SkipCache { public const string Short = "sc"; public const string Long = "skip-cache"; }
+    public static class TrustUserVersion { public const string Short = "tv"; public const string Long = "trust-version"; }
+    public static class Tiered { public const string Long = "tiered"; }
+    public static class Preview { public const string Long = "preview"; }
+    public static class ProgressiveWebApp { public const string Short = "pwa"; }
+    public static class MainSolution { public const string Short = "ms"; public const string Long = "main-solution"; }
+    public static class Theme { public const string Long = "theme"; }
+    public static class ThemeStyle { public const string Long = "theme-style"; }
+    public static class NoOpenWebPage { public const string Long = "no-open"; }
+}
+```
+
+## Examples from the source
+
+These are the example invocations printed by `GetUsageInfo()` — the most useful invocation
+patterns the maintainers want documented:
+
+```bash
+abp new Acme.BookStore
+abp new Acme.BookStore --tiered
+abp new Acme.BookStore -u angular
+abp new Acme.BookStore -u angular -d mongodb
+abp new Acme.BookStore -m none
+abp new Acme.BookStore -m react-native
+abp new Acme.BookStore -m maui
+abp new Acme.BookStore -d mongodb
+abp new Acme.BookStore -d mongodb -o d:\my-project
+abp new Acme.BookStore -t module
+abp new Acme.BookStore -t module --no-ui
+abp new Acme.BookStore -t console
+abp new Acme.BookStore -ts "D:\localTemplate\abp"
+abp new Acme.BookStore -csf false
+abp new Acme.BookStore --local-framework-ref --abp-path "D:\github\abp"
+abp new Acme.BookStore --dbms mysql
+abp new Acme.BookStore --theme basic
+abp new Acme.BookStore --connection-string "Server=myServerName\myInstanceName;Database=myDatabase;User Id=myUsername;Password=myPassword"
+```
+
+## Failure modes
+
+| Symptom | Source |
+| --- | --- |
+| `Project name is missing!` | `commandLineArgs.Target` is null/whitespace. |
+| `You can only create a new preview solution with preview CLI version.` | `--preview` passed but `CliVersionService` reports a stable CLI. |
+| `There is no template found with given name: …` | `TemplateInfoProvider.Get` couldn't match the name. |
+| `This command should be run inside a folder that contains a microservice solution!` | `microservice-service-pro` without `-ms` and without a `.sln`/`.slnx` in cwd. |
+| `Redis is not installed or not running on your computer.` | `CheckCreatedRequirements` probed Redis after extraction and failed. Non-fatal warning. |
+
+## Where to go next
+
+- [CLI Overview](/tooling/cli/cli-overview) — the parent table of commands.
+- [`abp install-libs`](/tooling/cli/install-libs) — the post-creation phase 6 step.
+- [`abp bundle`](/tooling/cli/build-and-bundle) — the post-creation phase 7 step.
+- [`abp add-module`](/tooling/cli/add-module-and-package) — reuses `ProjectCreationCommandBase`
+  via the `--new` flag to scaffold a fresh module before plugging it into a solution.

@@ -1,0 +1,443 @@
+---
+title: "@abp/ng.core — Angular Foundation Library"
+sidebarTitle: "NG Core"
+description: "The base @abp/ng.core library — CoreModule, EnvironmentService, ConfigStateService, RestService, LocalizationService, PermissionService, MultiTenancyService and the CORE_OPTIONS DI surface."
+---
+
+`@abp/ng.core` is the only library in the `ng-packs` workspace that has no internal ABP
+dependencies. Every other package — themes, identity, account, tenant management — sits on top of
+it. It supplies:
+
+- The root module / `provideAbpCore` providers function.
+- The reactive application-state stores: **`EnvironmentService`**, **`ConfigStateService`**,
+  **`SessionStateService`**.
+- The HTTP layer: **`RestService`**, the **`AbpApplicationConfigurationService`** proxy client
+  used to bootstrap state, and the **`ApiInterceptor`** that themes / oauth bolt onto.
+- Cross-cutting services for **localization**, **permissions**, **features**, **settings**,
+  **multi-tenancy** and **routes**.
+- Injection tokens (`CORE_OPTIONS`, `TENANT_KEY`, `LOCALIZATIONS`, …) that all other libraries
+  hook into.
+
+Folder layout — [`packages/core/src/lib/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/core/src/lib):
+
+```text
+abstracts/          clients/        components/    constants/
+directives/         enums/          guards/         handlers/
+interceptors/       models/         pipes/          providers/
+proxy/              services/       strategies/     tokens/
+utils/              validators/     core.module.ts  localization.module.ts
+```
+
+## The module — `CoreModule`, `RootCoreModule`, `BaseCoreModule`
+
+The module file
+[`core.module.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/core/src/lib/core.module.ts)
+defines three modules in one file:
+
+```ts core.module.ts
+/**
+ * BaseCoreModule is the module that holds
+ * all imports, declarations, exports, and entryComponents
+ * but not the providers.
+ * This module will be imported and exported by all others.
+ */
+@NgModule({
+  exports: [
+    CommonModule, FormsModule, ReactiveFormsModule, RouterModule, NgxValidateCoreModule,
+    ...CORE_DIRECTIVES, ...CORE_PIPES, ...CORE_COMPONENTS,
+  ],
+  imports: [...],
+  providers: [LocalizationPipe, provideHttpClient(withInterceptorsFromDi(), withFetch())],
+})
+export class BaseCoreModule {}
+
+/**
+ * RootCoreModule is the module that will be used at root level
+ * and it introduces imports useful at root level (e.g. NGXS)
+ */
+@NgModule({
+  exports: [BaseCoreModule],
+  imports: [BaseCoreModule],
+  providers: [
+    provideHttpClient(
+      withXsrfConfiguration({
+        cookieName: 'XSRF-TOKEN',
+        headerName: 'RequestVerificationToken',
+      }),
+    ),
+  ],
+})
+export class RootCoreModule {}
+
+@NgModule({ exports: [BaseCoreModule], imports: [BaseCoreModule] })
+export class CoreModule {
+  /** @deprecated use `provideAbpCore` instead. */
+  static forRoot(options = {} as ABP.Root): ModuleWithProviders<RootCoreModule> {
+    return { ngModule: RootCoreModule, providers: [provideAbpCore(withOptions(options))] };
+  }
+
+  /** @deprecated use `provideAbpCoreChild` instead. */
+  static forChild(options = {} as ABP.Child): ModuleWithProviders<RootCoreModule> {
+    return { ngModule: RootCoreModule, providers: [provideAbpCoreChild(options)] };
+  }
+}
+```
+
+Note the XSRF defaults — `XSRF-TOKEN` cookie / `RequestVerificationToken` header — these match
+ASP.NET Core's anti-forgery output so that the same hosts work with Angular SSR and CSR without
+extra config.
+
+### Recommended: `provideAbpCore(withOptions(...))`
+
+`forRoot`/`forChild` are flagged `@deprecated`. New code uses the standalone providers function
+exported from
+[`providers/core-module-config.provider.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/core/src/lib/providers/core-module-config.provider.ts):
+
+```ts providers/core-module-config.provider.ts
+export function withOptions(options = {} as ABP.Root): CoreFeature<CoreFeatureKind.Options> {
+  return makeCoreFeature(CoreFeatureKind.Options, [
+    { provide: 'CORE_OPTIONS', useValue: options },
+    {
+      provide: CORE_OPTIONS,
+      useFactory: coreOptionsFactory,
+      deps: ['CORE_OPTIONS'],
+    },
+    { provide: TENANT_KEY, useValue: options.tenantKey || '__tenant' },
+    {
+      provide: LOCALIZATIONS,
+      multi: true,
+      useValue: localizationContributor(options.localizations),
+      deps: [LocalizationService],
+    },
+    { provide: OTHERS_GROUP, useValue: options.othersGroup || 'AbpUi::OthersGroup' },
+    { provide: DYNAMIC_LAYOUTS_TOKEN, useValue: options.dynamicLayouts || DEFAULT_DYNAMIC_LAYOUTS },
+  ]);
+}
+```
+
+`provideAbpCore(...features)` then composes those feature flags together with a `provideHttpClient`
+call (with XSRF and the timezone + transfer-state interceptors), a `provideAppInitializer` that
+boots the application configuration, and the rest of the framework providers.
+
+## State stores
+
+The three reactive stores under
+[`src/lib/services/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/core/src/lib/services)
+all use the same `InternalStore` helper from `utils/internal-store-utils.ts`. They are the only
+sources of truth — every other service reads from them.
+
+| Service | Holds | Populated by |
+| --- | --- | --- |
+| `EnvironmentService` | `apis`, `oAuthConfig`, `application`, `localization` env block | `provideAbpCore(withOptions({ environment }))` at bootstrap. |
+| `ConfigStateService` | The `ApplicationConfigurationDto` returned by `/abp/application-configuration` (auth, features, settings, currentUser, currentTenant, localization). | `AbpApplicationConfigurationService.get()` at startup and after login/logout. |
+| `SessionStateService` | Currently selected language, currently selected tenant, anything kept in `localStorage` for the session. | User actions (language switch, tenant switch). |
+
+### `EnvironmentService`
+
+Source —
+[`services/environment.service.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/core/src/lib/services/environment.service.ts):
+
+```ts services/environment.service.ts
+@Injectable({ providedIn: 'root' })
+export class EnvironmentService {
+  private readonly store = new InternalStore({} as Environment);
+
+  getEnvironment$(): Observable<Environment> {
+    return this.store.sliceState(state => state);
+  }
+  getEnvironment(): Environment { return this.store.state; }
+
+  getApiUrl(key: string | undefined) { return mapToApiUrl(key)(this.store.state?.apis); }
+  getApiUrl$(key: string) {
+    return this.store.sliceState(state => state.apis).pipe(map(mapToApiUrl(key)));
+  }
+
+  setState(environment: Environment) { this.store.set(environment); }
+
+  getIssuer()        { /* trailing-slash-normalised oAuthConfig.issuer */ }
+  getImpersonation() { return this.store.state?.oAuthConfig?.impersonation || {}; }
+}
+```
+
+The `apis` map supports per-module routing — every other library calls `getApiUrl('identity')` /
+`getApiUrl('account')` / `getApiUrl('default')`; the resolver picks the entry that matches or falls
+back to `apis.default`.
+
+### `ConfigStateService`
+
+Source —
+[`services/config-state.service.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/core/src/lib/services/config-state.service.ts):
+
+```ts services/config-state.service.ts
+@Injectable({ providedIn: 'root' })
+export class ConfigStateService {
+  private abpConfigService = inject(AbpApplicationConfigurationService);
+  private abpApplicationLocalizationService = inject(AbpApplicationLocalizationService);
+  private readonly includeLocalizationResources =
+    inject(INCUDE_LOCALIZATION_RESOURCES_TOKEN, { optional: true });
+
+  private updateSubject = new Subject<void>();
+  private readonly store = new InternalStore({} as ApplicationConfigurationDto);
+
+  setState(config: ApplicationConfigurationDto) { this.store.set(config); }
+
+  refreshAppState() {
+    this.updateSubject.next();
+    return this.createOnUpdateStream(state => state).pipe(take(1));
+  }
+
+  refreshLocalization(lang: string): Observable<null> { /* ... */ }
+}
+```
+
+`refreshAppState()` is called after every login, logout, tenant switch and language change. The
+service deliberately splits localization fetching out of the main config call (`onlyDynamics`
+flag) so language switches don't have to re-pull permissions and features.
+
+Useful read methods (defined further down the file):
+
+| Method | Returns |
+| --- | --- |
+| `getAll() / getAll$()` | The whole `ApplicationConfigurationDto`. |
+| `getOne(prop)` / `getOne$(prop)` | A top-level slice (`'auth'`, `'currentUser'`, `'features'`, …). |
+| `getDeep(path)` / `getDeep$(path)` | A dotted path: `getDeep$('multiTenancy.isEnabled')`. |
+| `getFeature(key)` / `getFeature$(key)` | A single feature value. |
+| `getSetting(name)` / `getSetting$(name)` | A single setting value. |
+| `getGrantedPolicy(name)` / `getGrantedPolicy$(name)` | A single permission flag. |
+
+## `RestService` — the HTTP entry point
+
+Source —
+[`services/rest.service.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/core/src/lib/services/rest.service.ts):
+
+```ts services/rest.service.ts
+@Injectable({ providedIn: 'root' })
+export class RestService {
+  protected options = inject<ABP.Root>(CORE_OPTIONS);
+  protected http = inject(HttpClient);
+  protected externalHttp = inject(ExternalHttpClient);
+  protected environment = inject(EnvironmentService);
+  protected httpErrorReporter = inject(HttpErrorReporterService);
+
+  protected getApiFromStore(apiName: string | undefined): string {
+    return this.environment.getApiUrl(apiName);
+  }
+
+  request<T, R>(
+    request: HttpRequest<T> | Rest.Request<T>,
+    config?: Rest.Config,
+    api?: string,
+  ): Observable<R> {
+    config = config || ({} as Rest.Config);
+    api = api || this.getApiFromStore(config.apiName);
+    const { method, params, ...options } = request;
+    const url = this.removeDuplicateSlashes(api + request.url);
+
+    const httpClient = this.getHttpClient(config.skipAddingHeader);
+    return httpClient
+      .request<R>(method, url, { observe, responseType, ...(params && { params: this.getParams(...) }), ...options })
+      .pipe(catchError(err => (config.skipHandleError ? throwError(() => err) : this.handleError(err))));
+  }
+}
+```
+
+Every generated proxy client (under `proxy/`, or under each module's `/proxy` entry point) is a
+thin wrapper around `RestService.request`. Two important properties:
+
+1. **`apiName` switches the base URL** — `request({...}, { apiName: 'identity' })` picks
+   `environment.apis.identity` and falls back to `environment.apis.default`.
+2. **`skipAddingHeader: true` switches to `ExternalHttpClient`** which does *not* run the
+   `ApiInterceptor` chain — useful for downloading from third-party URLs.
+
+## `AbpApplicationConfigurationService` — bootstrap call
+
+`@abp/ng.core` ships with a code-generated proxy for the ABP server-side
+`AbpApplicationConfigurationAppService`, under
+[`proxy/volo/abp/asp-net-core/mvc/application-configurations/abp-application-configuration.service.ts`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/core/src/lib/proxy/volo/abp/asp-net-core/mvc/application-configurations).
+It exposes a single `get(input)` call that returns the `ApplicationConfigurationDto` which
+`ConfigStateService` then stores. This is the call the host fires during `provideAppInitializer`.
+
+A companion service `AbpApplicationLocalizationService` fetches *only* the localization map for the
+current culture so language switches don't re-download permission lists.
+
+## Localization
+
+[`services/localization.service.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/core/src/lib/services/localization.service.ts)
+exposes the runtime translation API. It is fed two ways:
+
+- Resources baked into the host (the `localizations` field on `ABP.Root`, passed through
+  `withOptions`). These are registered through the `LOCALIZATIONS` multi-token.
+- Dynamic resources returned by the server (in `ApplicationConfigurationDto.localization.values`).
+
+```ts services/localization.service.ts (excerpt)
+@Injectable({ providedIn: 'root' })
+export class LocalizationService {
+  private sessionState = inject(SessionStateService);
+  private configState = inject(ConfigStateService);
+
+  get currentLang(): string { return this.latestLang || this.sessionState.getLanguage(); }
+  get currentLang$(): Observable<string> { return this.sessionState.getLanguage$(); }
+  get languageChange$(): Observable<string> { return this._languageChange$.asObservable(); }
+
+  // ...
+}
+```
+
+The matching `LocalizationPipe` (in `pipes/`) is the `{ 'Resource::Key' | abpLocalization }`
+template form, and the `localize(key, ...interpolations)` method on the service is the
+imperative form.
+
+## Permissions, Features, Settings
+
+These three services are deliberately thin wrappers over `ConfigStateService`. They expose typed
+getters so call-sites don't have to know the shape of `ApplicationConfigurationDto`.
+
+### `PermissionService`
+
+```ts services/permission.service.ts
+@Injectable({ providedIn: 'root' })
+export class PermissionService {
+  protected configState = inject(ConfigStateService);
+
+  getGrantedPolicy$(key: string) {
+    return this.getStream().pipe(map(p => this.isPolicyGranted(key, p)));
+  }
+
+  getGrantedPolicy(key: string | undefined) {
+    return this.isPolicyGranted(key, this.getSnapshot());
+  }
+
+  filterItemsByPolicy<T extends ABP.HasPolicy>(items: Array<T>) {
+    const policies = this.getSnapshot();
+    return items.filter(
+      i => !i.requiredPolicy || this.isPolicyGranted(i.requiredPolicy, policies),
+    );
+  }
+}
+```
+
+The matcher understands `||` (OR) and `&&` (AND) combinators inside a single policy string —
+`isPolicyGranted('AbpIdentity.Users && AbpIdentity.Users.Update', policies)` checks both — but, as
+the `// TODO` comment in source notes, mixing ANDs and ORs in one string is not supported. Use
+`filterItemsByPolicy` for that.
+
+### `FeatureService` / `SettingsService`
+
+Both are even thinner — they slice `configState.getAll$()` and look up a value by key. The full
+list of public methods:
+
+| Service | Methods |
+| --- | --- |
+| `FeatureService` | `get(key)`, `get$(key)`, `getBoolean(key)`, `getBoolean$(key)` |
+| `SettingsService` | `get(name)`, `get$(name)`, `getBoolean(name)`, `getBoolean$(name)` |
+| `PermissionService` | `getGrantedPolicy(key)`, `getGrantedPolicy$(key)`, `filterItemsByPolicy(items)`, `filterItemsByPolicy$(items)` |
+
+## `MultiTenancyService` and `TENANT_KEY`
+
+Tenant switching has two pieces: a name/id resolver and a domain-based subdomain resolver.
+
+```ts services/multi-tenancy.service.ts
+@Injectable({ providedIn: 'root' })
+export class MultiTenancyService {
+  private sessionState = inject(SessionStateService);
+  private tenantService = inject(AbpTenantService);
+  private configStateService = inject(ConfigStateService);
+  tenantKey = inject(TENANT_KEY);
+
+  domainTenant: CurrentTenantDto | null = null;
+  isTenantBoxVisible = true;
+  apiName = 'abp';
+
+  setTenantByName(tenantName: string) {
+    return this.tenantService.findTenantByName(tenantName).pipe(switchMap(this.setTenantToState));
+  }
+  setTenantById(tenantId: string) {
+    return this.tenantService.findTenantById(tenantId).pipe(switchMap(this.setTenantToState));
+  }
+}
+```
+
+The companion **`TenantSubdomainService`** (also under `services/`) parses the browser URL against
+a configured wildcard pattern (`{0}.app.example.com`) and, when present, calls `setTenantByName`
+during application startup. That's how multi-tenant hosts pick up a tenant from
+`acme.app.example.com` automatically.
+
+`TENANT_KEY` (default `'__tenant'`) is the query-string / cookie key used to pass the chosen
+tenant to the server — it's centralised because `AddCredentialsInterceptor`, the OAuth strategies
+and the login form all need to agree on it. Override with `withOptions({ tenantKey: '...' })`.
+
+## Interceptors
+
+[`interceptors/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/core/src/lib/interceptors):
+
+| Interceptor | Role |
+| --- | --- |
+| [`ApiInterceptor`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/core/src/lib/interceptors/api.interceptor.ts) | Adds the in-flight request to `HttpWaitService` (drives the global loader bar) and removes it on `finalize`. Subclassed by `OAuthApiInterceptor` to add `Authorization` headers. |
+| `timezone.interceptor.ts` | Stamps the `__timezone` header on outgoing requests based on the user's selected timezone. |
+| `transfer-state.interceptor.ts` | Wires `TransferState` for SSR so the server's initial HTTP responses are replayed in the browser without a second round-trip. |
+
+```ts interceptors/api.interceptor.ts
+@Injectable({ providedIn: 'root' })
+export class ApiInterceptor implements IApiInterceptor {
+  private httpWaitService = inject(HttpWaitService);
+
+  getAdditionalHeaders(existingHeaders?: HttpHeaders) {
+    return existingHeaders || new HttpHeaders();
+  }
+
+  intercept(request: HttpRequest<any>, next: HttpHandler): Observable<HttpEvent<any>> {
+    this.httpWaitService.addRequest(request);
+    return next.handle(request).pipe(finalize(() => this.httpWaitService.deleteRequest(request)));
+  }
+}
+
+export interface IApiInterceptor extends HttpInterceptor {
+  getAdditionalHeaders(existingHeaders?: HttpHeaders): HttpHeaders;
+}
+```
+
+The `IApiInterceptor` contract is what `@abp/ng.oauth` extends to inject the bearer token; the
+"`AddCredentialsInterceptor`" term in older docs maps onto today's `getAdditionalHeaders` hook.
+
+## OAuth bridge
+
+`@abp/ng.core` declares the **`AuthService`** abstract token and the `authGuard` functional guard,
+but does *not* provide a default implementation. The host has to call `provideAbpOAuth()` from
+[`@abp/ng.oauth`](/frontend/angular/oauth), which binds:
+
+- `AuthService` → `AbpOAuthService`
+- `authGuard` → `abpOAuthGuard`
+- `ApiInterceptor` → `OAuthApiInterceptor` (the one that adds the bearer token)
+- `PIPE_TO_LOGIN_FN_KEY` and `CHECK_AUTHENTICATION_STATE_FN_KEY` → the OAuth-aware helpers
+
+That gives `@abp/ng.core` itself no compile-time coupling to `angular-oauth2-oidc`.
+
+## Tokens
+
+The most commonly-injected tokens from
+[`src/lib/tokens/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/core/src/lib/tokens):
+
+| Token | Default | Purpose |
+| --- | --- | --- |
+| `CORE_OPTIONS` | `coreOptionsFactory(rawOptions)` | The merged `ABP.Root` options bag every other service reads through. |
+| `TENANT_KEY` | `'__tenant'` | Cookie/query/header name for the active tenant. |
+| `LOCALIZATIONS` (multi) | `[]` | Static localization contributors. |
+| `OTHERS_GROUP` | `'AbpUi::OthersGroup'` | Label for the "Others" settings tab. |
+| `DYNAMIC_LAYOUTS_TOKEN` | `DEFAULT_DYNAMIC_LAYOUTS` | Map of layout keys (`'application'`, `'account'`, `'empty'`) to components. |
+| `APP_CONFIG`, `SSR_STATE`, `INCUDE_LOCALIZATION_RESOURCES_TOKEN`, … | various | Less-common knobs for host integration. |
+
+## Putting it together — a request lifecycle
+
+A click on "Identity → Users" goes through `@abp/ng.core` like this:
+
+1. `Router` matches the route, which is `permissionGuard`-protected.
+2. `permissionGuard` injects `PermissionService` → `ConfigStateService.getAll().auth.grantedPolicies` and either lets the navigation through or redirects.
+3. `UsersComponent` is constructed and calls `IdentityUserService.getList(input)` (generated proxy).
+4. `IdentityUserService` calls `RestService.request({...}, { apiName: 'identity' })`.
+5. `RestService` resolves the base URL via `EnvironmentService.getApiUrl('identity')`.
+6. The `HttpClient` chain runs the registered interceptors — `OAuthApiInterceptor` adds the bearer token, `timezoneInterceptor` adds `__timezone`, `transferStateInterceptor` short-circuits on SSR hydration, `ApiInterceptor` registers the request with `HttpWaitService` so the loader bar shows.
+7. The response is returned to the component as a typed DTO.
+
+Every step is replaceable through DI: swap `RestService` for a mock in tests, replace
+`ApiInterceptor` for custom headers, replace `AuthService` to integrate a non-OIDC auth — that's
+the contract `@abp/ng.core` exposes.

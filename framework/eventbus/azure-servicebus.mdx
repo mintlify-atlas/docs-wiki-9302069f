@@ -1,0 +1,276 @@
+---
+title: "Azure Service Bus Distributed Event Bus for ABP Apps"
+description: "Use Azure Service Bus topics and subscriptions as the durable transport for the ABP distributed event bus via Volo.Abp.EventBus.Azure."
+sidebarTitle: "Azure Bus"
+keywords: ["ABP", "Azure", "ServiceBus", "EventBus", "AzureDistributedEventBus", "AbpAzureEventBusOptions", "IPublisherPool", "Azure.Messaging.ServiceBus"]
+---
+
+`Volo.Abp.EventBus.Azure` plugs **Azure Service Bus** into `IDistributedEventBus`. Producers send to a configured **topic**; each service consumes through its own **subscription** so the same event reaches every service exactly once per group. The integration is built on `Azure.Messaging.ServiceBus` and reuses the `IPublisherPool` / `IAzureServiceBusMessageConsumerFactory` from `Volo.Abp.AzureServiceBus`.
+
+## Module
+
+```csharp
+[DependsOn(typeof(AbpEventBusModule), typeof(AbpAzureServiceBusModule))]
+public class AbpEventBusAzureModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+        Configure<AbpAzureEventBusOptions>(configuration.GetSection("Azure:EventBus"));
+    }
+
+    public override void OnApplicationInitialization(ApplicationInitializationContext context)
+    {
+        var options = context.ServiceProvider
+            .GetRequiredService<IOptions<AbpAzureEventBusOptions>>().Value;
+
+        if (!options.IsServiceBusDisabled)
+        {
+            context.ServiceProvider
+                .GetRequiredService<AzureDistributedEventBus>()
+                .Initialize();
+        }
+    }
+}
+```
+
+`IsServiceBusDisabled` is the kill switch — flipping it lets you boot the host (e.g. in CI) without an actual Service Bus connection. The consumer is **only** created when the flag is `false`.
+
+## Options
+
+```csharp
+public class AbpAzureEventBusOptions
+{
+    public string? ConnectionName { get; set; }
+    public string SubscriberName { get; set; } = default!;
+    public string TopicName { get; set; } = default!;
+    public bool IsServiceBusDisabled { get; set; }
+}
+```
+
+| Property | Description |
+| --- | --- |
+| `ConnectionName` | Named connection from `AbpAzureServiceBusOptions.Connections`. `null` uses the default connection. |
+| `TopicName` | Service Bus topic that every event passes through. |
+| `SubscriberName` | Subscription name for this service. Use a distinct value per service group; identical replicas of the same service share the subscription. |
+| `IsServiceBusDisabled` | Skip consumer creation entirely. Producers can still try to publish — they will throw if no client exists. |
+
+Example `appsettings.json`:
+
+```json
+{
+  "Azure": {
+    "ServiceBus": {
+      "Connections": {
+        "Default": {
+          "ConnectionString": "Endpoint=sb://..."
+        }
+      }
+    },
+    "EventBus": {
+      "TopicName": "abp-events",
+      "SubscriberName": "orders.service"
+    }
+  }
+}
+```
+
+## Routing conventions
+
+| Concept | Wire value | Source |
+| --- | --- | --- |
+| Topic | `Options.TopicName` | Created out-of-band (the bus does not provision topics). |
+| Subscription | `Options.SubscriberName` | One subscription per logical service. |
+| `Subject` (filterable) | `EventNameAttribute.GetNameOrDefault(eventType)` | Used by the receiver to map back to a CLR event type. |
+| `MessageId` | `outgoingEvent.Id.ToString()` (or fresh GUID) | Used by inbox idempotency. |
+| `CorrelationId` | Captured from `ICorrelationIdProvider` | Forwarded to the receiver via `ServiceBusReceivedMessage.CorrelationId`. |
+| Body | `IAzureServiceBusSerializer.Serialize(eventData)` | Defaults to JSON. |
+
+You can use Service Bus **SQL filters** on `sys.Label` (the `Subject`) to fan out events to specific subscriptions without modifying the application code.
+
+## Bootstrapping: `Initialize`
+
+```csharp
+public void Initialize()
+{
+    Consumer = MessageConsumerFactory.CreateMessageConsumer(
+        Options.TopicName,
+        Options.SubscriberName,
+        Options.ConnectionName);
+
+    Consumer.OnMessageReceived(ProcessEventAsync);
+    SubscribeHandlers(AbpDistributedEventBusOptions.Handlers);
+}
+```
+
+`IAzureServiceBusMessageConsumerFactory` wraps the lower-level `ServiceBusProcessor` (or `ServiceBusSessionProcessor`) and exposes a uniform `OnMessageReceived` callback that flows `ServiceBusReceivedMessage` to the bus.
+
+## Consuming
+
+```csharp
+private async Task ProcessEventAsync(ServiceBusReceivedMessage message)
+{
+    var eventName = message.Subject;
+    if (eventName == null) return;
+
+    var eventType = EventTypes.GetOrDefault(eventName);
+    if (eventType == null) return;
+
+    var eventData = Serializer.Deserialize(message.Body.ToArray(), eventType);
+
+    if (await AddToInboxAsync(message.MessageId, eventName, eventType, eventData, message.CorrelationId))
+    {
+        return;
+    }
+
+    using (CorrelationIdProvider.Change(message.CorrelationId))
+    {
+        await TriggerHandlersDirectAsync(eventType, eventData);
+    }
+}
+```
+
+Receivers without an inbox dispatch synchronously; receivers with an inbox persist first and rely on the `InboxProcessor` for asynchronous handling with the configured retry policy.
+
+## Publishing — single message
+
+```csharp
+protected virtual async Task PublishAsync(string eventName, byte[] body, string? correlationId, Guid? eventId)
+{
+    var message = new ServiceBusMessage(body) { Subject = eventName };
+    if (message.MessageId.IsNullOrWhiteSpace())
+        message.MessageId = (eventId ?? GuidGenerator.Create()).ToString("N");
+
+    message.CorrelationId = correlationId;
+
+    var publisher = await PublisherPool.GetAsync(Options.TopicName, Options.ConnectionName);
+    await publisher.SendMessageAsync(message);
+}
+```
+
+`IPublisherPool.GetAsync(topicName, connectionName)` keeps `ServiceBusSender` instances alive and reuses them — Service Bus senders are expensive to create.
+
+## Publishing — outbox batch
+
+`PublishManyFromOutboxAsync` builds a `ServiceBusMessageBatch` so the broker takes a single network round-trip per cycle, then flushes everything atomically:
+
+```csharp
+var publisher = await PublisherPool.GetAsync(Options.TopicName, Options.ConnectionName);
+using var messageBatch = await publisher.CreateMessageBatchAsync();
+
+foreach (var outgoingEvent in outgoingEventArray)
+{
+    var message = new ServiceBusMessage(outgoingEvent.EventData) { Subject = outgoingEvent.EventName };
+
+    if (message.MessageId.IsNullOrWhiteSpace())
+        message.MessageId = outgoingEvent.Id.ToString();
+
+    message.CorrelationId = outgoingEvent.GetCorrelationId();
+
+    if (!messageBatch.TryAddMessage(message))
+    {
+        throw new AbpException(
+            "The message is too large to fit in the batch. " +
+            "Set AbpEventBusBoxesOptions.OutboxWaitingEventMaxCount to reduce the number");
+    }
+}
+
+await publisher.SendMessagesAsync(messageBatch);
+```
+
+If a batch overflow occurs the bus surfaces a helpful error — lowering `OutboxWaitingEventMaxCount` resolves it without losing data (the events stay in the outbox and are retried).
+
+## Sequence: publish through Azure Service Bus
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Svc as Producer
+    participant Bus as AzureDistributedEventBus
+    participant Out as EfCoreEventOutbox
+    participant Send as OutboxSender
+    participant Pub as IPublisherPool (ServiceBusSender)
+    participant Topic as Service Bus topic
+    participant Sub as Subscription (SubscriberName)
+    participant CBus as Consumer's AzureDistributedEventBus
+    participant In as EfCoreEventInbox
+    participant H as IDistributedEventHandler
+
+    Svc->>Bus: PublishAsync(event, useOutbox:true)
+    Bus->>Out: EnqueueAsync(OutgoingEventInfo)
+    loop OutboxSender cycle
+        Send->>Bus: PublishManyFromOutboxAsync(batch)
+        Bus->>Pub: CreateMessageBatchAsync()
+        Pub->>Topic: SendMessagesAsync(batch with Subject=eventName)
+    end
+    Topic-->>Sub: deliver(message)
+    Sub-->>CBus: ProcessEventAsync(message)
+    CBus->>In: AddToInboxAsync(MessageId, eventName)
+    Note over In,H: InboxProcessor runs handlers asynchronously
+    CBus->>H: HandleEventAsync(event)
+```
+
+## Outbox sent notification
+
+After each batch, the bus replays correlation ids and emits a `DistributedEventSent` notification per message on the **local** bus, so observability subscribers see one event per outbox row:
+
+```csharp
+foreach (var outgoingEvent in outgoingEventArray)
+{
+    using (CorrelationIdProvider.Change(outgoingEvent.GetCorrelationId()))
+    {
+        await TriggerDistributedEventSentAsync(new DistributedEventSent
+        {
+            Source = DistributedEventSource.Outbox,
+            EventName = outgoingEvent.EventName,
+            EventData = outgoingEvent.EventData
+        });
+    }
+}
+```
+
+## Operational notes
+
+<AccordionGroup>
+  <Accordion title="Topic and subscription provisioning">
+    The bus does not create resources — provision the topic and one subscription per service through ARM/Bicep or the portal. Use SQL filters on `sys.Label = 'event.name'` to route a subset of events.
+  </Accordion>
+  <Accordion title="Sessions / FIFO ordering">
+    For ordered processing per partition key, configure the subscription as session-enabled and set `SessionId` on the messages. The default flow does not set sessions; subclass `AzureDistributedEventBus` if you need this.
+  </Accordion>
+  <Accordion title="Batch size">
+    Service Bus enforces a per-batch size limit (1MB on standard SKU, larger on premium). The bus throws a recoverable exception when the cap is hit — tune `OutboxWaitingEventMaxCount` accordingly.
+  </Accordion>
+  <Accordion title="Dead-letter queue">
+    Configure the subscription DLQ in Azure. Inbox failures still go through the `InboxProcessorFailurePolicy` first — once `InboxProcessorMaxRetryCount` is exceeded the row is marked discarded but the original message has already been completed on the broker.
+  </Accordion>
+  <Accordion title="Disable for local dev">
+    Set `Azure.EventBus.IsServiceBusDisabled = true` in `appsettings.Development.json` to skip consumer creation when running offline.
+  </Accordion>
+</AccordionGroup>
+
+## Inheritance
+
+`AzureDistributedEventBus.ShouldTriggerEventForHandler` matches both exact types and assignable base types — handlers subscribed to a base type still receive concrete-type events when delivered through the same subscription.
+
+```csharp
+private static bool ShouldTriggerEventForHandler(Type targetEventType, Type handlerEventType)
+    => handlerEventType == targetEventType || handlerEventType.IsAssignableFrom(targetEventType);
+```
+
+## Related references
+
+<CardGroup cols={2}>
+  <Card title="Distributed Bus" icon="bell" href="/framework/eventbus/distributed-eventbus">
+    Inbox/outbox semantics shared by every broker.
+  </Card>
+  <Card title="Azure Service Bus Integration" icon="cloud" href="/framework/messaging/azure-servicebus-integration">
+    Low-level <code>Volo.Abp.AzureServiceBus</code> abstractions.
+  </Card>
+  <Card title="RabbitMQ Bus" icon="rabbit" href="/framework/eventbus/rabbitmq">
+    Self-hosted alternative.
+  </Card>
+  <Card title="Kafka Bus" icon="bolt-lightning" href="/framework/eventbus/kafka">
+    High-throughput alternative.
+  </Card>
+</CardGroup>

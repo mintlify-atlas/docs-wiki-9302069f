@@ -1,0 +1,264 @@
+---
+title: "Identity EF Core Integration"
+sidebarTitle: "EF Core"
+description: "Reference for Volo.Abp.Identity.EntityFrameworkCore — IdentityDbContext, IIdentityDbContext interface, ConfigureIdentity model-builder extension, and the EfCore* repository implementations."
+---
+
+The **`Volo.Abp.Identity.EntityFrameworkCore`** package supplies the EF Core implementation of every repository declared in [`Volo.Abp.Identity.Domain`](./identity-domain.mdx), plus the `IdentityDbContext` (or the `IIdentityDbContext` interface for embedding the tables in your own DbContext) and the fluent `ConfigureIdentity()` extension that wires the column mappings, indices, foreign keys and length budgets.
+
+```csharp
+[DependsOn(
+    typeof(AbpIdentityDomainModule),
+    typeof(AbpUsersEntityFrameworkCoreModule))]
+public class AbpIdentityEntityFrameworkCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<IdentityDbContext>(options =>
+        {
+            options.AddRepository<IdentityUser, EfCoreIdentityUserRepository>();
+            options.AddRepository<IdentityRole, EfCoreIdentityRoleRepository>();
+            options.AddRepository<IdentityClaimType, EfCoreIdentityClaimTypeRepository>();
+            options.AddRepository<OrganizationUnit, EfCoreOrganizationUnitRepository>();
+            options.AddRepository<IdentitySecurityLog, EfCoreIdentitySecurityLogRepository>();
+            options.AddRepository<IdentityLinkUser, EfCoreIdentityLinkUserRepository>();
+            options.AddRepository<IdentityUserDelegation, EfCoreIdentityUserDelegationRepository>();
+            options.AddRepository<IdentitySession, EfCoreIdentitySessionRepository>();
+        });
+    }
+}
+```
+
+## `IIdentityDbContext`
+
+```csharp
+[ConnectionStringName(AbpIdentityDbProperties.ConnectionStringName)]
+public interface IIdentityDbContext : IEfCoreDbContext
+{
+    DbSet<IdentityUser>           Users { get; }
+    DbSet<IdentityRole>           Roles { get; }
+    DbSet<IdentityClaimType>      ClaimTypes { get; }
+    DbSet<OrganizationUnit>       OrganizationUnits { get; }
+    DbSet<IdentitySecurityLog>    SecurityLogs { get; }
+    DbSet<IdentityLinkUser>       LinkUsers { get; }
+    DbSet<IdentityUserDelegation> UserDelegations { get; }
+    DbSet<IdentitySession>        Sessions { get; }
+}
+```
+
+The `[ConnectionStringName("AbpIdentity")]` attribute is critical — it lets you split the Identity tables into a separate database simply by adding a `ConnectionStrings:AbpIdentity` entry in `appsettings.json`. Without it, the resolver falls back to `Default`.
+
+In a *monolithic* application you implement this interface on your own DbContext so the Identity tables share the database with your business tables; in a *microservice* deployment you use the bundled `IdentityDbContext` as-is.
+
+## `IdentityDbContext`
+
+```csharp
+[ConnectionStringName(AbpIdentityDbProperties.ConnectionStringName)]
+public class IdentityDbContext : AbpDbContext<IdentityDbContext>, IIdentityDbContext
+{
+    public DbSet<IdentityUser>           Users { get; set; }
+    public DbSet<IdentityRole>           Roles { get; set; }
+    public DbSet<IdentityClaimType>      ClaimTypes { get; set; }
+    public DbSet<OrganizationUnit>       OrganizationUnits { get; set; }
+    public DbSet<IdentitySecurityLog>    SecurityLogs { get; set; }
+    public DbSet<IdentityLinkUser>       LinkUsers { get; set; }
+    public DbSet<IdentityUserDelegation> UserDelegations { get; set; }
+    public DbSet<IdentitySession>        Sessions { get; set; }
+
+    public IdentityDbContext(DbContextOptions<IdentityDbContext> options) : base(options) { }
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+        builder.ConfigureIdentity();
+    }
+}
+```
+
+In your own DbContext you do the same:
+
+```csharp
+protected override void OnModelCreating(ModelBuilder builder)
+{
+    base.OnModelCreating(builder);
+
+    builder.ConfigureIdentity();   // <-- imports the Identity schema
+    builder.ConfigurePermissionManagement();
+    // ... ConfigureMyEntities() ...
+}
+```
+
+`AbpIdentityDbProperties` exposes two relevant constants:
+
+| Property | Default | Used in |
+| --- | --- | --- |
+| `DbTablePrefix` | `"Abp"` | Prepended to every table name. Change at startup if you want a custom prefix. |
+| `DbSchema` | `null` | Schema name (e.g. `"identity"`). Default is the DB's default. |
+| `ConnectionStringName` | `"AbpIdentity"` | Used by `[ConnectionStringName]`. |
+
+## `ConfigureIdentity` — model builder extension
+
+`IdentityDbContextModelBuilderExtensions.ConfigureIdentity(this ModelBuilder builder)` is one massive entry point — it configures **every** Identity entity. Here is the part for `IdentityUser`:
+
+```csharp
+public static void ConfigureIdentity([NotNull] this ModelBuilder builder)
+{
+    Check.NotNull(builder, nameof(builder));
+
+    builder.Entity<IdentityUser>(b =>
+    {
+        b.ToTable(
+            AbpIdentityDbProperties.DbTablePrefix + "Users",
+            AbpIdentityDbProperties.DbSchema);
+
+        b.ConfigureByConvention();   // applies multi-tenancy, soft-delete, audit columns
+        b.ConfigureAbpUser();        // applies the columns from Volo.Abp.Users.AbpUser
+
+        b.Property(u => u.NormalizedUserName).IsRequired()
+            .HasMaxLength(IdentityUserConsts.MaxNormalizedUserNameLength);
+        b.Property(u => u.NormalizedEmail).IsRequired()
+            .HasMaxLength(IdentityUserConsts.MaxNormalizedEmailLength);
+        b.Property(u => u.PasswordHash).HasMaxLength(IdentityUserConsts.MaxPasswordHashLength);
+        b.Property(u => u.SecurityStamp).IsRequired().HasMaxLength(IdentityUserConsts.MaxSecurityStampLength);
+        b.Property(u => u.TwoFactorEnabled).HasDefaultValue(false);
+        b.Property(u => u.LockoutEnabled).HasDefaultValue(false);
+        b.Property(u => u.IsExternal).IsRequired().HasDefaultValue(false);
+
+        // Oracle does not allow DEFAULT on Int columns
+        b.Property(u => u.AccessFailedCount)
+            .If(!builder.IsUsingOracle(), p => p.HasDefaultValue(0));
+
+        b.HasMany(u => u.Claims).WithOne().HasForeignKey(uc => uc.UserId).IsRequired();
+        b.HasMany(u => u.Logins).WithOne().HasForeignKey(ul => ul.UserId).IsRequired();
+        b.HasMany(u => u.Roles).WithOne().HasForeignKey(ur => ur.UserId).IsRequired();
+        b.HasMany(u => u.Tokens).WithOne().HasForeignKey(ur => ur.UserId).IsRequired();
+        b.HasMany(u => u.OrganizationUnits).WithOne().HasForeignKey(ur => ur.UserId).IsRequired();
+        b.HasMany(u => u.PasswordHistories).WithOne().HasForeignKey(ur => ur.UserId).IsRequired();
+        b.HasMany(u => u.Passkeys).WithOne().HasForeignKey(ur => ur.UserId).IsRequired();
+
+        b.HasIndex(u => u.NormalizedUserName);
+        b.HasIndex(u => u.NormalizedEmail);
+        b.HasIndex(u => u.UserName);
+        b.HasIndex(u => u.Email);
+
+        b.ApplyObjectExtensionMappings();   // ObjectExtensionManager extras
+    });
+
+    // ... IdentityUserClaim, IdentityUserRole, IdentityUserLogin, IdentityUserToken,
+    //     IdentityRole, IdentityRoleClaim, IdentityClaimType,
+    //     OrganizationUnit, OrganizationUnitRole,
+    //     IdentitySecurityLog, IdentityLinkUser, IdentityUserDelegation,
+    //     IdentitySession, IdentityUserPasswordHistory, IdentityUserPasskey ...
+}
+```
+
+### Table map
+
+| Entity | Default table |
+| --- | --- |
+| `IdentityUser` | `AbpUsers` |
+| `IdentityUserClaim` | `AbpUserClaims` |
+| `IdentityUserRole` | `AbpUserRoles` |
+| `IdentityUserLogin` | `AbpUserLogins` |
+| `IdentityUserToken` | `AbpUserTokens` |
+| `IdentityUserOrganizationUnit` | `AbpUserOrganizationUnits` |
+| `IdentityUserPasswordHistory` | `AbpUserPasswordHistories` |
+| `IdentityUserPasskey` | `AbpUserPasskeys` |
+| `IdentityRole` | `AbpRoles` |
+| `IdentityRoleClaim` | `AbpRoleClaims` |
+| `IdentityClaimType` | `AbpClaimTypes` |
+| `OrganizationUnit` | `AbpOrganizationUnits` |
+| `OrganizationUnitRole` | `AbpOrganizationUnitRoles` |
+| `IdentitySecurityLog` | `AbpSecurityLogs` |
+| `IdentityLinkUser` | `AbpLinkUsers` |
+| `IdentityUserDelegation` | `AbpUserDelegations` |
+| `IdentitySession` | `AbpSessions` |
+
+The `Abp` prefix is `AbpIdentityDbProperties.DbTablePrefix` — change it at startup before the first migration is generated.
+
+## Repositories
+
+All repositories derive from `EfCoreRepository<IIdentityDbContext, TEntity, TKey>` so they participate in the same `IUnitOfWork` scope as any other ABP-EF-Core repository. Note the second type parameter is the **interface** `IIdentityDbContext`, **not** `IdentityDbContext` — this is what allows the same repositories to operate against your own DbContext as long as it implements `IIdentityDbContext`.
+
+### `EfCoreIdentityUserRepository`
+
+```csharp
+public class EfCoreIdentityUserRepository
+    : EfCoreRepository<IIdentityDbContext, IdentityUser, Guid>, IIdentityUserRepository
+{
+    public EfCoreIdentityUserRepository(IDbContextProvider<IIdentityDbContext> dbContextProvider)
+        : base(dbContextProvider) { }
+
+    public virtual Task<IdentityUser> FindByNormalizedUserNameAsync(string normalizedUserName, bool includeDetails = true, CancellationToken ct = default);
+    public virtual Task<List<string>> GetRoleNamesAsync(Guid id, CancellationToken ct = default);
+    public virtual Task<List<IdentityUserIdWithRoleNames>> GetRoleNamesAsync(IEnumerable<Guid> userIds, CancellationToken ct = default);
+    public virtual Task<IdentityUser> FindByPasskeyIdAsync(byte[] credentialId, bool includeDetails = true, CancellationToken ct = default);
+    public virtual Task<List<string>> GetRoleNamesInOrganizationUnitAsync(Guid id, CancellationToken ct = default);
+    public virtual Task<IdentityUser> FindByLoginAsync(string loginProvider, string providerKey, bool includeDetails = true, CancellationToken ct = default);
+    public virtual Task<IdentityUser> FindByNormalizedEmailAsync(string normalizedEmail, bool includeDetails = true, CancellationToken ct = default);
+    public virtual Task<List<IdentityUser>> GetListByClaimAsync(Claim claim, bool includeDetails = false, CancellationToken ct = default);
+    public virtual Task RemoveClaimFromAllUsersAsync(string claimType, bool autoSave, CancellationToken ct = default);
+    public virtual Task<List<IdentityUser>> GetListByNormalizedRoleNameAsync(string normalizedRoleName, bool includeDetails = false, CancellationToken ct = default);
+    public virtual Task<List<Guid>> GetUserIdListByRoleIdAsync(Guid roleId, CancellationToken ct = default);
+
+    public virtual Task<List<IdentityUser>> GetListAsync(
+        string sorting = null,
+        int maxResultCount = int.MaxValue,
+        int skipCount = 0,
+        string filter = null,
+        bool includeDetails = false,
+        CancellationToken ct = default,
+        Guid? roleId = null,
+        Guid? organizationUnitId = null,
+        string userName = null,
+        string phoneNumber = null,
+        string emailAddress = null,
+        string name = null,
+        string surname = null,
+        bool? isLockedOut = null,
+        bool? notActive = null,
+        bool? emailConfirmed = null,
+        bool? isExternal = null,
+        DateTime? maxCreationTime = null,
+        DateTime? minCreationTime = null,
+        DateTime? maxModifitionTime = null,
+        DateTime? minModifitionTime = null);
+
+    public virtual Task<List<IdentityRole>> GetRolesAsync(Guid id, bool includeDetails = false, CancellationToken ct = default);
+    public virtual Task<long> GetCountAsync(/* same filter set as GetListAsync */);
+    public virtual Task<List<OrganizationUnit>> GetOrganizationUnitsAsync(Guid id, bool includeDetails = false, CancellationToken ct = default);
+    public virtual Task<List<IdentityUser>> GetUsersInOrganizationUnitAsync(Guid organizationUnitId, CancellationToken ct = default);
+    public virtual Task<List<IdentityUser>> GetUsersInOrganizationsListAsync(List<Guid> organizationUnitIds, CancellationToken ct = default);
+    public virtual Task<List<IdentityUser>> GetUsersInOrganizationUnitWithChildrenAsync(string code, CancellationToken ct = default);
+    public virtual Task<IdentityUser> FindByTenantIdAndUserNameAsync(string userName, Guid? tenantId, bool includeDetails = true, CancellationToken ct = default);
+    public virtual Task<List<IdentityUser>> GetListByIdsAsync(IEnumerable<Guid> ids, bool includeDetails = false, CancellationToken ct = default);
+    public virtual Task UpdateRoleAsync(Guid sourceRoleId, Guid? targetRoleId, CancellationToken ct = default);
+    public virtual Task UpdateOrganizationAsync(Guid sourceOrganizationId, Guid? targetOrganizationId, CancellationToken ct = default);
+}
+```
+
+The `GetListAsync` / `GetCountAsync` overloads accept a battery of optional filters (role, OU, username, phone, email, name, surname, locked-out, not-active, email-confirmed, external, creation-time range, modification-time range). They translate to a single SQL query using `IdentityEfCoreQueryableExtensions` so the same predicate logic is shared between the user list page and the security log page.
+
+### Other EF Core repositories
+
+| Class | Implements |
+| --- | --- |
+| `EfCoreIdentityRoleRepository` | `IIdentityRoleRepository` |
+| `EfCoreIdentityClaimTypeRepository` | `IIDentityClaimTypeRepository` |
+| `EfCoreOrganizationUnitRepository` | `IOrganizationUnitRepository` |
+| `EfCoreIdentitySecurityLogRepository` | `IIdentitySecurityLogRepository` |
+| `EfCoreIdentityLinkUserRepository` | `IIdentityLinkUserRepository` |
+| `EfCoreIdentityUserDelegationRepository` | `IIdentityUserDelegationRepository` |
+| `EfCoreIdentitySessionRepository` | `IIdentitySessionRepository` |
+
+Each one constrains the generic context parameter to `IIdentityDbContext`, so swapping it in for your own DbContext is supported with zero code changes.
+
+## Migrating
+
+`IdentityDbContext` ships with an embedded **design-time DbContext factory** so `dotnet ef migrations add` works out of the box on the `Volo.Abp.Identity.EntityFrameworkCore.Tests` host. In a real application you put the Identity tables in *your* DbContext, generate migrations from there, and call `Database.EnsureCreatedAsync()` / `Database.MigrateAsync()` as usual.
+
+## Multi-tenancy
+
+All Identity aggregates that implement `IMultiTenant` (`IdentityUser`, `IdentityRole`, `OrganizationUnit`, `IdentitySession`, `IdentitySecurityLog`, …) are automatically filtered by the current tenant id through the ABP **data filter** infrastructure — `EfCoreRepository` applies `TenantId == CurrentTenant.Id` to every query. Use `IDataFilter.Disable<IMultiTenant>()` if you need a host-side admin query that sees across tenants.
+
+Continue to [MongoDB](./identity-mongodb.mdx) for the document-database counterpart, or back to [Domain](./identity-domain.mdx) for the aggregates these repositories return.

@@ -1,0 +1,398 @@
+---
+title: "Volo Abp Users Module Reference"
+sidebarTitle: "Users Module"
+description: "Reference for Volo.Abp.Users — the IUser bridge, IUserLookupService base class, IExternalUserLookupServiceProvider, and the user-mirror pattern used by CMS and Blogging."
+---
+
+The **`Volo.Abp.Users`** module is the **glue** between ABP modules that need to remember *who* did something (CMS Kit comments, blog posts, ratings, blogging authors, …) and the host application's actual identity provider (Identity Server, OpenIddict, Azure AD, or any external system).
+
+Unlike the *Identity* module — which owns the password database — `Volo.Abp.Users` owns **only**:
+
+* `IUser` — the abstract contract every "user mirror" implements.
+* `IUserRepository<TUser>` — query API for those mirrors.
+* `IUserLookupService<TUser>` — the *get-or-import* flow that turns an external user id into a local mirror row.
+* `IExternalUserLookupServiceProvider` — the contract the host implements to expose its real user store to ABP modules.
+* `IUserData` / `UserData` / `UserEto` — POCOs the framework passes around.
+* `IRoleData` / `RoleData` — same for roles.
+
+Modules like `Volo.CmsKit` create a small `CmsUser` aggregate that implements `IUser` so they can join blog posts / comments / ratings to local rows, then rely on this module's base classes to keep those mirrors in sync with the source. See [CMS Kit Domain — `CmsUser` bridge](./cms-kit-domain.mdx#cmsuser-bridge).
+
+## Package layout
+
+| Package | Purpose |
+| --- | --- |
+| `Volo.Abp.Users.Abstractions` | `IUserData`, `UserData`, `UserEto`, `UserPasswordChangeRequestedEto`, `IRoleData`, `RoleData`, `IExternalUserLookupServiceProvider`. No dependency on DDD. |
+| `Volo.Abp.Users.Domain.Shared` | `AbpUserConsts` (default max lengths). |
+| `Volo.Abp.Users.Domain` | `IUser`, `IUserRepository<TUser>`, `IUserLookupService<TUser>`, `UserLookupService<TUser, TUserRepository>` base class, `IUpdateUserData`. |
+| `Volo.Abp.Users.EntityFrameworkCore` | `EfCoreUserRepositoryBase<TDbContext, TUser>`, `ConfigureAbpUser` model-builder extension. |
+| `Volo.Abp.Users.MongoDB` | `MongoUserRepositoryBase<TDbContext, TUser>`. |
+
+```csharp
+[DependsOn(typeof(AbpMultiTenancyModule), typeof(AbpEventBusModule))]
+public class AbpUsersAbstractionModule : AbpModule { }
+
+[DependsOn(typeof(AbpUsersDomainSharedModule),
+           typeof(AbpUsersAbstractionModule),
+           typeof(AbpDddDomainModule))]
+public class AbpUsersDomainModule : AbpModule { }
+
+[DependsOn(typeof(AbpUsersDomainModule), typeof(AbpEntityFrameworkCoreModule))]
+public class AbpUsersEntityFrameworkCoreModule : AbpModule { }
+
+[DependsOn(typeof(AbpUsersDomainModule), typeof(AbpMongoDbModule))]
+public class AbpUsersMongoDbModule : AbpModule { }
+```
+
+The `Abstractions` module deliberately depends only on the EventBus and Multi-Tenancy modules — it can be referenced from layers (Application.Contracts, HttpApi.Client) that should not pull DDD.
+
+## Core contracts
+
+### IUserData
+
+`IUserData` is the **value-object** view of a user — what flows over `UserEto` events and through `IExternalUserLookupServiceProvider`. Both the framework and modules code against this interface:
+
+```csharp
+public interface IUserData : IHasExtraProperties
+{
+    Guid    Id           { get; }
+    Guid?   TenantId     { get; }
+    string  UserName     { get; }
+    string  Name         { get; }
+    string  Surname      { get; }
+    bool    IsActive     { get; }
+    [CanBeNull] string Email { get; }
+    bool    EmailConfirmed { get; }
+    [CanBeNull] string PhoneNumber { get; }
+    bool    PhoneNumberConfirmed { get; }
+}
+```
+
+`UserData` is a plain DTO implementation; `UserEto` is the same shape decorated with `[EventName("Volo.Abp.Users.User")]` so it ships over `IDistributedEventBus`:
+
+```csharp
+[EventName("Volo.Abp.Users.User")]
+public class UserEto : IUserData, IMultiTenant { /* same properties */ }
+```
+
+`UserPasswordChangeRequestedEto` (`Volo.Abp.Users.UserPasswordChangeRequested`) is a companion event that the Identity module raises when an admin requests a password reset.
+
+### IUser
+
+`IUser` is the **entity** view — the contract every "user mirror" aggregate implements:
+
+```csharp
+public interface IUser : IAggregateRoot<Guid>, IMultiTenant, IHasExtraProperties
+{
+    string UserName { get; }
+    [CanBeNull] string Email { get; }
+    [CanBeNull] string Name  { get; }
+    [CanBeNull] string Surname { get; }
+    bool IsActive { get; }
+    bool EmailConfirmed { get; }
+    [CanBeNull] string PhoneNumber { get; }
+    bool PhoneNumberConfirmed { get; }
+}
+```
+
+`AbpUserExtensions.ToAbpUserData(this IUser user)` flips an `IUser` aggregate into a `UserData` value-object — useful when publishing entity changes to the event bus.
+
+### IUpdateUserData
+
+The contract mirror entities implement so the lookup pipeline can re-sync them when the source changes:
+
+```csharp
+public interface IUpdateUserData
+{
+    bool Update([NotNull] IUserData user);
+}
+```
+
+The implementation typically compares each field and returns `true` if anything changed. `CmsUser.Update` is the textbook example — see [CMS Kit Domain](./cms-kit-domain.mdx#cmsuser-bridge).
+
+## IUserRepository&lt;TUser&gt;
+
+`IUserRepository<TUser>` is the generic `IBasicRepository<TUser, Guid>` extension every mirror module specializes:
+
+```csharp
+public interface IUserRepository<TUser> : IBasicRepository<TUser, Guid>
+    where TUser : class, IUser, IAggregateRoot<Guid>
+{
+    Task<TUser> FindByUserNameAsync(string userName,
+        CancellationToken cancellationToken = default);
+
+    Task<List<TUser>> GetListAsync(IEnumerable<Guid> ids,
+        CancellationToken cancellationToken = default);
+
+    Task<List<TUser>> SearchAsync(string sorting = null,
+        int maxResultCount = int.MaxValue, int skipCount = 0,
+        string filter = null,
+        CancellationToken cancellationToken = default);
+
+    Task<long> GetCountAsync(string filter = null,
+        CancellationToken cancellationToken = default);
+}
+```
+
+### EF Core base class
+
+Modules that persist their user mirror with EF Core derive from `EfCoreUserRepositoryBase<TDbContext, TUser>`:
+
+```csharp
+public abstract class EfCoreUserRepositoryBase<TDbContext, TUser>
+    : EfCoreRepository<TDbContext, TUser, Guid>, IUserRepository<TUser>
+    where TDbContext : IEfCoreDbContext
+    where TUser : class, IUser
+{
+    public async Task<TUser> FindByUserNameAsync(string userName,
+        CancellationToken cancellationToken = default)
+        => await (await GetDbSetAsync())
+            .OrderBy(x => x.Id)
+            .FirstOrDefaultAsync(u => u.UserName == userName,
+                GetCancellationToken(cancellationToken));
+
+    public async Task<List<TUser>> SearchAsync(string sorting = null,
+        int maxResultCount = int.MaxValue, int skipCount = 0,
+        string filter = null, CancellationToken cancellationToken = default)
+        => await (await GetDbSetAsync())
+            .WhereIf(!filter.IsNullOrWhiteSpace(),
+                u => u.UserName.Contains(filter) ||
+                     (u.Email != null && u.Email.Contains(filter)) ||
+                     (u.Name != null && u.Name.Contains(filter)) ||
+                     (u.Surname != null && u.Surname.Contains(filter)))
+            .OrderBy(sorting.IsNullOrEmpty() ? nameof(IUser.UserName) : sorting)
+            .PageBy(skipCount, maxResultCount)
+            .ToListAsync(GetCancellationToken(cancellationToken));
+}
+```
+
+So CMS Kit only needs:
+
+```csharp
+public class EfCoreCmsUserRepository
+    : EfCoreUserRepositoryBase<ICmsKitDbContext, CmsUser>, ICmsUserRepository
+{
+    public EfCoreCmsUserRepository(IDbContextProvider<ICmsKitDbContext> p) : base(p) { }
+}
+```
+
+### MongoDB base class
+
+`MongoUserRepositoryBase<TDbContext, TUser>` has the same surface against `IMongoQueryable<TUser>` — `FindByUserNameAsync`, `GetListAsync(ids)`, `SearchAsync`, `GetCountAsync`. The same lookup logic just translated to the Mongo LINQ provider.
+
+### Model-builder extension
+
+`AbpUsersDbContextModelCreatingExtensions.ConfigureAbpUser<TUser>` configures column types and lengths consistently across every mirror module:
+
+```csharp
+public static void ConfigureAbpUser<TUser>(this EntityTypeBuilder<TUser> b)
+    where TUser : class, IUser
+{
+    b.Property(u => u.TenantId).HasColumnName(nameof(IUser.TenantId));
+    b.Property(u => u.UserName).IsRequired()
+        .HasMaxLength(AbpUserConsts.MaxUserNameLength)
+        .HasColumnName(nameof(IUser.UserName));
+    b.Property(u => u.Email).IsRequired()
+        .HasMaxLength(AbpUserConsts.MaxEmailLength)
+        .HasColumnName(nameof(IUser.Email));
+    b.Property(u => u.Name)
+        .HasMaxLength(AbpUserConsts.MaxNameLength)
+        .HasColumnName(nameof(IUser.Name));
+    b.Property(u => u.Surname)
+        .HasMaxLength(AbpUserConsts.MaxSurnameLength)
+        .HasColumnName(nameof(IUser.Surname));
+    b.Property(u => u.EmailConfirmed).HasDefaultValue(false)
+        .HasColumnName(nameof(IUser.EmailConfirmed));
+    b.Property(u => u.PhoneNumber)
+        .HasMaxLength(AbpUserConsts.MaxPhoneNumberLength)
+        .HasColumnName(nameof(IUser.PhoneNumber));
+    b.Property(u => u.PhoneNumberConfirmed).HasDefaultValue(false)
+        .HasColumnName(nameof(IUser.PhoneNumberConfirmed));
+    b.Property(u => u.IsActive)
+        .HasColumnName(nameof(IUser.IsActive));
+}
+```
+
+| `AbpUserConsts` constant | Default |
+| --- | --- |
+| `MaxUserNameLength` | 256 |
+| `MaxNameLength`     | 64 |
+| `MaxSurnameLength`  | 64 |
+| `MaxEmailLength`    | 256 |
+| `MaxPhoneNumberLength` | 16 |
+
+Both [CMS Kit EF Core mapping](./cms-kit-ef-core.mdx) and the Identity module call `ConfigureAbpUser` so column types are always identical — meaning a value-object copy between modules never truncates.
+
+## IUserLookupService&lt;TUser&gt; — the get-or-import flow
+
+`IUserLookupService<TUser>` is the contract application services use whenever they need to *persist* a creator id and want the local mirror row to exist:
+
+```csharp
+public interface IUserLookupService<TUser> where TUser : class, IUser
+{
+    Task<TUser> FindByIdAsync(Guid id, CancellationToken cancellationToken = default);
+    Task<TUser> FindByUserNameAsync(string userName, CancellationToken cancellationToken = default);
+    Task<List<IUserData>> SearchAsync(string sorting = null, string filter = null,
+        int maxResultCount = int.MaxValue, int skipCount = 0,
+        CancellationToken cancellationToken = default);
+    Task<long> GetCountAsync(string filter = null,
+        CancellationToken cancellationToken = default);
+}
+```
+
+`UserLookupServiceExtensions` adds throw-on-null overloads — `GetByIdAsync`, `GetByUserNameAsync` — that translate a missing row into an `EntityNotFoundException`.
+
+### UserLookupService&lt;TUser, TUserRepository&gt;
+
+The shared implementation lives in `UserLookupService<TUser, TUserRepository>` — registered as `ITransientDependency`. CMS Kit's `CmsUserLookupService` derives from it without overriding anything:
+
+```csharp
+public class CmsUserLookupService :
+    UserLookupService<CmsUser, ICmsUserRepository>, ICmsUserLookupService
+{
+    public CmsUserLookupService(ICmsUserRepository userRepository,
+        IUnitOfWorkManager unitOfWorkManager) : base(userRepository, unitOfWorkManager) { }
+
+    protected override CmsUser CreateUser(IUserData externalUser)
+        => new CmsUser(externalUser);
+}
+```
+
+`FindByIdAsync` implements the **get-or-import-or-update** flow:
+
+```csharp
+public async Task<TUser> FindByIdAsync(Guid id, CancellationToken cancellationToken = default)
+{
+    var localUser = await _userRepository.FindAsync(id, cancellationToken: cancellationToken);
+
+    if (ExternalUserLookupServiceProvider == null) return localUser;
+    if (SkipExternalLookupIfLocalUserExists && localUser != null) return localUser;
+
+    IUserData externalUser;
+    try
+    {
+        externalUser = await ExternalUserLookupServiceProvider
+            .FindByIdAsync(id, cancellationToken);
+
+        if (externalUser == null)
+        {
+            if (localUser != null)
+                await WithNewUowAsync(() => _userRepository.DeleteAsync(
+                    localUser, cancellationToken: cancellationToken));
+            return null;
+        }
+    }
+    catch (Exception ex)
+    {
+        Logger.LogException(ex);
+        return localUser;
+    }
+
+    if (localUser == null)
+    {
+        await WithNewUowAsync(() => _userRepository.InsertAsync(
+            CreateUser(externalUser), cancellationToken: cancellationToken));
+        return await _userRepository.FindAsync(id, cancellationToken: cancellationToken);
+    }
+
+    if (localUser is IUpdateUserData &&
+        ((IUpdateUserData)localUser).Update(externalUser))
+    {
+        await WithNewUowAsync(() => _userRepository.UpdateAsync(
+            localUser, cancellationToken: cancellationToken));
+    }
+    return await _userRepository.FindAsync(externalUser.Id, cancellationToken: cancellationToken);
+}
+```
+
+Key properties of this flow:
+
+| Decision | Why |
+| --- | --- |
+| **Local row first** — if `SkipExternalLookupIfLocalUserExists` is true (the default) the external lookup is bypassed when the local mirror exists, keeping CMS reads fast. |
+| **External returns null** — the local row is **deleted** in a fresh unit of work. Today the comment in the source even questions whether soft-deactivation would be better. |
+| **External throws** — logged, local row is returned (fail-soft so the docs site does not 500 because the identity store is offline). |
+| **External returns data** — if local is missing it is `InsertAsync`ed via `CreateUser(externalUser)`. If local exists and implements `IUpdateUserData`, the diff-and-update path runs. |
+| **Separate unit of work** — every mutation happens inside `using (var uow = _unitOfWorkManager.Begin(requiresNew: true))` so a transient failure in the caller's UoW does not roll back the imported user. |
+
+`SearchAsync` and `GetCountAsync` short-circuit to the external provider when one is configured; otherwise they query the local mirror. This is what lets the CMS Kit admin UI search across the host's full user directory even when only a few users have ever commented.
+
+## IExternalUserLookupServiceProvider — the host's contract
+
+The host application provides the bridge to its identity store by implementing `IExternalUserLookupServiceProvider`:
+
+```csharp
+public interface IExternalUserLookupServiceProvider
+{
+    Task<IUserData> FindByIdAsync(Guid id, CancellationToken cancellationToken = default);
+    Task<IUserData> FindByUserNameAsync(string userName,
+        CancellationToken cancellationToken = default);
+
+    Task<List<IUserData>> SearchAsync(string sorting = null, string filter = null,
+        int maxResultCount = int.MaxValue, int skipCount = 0,
+        CancellationToken cancellationToken = default);
+
+    Task<long> GetCountAsync(string filter = null,
+        CancellationToken cancellationToken = default);
+}
+```
+
+The ABP Identity module ships an `IdentityUserExternalLookupServiceProvider` that maps `IdentityUser` to `UserData`; an Azure AD host might instead implement this against Microsoft Graph. Registration is normal DI — `services.AddSingleton<IExternalUserLookupServiceProvider, MyProvider>()` — and `UserLookupService` will pick it up automatically because the property is wired through ABP's property injection (`public IExternalUserLookupServiceProvider ExternalUserLookupServiceProvider { get; set; }`).
+
+If no provider is registered the lookup service is a thin wrapper around the local mirror's `IUserRepository<TUser>` and never tries to import anything.
+
+## ICurrentUser bridge
+
+The `ICurrentUser` abstraction (defined in `Volo.Abp.Security`) is what CMS Kit, Docs, Blogging and every other module actually call from inside an HTTP request:
+
+```csharp
+[Authorize]
+public virtual async Task<RatingDto> CreateAsync(string entityType, string entityId,
+    CreateUpdateRatingInput input)
+{
+    var userId = CurrentUser.GetId();                                     // ← ICurrentUser
+    var user   = await CmsUserLookupService.GetByIdAsync(userId);          // ← IUserLookupService
+    var rating = await RatingManager.SetStarAsync(user, entityType, entityId, input.StarCount);
+    return ObjectMapper.Map<Rating, RatingDto>(rating);
+}
+```
+
+The pattern is always the same:
+
+1. `ICurrentUser.GetId()` returns the **claim** identifier from the JWT / cookie.
+2. `IUserLookupService<TUser>.GetByIdAsync(id)` resolves it to a **local mirror row**, importing on first use through `IExternalUserLookupServiceProvider`.
+3. The domain manager runs with a real entity reference.
+
+This is what allows CMS Kit to store `BlogPost.AuthorId` and `Comment.CreatorId` as plain `Guid` foreign keys to its own `CmsUser` table — the moment a previously-unseen user submits a comment, the lookup pipeline materializes the row and the foreign key is valid immediately.
+
+## IRoleData
+
+`IRoleData` / `RoleData` are the analog of `IUserData` for roles — used by modules that need to mirror the host's roles (Permission Management can authorize against a role name without owning the role table):
+
+```csharp
+public interface IRoleData : IHasExtraProperties
+{
+    Guid    Id        { get; }
+    Guid?   TenantId  { get; }
+    string  Name      { get; }
+    bool    IsDefault { get; }
+    bool    IsStatic  { get; }
+    bool    IsPublic  { get; }
+}
+```
+
+There is no `IRoleLookupService` because role mirrors are typically populated by event handlers subscribed to `EntityChangedEto<RoleEto>` rather than lazy lookup.
+
+## Concrete users of this pattern
+
+| Module | Mirror aggregate | Repository | Lookup service |
+| --- | --- | --- | --- |
+| `Volo.CmsKit` | `CmsUser` | `ICmsUserRepository : IUserRepository<CmsUser>` | `ICmsUserLookupService` — see [CMS Kit Domain](./cms-kit-domain.mdx#cmsuser-bridge) |
+| `Volo.Blogging` | `BlogUser` | `IBloggingUserRepository : IUserRepository<BlogUser>` | `IBloggingUserLookupService` |
+| `Volo.Docs` (admin auditing) | — | reuses Identity's repository | direct |
+| Identity (provider role) | `IdentityUser` | `IIdentityUserRepository` | `IdentityUserExternalLookupServiceProvider` |
+
+## See also
+
+* [CMS Kit Domain — `CmsUser` bridge](./cms-kit-domain.mdx#cmsuser-bridge) — the canonical consumer of this pattern.
+* [Identity module](../identity/overview.mdx) — the most common provider implementation of `IExternalUserLookupServiceProvider`.
+* [Distributed event bus](../../framework/architecture/event-bus/distributed-event-bus.mdx) — how `UserEto` events drive eventual consistency of mirror rows.

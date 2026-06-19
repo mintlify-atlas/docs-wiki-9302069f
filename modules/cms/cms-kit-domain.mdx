@@ -1,0 +1,424 @@
+---
+title: "CMS Kit Domain Layer Reference"
+sidebarTitle: "CMS Domain"
+description: "Reference for Volo.CmsKit.Domain — aggregate roots, managers, and repository contracts for pages, blogs, comments, tags, ratings, reactions, menus, and media."
+---
+
+The **`Volo.CmsKit.Domain`** package ships the **administration-side aggregates and domain services** that power the ABP CMS Kit module. It owns the entities every CMS feature is built around — pages, blogs, blog posts, comments, tags, ratings, reactions, marked items, media descriptors, menu items and global resources — together with [`DomainService`](../../framework/architecture/ddd/domain-services.mdx) managers (`PageManager`, `BlogPostManager`, `CommentManager`, …) that enforce slug uniqueness, blog ownership, comment threading and reaction rules.
+
+It depends on [`Volo.Abp.Ddd.Domain`](../../framework/architecture/ddd/index.mdx), [`Volo.Abp.Users.Domain`](./users-module.mdx), [`Volo.Abp.BlobStoring`](../../framework/infrastructure/blob-storing/index.mdx) and [`Volo.Abp.SettingManagement.Domain`](../setting-management/overview.mdx). The companion **`Volo.CmsKit.Domain.Shared`** package contributes constants (`*Consts`), enums (`PageStatus`, `BlogPostStatus`, `CommentApproveState`), the localization resource and the [Global Feature](../../framework/infrastructure/global-features.mdx) flags (`PagesFeature`, `BlogsFeature`, `CommentsFeature`, `RatingsFeature`, `ReactionsFeature`, `TagsFeature`, `MenusFeature`, `MarkedItemsFeature`, `MediaFeature`, `GlobalResourcesFeature`, `CmsUserFeature`) that every other CMS Kit layer toggles on.
+
+<Info>
+This module is shared by **both** the admin-facing application layer ([`Volo.CmsKit.Admin.Application`](./cms-kit-application.mdx)) and the storefront-facing [`Volo.CmsKit.Public.Application`](./cms-kit-public-application.mdx). There is no separate "public" domain assembly — the public application services consume the same `Volo.CmsKit.Domain` aggregates.
+</Info>
+
+## Package layout
+
+| Package | Purpose |
+| --- | --- |
+| `Volo.CmsKit.Domain.Shared` | Constants, enums (`PageStatus`, `BlogPostStatus`, `CommentApproveState`), `CmsKitResource` localization, global feature definitions. |
+| `Volo.CmsKit.Domain` | Aggregate roots, domain services, repository interfaces, `CmsKitDomainModule`. |
+| `Volo.CmsKit.EntityFrameworkCore` | EF Core mapping and `IBasicRepository` implementations — see [`CMS EF Core`](./cms-kit-ef-core.mdx). |
+| `Volo.CmsKit.MongoDB` | MongoDB collection mapping and repositories — see [`CMS MongoDB`](./cms-kit-mongodb.mdx). |
+
+## Module wiring
+
+`CmsKitDomainModule` depends on `CmsKitDomainSharedModule`, `AbpUsersDomainModule`, `AbpDddDomainModule`, `AbpBlobStoringModule` and `AbpSettingManagementDomainModule`. During `ConfigureServices` it inspects `GlobalFeatureManager.Instance` and registers default reaction, rating and marked-item definitions for the entities that ship enabled:
+
+```csharp
+[DependsOn(
+    typeof(CmsKitDomainSharedModule),
+    typeof(AbpUsersDomainModule),
+    typeof(AbpDddDomainModule),
+    typeof(AbpBlobStoringModule),
+    typeof(AbpSettingManagementDomainModule)
+)]
+public class CmsKitDomainModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        if (GlobalFeatureManager.Instance.IsEnabled<ReactionsFeature>())
+        {
+            Configure<CmsKitReactionOptions>(options =>
+            {
+                if (GlobalFeatureManager.Instance.IsEnabled<BlogsFeature>())
+                {
+                    options.EntityTypes.Add(
+                        new ReactionEntityTypeDefinition(
+                            BlogPostConsts.EntityType,
+                            reactions: new[]
+                            {
+                                new ReactionDefinition(StandardReactions.Smile),
+                                new ReactionDefinition(StandardReactions.ThumbsUp),
+                                new ReactionDefinition(StandardReactions.ThumbsDown),
+                                new ReactionDefinition(StandardReactions.Heart),
+                                new ReactionDefinition(StandardReactions.Rocket),
+                            }));
+                }
+                // …
+            });
+        }
+    }
+}
+```
+
+`PostConfigureServices` then calls `ModuleExtensionConfigurationHelper.ApplyEntityConfigurationToEntity(...)` for every aggregate that participates in the [Object Extension System](../../framework/infrastructure/object-extension-system.mdx) — `Blog`, `BlogPost`, `BlogFeature`, `MediaDescriptor`, `Page`, `Tag`, `Comment`, `MenuItem`, `CmsUser` — so consumers can extend them via the standard `ObjectExtensionManager.Instance.Modules()` API.
+
+## Aggregate roots
+
+Every aggregate inherits from one of the ABP audited base types (`BasicAggregateRoot<Guid>`, `AuditedAggregateRoot<Guid>` or `FullAuditedAggregateRoot<Guid>`) and implements `IMultiTenant`. Most also implement `IHasEntityVersion` so the EF Core mapping enables optimistic concurrency.
+
+| Aggregate | Base | Key fields | Notes |
+| --- | --- | --- | --- |
+| `Page` | `FullAuditedAggregateRoot<Guid>` | `Title`, `Slug`, `Content`, `Script`, `Style`, `LayoutName`, `Status`, `IsHomePage` | `IHasEntityVersion`; status is `Draft` / `Publish`; home-page uniqueness enforced by `PageManager`. |
+| `Blog` | `FullAuditedAggregateRoot<Guid>` | `Name`, `Slug` | Slug normalized by `SlugNormalizer`; uniqueness enforced by `BlogManager`. |
+| `BlogPost` | `FullAuditedAggregateRoot<Guid>` | `BlogId`, `Title`, `Slug`, `ShortDescription`, `Content`, `CoverImageMediaId`, `AuthorId`, `Status` | `IHasEntityVersion`; status `Draft` / `Published` / `WaitingForReview`; navigates to `CmsUser Author`. |
+| `BlogFeature` | `AuditedEntity` | `BlogId`, `FeatureName`, `IsEnabled` | Per-blog feature flag managed by `BlogFeatureManager`. |
+| `Comment` | `AggregateRoot<Guid>` | `EntityType`, `EntityId`, `Text`, `RepliedCommentId`, `Url`, `IdempotencyToken`, `IsApproved` | Self-references for threads; `Approve()` / `Reject()` / `WaitForApproval()`. |
+| `Tag` | `FullAuditedAggregateRoot<Guid>` | `EntityType`, `Name` | Created per entity type via `TagManager`. |
+| `EntityTag` | `Entity` (composite key) | `TagId`, `EntityId` | Many-to-many link table managed by `EntityTagManager`. |
+| `Rating` | `BasicAggregateRoot<Guid>` | `EntityType`, `EntityId`, `StarCount` (1-5) | `RatingManager` enforces one rating per user per entity. |
+| `UserReaction` | `BasicAggregateRoot<Guid>` | `EntityType`, `EntityId`, `ReactionName`, `CreatorId` | Drives 👍 / ❤ / 🚀 style reaction summaries. |
+| `MediaDescriptor` | `FullAuditedAggregateRoot<Guid>` | `EntityType`, `Name`, `MimeType`, `Size` | Metadata row; binary stored via `IBlobContainer<MediaContainer>`. |
+| `MenuItem` | `AuditedAggregateRoot<Guid>` | `ParentId`, `DisplayName`, `Url`, `Icon`, `Order`, `Target`, `PageId`, `RequiredPermissionName` | Tree of menu items with optional link to a `Page`. |
+| `GlobalResource` | `AuditedAggregateRoot<Guid>` | `Name`, `Value` | Site-wide JavaScript / CSS / arbitrary text snippets. |
+| `UserMarkedItem` | `BasicAggregateRoot<Guid>` | `EntityType`, `EntityId`, `CreatorId` | Drives "favorite" / "bookmark" style toggles. |
+| `CmsUser` | `AggregateRoot<Guid>` | `UserName`, `Email`, `Name`, `Surname`, `IsActive`, … | Local mirror of the host's identity user — see [Users module](./users-module.mdx). |
+
+### Page
+
+```csharp
+public class Page : FullAuditedAggregateRoot<Guid>, IMultiTenant, IHasEntityVersion
+{
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual string Title { get; protected set; }
+    public virtual string Slug { get; protected set; }
+    public virtual string Content { get; protected set; }
+    public virtual string Script { get; protected set; }
+    public virtual string Style { get; protected set; }
+    public virtual bool IsHomePage { get; protected set; }
+    public virtual int EntityVersion { get; protected set; }
+    public virtual string LayoutName { get; protected set; }
+    public virtual PageStatus Status { get; protected set; }
+
+    internal Page(Guid id, [NotNull] string title, [NotNull] string slug,
+        string content = null, string script = null, string style = null,
+        string layoutName = null, Guid? tenantId = null,
+        PageStatus status = PageStatus.Draft) : base(id) { /* … */ }
+
+    public virtual void SetTitle(string title) =>
+        Title = Check.NotNullOrEmpty(title, nameof(title), PageConsts.MaxTitleLength);
+
+    internal virtual void SetSlug(string slug) =>
+        Slug = SlugNormalizer.Normalize(
+            Check.NotNullOrEmpty(slug, nameof(slug), PageConsts.MaxSlugLength));
+
+    public virtual void SetStatus(PageStatus status) => Status = status;
+}
+```
+
+The constructor is `internal` — pages must be created through `PageManager.CreateAsync`. `SetSlug` is also internal so slug changes must go through `PageManager.SetSlugAsync`, which checks for uniqueness via `IPageRepository.ExistsAsync` and throws `PageSlugAlreadyExistsException` on collision.
+
+### BlogPost
+
+```csharp
+public class BlogPost : FullAuditedAggregateRoot<Guid>, IMultiTenant, IHasEntityVersion
+{
+    public virtual Guid BlogId { get; protected set; }
+    public virtual string Title { get; protected set; }
+    public virtual string Slug { get; protected set; }
+    public virtual string ShortDescription { get; protected set; }
+    public virtual string Content { get; protected set; }
+    public Guid? CoverImageMediaId { get; set; }
+    public Guid AuthorId { get; set; }
+    public virtual CmsUser Author { get; set; }
+    public virtual BlogPostStatus Status { get; set; }
+    public virtual int EntityVersion { get; protected set; }
+
+    public virtual void SetDraft()             => Status = BlogPostStatus.Draft;
+    public virtual void SetPublished()         => Status = BlogPostStatus.Published;
+    public virtual void SetWaitingForReview()  => Status = BlogPostStatus.WaitingForReview;
+}
+```
+
+`BlogPostManager.CreateAsync` requires the caller to pass a `CmsUser author` and resolves the parent `Blog`. It calls `SlugExistsAsync(blogId, slug)` and throws `BlogPostSlugAlreadyExistException` on duplicate slugs within the same blog.
+
+### Comment
+
+```csharp
+public class Comment : AggregateRoot<Guid>, IHasCreationTime, IMustHaveCreator, IMultiTenant
+{
+    public virtual string EntityType { get; protected set; }
+    public virtual string EntityId { get; protected set; }
+    public virtual string Text { get; protected set; }
+    public virtual Guid? RepliedCommentId { get; protected set; }
+    public virtual string Url { get; set; }
+    public virtual string IdempotencyToken { get; set; }
+    public virtual bool? IsApproved { get; private set; }
+
+    public virtual Comment Approve()         { IsApproved = true;  return this; }
+    public virtual Comment Reject()          { IsApproved = false; return this; }
+    public virtual Comment WaitForApproval() { IsApproved = null;  return this; }
+}
+```
+
+`IsApproved` is a nullable `bool`: `null` means **waiting for moderation**, `true` is **approved**, `false` is **rejected**. The `CommentApproveState` flags enum lets callers query by combinations (`Approved | Waiting`). `RepliedCommentId` forms the reply tree.
+
+### Tag and EntityTag
+
+```csharp
+public class Tag : FullAuditedAggregateRoot<Guid>, IMultiTenant
+{
+    public virtual string EntityType { get; protected set; }
+    public virtual string Name { get; protected set; }
+}
+
+public class EntityTag : Entity, IMultiTenant
+{
+    public virtual Guid TagId { get; set; }
+    public virtual string EntityId { get; set; }
+
+    public override object[] GetKeys() => new object[] { TagId, EntityId };
+}
+```
+
+Tags are *scoped* by `EntityType` — the same name may exist for a blog post and a page without collision. Linking to a tagged entity is done through `EntityTag`, whose composite key prevents the same tag from being applied twice to the same entity.
+
+### Rating, UserReaction, UserMarkedItem
+
+These three "interaction" aggregates share the same `EntityType` + `EntityId` + `CreatorId` shape:
+
+```csharp
+public class Rating : BasicAggregateRoot<Guid>, IHasCreationTime, IMustHaveCreator
+{
+    public virtual string EntityType { get; protected set; }
+    public virtual string EntityId { get; protected set; }
+    public virtual short StarCount { get; protected set; }
+    public virtual Guid CreatorId { get; set; }
+
+    public virtual void SetStarCount(short starCount)
+    {
+        if (starCount <= RatingConsts.MaxStarCount && starCount >= RatingConsts.MinStarCount)
+            StarCount = starCount;
+        else
+            throw new ArgumentOutOfRangeException(
+                $"Choosen star must between {RatingConsts.MinStarCount} and {RatingConsts.MaxStarCount}");
+    }
+}
+
+public class UserReaction : BasicAggregateRoot<Guid>, IHasCreationTime, IMustHaveCreator, IMultiTenant
+{
+    public virtual string EntityType  { get; protected set; }
+    public virtual string EntityId    { get; protected set; }
+    public virtual string ReactionName{ get; protected set; }
+    public virtual Guid   CreatorId   { get; set; }
+}
+
+public class UserMarkedItem : BasicAggregateRoot<Guid>, IHasCreationTime, IMustHaveCreator, IMultiTenant
+{
+    public virtual string EntityId   { get; protected set; }
+    public virtual string EntityType { get; protected set; }
+    public virtual Guid   CreatorId  { get; set; }
+}
+```
+
+All three are checked against entity-type *definition stores* (`IRatingEntityTypeDefinitionStore`, `IReactionDefinitionStore`, `IMarkedItemDefinitionStore`) — calling `Rate / React / Mark` on a non-registered entity type throws `EntityCantHaveRatingException`, `EntityCantHaveReactionException` or `EntityCannotBeMarkedException` respectively.
+
+### MediaDescriptor
+
+```csharp
+public class MediaDescriptor : FullAuditedAggregateRoot<Guid>, IMultiTenant
+{
+    public virtual string EntityType { get; protected set; }
+    public virtual string Name { get; protected set; }
+    public virtual string MimeType { get; protected set; }
+    public virtual long Size { get; protected set; }
+
+    public void SetName(string name)
+    {
+        if (!MediaDescriptorChecks.IsValidMediaFileName(name))
+            throw new InvalidMediaDescriptorNameException(name);
+        Name = name;
+    }
+}
+```
+
+`MediaDescriptor` stores *metadata only*. The actual file bytes are written to an `IBlobContainer<MediaContainer>` (the BLOB Storing container `MediaContainer` is declared in this package) so any [BLOB provider](../../framework/infrastructure/blob-storing/index.mdx) — filesystem, database, Azure, S3 — can back the CMS Kit.
+
+### MenuItem
+
+```csharp
+public class MenuItem : AuditedAggregateRoot<Guid>, IMultiTenant
+{
+    /// <summary>Parent menu item id; null = root.</summary>
+    public virtual Guid? ParentId { get; set; }
+    public virtual string DisplayName { get; protected set; }
+    public virtual bool IsActive { get; set; }
+    public virtual string Url { get; protected set; }
+    public virtual string Icon { get; set; }
+    public virtual int Order { get; set; }
+    public virtual string Target { get; set; }
+    public virtual string ElementId { get; set; }
+    public virtual string CssClass { get; set; }
+    public virtual Guid? PageId { get; protected set; }
+    public virtual string RequiredPermissionName { get; set; }
+}
+```
+
+`PageChangedHandler` listens for `Page` change events and re-syncs `MenuItem.Url` if the menu item points to a CMS Page whose slug changed.
+
+### GlobalResource
+
+```csharp
+public class GlobalResource : AuditedAggregateRoot<Guid>, IMultiTenant
+{
+    public virtual string Name  { get; private set; }
+    public virtual string Value { get; private set; }
+
+    public virtual void SetValue(string value)
+    {
+        Check.Length(value, nameof(value), GlobalResourceConsts.MaxValueLength);
+        Value = value;
+    }
+}
+```
+
+`GlobalResourceManager` is the only way to upsert resources; the public `<GlobalResourcesScript>` and `<GlobalResourcesStyle>` view components inject the rendered `Value` into the layout.
+
+## Domain services (managers)
+
+Each aggregate has a matching `DomainService` that owns invariants the entity itself cannot enforce alone:
+
+| Manager | Responsibility |
+| --- | --- |
+| `PageManager` | Creates pages, enforces slug uniqueness, manages the single home-page invariant. |
+| `BlogManager` | Creates blogs, enforces slug uniqueness via `BlogSlugAlreadyExistException`. |
+| `BlogPostManager` | Creates / re-slugs blog posts, validates author and parent blog. |
+| `BlogFeatureManager` | Applies per-blog feature toggles using the default `IDefaultBlogFeatureProvider`. |
+| `CommentManager` | Builds reply chains, validates `EntityType` against `ICommentEntityTypeDefinitionStore`, sets/clears approval state. |
+| `TagManager` / `EntityTagManager` | Creates tags scoped by entity type and attaches/detaches them to entities. |
+| `RatingManager` | Upserts a single rating per (user, entity, entity-type) pair and computes aggregate star counts. |
+| `ReactionManager` | Validates the requested reaction is allowed for the entity type and toggles it for the current user. |
+| `MarkedItemManager` | Toggles per-user marked items (favorites/bookmarks). |
+| `MediaDescriptorManager` | Validates `EntityType` against `IMediaDescriptorDefinitionStore` and creates descriptor rows. |
+| `MenuItemManager` | Maintains the menu tree and rewires items when a linked `Page` changes. |
+| `GlobalResourceManager` | Upserts `(Name, Value)` resource rows. |
+
+`PageManager.CreateAsync` is representative:
+
+```csharp
+public virtual async Task<Page> CreateAsync(
+    [NotNull] string title, [NotNull] string slug,
+    [CanBeNull] string content = null, [CanBeNull] string script = null,
+    [CanBeNull] string style = null, [CanBeNull] string layoutName = null,
+    PageStatus status = PageStatus.Draft)
+{
+    Check.NotNullOrEmpty(title, nameof(title));
+    Check.NotNullOrEmpty(slug, nameof(slug));
+
+    await CheckPageSlugAsync(slug);
+
+    return new Page(GuidGenerator.Create(), title, slug, content, script, style,
+                    layoutName, CurrentTenant.Id, status);
+}
+
+public virtual async Task SetHomePageAsync(Page page)
+{
+    var homePage = await GetHomePageAsync();
+    if (!page.IsHomePage)
+    {
+        if (homePage != null)
+        {
+            homePage.SetIsHomePage(false);
+            await PageRepository.UpdateAsync(homePage);
+        }
+        homePage = await PageRepository.GetAsync(page.Id);
+    }
+    homePage.SetIsHomePage(!page.IsHomePage);
+    await PageRepository.UpdateAsync(homePage);
+}
+```
+
+`GetHomePageAsync` further guards against corrupt state by throwing `BusinessException("There can be only one home page.")` if multiple `Page` rows have `IsHomePage = true`.
+
+## Repository contracts
+
+Every aggregate has an `I*Repository : IBasicRepository<TEntity, Guid>` interface that adds the query methods the [admin app services](./cms-kit-application.mdx) and [public app services](./cms-kit-public-application.mdx) consume. Implementations live in [`Volo.CmsKit.EntityFrameworkCore`](./cms-kit-ef-core.mdx) and [`Volo.CmsKit.MongoDB`](./cms-kit-mongodb.mdx).
+
+| Interface | Key methods |
+| --- | --- |
+| `IPageRepository` | `GetBySlugAsync`, `FindBySlugAsync`, `ExistsAsync(slug)`, `GetListAsync(filter, status, …)`, `GetListOfHomePagesAsync`, `FindTitleAsync(pageId)` |
+| `IBlogRepository` | `GetBySlugAsync`, `ExistsAsync(slug)`, `GetListAsync(filter, …)` |
+| `IBlogPostRepository` | `GetBySlugAsync(blogId, slug)`, `SlugExistsAsync`, `GetListAsync(filter, blogId, authorId, tagId, favoriteUserId, statusFilter, …)`, `GetAuthorsHasBlogPostsAsync`, `HasBlogPostWaitingForReviewAsync`, `DeleteByBlogIdAsync` |
+| `IBlogFeatureRepository` | `FindAsync(blogId, featureName)`, `GetListAsync(blogId)` |
+| `ICommentRepository` | `GetWithAuthorAsync`, `GetListWithAuthorsAsync(entityType, entityId, approveState)`, `GetListAsync(filter, entityType, repliedCommentId, …, commentApproveState)`, `DeleteWithRepliesAsync`, `ExistsAsync(idempotencyToken)`, `DeleteByEntityTypeAndIdAsync` |
+| `ITagRepository` | `GetAsync(entityType, name)`, `FindAsync(entityType, name)`, `AnyAsync(entityType, name)`, `GetAllRelatedTagsAsync(entityType, entityId)`, `GetPopularTagsAsync(entityType, maxCount)` |
+| `IEntityTagRepository` | `FindAsync(tagId, entityId)`, `GetManyAsync(entityType, entityId)` |
+| `IRatingRepository` | `GetAverageStarCountAsync`, `GetCurrentUserRatingAsync`, `GetGroupedStarCountsAsync` |
+| `IUserReactionRepository` | `GetSummariesAsync`, `FindAsync(userId, entityType, entityId, reactionName)`, `GetListForUserAsync` |
+| `IUserMarkedItemRepository` | `FindAsync(userId, entityType, entityId)`, `IsMarkedAsync` |
+| `IMediaDescriptorRepository` | `FindAsync(id)`, `GetByEntityTypeAsync` |
+| `IMenuItemRepository` | `GetListAsync`, `GetMainMenuAsync`, `FindByPageIdAsync` |
+| `IGlobalResourceRepository` | `FindByNameAsync`, `GetListAsync` |
+| `ICmsUserRepository` | `FindByUserNameAsync` plus everything from `IUserRepository<CmsUser>` — see [Users module](./users-module.mdx). |
+
+`IPageRepository` is representative:
+
+```csharp
+public interface IPageRepository : IBasicRepository<Page, Guid>
+{
+    Task<int> GetCountAsync(string filter = null, PageStatus? status = null,
+        CancellationToken cancellationToken = default);
+
+    Task<List<Page>> GetListAsync(string filter = null, PageStatus? status = null,
+        int maxResultCount = int.MaxValue, int skipCount = 0, string sorting = null,
+        CancellationToken cancellationToken = default);
+
+    Task<Page> GetBySlugAsync(string slug, CancellationToken cancellationToken = default);
+    Task<Page> FindBySlugAsync(string slug, CancellationToken cancellationToken = default);
+    Task<bool> ExistsAsync(string slug, CancellationToken cancellationToken = default);
+    Task<List<Page>> GetListOfHomePagesAsync(CancellationToken cancellationToken = default);
+    Task<string?> FindTitleAsync(Guid pageId, CancellationToken cancellationToken = default);
+}
+```
+
+## CmsUser bridge
+
+`CmsUser` is a **local mirror** of the host application's identity user. It implements `IUser` (so it can be queried by ABP's user APIs) and `IUpdateUserData` (so the [`UserLookupService<CmsUser, ICmsUserRepository>`](./users-module.mdx#userlookupservicetuser-tuserrepository) base class can keep it in sync). `CmsUserSynchronizer` listens for `UserEto` distributed events and calls `CmsUser.Update(...)` whenever the source user changes — keeping comment/blog author data fresh without forcing CMS Kit to reach into the Identity database.
+
+## Definition stores and options
+
+Several aggregates only work when their `EntityType` has been *defined* up-front. The domain layer offers a paired pattern:
+
+* `CmsKitCommentOptions`, `CmsKitRatingOptions`, `CmsKitReactionOptions`, `CmsKitTagOptions`, `CmsKitMarkedItemOptions`, `CmsKitMediaOptions` — `Options<T>` objects callers populate during module initialization.
+* `ICommentEntityTypeDefinitionStore`, `IRatingEntityTypeDefinitionStore`, `IReactionDefinitionStore`, `ITagDefinitionStore`, `IMarkedItemDefinitionStore`, `IMediaDescriptorDefinitionStore` — services the managers query at runtime; default implementations (`DefaultCommentEntityTypeDefinitionStore`, …) read from the options.
+
+This lets a host application register, for example, *"e-shop products may be commented and rated"* once during module configuration, and have the public app services validate every incoming comment/rating against that registry.
+
+## Exceptions
+
+All domain-level violations are `BusinessException` subclasses with stable error codes localized by `CmsKitResource`:
+
+| Exception | Thrown by |
+| --- | --- |
+| `PageSlugAlreadyExistsException` | `PageManager.CreateAsync` / `SetSlugAsync` |
+| `MultipleHomePageException` | `PageManager.GetHomePageAsync` (when DB is corrupt) |
+| `BlogSlugAlreadyExistException` | `BlogManager.CreateAsync` |
+| `BlogPostSlugAlreadyExistException` | `BlogPostManager` |
+| `EntityNotCommentableException` | `CommentManager` |
+| `EntityCantHaveReactionException` | `ReactionManager` |
+| `EntityCantHaveRatingException` | `RatingManager` |
+| `EntityNotTaggableException` | `TagManager` |
+| `EntityCannotBeMarkedException` | `MarkedItemManager` |
+| `EntityCantHaveMediaException` | `MediaDescriptorManager` |
+| `TagAlreadyExistException` | `TagManager` |
+| `InvalidMediaDescriptorNameException` | `MediaDescriptor.SetName` |
+| `DuplicateMarkedItemDefinitionException` / `MarkedItemDefinitionNotFoundException` | `DefaultMarkedItemDefinitionStore` |
+
+## See also
+
+* [CMS Kit Application layer](./cms-kit-application.mdx) — admin app services that orchestrate these aggregates.
+* [CMS Kit Public Application](./cms-kit-public-application.mdx) — storefront-facing app services.
+* [CMS Kit EF Core](./cms-kit-ef-core.mdx) — `CmsKitDbContext` and EF Core mappings.
+* [CMS Kit MongoDB](./cms-kit-mongodb.mdx) — Mongo collections and repositories.
+* [Users module](./users-module.mdx) — `IUserRepository<TUser>` and `UserLookupService` base classes that `CmsUser` plugs into.

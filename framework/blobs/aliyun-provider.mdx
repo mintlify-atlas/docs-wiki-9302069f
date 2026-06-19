@@ -1,0 +1,103 @@
+---
+title: "Aliyun OSS BLOB provider"
+sidebarTitle: "Aliyun OSS"
+description: "Volo.Abp.BlobStoring.Aliyun stores blobs in Alibaba Cloud OSS, supporting sub‑account access and STS temporary credentials with encrypted caching."
+---
+
+`Volo.Abp.BlobStoring.Aliyun` is the ABP integration for Alibaba Cloud Object Storage Service (OSS). It supports both direct sub‑account access (AccessKey + Secret) and STS `AssumeRole` for time‑limited credentials, with the resulting tokens cached encrypted in `IDistributedCache`.
+
+## Public surface
+
+| Type | Role |
+| --- | --- |
+| `AbpBlobStoringAliyunModule` | `[DependsOn(typeof(AbpBlobStoringModule), typeof(AbpCachingModule))]` — pulls in caching for the STS credential cache. |
+| `AliyunBlobProvider` | `BlobProviderBase, ITransientDependency` implementation talking to `Aliyun.OSS.IOss`. |
+| `AliyunBlobContainerConfigurationExtensions` | `UseAliyun(...)` / `GetAliyunConfiguration()`. |
+| `AliyunBlobProviderConfiguration` | Typed view over the configuration bag. |
+| `AliyunBlobProviderConfigurationNames` | String keys (`"Aliyun.AccessKeyId"`, `"Aliyun.AccessKeySecret"`, …). |
+| `AliyunBlobNamingNormalizer` | Enforces OSS bucket naming rules. |
+| `IOssClientFactory` / `DefaultOssClientFactory` | Builds an `IOss` client picking sub‑account or STS mode. |
+| `IAliyunBlobNameCalculator` / `DefaultAliyunBlobNameCalculator` | Per‑tenant object key. |
+| `AliyunTemporaryCredentialsCacheItem` | DTO held in `IDistributedCache` — encrypted `AccessKeyId`, `AccessKeySecret`, `SecurityToken`. |
+
+## NuGet dependencies
+
+| Package | Purpose |
+| --- | --- |
+| `Volo.Abp.BlobStoring` | Core abstractions. |
+| `Volo.Abp.Caching` | Distributed cache for STS credentials. |
+| `Volo.Abp.Security` | `IStringEncryptionService` for cached tokens. |
+| `Aliyun.OSS.SDK.NetCore` | OSS client SDK. |
+| `aliyun-net-sdk-core` / `aliyun-net-sdk-sts` | STS client. |
+
+## Configuration
+
+```csharp
+public static BlobContainerConfiguration UseAliyun(
+    this BlobContainerConfiguration containerConfiguration,
+    Action<AliyunBlobProviderConfiguration> aliyunConfigureAction)
+{
+    containerConfiguration.ProviderType = typeof(AliyunBlobProvider);
+    containerConfiguration.NamingNormalizers.TryAdd<AliyunBlobNamingNormalizer>();
+    aliyunConfigureAction(new AliyunBlobProviderConfiguration(containerConfiguration));
+    return containerConfiguration;
+}
+```
+
+| Option | Type | Default | Config key | Notes |
+| --- | --- | --- | --- | --- |
+| `AccessKeyId` | `string` | – (required) | `Aliyun.AccessKeyId` | Sub‑account AccessKey, or the caller key when using STS. |
+| `AccessKeySecret` | `string` | – (required) | `Aliyun.AccessKeySecret` | Pair of `AccessKeyId`. |
+| `Endpoint` | `string` | – (required) | `Aliyun.Endpoint` | OSS endpoint, e.g. `oss-cn-hangzhou.aliyuncs.com`. |
+| `UseSecurityTokenService` | `bool` | `false` | `Aliyun.UseSecurityTokenService` | When `true`, the provider calls `AssumeRole` via STS instead of using `AccessKeyId`/`Secret` directly. |
+| `RegionId` | `string` | – | `Aliyun.RegionId` | Region of the STS endpoint, e.g. `cn-hangzhou`. |
+| `RoleArn` | `string` | – | `Aliyun.RoleArn` | RAM role ARN, format `acs:ram::{accountId}:role/{roleName}`. |
+| `RoleSessionName` | `string` | – | `Aliyun.RoleSessionName` | Distinguishes per‑user STS sessions in audit logs. |
+| `DurationSeconds` | `int` | `0` | `Aliyun.DurationSeconds` | STS session validity, 900–3600 seconds. |
+| `Policy` | `string` | – | `Aliyun.Policy` | Inline RAM policy attached to the STS token. Empty → role's full permissions. |
+| `ContainerName` | `string?` | `null` | `Aliyun.ContainerName` | Override the OSS bucket name; otherwise the ABP container name is used. |
+| `CreateContainerIfNotExists` | `bool` | `false` | `Aliyun.CreateContainerIfNotExists` | When `true`, create the bucket on first save. |
+| `TemporaryCredentialsCacheKey` | `string?` | random GUID | `Aliyun.TemporaryCredentialsCacheKey` | Cache key for `IDistributedCache<AliyunTemporaryCredentialsCacheItem>`. |
+
+```csharp
+Configure<AbpBlobStoringOptions>(options =>
+{
+    options.Containers.ConfigureDefault(container =>
+    {
+        container.UseAliyun(aliyun =>
+        {
+            aliyun.AccessKeyId = configuration["Aliyun:AccessKeyId"];
+            aliyun.AccessKeySecret = configuration["Aliyun:AccessKeySecret"];
+            aliyun.Endpoint = "oss-cn-hangzhou.aliyuncs.com";
+            aliyun.ContainerName = "my-app-default";
+            aliyun.CreateContainerIfNotExists = true;
+        });
+    });
+});
+```
+
+## Client factory
+
+`DefaultOssClientFactory.Create` validates the three core fields and branches on `UseSecurityTokenService`:
+
+```csharp
+public virtual IOss Create(AliyunBlobProviderConfiguration configuration)
+{
+    Check.NotNullOrWhiteSpace(configuration.AccessKeyId, …);
+    Check.NotNullOrWhiteSpace(configuration.AccessKeySecret, …);
+    Check.NotNullOrWhiteSpace(configuration.Endpoint, …);
+
+    if (configuration.UseSecurityTokenService)
+        return GetSecurityTokenClient(configuration); // AssumeRole + cache
+
+    return new OssClient(configuration.Endpoint,
+        configuration.AccessKeyId, configuration.AccessKeySecret);
+}
+```
+
+`GetSecurityTokenClient` reads `IDistributedCache<AliyunTemporaryCredentialsCacheItem>` first; on a miss it calls `AssumeRoleRequest` against STS and writes the encrypted credentials back with `AbsoluteExpirationRelativeToNow = DurationSeconds - 10`.
+
+## When to use
+
+* Workloads running in mainland China or on Alibaba Cloud — OSS is the local equivalent of S3.
+* Multi‑tenant SaaS that wants per‑request, policy‑scoped credentials via STS — set `UseSecurityTokenService = true` and let the cache layer amortise STS calls.

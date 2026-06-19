@@ -1,0 +1,333 @@
+---
+title: "IdentityModel"
+description: "Volo.Abp.IdentityModel wraps Duende.IdentityModel with ABP-friendly configuration, distributed token caching, discovery document caching, and tenant-aware client resolution."
+sidebarTitle: "IdentityModel"
+keywords: ["IdentityModel", "Duende", "OpenID Connect", "client credentials", "token cache", "discovery document"]
+---
+
+## Overview
+
+`Volo.Abp.IdentityModel` is the lowest-level building block of ABP's token-acquisition story. It wraps the `Duende.IdentityModel.Client` package (formerly `IdentityModel.Client`) and exposes:
+
+- **`IIdentityModelAuthenticationService`** — the seam used by HTTP client integrations (Web, WASM, MAUI, server) to acquire and attach access tokens.
+- **`IdentityClientConfiguration` / `AbpIdentityClientOptions`** — a strongly typed, tenant-aware configuration model.
+- **Token & Discovery Document caches** — `IDistributedCache<IdentityModelTokenCacheItem>` and `IDistributedCache<IdentityModelDiscoveryDocumentCacheItem>` keep round-trips to your IdP rare.
+- **`IdentityModelHttpRequestMessageOptions`** — a single delegate hook that lets you mutate every outbound request to the IdP.
+
+The package is consumable on its own (e.g. inside a worker that just needs to acquire a token), but it really shines when consumed via [Client IdentityModel](./http-client-identitymodel), which auto-attaches tokens to every ABP proxy call.
+
+## Module Registration
+
+```csharp
+[DependsOn(
+    typeof(AbpThreadingModule),
+    typeof(AbpMultiTenancyModule),
+    typeof(AbpCachingModule)
+)]
+public class AbpIdentityModelModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+
+        context.Services.AddHttpClient(IdentityModelAuthenticationService.HttpClientName);
+
+        Configure<AbpIdentityClientOptions>(configuration);
+    }
+}
+```
+
+Two notable details:
+
+- A *named* `HttpClient` (`"IdentityModelAuthenticationServiceHttpClientName"`) is registered separately from the proxy client used for application traffic. You can therefore configure the IdP-bound client (timeouts, proxies, certs) independently of every other `HttpClient` in your app.
+- `AbpIdentityClientOptions` is auto-bound from the root `IConfiguration`, so the `"IdentityClients"` section in `appsettings.json` materialises with zero plumbing.
+
+## `AbpIdentityClientOptions`
+
+```csharp
+public class AbpIdentityClientOptions
+{
+    public IdentityClientConfigurationDictionary IdentityClients { get; set; }
+
+    public IdentityClientConfiguration? GetClientConfiguration(
+        ICurrentTenant currentTenant, string? identityClientName = null);
+}
+```
+
+`GetClientConfiguration` is what every consumer goes through. The lookup order is:
+
+1. `"{name}.{tenantId}"` (when a tenant is active)
+2. `"{name}.{tenantName}"` (when a tenant is active)
+3. `"{name}"`
+4. `"Default"`
+
+So a per-tenant override automatically wins over the shared default, and you can scope by either tenant id or name.
+
+### `IdentityClientConfigurationDictionary`
+
+```csharp
+public class IdentityClientConfigurationDictionary
+    : Dictionary<string, IdentityClientConfiguration?>
+{
+    public const string DefaultName = "Default";
+
+    public IdentityClientConfiguration? Default {
+        get => this.GetOrDefault(DefaultName);
+        set => this[DefaultName] = value;
+    }
+}
+```
+
+A typed dictionary keyed by client name with a convenience `Default` accessor.
+
+### `IdentityClientConfiguration`
+
+`IdentityClientConfiguration` is a `Dictionary<string, string?>` underneath, so anything you set in `appsettings.json` propagates through. The strongly typed properties cover the well-known fields:
+
+| Property | Default | JSON key | Notes |
+| -------- | ------- | -------- | ----- |
+| `GrantType` | `"client_credentials"` | `GrantType` | Also supports `password` and `device_code`. |
+| `ClientId` | (required) | `ClientId` | |
+| `ClientSecret` | (required) | `ClientSecret` | Plain text; rely on environment-specific secret stores. |
+| `UserName` | `null` | `UserName` | Only used when `GrantType = "password"`. |
+| `UserPassword` | `null` | `UserPassword` | Only used when `GrantType = "password"`. |
+| `Authority` | (required) | `Authority` | URL of the OIDC server. |
+| `Scope` | (required) | `Scope` | Space-separated scope list. |
+| `RequireHttps` | `true` | `RequireHttps` | Forwarded to the discovery policy. |
+| `CacheAbsoluteExpiration` | `1800` | `CacheAbsoluteExpiration` | Seconds. Tokens are evicted from `IDistributedCache` after this duration. |
+| `ValidateIssuerName` | `true` | `ValidateIssuerName` | Discovery policy. |
+| `ValidateEndpoints` | `true` | `ValidateEndpoints` | Discovery policy. |
+
+Anything else you write to the dictionary is forwarded to Duende.IdentityModel as an extra parameter at token request time. For example, `Resource = "https://api"` (capital `R`) flows through as `resource=https://api` in the OAuth body.
+
+### Constructor for code-first configuration
+
+```csharp
+public IdentityClientConfiguration(
+    string authority,
+    string scope,
+    string clientId,
+    string clientSecret,
+    string grantType = OidcConstants.GrantTypes.ClientCredentials,
+    string? userName = null,
+    string? userPassword = null,
+    bool requireHttps = true,
+    int cacheAbsoluteExpiration = 60 * 30,
+    bool validateIssuerName = true,
+    bool validateEndpoints = true);
+```
+
+Useful in tests:
+
+```csharp
+Configure<AbpIdentityClientOptions>(options =>
+{
+    options.IdentityClients.Default = new IdentityClientConfiguration(
+        authority: "https://auth.test.local",
+        scope: "MyApp",
+        clientId: "MyApp",
+        clientSecret: "secret",
+        cacheAbsoluteExpiration: 5
+    );
+});
+```
+
+## `IIdentityModelAuthenticationService`
+
+```csharp
+public interface IIdentityModelAuthenticationService
+{
+    Task<bool> TryAuthenticateAsync(HttpClient client, string? identityClientName = null);
+    Task<string> GetAccessTokenAsync(IdentityClientConfiguration configuration);
+}
+```
+
+Two distinct entry points:
+
+- **`TryAuthenticateAsync(client, name)`** — sets `Authorization: Bearer <token>` on the supplied `HttpClient`'s default request headers (returns `false` if no `IdentityClientConfiguration` could be found).
+- **`GetAccessTokenAsync(configuration)`** — returns a raw token string. Useful for queues, gRPC channels, or any non-`HttpClient` consumer.
+
+### Default implementation: `IdentityModelAuthenticationService`
+
+Registered with `[Dependency(ReplaceServices = true)]`, so any custom implementation in your DI graph wins.
+
+Token request branching by grant type:
+
+```csharp
+switch (configuration.GrantType)
+{
+    case OidcConstants.GrantTypes.ClientCredentials:
+        return await httpClient.RequestClientCredentialsTokenAsync(
+            await CreateClientCredentialsTokenRequestAsync(configuration),
+            CancellationTokenProvider.Token);
+    case OidcConstants.GrantTypes.Password:
+        return await httpClient.RequestPasswordTokenAsync(
+            await CreatePasswordTokenRequestAsync(configuration),
+            CancellationTokenProvider.Token);
+    case OidcConstants.GrantTypes.DeviceCode:
+        return await RequestDeviceAuthorizationAsync(httpClient, configuration);
+    default:
+        throw new AbpException("Grant type was not implemented: " + configuration.GrantType);
+}
+```
+
+**Device code** is interactive — the implementation logs the verification URI and user code to `ILogger`:
+
+```csharp
+Logger.LogInformation($"Open your browser, go to: \"{response.VerificationUri}\"");
+Logger.LogInformation($"and enter the following one-time code:");
+Logger.LogInformation(response.UserCode);
+```
+
+### Caching
+
+Token cache:
+
+```csharp
+tokenCacheItem = new IdentityModelTokenCacheItem(tokenResponse.AccessToken!);
+await TokenCache.SetAsync(cacheKey, tokenCacheItem, new DistributedCacheEntryOptions
+{
+    AbsoluteExpirationRelativeToNow = AbpHostEnvironment.IsDevelopment()
+        ? TimeSpan.FromSeconds(5)
+        : TimeSpan.FromSeconds(configuration.CacheAbsoluteExpiration)
+});
+```
+
+| Cache item | Key strategy | Default TTL |
+| ---------- | ------------ | ----------- |
+| `IdentityModelTokenCacheItem` | SHA-256 of the serialised `IdentityClientConfiguration` (every property contributes). | `CacheAbsoluteExpiration` seconds (5 s in development). |
+| `IdentityModelDiscoveryDocumentCacheItem` | SHA-256 of the lowercased `Authority`. | Same as the token TTL (kept in sync to avoid stale endpoints). |
+
+<Tip>
+The dev-mode override to 5 seconds is intentional — it ensures hot reloads, client/secret rotation, and "give me a new token NOW" demos work without restarting the app. Production TTL is honoured as configured.
+</Tip>
+
+### Setting the bearer
+
+```csharp
+protected virtual void SetAccessToken(HttpClient client, string accessToken)
+{
+    //TODO: "Bearer" should be configurable
+    client.DefaultRequestHeaders.Authorization =
+        new AuthenticationHeaderValue("Bearer", accessToken);
+}
+```
+
+`SetAccessToken` is `protected virtual` — override it if your IdP returns a different scheme (e.g. `DPoP`).
+
+### Discovery document handling
+
+```csharp
+DiscoveryDocumentResponse discoveryResponse;
+using (var httpClient = HttpClientFactory.CreateClient(HttpClientName))
+{
+    var request = new DiscoveryDocumentRequest
+    {
+        Address = configuration.Authority,
+        Policy =
+        {
+            RequireHttps      = configuration.RequireHttps,
+            ValidateIssuerName = configuration.ValidateIssuerName,
+            ValidateEndpoints  = configuration.ValidateEndpoints
+        }
+    };
+    IdentityModelHttpRequestMessageOptions.ConfigureHttpRequestMessage?.Invoke(request);
+    discoveryResponse = await httpClient.GetDiscoveryDocumentAsync(request);
+}
+```
+
+The result is cached as `IdentityModelDiscoveryDocumentCacheItem`:
+
+```csharp
+public class IdentityModelDiscoveryDocumentCacheItem
+{
+    public string TokenEndpoint { get; set; } = default!;
+    public string DeviceAuthorizationEndpoint { get; set; } = default!;
+
+    public static string CalculateCacheKey(IdentityClientConfiguration configuration)
+        => configuration.Authority.ToLower().ToSha256();
+}
+```
+
+The cache item is marked `[IgnoreMultiTenancy]` — the discovery document is per-authority, not per-tenant, so it can be shared across tenants pointing at the same IdP.
+
+## Cache Item Reference
+
+| Type | Field | Purpose |
+| ---- | ----- | ------- |
+| `IdentityModelTokenCacheItem` | `AccessToken : string` | The raw token returned by the IdP. |
+| `IdentityModelTokenCacheItem.CalculateCacheKey(cfg)` | static | SHA-256 of every key:value pair in `cfg` — so different client/secret/scope combos cache independently. |
+| `IdentityModelDiscoveryDocumentCacheItem` | `TokenEndpoint`, `DeviceAuthorizationEndpoint` | Cached endpoints from the discovery document. |
+| `IdentityModelDiscoveryDocumentCacheItem.CalculateCacheKey(cfg)` | static | SHA-256 of lowercased `Authority`. |
+
+## `IdentityModelHttpRequestMessageOptions`
+
+```csharp
+public class IdentityModelHttpRequestMessageOptions
+{
+    public Action<HttpRequestMessage>? ConfigureHttpRequestMessage { get; set; }
+}
+```
+
+The action is fired for **every** outbound request to the IdP — discovery document, client credentials token, password token, device authorisation, etc.
+
+Use cases:
+
+- Add a custom header (`X-Tenant-Id`, `X-Correlation-Id`, …) that your IdP requires.
+- Swap the `RequestUri` to point at a proxy.
+- Add a client certificate to the message (read via a custom `DelegatingHandler`).
+
+```csharp
+Configure<IdentityModelHttpRequestMessageOptions>(options =>
+{
+    options.ConfigureHttpRequestMessage = req =>
+        req.Headers.Add("X-Source", "MyApp");
+});
+```
+
+## Direct Usage Example (no HTTP client proxy)
+
+A worker that needs to call a downstream HTTP API once at startup:
+
+```csharp
+public class TokenRefreshWorker : BackgroundService
+{
+    private readonly IIdentityModelAuthenticationService _auth;
+    private readonly IHttpClientFactory _factory;
+
+    public TokenRefreshWorker(IIdentityModelAuthenticationService auth,
+                              IHttpClientFactory factory)
+    {
+        _auth = auth;
+        _factory = factory;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        var client = _factory.CreateClient();
+        var success = await _auth.TryAuthenticateAsync(client, "MyClient");
+        if (!success) throw new AbpException("Could not get token");
+
+        var response = await client.GetAsync(
+            "https://downstream.example.com/api/values", stoppingToken);
+        response.EnsureSuccessStatusCode();
+    }
+}
+```
+
+## Errors
+
+| Condition | Exception | Where |
+| --------- | --------- | ----- |
+| Discovery document failed | `AbpException("Could not retrieve the OpenId Connect discovery document! …")` | `GetDiscoveryResponse` |
+| Token request returned `IsError` | `AbpException($"Could not get token from the OpenId Connect server! …")` | `GetAccessTokenAsync` |
+| Unrecognised `GrantType` | `AbpException("Grant type was not implemented: …")` | `GetTokenResponse` |
+| Device code returned error | `AbpException(response.ErrorDescription)` | `RequestDeviceAuthorizationAsync` |
+| `IdentityClientConfiguration` not found | `Logger.LogWarning(…)` (no throw) | `GetAccessTokenOrNullAsync` |
+
+The unfound-configuration case is *intentionally* a warning, not an exception — `TryAuthenticateAsync` simply returns `false`, so downstream code can react gracefully.
+
+## See also
+
+- [Client IdentityModel](./http-client-identitymodel) — the HTTP client integration that consumes `IIdentityModelAuthenticationService`.
+- [HTTP Client](./http-client) — the proxy pipeline whose authenticator slot gets filled by this package.

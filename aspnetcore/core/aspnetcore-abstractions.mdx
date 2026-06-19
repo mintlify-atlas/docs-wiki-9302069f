@@ -1,0 +1,158 @@
+---
+title: "Volo.Abp.AspNetCore.Abstractions — Cross-Package Web Interfaces"
+sidebarTitle: "AspNetCore Abs"
+description: "Tiny contracts package with the marker interfaces and null implementations that multiple AspNetCore packages depend on without taking a hard reference on each other."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Abstractions` is the dependency-light contract package shared by every
+other ASP.NET Core-related ABP module (`Volo.Abp.AspNetCore`, `Volo.Abp.AspNetCore.Mvc`,
+`Volo.Abp.AspNetCore.SignalR`, the *Authentication* family, the *Bundling* family, etc.). It
+exists so that, for example, `Volo.Abp.AspNetCore.Mvc.Abstractions` can refer to `IAbpFilter`
+without dragging in the full ASP.NET Core hosting stack.
+
+The package contains exactly four namespaces:
+
+| Namespace                                  | Contents                                                            |
+| ------------------------------------------ | ------------------------------------------------------------------- |
+| `Volo.Abp.AspNetCore`                      | The module class `AbpAspNetCoreAbstractionsModule`.                 |
+| `Volo.Abp.AspNetCore.Filters`              | `IAbpFilter` marker interface.                                       |
+| `Volo.Abp.AspNetCore.Authentication`       | `AbpAspNetCoreTokenUnauthorizedErrorInfo` scoped DTO.                |
+| `Volo.Abp.AspNetCore.VirtualFileSystem`    | `IWebContentFileProvider`, `NullWebContentFileProvider`.            |
+| `Volo.Abp.AspNetCore.WebClientInfo`        | `IWebClientInfoProvider`, `NullWebClientInfoProvider`.              |
+
+## Module
+
+```csharp
+public class AbpAspNetCoreAbstractionsModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddSingleton<IWebContentFileProvider, NullWebContentFileProvider>();
+        context.Services.AddSingleton<IWebClientInfoProvider, NullWebClientInfoProvider>();
+    }
+}
+```
+
+Notice how the module ships *null implementations* by default. Hosting / framework packages
+overwrite them once they have a real `HttpContextAccessor` or `IFileProvider` in DI. Code that
+depends only on the abstractions therefore *always* gets a non-null implementation, regardless
+of whether the consumer is a web host, a console worker or a test rig.
+
+## `IAbpFilter` — Filter Marker
+
+```csharp
+namespace Volo.Abp.AspNetCore.Filters;
+
+public interface IAbpFilter
+{
+}
+```
+
+Every action / page / endpoint filter shipped by ABP implements this marker. It is used in two
+places:
+
+1. The `AbpAspNetCoreMvcConventionalRegistrar` (in `Volo.Abp.AspNetCore.Mvc`) auto-registers
+   every concrete implementation as transient. Hosting authors therefore *never* have to call
+   `services.AddTransient<MyAbpFilter>()` by hand.
+2. Some application-model conventions filter filters: e.g.
+   `MvcOptions.Filters.RemoveAll(f => f is IAbpFilter)` lets tests drop the entire ABP
+   pipeline at once.
+
+Implementations include `AbpExceptionFilter`, `AbpAuditActionFilter`, `AbpUowActionFilter`,
+`AbpValidationActionFilter`, `AbpFeatureActionFilter`, `GlobalFeatureActionFilter`,
+`AbpNoContentActionFilter`, `AbpAuditPageFilter` and many more.
+
+## `IWebClientInfoProvider`
+
+```csharp
+namespace Volo.Abp.AspNetCore.WebClientInfo;
+
+public interface IWebClientInfoProvider
+{
+    string? BrowserInfo { get; }
+    string? ClientIpAddress { get; }
+    string? DeviceInfo { get; }
+}
+```
+
+A web-host-agnostic abstraction over "what did the request look like?". It is consumed by the
+auditing system (`AspNetCoreAuditLogContributor`), the security log
+(`AspNetCoreSecurityLogManager`) and the client-info-aware features such as
+`AbpUserDeviceManager`.
+
+`NullWebClientInfoProvider` returns `null` for every property. The real implementation
+`HttpContextWebClientInfoProvider` (in `Volo.Abp.AspNetCore`) uses
+`MyCSharp.HttpUserAgentParser` to parse the User-Agent header into `BrowserInfo` and
+`DeviceInfo`, while `ClientIpAddress` is resolved from `HttpContext.Connection.RemoteIpAddress`
+with `X-Forwarded-For` awareness.
+
+## `IWebContentFileProvider`
+
+```csharp
+namespace Volo.Abp.AspNetCore.VirtualFileSystem;
+
+public interface IWebContentFileProvider : IFileProvider { }
+```
+
+A typed marker over Microsoft's `IFileProvider`. It is registered as a singleton so that
+non-ASP.NET hosts (background services, integration tests) can still discover embedded
+content. The real implementation in `Volo.Abp.AspNetCore`, `WebContentFileProvider`, composes:
+
+1. The physical wwwroot file provider, if any.
+2. Every module-contributed embedded file set (resolved through `IVirtualFileProvider`).
+3. The `staticwebassets.runtime.json` file set produced by the AspNetCore static web assets
+   pipeline.
+
+Modules access static / Razor assets through this interface; `AbpStaticFileProvider` reuses
+it under the hood.
+
+## `AbpAspNetCoreTokenUnauthorizedErrorInfo`
+
+```csharp
+namespace Volo.Abp.AspNetCore.Authentication;
+
+public class AbpAspNetCoreTokenUnauthorizedErrorInfo : IScopedDependency
+{
+    public string? Error { get; set; }
+    public string? ErrorDescription { get; set; }
+    public string? ErrorUri { get; set; }
+}
+```
+
+A *per-request* container populated by `OAuth` / `JwtBearer` authentication handlers when a
+401 response should carry the error context defined in
+[RFC 6750 §3.1](https://datatracker.ietf.org/doc/html/rfc6750#section-3.1). The
+`AbpExceptionFilter` later picks the values up and merges them into the
+`RemoteServiceErrorInfo` JSON body.
+
+| Property            | OAuth claim          | Example value                                                |
+| ------------------- | -------------------- | ------------------------------------------------------------ |
+| `Error`             | `error`              | `"invalid_token"`                                            |
+| `ErrorDescription`  | `error_description`  | `"The access token expired"`                                  |
+| `ErrorUri`          | `error_uri`          | `"https://docs.example/auth-errors#invalid-token"`           |
+
+Because the type implements `IScopedDependency`, it lives for the duration of the request and
+is automatically resolvable from any controller / handler.
+
+## When to depend on this package
+
+If you author a library that adds *one type of contributor* (auditing, error info, security
+header) but you do not want to force your consumers to install
+`Microsoft.AspNetCore.Mvc.Core`, depend on **this** package instead of the full
+`Volo.Abp.AspNetCore`. Examples in the framework:
+
+- `Volo.Abp.AspNetCore.Mvc.Abstractions` extends `IAbpFilter` to author result-filter
+  abstractions that other contract packages can implement.
+- `Volo.Abp.AspNetCore.Mvc.Contracts` references this package so that the
+  `AbpApplicationConfigurationDto` / `RemoteServiceErrorInfo` types can live in a
+  trimmed-down assembly suitable for Blazor WASM.
+- `Volo.Abp.Http.Client.Web` uses `IWebClientInfoProvider` to forward IP / browser info to
+  downstream microservices via headers.
+
+## Related
+
+- [AspNetCore](aspnetcore-module.mdx) — the package that provides the real implementations.
+- [MVC Abs](aspnetcore-mvc-abstractions.mdx) — extends `IAbpFilter` for MVC-specific filters.
+- [MVC Contracts](aspnetcore-mvc-contracts.mdx) — DTOs used by remote service clients.

@@ -1,0 +1,463 @@
+---
+title: "Volo.Abp.AspNetCore.Authentication.OpenIdConnect"
+sidebarTitle: "OpenID Connect"
+description: "ABP's OpenID Connect adapter — AddAbpOpenIdConnect, multi-tenant authorization-code flow, claim-type mapping, OnTokenValidated local-user provisioning, and culture-aware response cookies."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Authentication.OpenIdConnect` is the **adapter** that lets an interactive
+ABP host (MVC / Razor Pages / Blazor Server / Tiered API gateway) plug into an OpenID Connect
+provider — typically an ABP "AuthServer" running OpenIddict — while keeping the rest of the
+framework happy.
+
+The package:
+
+- Re-routes `AbpClaimsPrincipalFactoryOptions.RemoteRefreshUrl` onto the OIDC `Authority` so
+  downstream remote dynamic-claims refresh calls land on the identity server.
+- Calls `ClaimActions.MapAbpClaimTypes()` so canonical `AbpClaimTypes.*` are populated from the
+  OIDC user-info / ID-token JSON.
+- Chains `Events.OnAuthorizationCodeReceived` to forward the **ABP tenant key cookie** into the
+  token request so the auth server can resolve the right tenant when exchanging the code.
+- Sets `Events.OnTokenValidated` to optionally call back to the ABP Account module to
+  create/update a local user record and to honour `culture` / `ui-culture` query parameters by
+  setting the ABP request-culture cookie.
+- Disables OAuth 2.1 Pushed Authorization Requests (PAR) by default — turn it back on once your
+  OpenIddict application has the `PushedAuthorization` permission.
+- Adds `/signout-oidc` to `AbpSecurityHeadersOptions.IgnoredScriptNoncePaths` so the auth
+  server's signed-out page can post back without tripping CSP nonce validation.
+
+It does **not** ship a refresh-token grant client of its own — refresh-token rotation for OIDC is
+managed by ASP.NET Core's underlying handler when `SaveTokens = true`, and by ABP's IdentityModel
+HTTP client factory for downstream API calls.
+
+## Module definition
+
+```csharp Volo/Abp/AspNetCore/Authentication/OpenIdConnect/AbpAspNetCoreAuthenticationOpenIdConnectModule.cs
+[DependsOn(
+    typeof(AbpMultiTenancyModule),
+    typeof(AbpAspNetCoreAuthenticationOAuthModule),
+    typeof(AbpRemoteServicesModule)
+    )]
+public class AbpAspNetCoreAuthenticationOpenIdConnectModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddHttpClient();
+
+        Configure<AbpSecurityHeadersOptions>(options =>
+        {
+            options.IgnoredScriptNoncePaths.Add("/signout-oidc");
+        });
+    }
+}
+```
+
+| Dependency | Why |
+| --- | --- |
+| `AbpMultiTenancyModule` | Needed for `AbpAspNetCoreMultiTenancyOptions.TenantKey` — the cookie name that the authorization-code flow forwards to the token endpoint as a custom parameter so OpenIddict resolves the right tenant. |
+| `AbpAspNetCoreAuthenticationOAuthModule` | Brings the [`MapAbpClaimTypes`](./oauth) extension, the `MultipleClaimAction` array claim mapper, and the `RemoveDuplicateClaimAction` cleanup helper. |
+| `AbpRemoteServicesModule` | Resolves `IRemoteServiceConfigurationProvider`, which `OpenIdLocalUserCreationClient` queries to discover the base URL of the `"AbpIdentity"` remote service. |
+
+The module also:
+
+- Registers `IHttpClientFactory`.
+- Adds `"/signout-oidc"` to `AbpSecurityHeadersOptions.IgnoredScriptNoncePaths` (so the OpenID
+  Connect handler's automatic `signout-oidc` form post is not rejected by the security headers
+  middleware on CSP-strict hosts).
+
+## Adding OpenID Connect authentication
+
+Like the JWT adapter, the OIDC helpers come in four overloads that fan in to a single
+implementation:
+
+```csharp Microsoft/Extensions/DependencyInjection/AbpOpenIdConnectExtensions.cs
+public static AuthenticationBuilder AddAbpOpenIdConnect(this AuthenticationBuilder builder)
+    => builder.AddAbpOpenIdConnect(OpenIdConnectDefaults.AuthenticationScheme, _ => { });
+
+public static AuthenticationBuilder AddAbpOpenIdConnect(this AuthenticationBuilder builder,
+    Action<OpenIdConnectOptions> configureOptions)
+    => builder.AddAbpOpenIdConnect(OpenIdConnectDefaults.AuthenticationScheme, configureOptions);
+
+public static AuthenticationBuilder AddAbpOpenIdConnect(this AuthenticationBuilder builder,
+    string authenticationScheme, Action<OpenIdConnectOptions> configureOptions)
+    => builder.AddAbpOpenIdConnect(authenticationScheme, OpenIdConnectDefaults.DisplayName, configureOptions);
+```
+
+A typical host wiring:
+
+```csharp
+context.Services.AddAuthentication(options =>
+    {
+        options.DefaultScheme          = CookieAuthenticationDefaults.AuthenticationScheme;
+        options.DefaultChallengeScheme = "oidc";
+    })
+    .AddCookie(CookieAuthenticationDefaults.AuthenticationScheme, options =>
+    {
+        options.ExpireTimeSpan = TimeSpan.FromDays(365);
+    })
+    .AddAbpOpenIdConnect("oidc", options =>
+    {
+        options.Authority    = configuration["AuthServer:Authority"];
+        options.ClientId     = configuration["AuthServer:ClientId"];
+        options.ClientSecret = configuration["AuthServer:ClientSecret"];
+        options.ResponseType = OpenIdConnectResponseType.Code;
+        options.SaveTokens   = true;
+        options.GetClaimsFromUserInfoEndpoint = true;
+        options.RequireHttpsMetadata = configuration.GetValue<bool>("AuthServer:RequireHttpsMetadata");
+
+        options.Scope.Add("offline_access");
+        options.Scope.Add("MyService");
+        options.Scope.Add("roles");
+        options.Scope.Add("email");
+    });
+```
+
+### What the four-argument `AddAbpOpenIdConnect` does
+
+```csharp Microsoft/Extensions/DependencyInjection/AbpOpenIdConnectExtensions.cs
+public static AuthenticationBuilder AddAbpOpenIdConnect(this AuthenticationBuilder builder,
+    string authenticationScheme, string displayName, Action<OpenIdConnectOptions> configureOptions)
+{
+    builder.Services.Configure<AbpClaimsPrincipalFactoryOptions>(options =>
+    {
+        var openIdConnectOptions = new OpenIdConnectOptions();
+        configureOptions?.Invoke(openIdConnectOptions);
+        if (!openIdConnectOptions.Authority.IsNullOrEmpty())
+        {
+            options.RemoteRefreshUrl = openIdConnectOptions.Authority.RemovePostFix("/") + options.RemoteRefreshUrl;
+        }
+    });
+
+    return builder.AddOpenIdConnect(authenticationScheme, displayName, options =>
+    {
+        options.ClaimActions.MapAbpClaimTypes();
+
+        options.Events ??= new OpenIdConnectEvents();
+        var authorizationCodeReceived = options.Events.OnAuthorizationCodeReceived ?? (_ => Task.CompletedTask);
+
+        options.Events.OnAuthorizationCodeReceived = receivedContext =>
+        {
+            SetAbpTenantId(receivedContext);
+            return authorizationCodeReceived.Invoke(receivedContext);
+        };
+
+        options.AccessDeniedPath = "/";
+
+        options.Events.OnTokenValidated = async (context) =>
+        {
+            var logger = context.HttpContext.RequestServices
+                .GetRequiredService<ILogger<AbpAspNetCoreAuthenticationOpenIdConnectModule>>();
+            var client = context.HttpContext.RequestServices
+                .GetRequiredService<IOpenIdLocalUserCreationClient>();
+            try
+            {
+                await client.CreateOrUpdateAsync(context);
+            }
+            catch (Exception ex)
+            {
+                logger.LogException(ex);
+            }
+
+            var culture = context.ProtocolMessage.GetParameter("culture");
+            var uiCulture = context.ProtocolMessage.GetParameter("ui-culture");
+            if (CultureHelper.IsValidCultureCode(culture) && CultureHelper.IsValidCultureCode(uiCulture))
+            {
+                context.Response.OnStarting(() =>
+                {
+                    logger.LogInformation($"Setting culture and ui-culture to the response. " +
+                                          $"culture: {culture}, ui-culture: {uiCulture}");
+
+                    AbpRequestCultureCookieHelper.SetCultureCookie(
+                        context.HttpContext,
+                        new RequestCulture(culture, uiCulture)
+                    );
+
+                    return Task.CompletedTask;
+                });
+            }
+            else
+            {
+                logger.LogWarning($"Invalid culture or ui-culture parameter in the OpenIdConnect response. " +
+                                  $"culture: {culture}, ui-culture: {uiCulture}");
+            }
+        };
+
+        // The application needs to be granted the `OpenIddictConstants.Permissions.Endpoints.PushedAuthorization`
+        // permission to use the PAR endpoint.
+        // You can enable it after you have granted the `PushedAuthorization` permission.
+        options.PushedAuthorizationBehavior = PushedAuthorizationBehavior.Disable;
+        configureOptions?.Invoke(options);
+    });
+}
+```
+
+The flow:
+
+1. The probe `OpenIdConnectOptions` is invoked with the caller's `configureOptions` to read
+   `Authority`, then `AbpClaimsPrincipalFactoryOptions.RemoteRefreshUrl` is rebased onto it so a
+   downstream dynamic-claims refresh hits the auth server, not the BFF.
+2. `MapAbpClaimTypes` installs the table of `MapJsonKey` / `DeleteClaim` / `RemoveDuplicate`
+   actions documented in [`Volo.Abp.AspNetCore.Authentication.OAuth`](./oauth).
+3. `OnAuthorizationCodeReceived` is chained to inject the tenant cookie as a custom token-endpoint
+   parameter (see below).
+4. `AccessDeniedPath` is forced to `/` so denied logins do not 404 against the default
+   `/Account/AccessDenied`.
+5. `OnTokenValidated` becomes a fixed two-step pipeline (local-user provisioning + culture
+   cookie); it is **not** chained on top of any existing delegate — passing your own
+   `OnTokenValidated` will silently replace these steps unless you re-implement them.
+6. `PushedAuthorizationBehavior` is forced to `Disable` regardless of what the caller asked for —
+   unless the caller's own `configureOptions` (called *after* this assignment) flips it back on.
+7. The caller's `configureOptions` is invoked **last**, giving it the final word over every
+   property except those already pinned by event-delegate replacement.
+
+## Event handler reference
+
+| Event | How `AddAbpOpenIdConnect` configures it |
+| --- | --- |
+| `OnAuthorizationCodeReceived` | **Chained.** ABP injects `SetAbpTenantId` first, then invokes the caller's previous delegate. |
+| `OnTokenValidated` | **Replaced.** ABP installs local-user provisioning + culture cookie. Any previous delegate is discarded. |
+| `OnChallenge`, `OnAuthenticationFailed`, `OnRedirectToIdentityProvider`, … | Untouched. The caller's `configureOptions` runs after ABP's wiring, so anything you set there wins. |
+
+<Warning>
+Because `OnTokenValidated` is replaced rather than chained, if you need to add your own
+post-token-validation logic, do so by **wrapping** it in your `configureOptions` callback:
+
+```csharp
+.AddAbpOpenIdConnect("oidc", options =>
+{
+    var abpHandler = options.Events.OnTokenValidated;
+    options.Events.OnTokenValidated = async ctx =>
+    {
+        await abpHandler(ctx);          // run ABP's logic first
+        // … then your own work …
+    };
+});
+```
+
+The trick works because `AddAbpOpenIdConnect` invokes the caller's `configureOptions` *after* it
+assigns its own `OnTokenValidated`, so by the time your code runs `options.Events.OnTokenValidated`
+is the ABP delegate.
+</Warning>
+
+## Multi-tenancy: tenant id on the token request
+
+```csharp Microsoft/Extensions/DependencyInjection/AbpOpenIdConnectExtensions.cs (excerpt)
+private static void SetAbpTenantId(AuthorizationCodeReceivedContext receivedContext)
+{
+    var tenantKey = receivedContext.HttpContext.RequestServices
+        .GetRequiredService<IOptions<AbpAspNetCoreMultiTenancyOptions>>().Value.TenantKey;
+
+    if (receivedContext.Request.Cookies.ContainsKey(tenantKey))
+    {
+        receivedContext.TokenEndpointRequest?.SetParameter(tenantKey,
+            receivedContext.Request.Cookies[tenantKey]);
+    }
+}
+```
+
+When the user is redirected back from the auth server with a code, ABP looks at the request
+cookies for the configured `TenantKey` (default `"__tenant"`). If present, it copies the value
+onto the **token-endpoint request** as a custom parameter so OpenIddict can see which tenant the
+end user belonged to during the front-channel leg.
+
+```mermaid
+sequenceDiagram
+    participant Browser
+    participant Web as MVC / Blazor host
+    participant Auth as Auth Server (OpenIddict)
+
+    Browser->>Web: GET / (cookie: __tenant=acme)
+    Web-->>Browser: 302 challenge → /connect/authorize?...
+    Browser->>Auth: GET /connect/authorize (cookie: __tenant=acme)
+    Auth-->>Browser: 302 → /signin-oidc?code=...
+    Browser->>Web: GET /signin-oidc?code=... (cookie: __tenant=acme)
+    Note over Web: OnAuthorizationCodeReceived<br/>SetAbpTenantId copies cookie into token request
+    Web->>Auth: POST /connect/token (..., __tenant=acme)
+    Auth-->>Web: 200 access_token + id_token
+```
+
+## Local user provisioning
+
+The replaced `OnTokenValidated` resolves `IOpenIdLocalUserCreationClient` and calls
+`CreateOrUpdateAsync(context)`. Failures are logged but **swallowed** — provisioning is best-effort
+and never blocks login.
+
+```csharp Volo/Abp/AspNetCore/Authentication/OpenIdConnect/IOpenIdLocalUserCreationClient.cs
+public interface IOpenIdLocalUserCreationClient
+{
+    Task CreateOrUpdateAsync(TokenValidatedContext tokenValidatedContext);
+}
+```
+
+### Default implementation
+
+```csharp Volo/Abp/AspNetCore/Authentication/OpenIdConnect/OpenIdLocalUserCreationClient.cs
+public class OpenIdLocalUserCreationClient : IOpenIdLocalUserCreationClient, ITransientDependency
+{
+    protected OpenIdLocalUserCreationClientOptions Options { get; }
+    protected IHttpClientFactory HttpClientFactory { get; }
+    protected IRemoteServiceConfigurationProvider RemoteServiceConfigurationProvider { get; }
+
+    public virtual async Task CreateOrUpdateAsync(TokenValidatedContext context)
+    {
+        if (!Options.IsEnabled)
+        {
+            return;
+        }
+
+        using (var httpClient = HttpClientFactory.CreateClient(Options.HttpClientName))
+        {
+            if (!Options.RemoteServiceName.IsNullOrWhiteSpace())
+            {
+                var configuration = await RemoteServiceConfigurationProvider
+                    .GetConfigurationOrDefaultAsync(Options.RemoteServiceName);
+                if (configuration.BaseUrl != null)
+                {
+                    httpClient.BaseAddress = new Uri(configuration.BaseUrl);
+                }
+            }
+
+            httpClient.DefaultRequestHeaders.Add(
+                HeaderNames.Authorization,
+                "Bearer " + context.SecurityToken.RawData
+            );
+
+            var response = await httpClient.PostAsync(
+                Options.Url,
+                new StringContent(string.Empty)
+            );
+
+            response.EnsureSuccessStatusCode();
+        }
+    }
+}
+```
+
+The client looks up a remote service (`"AbpIdentity"` by default, falling back to `"Default"`
+via `GetConfigurationOrDefaultAsync`), sets the `Authorization` header to the raw ID token, then
+POSTs an empty body to the configured URL. The receiving Account module reads the bearer token,
+extracts the OIDC subject and profile claims, and upserts the local user record.
+
+### `OpenIdLocalUserCreationClientOptions`
+
+```csharp Volo/Abp/AspNetCore/Authentication/OpenIdConnect/OpenIdLocalUserCreationClientOptions.cs
+public class OpenIdLocalUserCreationClientOptions
+{
+    public bool IsEnabled { get; set; }
+    public string RemoteServiceName { get; set; } = "AbpIdentity";
+    public string Url { get; set; } = "/api/identity-profile/create-or-update";
+    public string HttpClientName { get; } = Microsoft.Extensions.Options.Options.DefaultName;
+}
+```
+
+| Property | Default | Notes |
+| --- | --- | --- |
+| `IsEnabled` | `false` | Master switch. Defaults off so consumer apps that already have a local user don't issue a redundant POST. |
+| `RemoteServiceName` | `"AbpIdentity"` | Falls back to `"Default"` if the named configuration is not registered. Set to `null` to disable lookup and use an absolute `Url` instead. |
+| `Url` | `/api/identity-profile/create-or-update` | Path (or absolute URL when `RemoteServiceName` is null) of the upsert endpoint. |
+| `HttpClientName` | `Options.DefaultName` (empty string) | Named `HttpClient` used by `IHttpClientFactory`. Get-only — to change it, derive a subclass. |
+
+Enable the client from a host:
+
+```csharp
+context.Services.Configure<OpenIdLocalUserCreationClientOptions>(options =>
+{
+    options.IsEnabled = true;
+});
+```
+
+## Culture-aware response cookies
+
+When the auth server appends `culture` and `ui-culture` query parameters to the redirect URI (this
+is what `Volo.Abp.AspNetCore.Mvc.UI.MultiTenancy` does when an end user toggles language on the
+login page), the OIDC adapter forwards those values onto the relying party's request-culture
+cookie:
+
+```csharp
+var culture = context.ProtocolMessage.GetParameter("culture");
+var uiCulture = context.ProtocolMessage.GetParameter("ui-culture");
+if (CultureHelper.IsValidCultureCode(culture) && CultureHelper.IsValidCultureCode(uiCulture))
+{
+    context.Response.OnStarting(() =>
+    {
+        AbpRequestCultureCookieHelper.SetCultureCookie(
+            context.HttpContext,
+            new RequestCulture(culture, uiCulture)
+        );
+        return Task.CompletedTask;
+    });
+}
+```
+
+`Response.OnStarting` is used (rather than writing the cookie immediately) because at the moment
+`OnTokenValidated` fires the response has not yet been finalized; deferring the write avoids
+"Headers are read-only" errors on hosts that have already begun streaming.
+
+If either value fails `CultureHelper.IsValidCultureCode`, the failure is logged at `Warning` level
+and the cookie is left alone.
+
+## Refresh tokens
+
+This package does not implement a refresh-token grant flow. It relies on the standard
+ASP.NET Core OpenID Connect handler behavior — which, when combined with `SaveTokens = true`,
+persists `access_token`, `id_token`, and `refresh_token` into the cookie auth ticket so that
+downstream API clients (built via `Volo.Abp.IdentityModel`) can fetch them with
+`HttpContext.GetTokenAsync("access_token")` and replay them onto outbound requests.
+
+To take advantage of this in a tiered solution:
+
+```csharp
+.AddAbpOpenIdConnect("oidc", options =>
+{
+    options.SaveTokens = true;                    // store tokens in the auth cookie
+    options.Scope.Add("offline_access");          // ask the auth server for a refresh_token
+    options.Scope.Add("MyService");               // resource scope(s)
+});
+```
+
+When `WebRemoteDynamicClaimsPrincipalContributor` (from
+[`Volo.Abp.AspNetCore.Authentication.JwtBearer`](./jwt-bearer)) is enabled on the BFF, the
+saved `access_token` is what it lifts off `AuthenticateAsync(...)` and forwards as a bearer token
+to `RemoteRefreshUrl` — that is the connection between this package's `Authority`-rebased refresh
+URL and the dynamic-claims pipeline.
+
+## Pushed Authorization Requests (PAR)
+
+PAR is disabled by default (`PushedAuthorizationBehavior.Disable`) because OpenIddict requires
+the relying party to hold the `OpenIddictConstants.Permissions.Endpoints.PushedAuthorization`
+permission. Once you grant that permission, re-enable PAR from your own `configureOptions`
+(which runs after the disable):
+
+```csharp
+.AddAbpOpenIdConnect("oidc", options =>
+{
+    options.PushedAuthorizationBehavior = PushedAuthorizationBehavior.UseIfAvailable;
+});
+```
+
+## Security headers and `/signout-oidc`
+
+When the user signs out, OpenIddict redirects the browser to the relying party's `/signout-oidc`
+endpoint, which posts a small auto-submit form back to the issuer. That inline `<script>` tag
+does not carry the per-request nonce expected by the ABP `Content-Security-Policy` middleware, so
+the module explicitly opts the path out of the nonce check:
+
+```csharp
+Configure<AbpSecurityHeadersOptions>(options =>
+{
+    options.IgnoredScriptNoncePaths.Add("/signout-oidc");
+});
+```
+
+If you change the OIDC handler's `SignedOutCallbackPath` from the default, add the new path to
+this list yourself.
+
+## Related packages
+
+| Package | Why you might also need it |
+| --- | --- |
+| [`Volo.Abp.AspNetCore.Authentication.OAuth`](./oauth) | Source of `MapAbpClaimTypes`, `MultipleClaimAction`, `RemoveDuplicateClaimAction` — the claim-mapping primitives this adapter applies. |
+| [`Volo.Abp.AspNetCore.Authentication.JwtBearer`](./jwt-bearer) | Pairs with this adapter in tiered hosts: the cookie scheme validates the user, the BFF then forwards the saved `access_token` to downstream JWT-protected APIs, and the JWT package's remote dynamic-claims contributor refreshes claims against the rebased `RemoteRefreshUrl`. |
+| [`Volo.Abp.AspNetCore.MultiTenancy`](../core/aspnetcore-mvc-multitenancy) | Owns `AbpAspNetCoreMultiTenancyOptions.TenantKey` — the cookie name `SetAbpTenantId` looks up. |
+| [`Volo.Abp.RemoteServices`](../../framework/http/remote-services) | Provides `IRemoteServiceConfigurationProvider`, which `OpenIdLocalUserCreationClient` queries to resolve the base URL of the `"AbpIdentity"` remote service. |

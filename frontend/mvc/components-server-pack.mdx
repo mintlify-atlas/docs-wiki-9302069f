@@ -1,0 +1,351 @@
+---
+title: "@abp/aspnetcore.components.server.theming — Blazor Server Pack"
+sidebarTitle: "Server Pack"
+description: "Reference for @abp/aspnetcore.components.server.theming and @abp/aspnetcore.components.server.basictheme — the npm packs that ship Blazor Server's abp.js interop bridge, authentication-state listener and language/dir storage."
+---
+
+The Blazor Server UI stack is mirrored by two npm packs:
+
+| npm pack | NuGet counterpart | Role |
+| --- | --- | --- |
+| [`@abp/aspnetcore.components.server.theming`](https://github.com/abpframework/abp/tree/dev/npm/packs/aspnetcore.components.server.theming) | [`Volo.Abp.AspNetCore.Components.Server.Theming`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Components.Server.Theming) | Theme-agnostic Blazor Server umbrella — pulls Bootstrap + Font Awesome. |
+| [`@abp/aspnetcore.components.server.basictheme`](https://github.com/abpframework/abp/tree/dev/npm/packs/aspnetcore.components.server.basictheme) | [`Volo.Abp.AspNetCore.Components.Server.BasicTheme`](https://github.com/abpframework/abp/tree/dev/modules/basic-theme/src/Volo.Abp.AspNetCore.Components.Server.BasicTheme) | Concrete Basic theme for Blazor Server. |
+
+Both are meta-packages — the *actual* JavaScript that runs in a Blazor Server app ships from
+the upstream
+[`Volo.Abp.AspNetCore.Components.Web`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Components.Web)
+project's `wwwroot/libs/abp/js/` folder. That JS is the "bridge" the Blazor Server runtime
+uses for cookie reads/writes, language switching, OIDC session cleanup and authentication
+sync.
+
+## Package layout
+
+```json packs/aspnetcore.components.server.theming/package.json
+{
+  "version": "10.1.0",
+  "name": "@abp/aspnetcore.components.server.theming",
+  "dependencies": {
+    "@abp/bootstrap":     "~10.1.0",
+    "@abp/font-awesome":  "~10.1.0"
+  }
+}
+```
+
+```json packs/aspnetcore.components.server.basictheme/package.json
+{
+  "version": "10.1.0",
+  "name": "@abp/aspnetcore.components.server.basictheme",
+  "dependencies": {
+    "@abp/aspnetcore.components.server.theming": "~10.1.0"
+  }
+}
+```
+
+The Blazor Server stack is **lighter** than the MVC stack — there is no SweetAlert, no
+DataTables, no jQuery. Blazor components handle modal dialogues, tables and form validation
+natively via Razor + Blazor binding. The browser only needs:
+
+| Capability | Source file |
+| --- | --- |
+| Cookie read / write / delete | [`abp.js` `abp.utils.*CookieValue` / `deleteCookie`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Components.Web/wwwroot/libs/abp/js/abp.js) |
+| DOM-class helpers (`<body>` `class=` toggling) | `abp.utils.addClassToTag` / `removeClassFromTag` / `hasClassOnTag` |
+| Fullscreen toggle | `abp.utils.toggleFullscreen` / `requestFullscreen` / `exitFullscreen` |
+| In-flight overlay | `abp.ui.block` / `abp.ui.unblock` |
+| OIDC session cleanup | `abp.utils.removeOidcUser` |
+| Time zone cookie | `abp.clock.setBrowserTimeZoneToCookie` |
+| Cross-tab auth sync | [`authentication-state-listener.js`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Components.Web/wwwroot/libs/abp/js/authentication-state-listener.js) |
+| Language / dir at boot time | [`lang-utils.js`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Components.Web/wwwroot/libs/abp/js/lang-utils.js) |
+| `<script src="blazor.server.js">` bootstrap | The Blazor framework itself. |
+
+## `BlazorGlobalScriptContributor` — how the JS lands in the page
+
+The contributor is a 20-line `BundleContributor` that pushes the three abp scripts and the
+Blazor server runtime:
+
+```csharp Volo.Abp.AspNetCore.Components.Server.Theming/Bundling/BlazorGlobalScriptContributor.cs
+public class BlazorGlobalScriptContributor : BundleContributor
+{
+    public override void ConfigureBundle(BundleConfigurationContext context)
+    {
+        var options = context.ServiceProvider
+            .GetRequiredService<IOptions<AbpAspNetCoreComponentsWebOptions>>().Value;
+
+        if (!options.IsBlazorWebApp)
+        {
+            context.Files.AddIfNotContains("/_framework/blazor.server.js");
+        }
+        context.Files.AddIfNotContains("/_content/Volo.Abp.AspNetCore.Components.Web/libs/abp/js/abp.js");
+        context.Files.AddIfNotContains("/_content/Volo.Abp.AspNetCore.Components.Web/libs/abp/js/authentication-state-listener.js");
+    }
+}
+```
+
+`abp.js` is the *Blazor-flavoured* file — see below. `authentication-state-listener.js` is the
+cross-tab sync, **without** the read-from-`abp.currentUser` write that the MVC version uses,
+because the user info is fetched server-side instead.
+
+## The Blazor `abp.js` interop bridge
+
+Blazor Server can't manipulate `document.cookie` from C# directly — every cookie touch is a
+JS interop call. `@abp/aspnetcore.components.server.theming` (via the `Volo.Abp.AspNetCore.Components.Web`
+NuGet) ships these helpers. The full inventory:
+
+| Function | Signature | Use from C# |
+| --- | --- | --- |
+| `abp.domReady` | `(fn)` | Defers `fn` until DOM ready — handy from a `JSInterop` boot script. |
+| `abp.utils.setCookieValue` | `(key, value, expireDate, path, secure)` | Used by `LocalizationCookieHelper`, `TimeZoneClock`. |
+| `abp.utils.getCookieValue` | `(key)` | Used to round-trip culture / time zone. |
+| `abp.utils.deleteCookie` | `(key, path)` | Sign-out flow. |
+| `abp.utils.addClassToTag` | `(tagName, className)` | `<body class="dark-mode">` toggling on theme switch. |
+| `abp.utils.removeClassFromTag` | `(tagName, className)` | Counterpart. |
+| `abp.utils.hasClassOnTag` | `(tagName, className)` | Boolean read. |
+| `abp.utils.replaceLinkHrefById` | `(linkId, href)` | Swap `<link id="theme-css" href="...">` without page reload. |
+| `abp.utils.toggleFullscreen` | `()` | Front-end fullscreen-button handler. |
+| `abp.utils.requestFullscreen` | `()` | Direct entry. |
+| `abp.utils.exitFullscreen` | `()` | Direct entry. |
+| `abp.ui.block` | `(elm, busy)` | Overlay used by `<AbpLoaderOverlay>`. |
+| `abp.ui.unblock` | `()` | Remove the overlay. |
+| `abp.utils.removeOidcUser` | `()` | Walks `sessionStorage` for `oidc.user:*` keys and deletes them on sign-out. |
+| `abp.clock.setBrowserTimeZoneToCookie` | `()` | One-year `__timezone` cookie writer. |
+| `abp.clock.getBrowserTimeZone` | `()` | Returns the IANA name (`Intl.DateTimeFormat().resolvedOptions().timeZone`). |
+
+### Class toggle helpers
+
+```js abp.js (DOM helpers)
+abp.utils.addClassToTag = function (tagName, className) {
+    var tags = document.getElementsByTagName(tagName);
+    for (var i = 0; i < tags.length; i++) {
+        tags[i].classList.add(className);
+    }
+};
+
+abp.utils.removeClassFromTag = function (tagName, className) {
+    var tags = document.getElementsByTagName(tagName);
+    for (var i = 0; i < tags.length; i++) {
+        tags[i].classList.remove(className);
+    }
+};
+
+abp.utils.hasClassOnTag = function (tagName, className) {
+    var tags = document.getElementsByTagName(tagName);
+    if (tags.length) {
+        return tags[0].classList.contains(className);
+    }
+    return false;
+};
+
+abp.utils.replaceLinkHrefById = function (linkId, hrefValue) {
+    var link = document.getElementById(linkId);
+    if (link && link.href !== hrefValue) {
+        link.href = hrefValue;
+    }
+};
+```
+
+Theme-switching is built on the `replaceLinkHrefById` pair: `<head>` ships with
+`<link id="theme-css" href="/themes/basic/layout.css">`, and the dark-mode toggle calls
+`abp.utils.replaceLinkHrefById('theme-css', '/themes/basic/layout-dark.css')` from C# via
+`IJSRuntime.InvokeVoidAsync(...)`.
+
+### UI block / overlay
+
+`abp.ui.block` is the Blazor sibling of the MVC overlay (the implementations differ slightly —
+the MVC version takes an `opts` object; the Blazor version is `(elm, busy)` positional):
+
+```js abp.js (UI block)
+var $abpBlockArea = document.createElement('div');
+$abpBlockArea.classList.add('abp-block-area');
+
+abp.ui.block = function (elm, busy) {
+    var $elm = document.querySelector(elm) || document.body;
+
+    if (busy) { $abpBlockArea.classList.add('abp-block-area-busy'); }
+    else      { $abpBlockArea.classList.remove('abp-block-area-busy'); }
+
+    if (document.querySelector(elm)) { $abpBlockArea.style.position = 'absolute'; }
+    else                              { $abpBlockArea.style.position = 'fixed'; }
+
+    $elm.appendChild($abpBlockArea);
+};
+
+abp.ui.unblock = function () {
+    var element = document.querySelector('.abp-block-area');
+    if (element) {
+        element.classList.add('abp-block-area-disappearing');
+        setTimeout(function () {
+            if (element) {
+                element.classList.remove('abp-block-area-disappearing');
+                if (element.parentElement) { element.parentElement.removeChild(element); }
+            }
+        }, 250);
+    }
+};
+```
+
+The `<AbpLoaderOverlay>` Razor component renders an empty div and invokes `abp.ui.block` /
+`abp.ui.unblock` through `IJSRuntime`. Because the JS is hand-rolled (no jQuery), the same
+file works in Blazor WebAssembly too.
+
+### OIDC session cleanup
+
+When a user signs out, the `oidc-client-ts` library still holds tokens in `sessionStorage`.
+The bridge clears them:
+
+```js abp.js (OIDC cleanup)
+abp.utils.removeOidcUser = function () {
+    for (var i = 0; i < sessionStorage.length; i++) {
+        var key = sessionStorage.key(i);
+        if (key.startsWith('oidc.user:')) {
+            sessionStorage.removeItem(key);
+        }
+    }
+};
+```
+
+This is invoked from the C# sign-out handler before redirecting to the OIDC end-session
+endpoint, ensuring a refreshed token doesn't reassert the previous identity.
+
+### Time zone
+
+```js abp.js (clock)
+abp.clock = abp.clock || {};
+
+abp.clock.setBrowserTimeZoneToCookie = function () {
+    abp.utils.setCookieValue(
+        '__timezone',
+        Intl.DateTimeFormat().resolvedOptions().timeZone,
+        new Date(new Date().setFullYear(new Date().getFullYear() + 1)),
+        '/'
+    );
+};
+
+abp.clock.getBrowserTimeZone = function () {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone;
+};
+```
+
+Used by the `IClock` adapter on the C# side to set per-request culture / timezone.
+
+## `lang-utils.js` — boot-time dir/lang
+
+`lang-utils.js` runs synchronously on first parse and applies the cached language + RTL flag
+*before* Blazor renders. Without this the page would flash with the default language and then
+re-render with the user's preference.
+
+```js lang-utils.js
+var abp = abp || {};
+(function () {
+    abp.utils = abp.utils || {};
+
+    abp.utils.updateHTMLDirAndLangFromLocalStorage = function () {
+        var isRtl   = JSON.parse(localStorage.getItem("Abp.IsRtl"));
+        var htmlTag = document.getElementsByTagName("html")[0];
+
+        if (htmlTag) {
+            var selectedLanguage = localStorage.getItem("Abp.SelectedLanguage");
+            if (selectedLanguage) {
+                htmlTag.setAttribute("lang", selectedLanguage);
+            }
+            if (isRtl) {
+                htmlTag.setAttribute("dir", "rtl");
+            }
+        }
+    };
+
+    abp.utils.updateHTMLDirAndLangFromLocalStorage();
+})();
+```
+
+Two `localStorage` keys are read:
+
+| Key | Type | Effect |
+| --- | --- | --- |
+| `Abp.SelectedLanguage` | string | Sets `<html lang="...">`. |
+| `Abp.IsRtl` | boolean JSON | Sets `<html dir="rtl">`. |
+
+These keys are written by the language-switcher Blazor component the moment the user picks a
+new language — the next reload reflects the change immediately, no Blazor round-trip needed.
+
+## `authentication-state-listener.js`
+
+The Blazor-Server variant of the listener — simpler than the MVC version because the user info
+is already pushed by the server-side circuit:
+
+```js authentication-state-listener.js
+(function () {
+
+    const stateKey = 'authentication-state-id';
+
+    window.addEventListener('storage', function (event) {
+        if (event.key !== stateKey || event.oldValue === event.newValue) { return; }
+
+        if (event.oldValue || !event.newValue) {
+            abp.utils.removeOidcUser();
+            window.location.reload();
+        } else {
+            location.assign('/');
+        }
+    });
+}());
+```
+
+The difference from the MVC listener:
+
+| Step | MVC | Blazor Server |
+| --- | --- | --- |
+| Initial write | Reads `abp.currentUser.id` and writes to `localStorage` on `load`. | Server pushes through SignalR; the listener only reacts to *other* tabs. |
+| Sign-out transition | `window.location.reload()`. | Also calls `abp.utils.removeOidcUser()` *before* reload. |
+| Sign-in transition | `location.assign('/')`. | Same. |
+
+## Bundling chain
+
+When you `dotnet add package Volo.Abp.AspNetCore.Components.Server.BasicTheme`, the bundler
+emits:
+
+```text
+<link href="/_content/Volo.Abp.AspNetCore.Mvc.UI.Bootstrap/libs/bootstrap/css/bootstrap.css" ...>
+<link href="/_content/Volo.Abp.AspNetCore.Mvc.UI.Theme.Basic/themes/basic/layout.css" ...>
+
+<script src="/_framework/blazor.server.js"></script>
+<script src="/_content/Volo.Abp.AspNetCore.Components.Web/libs/abp/js/abp.js"></script>
+<script src="/_content/Volo.Abp.AspNetCore.Components.Web/libs/abp/js/authentication-state-listener.js"></script>
+```
+
+The `@abp/aspnetcore.components.server.theming` npm pack is what makes sure the matching
+Bootstrap and Font Awesome NPM packages land under `node_modules/@abp/*` so the bundler can
+serve them via the `_content/...` paths.
+
+## Direct interop call examples
+
+A few representative C# call sites:
+
+```csharp
+// switching language without a Blazor round-trip
+await JsRuntime.InvokeVoidAsync(
+    "abp.utils.setCookieValue",
+    ".AspNetCore.Culture",
+    cultureValue,
+    DateTime.Now.AddYears(1),
+    "/");
+
+// removing OIDC session before redirect-to-logout
+await JsRuntime.InvokeVoidAsync("abp.utils.removeOidcUser");
+
+// toggle dark mode body class
+await JsRuntime.InvokeVoidAsync("abp.utils.addClassToTag",   "body", "dark-mode");
+await JsRuntime.InvokeVoidAsync("abp.utils.removeClassFromTag","body", "dark-mode");
+
+// hot-swap the theme CSS link
+await JsRuntime.InvokeVoidAsync("abp.utils.replaceLinkHrefById", "theme-css", "/themes/basic/layout-dark.css");
+```
+
+Every one of these calls maps to one of the bridge functions tabulated above.
+
+## See also
+
+- [@abp/core](/frontend/mvc/core-pack) — the *MVC* sibling of this bridge. The two
+  `abp.js` files implement overlapping APIs but with different signatures and a different
+  jQuery requirement.
+- [Theme Shared Pack](/frontend/mvc/theme-shared) — for hybrid MVC + Blazor pages, the Theme
+  Shared scripts also load.
+- [MVC Pack Overview](/frontend/mvc/overview) — full catalogue.

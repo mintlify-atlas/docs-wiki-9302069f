@@ -1,0 +1,364 @@
+---
+title: "abp translate — TranslateCommand"
+sidebarTitle: "translate"
+description: "Generate, apply, verify and (optionally via DeepL) auto-translate ABP JSON localization files. Walks resources, rewrites *.json files, sorts keys against a reference culture."
+---
+
+## What it solves
+
+ABP modules ship JSON localization files of the form `{Culture}.json` inside `Localization/`
+folders. Keeping them in sync across cultures (en, tr, de, zh-Hans, ...) is tedious:
+new keys get added in `en.json` and the other files drift. `abp translate` is the
+maintenance helper for that workflow — it can:
+
+| Mode | Switch | Effect |
+| --- | --- | --- |
+| Generate | _(default)_ | Emit `abp-translation.json` listing keys missing in the target culture |
+| Apply | `-a` / `--apply` | Read a filled-in `abp-translation.json` and write the values back into the `{culture}.json` files |
+| Verify | `--verify` | Parse every `*.json` localization file and report syntax errors |
+| Online | `--online --deepl-auth-key <key>` | Use the DeepL API to translate texts and write directly to disk |
+
+The class is
+`Volo.Abp.Cli.Commands.TranslateCommand` in
+`framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/Commands/TranslateCommand.cs`.
+
+## Top-level dispatch
+
+```csharp Volo/Abp/Cli/Commands/TranslateCommand.cs
+public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+{
+    var currentDirectory = Directory.GetCurrentDirectory();
+
+    // Verify
+    if (commandLineArgs.Options.ContainsKey(Options.Verify.Long))
+    {
+        await VerifyJsonAsync(currentDirectory);
+        return;
+    }
+
+    var referenceCulture = commandLineArgs.Options.GetOrNull(
+        Options.ReferenceCulture.Short, Options.ReferenceCulture.Long) ?? "en";
+    var allValues = commandLineArgs.Options.ContainsKey(Options.AllValues.Short)
+                    || commandLineArgs.Options.ContainsKey(Options.AllValues.Long);
+
+    // Apply abp-translation.json file
+    if (commandLineArgs.Options.ContainsKey(Options.Apply.Short)
+        || commandLineArgs.Options.ContainsKey(Options.Apply.Long))
+    {
+        var inputFile = Path.Combine(currentDirectory,
+            commandLineArgs.Options.GetOrNull(Options.File.Short, Options.File.Long)
+            ?? "abp-translation.json");
+        await ApplyAbpTranslateInfoAsync(currentDirectory, inputFile);
+        return;
+    }
+
+    var targetCulture = commandLineArgs.Options.GetOrNull(Options.Culture.Short, Options.Culture.Long);
+    if (targetCulture == null)
+    {
+        throw new CliUsageException("Target culture is missing!" + ...);
+    }
+
+    // Translate online
+    if (commandLineArgs.Options.ContainsKey(Options.Online.Long))
+    {
+        var authKey = commandLineArgs.Options.GetOrNull(Options.DeepLAuthKey.Short, Options.DeepLAuthKey.Short);
+        if (authKey == null) { throw new CliUsageException("DeepL auth key is missing!" + ...); }
+        await TranslateAbpTranslateInfoAsync(currentDirectory, targetCulture, referenceCulture, allValues, authKey);
+        return;
+    }
+
+    // Generate abp-translation.json file
+    var outputFile = Path.Combine(currentDirectory,
+        commandLineArgs.Options.GetOrNull(Options.Output.Short, Options.Output.Long)
+        ?? "abp-translation.json");
+    await GenerateAbpTranslateInfoAsync(currentDirectory, targetCulture, referenceCulture, allValues, outputFile);
+}
+```
+
+Four mutually exclusive code paths:
+
+```mermaid
+flowchart TB
+    A[abp translate] --> B{--verify}
+    B -- yes --> V[VerifyJsonAsync]
+    B -- no --> C{--apply}
+    C -- yes --> AP[ApplyAbpTranslateInfoAsync]
+    C -- no --> D{--online}
+    D -- yes --> O[TranslateAbpTranslateInfoAsync]
+    D -- no --> G[GenerateAbpTranslateInfoAsync]
+```
+
+## Generate: building `abp-translation.json`
+
+```csharp
+private AbpTranslateInfo GetAbpTranslateInfo(
+    string directory, string targetCultureName, string referenceCultureName, bool allValues)
+{
+    var translateInfo = new AbpTranslateInfo
+    {
+        ReferenceCulture = referenceCultureName,
+        TargetCulture = targetCultureName,
+        Resources = new List<AbpTranslateResource>()
+    };
+
+    var referenceCultureFiles = GetCultureJsonFiles(directory, referenceCultureName);
+    foreach (var filePath in referenceCultureFiles)
+    {
+        var directoryName = Path.GetDirectoryName(filePath) ?? string.Empty;
+
+        var referenceLocalizationInfo = GetAbpLocalizationInfoOrNull(filePath);
+        if (referenceLocalizationInfo == null) // Not abp json file
+        {
+            continue;
+        }
+
+        var resource = new AbpTranslateResource
+        {
+            ResourcePath = directoryName,
+            Texts = new List<AbpTranslateResourceText>()
+        };
+
+        foreach (var text in referenceLocalizationInfo.Texts)
+        {
+            resource.Texts.Add(new AbpTranslateResourceText
+            {
+                LocalizationKey = text.Name,
+                Reference = text.Value,
+                Target = string.Empty
+            });
+        }
+
+        // Use target json file content to fill resource texts
+        var targetFile = Path.Combine(directoryName, $"{targetCultureName}.json");
+        if (File.Exists(targetFile))
+        {
+            var targetLocalizationInfo = GetAbpLocalizationInfoOrNull(targetFile);
+            foreach (var referenceResourceText in resource.Texts)
+            {
+                var text = targetLocalizationInfo.Texts.FirstOrDefault(
+                    x => x.Name == referenceResourceText.LocalizationKey);
+                referenceResourceText.Target = text?.Value ?? string.Empty;
+            }
+        }
+
+        if (!allValues)
+        {
+            // Only include missing keys.
+            resource.Texts.RemoveAll(x => !x.Target.Equals(string.Empty));
+        }
+
+        if (resource.Texts.Any())
+        {
+            translateInfo.Resources.Add(resource);
+        }
+    }
+
+    return translateInfo;
+}
+```
+
+Walk semantics:
+
+1. `GetCultureJsonFiles(directory, "en")` recursively finds every `en.json`.
+2. For each, try to deserialize as an ABP localization file (must have `culture` and
+   `texts` properties). Non-matching JSON files are skipped silently.
+3. Each resource gets a flat list of `{ LocalizationKey, Reference, Target }`. `Reference`
+   is the English text; `Target` is whatever the target culture's `{target}.json` already
+   has — empty if not present.
+4. Unless `--all-values` is set, **only rows where `Target` is still empty are kept** — so
+   you get a minimal todo list of missing translations.
+
+### The on-disk format
+
+```csharp
+public class AbpTranslateInfo
+{
+    public string ReferenceCulture { get; set; }
+    public string TargetCulture { get; set; }
+    public List<AbpTranslateResource> Resources { get; set; }
+}
+
+public class AbpTranslateResource
+{
+    public string ResourcePath { get; set; }
+    public List<AbpTranslateResourceText> Texts { get; set; }
+}
+
+public class AbpTranslateResourceText
+{
+    public string LocalizationKey { get; set; }
+    public string Reference { get; set; }
+    public string Target { get; set; }
+}
+```
+
+Serialized output (truncated):
+
+```json
+{
+  "ReferenceCulture": "en",
+  "TargetCulture": "zh-Hans",
+  "Resources": [
+    {
+      "ResourcePath": "C:\\src\\Acme.BookStore\\Localization\\BookStore",
+      "Texts": [
+        { "LocalizationKey": "Menu:Home",  "Reference": "Home",  "Target": "" },
+        { "LocalizationKey": "Menu:Books", "Reference": "Books", "Target": "" }
+      ]
+    }
+  ]
+}
+```
+
+## Apply: writing translations back
+
+`ApplyAbpTranslateInfoAsync` (omitted for brevity but in the same file) loads the JSON
+above, then for each `Resource`:
+
+1. Reads `{ResourcePath}/{TargetCulture}.json` (or creates a stub if missing).
+2. Upserts every `Texts[i].LocalizationKey → Texts[i].Target` into the file's `texts`
+   dictionary.
+3. Sorts the resulting keys against the reference culture so files stay in the same order:
+
+```csharp
+private static AbpLocalizationInfo SortLocalizedKeys(
+    AbpLocalizationInfo targetLocalizationInfo,
+    AbpLocalizationInfo referenceLocalizationInfo)
+{
+    var sortedLocalizationInfo = new AbpLocalizationInfo
+    {
+        Culture = targetLocalizationInfo.Culture,
+        Texts = new List<NameValue>()
+    };
+
+    foreach (var targetText in referenceLocalizationInfo.Texts
+        .Select(text => targetLocalizationInfo.Texts.FirstOrDefault(x => x.Name == text.Name))
+        .Where(targetText => targetText != null))
+    {
+        sortedLocalizationInfo.Texts.Add(targetText);
+    }
+
+    return sortedLocalizationInfo;
+}
+```
+
+The sort follows the **reference culture's key order**, so diffs between cultures stay
+clean.
+
+## Online: DeepL-backed auto-translation
+
+```csharp
+var translator = new Translator(authKey);
+
+var texts = resource.Texts.Select(x => x.Reference);
+
+var translations = await translator.TranslateTextAsync(
+    texts,
+    await GetDeeplLanguageCode(referenceCulture),
+    await GetDeeplLanguageCode(targetCulture));
+```
+
+Sends the reference values in a single batch to DeepL and writes the responses back into
+the corresponding `{target}.json` files. `GetDeeplLanguageCode` normalizes ABP culture
+codes (`zh-Hans`, `pt-BR`) into DeepL language codes (`ZH`, `PT-BR`).
+
+The CLI references the official `DeepL` NuGet package — your `--deepl-auth-key` must be
+either a Free or Pro API key.
+
+## Verify: JSON syntax check
+
+```csharp
+private Task VerifyJsonAsync(string currentDirectory)
+{
+    var jsonFiles = GetCultureJsonFiles(currentDirectory);
+    var hasInvalidJsonFile = false;
+    foreach (var jsonFile in jsonFiles)
+    {
+        try
+        {
+            var jsonString = File.ReadAllText(jsonFile);
+            _ = JsonLocalizationDictionaryBuilder.BuildFromJsonString(jsonString);
+        }
+        catch (Exception)
+        {
+            Logger.LogError($"Invalid json file: {jsonFile}");
+            hasInvalidJsonFile = true;
+        }
+    }
+
+    Logger.LogInformation(!hasInvalidJsonFile
+        ? "All json files are valid."
+        : "Some json files are invalid.");
+
+    return Task.CompletedTask;
+}
+```
+
+`JsonLocalizationDictionaryBuilder.BuildFromJsonString` is the **real loader** used at
+runtime by ABP's `JsonLocalizationDictionaryProvider`. Reusing it here guarantees the
+verifier rejects exactly what the runtime would reject — no false greens.
+
+## How ABP detects a localization JSON
+
+```csharp
+var culture = jObject.GetValue("culture") ?? jObject.GetValue("Culture");
+var texts   = jObject.GetValue("texts")   ?? jObject.GetValue("Texts");
+if (culture == null || texts == null)
+{
+    return null;
+}
+```
+
+Both `culture`/`Culture` and `texts`/`Texts` casings are accepted, mirroring the runtime
+loader. A JSON file that lacks either property is silently skipped — that lets the
+command run safely in a directory that mixes localization files with other JSON content.
+
+## Options
+
+```csharp
+public static class Options
+{
+    public static class Culture          { public const string Short = "c";  public const string Long = "culture"; }
+    public static class ReferenceCulture { public const string Short = "r";  public const string Long = "reference-culture"; }
+    public static class Output           { public const string Short = "o";  public const string Long = "output"; }
+    public static class AllValues        { public const string Short = "all";public const string Long = "all-values"; }
+    public static class Apply            { public const string Short = "a";  public const string Long = "apply"; }
+    public static class File             { public const string Short = "f";  public const string Long = "file"; }
+    public static class Online           { public const string Long = "online"; }
+    public static class DeepLAuthKey     { public const string Short = "deepl-auth-key"; }
+    public static class Verify           { public const string Long = "verify"; }
+}
+```
+
+## Usage
+
+<CodeGroup>
+```bash Generate Chinese todo list
+abp translate -c zh-Hans
+```
+
+```bash Change reference culture
+abp translate -c zh-Hans -r tr
+```
+
+```bash Apply edited file
+abp translate --apply
+abp translate -a -f my-translation.json
+```
+
+```bash DeepL auto-translate
+abp translate -c zh-Hans --online --deepl-auth-key xxxx
+abp translate -c zh-Hans -r tr --online --deepl-auth-key xxxx
+```
+
+```bash Sanity-check every json
+abp translate --verify
+```
+</CodeGroup>
+
+## Recommended workflow
+
+1. Run `abp translate -c <target>` at solution root.
+2. Hand `abp-translation.json` to the translator (or fill it yourself).
+3. Run `abp translate -a` to fold the answers back into every `{target}.json`.
+4. Optionally `abp translate --verify` as a pre-commit step.

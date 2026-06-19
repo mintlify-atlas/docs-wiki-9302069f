@@ -1,0 +1,268 @@
+---
+title: "abp switch-to-* — release channel switching"
+sidebarTitle: "switch-to-*"
+description: "Five thin commands (SwitchToLocal, SwitchToNightly, SwitchToPreview, SwitchToPreRc, SwitchToStable) that flip a solution between stable, preview, RC and nightly NuGet feeds via PackagePreviewSwitcher and LocalReferenceConverter."
+---
+
+## Five sibling commands
+
+The CLI ships a small family of `switch-to-*` commands that all do the same shape of work
+— rewrite `PackageReference` items across every `.csproj` in a folder — but target
+different release channels:
+
+| Command | Class | Helper | Effect |
+| --- | --- | --- | --- |
+| `abp switch-to-stable`  | `SwitchToStableCommand`  | `PackagePreviewSwitcher.SwitchToStable`         | Stable → live release on `nuget.org` / `nuget.abp.io` |
+| `abp switch-to-preview` | `SwitchToPreviewCommand` | `PackagePreviewSwitcher.SwitchToPreview`        | Preview tag (e.g. `8.4.0-preview`) |
+| `abp switch-to-prerc`   | `SwitchToPreRcCommand`   | `PackagePreviewSwitcher.SwitchToPreRc`          | Pre-RC tag (e.g. `8.4.0-rc.1`) |
+| `abp switch-to-nightly` | `SwitchToNightlyCommand` | `PackagePreviewSwitcher.SwitchToNightlyPreview` | Nightly CI feed |
+| `abp switch-to-local`   | `SwitchToLocal`          | `LocalReferenceConverter`                       | Replace package references with `<ProjectReference>` to local clones |
+
+The first four share one helper class (`PackagePreviewSwitcher`); the last one is
+distinct because it operates on **project references**, not version tags.
+
+All live in
+`framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/Commands/`.
+
+## The four preview-channel siblings
+
+The four channel-switch commands have nearly identical shapes — here is the full source of
+`SwitchToNightlyCommand`:
+
+```csharp Volo/Abp/Cli/Commands/SwitchToNightlyCommand.cs
+public class SwitchToNightlyCommand : IConsoleCommand, ITransientDependency
+{
+    public const string Name = "switch-to-nightly";
+
+    private readonly PackagePreviewSwitcher _packagePreviewSwitcher;
+
+    public SwitchToNightlyCommand(PackagePreviewSwitcher packagePreviewSwitcher)
+    {
+        _packagePreviewSwitcher = packagePreviewSwitcher;
+    }
+
+    public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+    {
+        await _packagePreviewSwitcher.SwitchToNightlyPreview(commandLineArgs);
+    }
+
+    public string GetUsageInfo()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("");
+        sb.AppendLine("Usage:");
+        sb.AppendLine("  abp switch-to-nightly [options]");
+        sb.AppendLine("");
+        sb.AppendLine("Options:");
+        sb.AppendLine("-d|--directory");
+        sb.AppendLine("");
+        sb.AppendLine("See the documentation for more info: https://abp.io/docs/latest/cli");
+
+        return sb.ToString();
+    }
+
+    public static string GetShortDescription()
+    {
+        return "Switches packages to nightly preview ABP version.";
+    }
+}
+```
+
+The preview, pre-RC and stable commands are byte-identical except for the method name on
+`PackagePreviewSwitcher`:
+
+```csharp
+// SwitchToPreviewCommand
+await _packagePreviewSwitcher.SwitchToPreview(commandLineArgs);
+
+// SwitchToPreRcCommand
+await _packagePreviewSwitcher.SwitchToPreRc(commandLineArgs);
+
+// SwitchToStableCommand
+await _packagePreviewSwitcher.SwitchToStable(commandLineArgs);
+```
+
+Because all of the heavy lifting is in `PackagePreviewSwitcher`, swapping channels is a
+one-line dispatch.
+
+### What `PackagePreviewSwitcher` does
+
+`PackagePreviewSwitcher` is in
+`framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/ProjectModification/`. Conceptually, each
+channel method:
+
+1. Walks every `.csproj` under `-d <dir>` (default: CWD).
+2. Reads each `<PackageReference Include="Volo.*" Version="..."/>`.
+3. Looks up the latest version with the appropriate **suffix filter**:
+   - stable → no suffix
+   - preview → `-preview`
+   - prerc → `-rc.*`
+   - nightly → fetched from the ABP nightly feed
+4. Rewrites the `Version` attribute and saves the project.
+
+The nightly path additionally injects a `<PackageSource>` for the nightly feed into the
+solution's `nuget.config` if it is not already present.
+
+### Shared option
+
+```text
+Options:
+-d|--directory <path>          (default: current directory)
+```
+
+All four accept the same `-d/--directory` switch.
+
+## `abp switch-to-local`
+
+This is the odd one out: it does not change versions, it replaces NuGet `PackageReference`
+items with **`ProjectReference`** items pointing at a local clone of the ABP framework /
+volo source.
+
+```csharp Volo/Abp/Cli/Commands/SwitchToLocalCommand.cs
+public class SwitchToLocal : IConsoleCommand, ITransientDependency
+{
+    private readonly LocalReferenceConverter _localReferenceConverter;
+    public const string Name = "switch-to-local";
+
+    public SwitchToLocal(LocalReferenceConverter localReferenceConverter)
+    {
+        _localReferenceConverter = localReferenceConverter;
+    }
+
+    public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+    {
+        var workingDirectory = GetWorkingDirectory(commandLineArgs) ?? Directory.GetCurrentDirectory();
+
+        if (!Directory.Exists(workingDirectory))
+        {
+            throw new CliUsageException(
+                "Specified directory does not exist." + Environment.NewLine + Environment.NewLine + GetUsageInfo()
+            );
+        }
+
+        await _localReferenceConverter.ConvertAsync(workingDirectory, GetPaths(commandLineArgs));
+    }
+}
+```
+
+### Resolving the working directory
+
+```csharp
+private string GetWorkingDirectory(CommandLineArgs commandLineArgs)
+{
+    var path = commandLineArgs.Options.GetOrNull(
+        Options.SolutionPath.Short, Options.SolutionPath.Long);
+
+    if (path == null) { return null; }
+
+    if (path.EndsWith(".sln") || path.EndsWith(".slnx") || path.EndsWith(".csproj"))
+    {
+        return Path.GetDirectoryName(path);
+    }
+
+    return path;
+}
+```
+
+You can pass `-s` as a directory or a file path — the latter is converted to its directory.
+
+### Resolving the local source paths
+
+```csharp
+private List<string> GetPaths(CommandLineArgs commandLineArgs)
+{
+    var paths = commandLineArgs.Options.GetOrNull(
+        Options.LocalPaths.Short, Options.LocalPaths.Long);
+
+    if (paths == null)
+    {
+        throw new CliUsageException(
+            "Local paths are not specified!" + Environment.NewLine + Environment.NewLine + GetUsageInfo()
+        );
+    }
+
+    return paths.Split("|").Select(x => x.Trim()).ToList();
+}
+```
+
+`--paths` is required and accepts a pipe-delimited list. Two paths is the canonical
+shape: one for the open-source `abp` clone and one for the commercial `volo` clone.
+
+```bash
+abp switch-to-local --paths "D:\Github\abp|D:\Github\volo"
+```
+
+### What `LocalReferenceConverter` does
+
+Per `.csproj` under the working directory:
+
+1. Parse every `PackageReference Include="Volo.*" / "Abp.*"`.
+2. For each, walk the supplied local paths looking for a matching `*.csproj` whose
+   project file name equals the package id.
+3. Replace the `PackageReference` element with `<ProjectReference Include="...relative-path...csproj"/>`.
+4. Save the modified `.csproj`.
+
+This is exactly the workflow ABP framework contributors use when they want to debug a
+generated project against unreleased framework changes.
+
+### Options
+
+```csharp
+public static class Options
+{
+    public static class SolutionPath { public const string Short = "s"; public const string Long = "solution"; }
+    public static class LocalPaths   { public const string Short = "p"; public const string Long = "paths"; }
+}
+```
+
+## Usage
+
+<CodeGroup>
+```bash Stable (production)
+abp switch-to-stable
+abp switch-to-stable -d /src/MyProject
+```
+
+```bash Preview
+abp switch-to-preview
+```
+
+```bash Pre-RC
+abp switch-to-prerc
+```
+
+```bash Nightly
+abp switch-to-nightly
+```
+
+```bash Local (debugging)
+abp switch-to-local --paths D:\Github\abp
+abp switch-to-local --paths D:\Github\abp --solution D:\test\MyProject
+abp switch-to-local --paths "D:\Github\abp|D:\Github\volo"
+```
+</CodeGroup>
+
+## When to use which
+
+```mermaid
+flowchart LR
+    A["My project references"] --> B{Channel?}
+    B -- "Production"        --> S[switch-to-stable]
+    B -- "Try next minor"    --> P[switch-to-preview]
+    B -- "Release candidate" --> R[switch-to-prerc]
+    B -- "Bleeding-edge CI"  --> N[switch-to-nightly]
+    B -- "Debug framework"   --> L[switch-to-local]
+```
+
+## Round-trip
+
+After `switch-to-local` or any preview channel, you can always come back with
+`abp switch-to-stable -d <dir>`. The converters are deliberately idempotent — running the
+same switch command twice produces the same project file.
+
+## Related
+
+- [`abp update`](/tooling/cli/update-command) — bumps versions **within** the current
+  channel without changing the suffix policy.
+- [`abp install-libs`](/framework/cli) — needed after switching channels that bring
+  matching NPM packages.

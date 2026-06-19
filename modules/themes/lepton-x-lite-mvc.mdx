@@ -1,0 +1,240 @@
+---
+title: "LeptonX Lite MVC Theme Reference for ABP Razor Pages"
+sidebarTitle: "LeptonX MVC"
+description: "Reference for Volo.Abp.AspNetCore.Mvc.UI.Theme.LeptonXLite — module wiring, layouts, bundles, toolbars and view component overrides."
+---
+
+**LeptonX Lite** is the free, open-source variation of the commercial **LeptonX** theme. The MVC implementation (`Volo.Abp.AspNetCore.Mvc.UI.Theme.LeptonXLite`) is the default theme used by every ABP startup template that targets MVC / Razor Pages. It provides a polished, responsive Bootstrap 5 layout, dark / light / dim color modes, and a richer component set than the [Basic Theme](./basic-theme.mdx).
+
+<Info>
+For a commercial, enterprise-ready theme see [LeptonX](https://x.leptontheme.com/). The Lite version shares the same look-and-feel principles but with a reduced component surface and no premium support.
+</Info>
+
+## Installation
+
+The theme is installed automatically when you create a new MVC solution. To add it manually:
+
+```bash
+dotnet add package Volo.Abp.AspNetCore.Mvc.UI.Theme.LeptonXLite
+```
+
+Then swap the dependency and the bundle reference in your `Web` module:
+
+```diff
+[DependsOn(
+-    typeof(AbpAspNetCoreMvcUiBasicThemeModule),
++    typeof(AbpAspNetCoreMvcUiLeptonXLiteThemeModule),
+)]
+public class MyProjectNameWebModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpBundlingOptions>(options =>
+        {
+            options.StyleBundles.Configure(
+-               BasicThemeBundles.Styles.Global,
++               LeptonXLiteThemeBundles.Styles.Global,
+                bundle => bundle.AddFiles("/global-styles.css"));
+        });
+    }
+}
+```
+
+## Module: `AbpAspNetCoreMvcUiLeptonXLiteThemeModule`
+
+The module follows the same pattern as the Basic Theme module:
+
+* Adds the `LeptonXLiteTheme` to `AbpThemingOptions.Themes` and promotes it to `DefaultThemeName` when nothing else is registered.
+* Embeds the virtual file set so `Themes/LeptonXLite/Layouts/*.cshtml`, `Components/...` and toolbars are available without a physical file on disk.
+* Registers the two main toolbar contributors (`LeptonXLiteThemeMainTopToolbarContributor`, `LeptonXLiteThemeMobileToolbarContributor`).
+* Defines the `LeptonXLiteThemeBundles.Styles.Global` style bundle and `LeptonXLiteThemeBundles.Scripts.Global` script bundle, layered on top of `StandardBundles`.
+
+Reference it once in your Web module's `[DependsOn(...)]` and the rest is configured automatically.
+
+## `LeptonXLiteTheme`
+
+Just like `BasicTheme`, the LeptonX Lite theme is registered as an `ITheme` decorated with `[ThemeName(Name)]`. The layout names are constants on the `LeptonXLiteTheme` class:
+
+```csharp
+[ThemeName(Name)]
+public class LeptonXLiteTheme : ITheme, ITransientDependency
+{
+    public const string Name = "LeptonXLite";
+
+    public virtual string GetLayout(string name, bool fallbackToDefault = true)
+    {
+        switch (name)
+        {
+            case StandardLayouts.Application:
+                return "~/Themes/LeptonXLite/Layouts/Application.cshtml";
+            case StandardLayouts.Account:
+                return "~/Themes/LeptonXLite/Layouts/Account.cshtml";
+            case StandardLayouts.Empty:
+                return "~/Themes/LeptonXLite/Layouts/Empty.cshtml";
+            default:
+                return fallbackToDefault
+                    ? "~/Themes/LeptonXLite/Layouts/Application.cshtml"
+                    : null;
+        }
+    }
+}
+```
+
+### Layouts
+
+| Layout name | File | Used by |
+| --- | --- | --- |
+| `StandardLayouts.Application` | `~/Themes/LeptonXLite/Layouts/Application.cshtml` | Most application pages (default). |
+| `StandardLayouts.Account` | `~/Themes/LeptonXLite/Layouts/Account.cshtml` | Account module (login, register, forgot password, …). |
+| `StandardLayouts.Empty` | `~/Themes/LeptonXLite/Layouts/Empty.cshtml` | Pages that opt out of the theme chrome. |
+
+Override any layout by adding a file with the matching path to your Web project — the Virtual File System resolves your file first.
+
+## Bundles
+
+`LeptonXLiteThemeBundles` defines the global bundle keys you reference in your own configuration:
+
+```csharp
+public static class LeptonXLiteThemeBundles
+{
+    public static class Styles
+    {
+        public const string Global = "LeptonXLite.Global";
+    }
+
+    public static class Scripts
+    {
+        public const string Global = "LeptonXLite.Global";
+    }
+}
+```
+
+The startup template adds your CSS to the bundle like this:
+
+```csharp
+Configure<AbpBundlingOptions>(options =>
+{
+    options.StyleBundles.Configure(
+        LeptonXLiteThemeBundles.Styles.Global,
+        bundle =>
+        {
+            bundle.AddFiles("/global-styles.css");
+        });
+});
+```
+
+## Toolbars
+
+LeptonX Lite separates desktop and mobile toolbars so the responsive layout can swap items based on viewport. The names are constants:
+
+| Constant | Purpose |
+| --- | --- |
+| `LeptonXLiteToolbars.Main` | Desktop / large viewport. |
+| `LeptonXLiteToolbars.MainMobile` | Compact mobile toolbar. |
+
+A typical contributor:
+
+```csharp
+public class MyProjectNameMainToolbarContributor : IToolbarContributor
+{
+    public async Task ConfigureToolbarAsync(IToolbarConfigurationContext context)
+    {
+        if (context.Toolbar.Name == LeptonXLiteToolbars.Main)
+        {
+            context.Toolbar.Items.Add(new ToolbarItem(typeof(MyDesktopComponent)));
+        }
+
+        if (context.Toolbar.Name == LeptonXLiteToolbars.MainMobile)
+        {
+            context.Toolbar.Items.Add(new ToolbarItem(typeof(MyMobileComponent)));
+        }
+    }
+}
+```
+
+Register the contributor by adding it to `AbpToolbarOptions.Contributors`.
+
+## View components
+
+Most layout regions of LeptonX Lite are implemented as view components under `Themes/LeptonXLite/Components`. The following table shows the components you are most likely to override:
+
+| Component | View | C# class |
+| --- | --- | --- |
+| **Brand** | `Themes/LeptonXLite/Components/Brand/Default.cshtml` | `MainNavbarBrandViewComponent.cs` |
+| **Breadcrumbs** | `Themes/LeptonXLite/Components/Breadcrumbs/Default.cshtml` | `BreadcrumbsViewComponent.cs` |
+| **Sidebar menu** | `Themes/LeptonXLite/Components/Menu/Default.cshtml` + `_MenuItem.cshtml` | `MainMenuViewComponent.cs` |
+| **Page alerts** | `Themes/LeptonXLite/Components/PageAlerts/Default.cshtml` | `PageAlertsViewComponent.cs` |
+| **Toolbar** | `Themes/LeptonXLite/Components/Toolbar/Default.cshtml` | `ToolbarViewComponent.cs` |
+| **Toolbar item** | `Themes/LeptonXLite/Components/ToolbarItems/Default.cshtml` | `ToolbarItemsViewComponent.cs` |
+| **Language switch** | `Themes/LeptonXLite/Components/LanguageSwitch/Default.cshtml` | `LanguageSwitchViewComponent.cs` |
+| **Mobile language switch** | `Themes/LeptonXLite/Components/MobileLanguageSwitch/Default.cshtml` | `MobileLanguageSwitchViewComponent.cs` |
+
+Drop a file with the matching path into your Web project to override either the view, the C# component, or both. The Virtual File System resolves your file before falling back to the embedded one.
+
+### Customising the brand
+
+1. Add `Themes/LeptonXLite/Components/Brand/Default.cshtml` to your Web project with your markup, or
+2. Add `Themes/LeptonXLite/Components/Brand/MainNavbarBrandViewComponent.cs` with a class that inherits the original and overrides `InvokeAsync`.
+
+To replace the favicon, drop your `favicon.svg` / `favicon.ico` into the `wwwroot` folder of your Web project. ABP serves the application-level static file in preference to the one shipped by the theme.
+
+## Color modes
+
+LeptonX Lite ships with three color modes: **Light**, **Dark** and **Dim**. The default mode and the set of available modes are configurable via the `LeptonXThemeMvcOptions` (the option type is shared with the commercial LeptonX theme):
+
+```csharp
+Configure<LeptonXThemeMvcOptions>(options =>
+{
+    options.ApplicationLayout = StandardLayouts.Application;
+    // Customize the available styles or pre-select a default.
+});
+```
+
+End users can switch modes through the user-menu dropdown; the selection is persisted in `localStorage` for anonymous users and in the user's profile when authenticated.
+
+## Localization
+
+The theme ships its own localization resource (`LeptonXLiteResource`) registered under the `LeptonXLite` localization namespace. You can override individual strings in your own resource by registering a virtual JSON file with the same key — see the standard ABP [localization overriding](https://docs.abp.io/en/abp/latest/Localization) guidance.
+
+## Overriding a layout file
+
+To make a small tweak (for example, adding analytics scripts to the global `<head>`), copy the embedded layout into your project at the same path:
+
+```
+~/Themes/LeptonXLite/Layouts/Application.cshtml
+```
+
+ABP's Virtual File System will return your version. Because the file is a normal Razor view, you can keep `@inherits ApplicationLayoutPage` and tweak only the sections you care about.
+
+## Replacing back with the Basic Theme
+
+If you ever need to drop back to the Basic Theme (for example, while debugging a layout issue) reverse the install diff above:
+
+```diff
+[DependsOn(
+-    typeof(AbpAspNetCoreMvcUiLeptonXLiteThemeModule),
++    typeof(AbpAspNetCoreMvcUiBasicThemeModule),
+)]
+
+Configure<AbpBundlingOptions>(options =>
+{
+    options.StyleBundles.Configure(
+-       LeptonXLiteThemeBundles.Styles.Global,
++       BasicThemeBundles.Styles.Global,
+        bundle => bundle.AddFiles("/global-styles.css"));
+});
+```
+
+## Related pages
+
+<CardGroup cols={3}>
+  <Card title="Basic Theme" icon="palette" href="./basic-theme.mdx">
+    The free, minimal default theme.
+  </Card>
+  <Card title="LeptonX Lite Blazor" icon="palette" href="./lepton-x-lite-blazor.mdx">
+    Shared Blazor components.
+  </Card>
+  <Card title="LeptonX Lite Server" icon="palette" href="./lepton-x-lite-blazor-server.mdx">
+    Blazor Server bundling.
+  </Card>
+</CardGroup>

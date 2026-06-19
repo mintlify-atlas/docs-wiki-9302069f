@@ -1,0 +1,278 @@
+---
+title: "Volo.Abp.AspNetCore.Mvc.Client — Tiered MVC Web App"
+sidebarTitle: "MVC Client"
+description: "ASP.NET Core MVC client module that powers tiered ABP solutions: HTTP-context-scoped config cache, remote tenant store and per-user cache invalidation."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Mvc.Client` is the **ASP.NET Core MVC-side** integration of the AbpMvcClient
+remote service. It sits on top of [`Volo.Abp.AspNetCore.Mvc.Client.Common`](/aspnetcore/core/aspnetcore-mvc-client-common)
+and adds an HTTP-context-scoped cache for `ApplicationConfigurationDto`, a tenant store that
+talks to the remote API, and the event handler that flushes the cache when permissions/settings
+change.
+
+You reference this module from the **Web** application of a tiered (separated UI + HTTP API)
+ABP solution — for example, `MyProject.Web` in templates that have a dedicated `MyProject.HttpApi.Host`.
+
+```csharp
+namespace Volo.Abp.AspNetCore.Mvc.Client;
+
+[DependsOn(
+    typeof(AbpAspNetCoreMvcClientCommonModule),
+    typeof(AbpEventBusModule)
+)]
+public class AbpAspNetCoreMvcClientModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var abpHostEnvironment = context.Services.GetAbpHostEnvironment();
+        if (abpHostEnvironment.IsDevelopment())
+        {
+            Configure<AbpAspNetCoreMvcClientCacheOptions>(options =>
+            {
+                options.ApplicationConfigurationDtoCacheAbsoluteExpiration = TimeSpan.FromSeconds(5);
+            });
+        }
+    }
+}
+```
+
+<Note>
+In **development**, the configuration cache lifetime is auto-lowered to 5 seconds so changes
+made on the server show up almost immediately. In production it keeps the
+`AbpAspNetCoreMvcClientCommonModule` default (5 minutes / 300 s).
+</Note>
+
+## What it brings on top of Client.Common
+
+| Service                                                  | Lifetime  | Role                                                                  |
+| -------------------------------------------------------- | --------- | --------------------------------------------------------------------- |
+| `MvcCachedApplicationConfigurationClient`                | Transient | `ICachedApplicationConfigurationClient` impl with `HttpContext.Items` short-circuit |
+| `MvcRemoteTenantStore`                                   | Transient | `ITenantStore` impl using `AbpTenantClientProxy` + distributed cache  |
+| `MvcCurrentApplicationConfigurationCacheResetEventHandler` | Transient | Local event handler that invalidates per-user + per-app cache entries |
+| `AbpAspNetCoreMvcClientCacheOptions`                     | Options   | Configures the absolute expiration of the configuration cache         |
+
+## `MvcCachedApplicationConfigurationClient`
+
+This service is registered as the MVC-side `ICachedApplicationConfigurationClient`. It is the
+one that the rest of ABP's remote services (`RemotePermissionChecker`,
+`RemoteFeatureChecker`, `RemoteSettingProvider`, `RemoteLanguageProvider`,
+`RemoteLocalizationContributor`, `RemoteExternalLocalizationStore`) call into.
+
+Its caching strategy has **three** layers:
+
+<Steps>
+<Step title="HttpContext.Items short-circuit">
+Once a cache key has been computed for the current request, both the key and the resolved
+`ApplicationConfigurationDto` are stored on `HttpContext.Items`. Subsequent calls within
+the same request reuse them without hitting the distributed cache.
+</Step>
+
+<Step title="Distributed cache (per app version + user + culture)">
+The cache key is built by `MvcCachedApplicationConfigurationClientHelper`:
+`ApplicationConfiguration_{appVersion}_{userKeyOr"Anonymous"}_{CultureInfo.CurrentUICulture.Name}`.
+`appVersion` itself lives in a second `IDistributedCache<MvcCachedApplicationVersionCacheItem>`
+under the key `Mvc_Application_Version` so the **whole** cache can be invalidated by
+removing a single entry.
+</Step>
+
+<Step title="Remote fetch (only on miss)">
+On a miss, `GetRemoteConfigurationAsync()` issues *two* remote calls:
+
+1. `AbpApplicationConfigurationClientProxy.GetAsync(new(){ IncludeLocalizationResources = false })`
+2. `AbpApplicationLocalizationClientProxy.GetAsync(new(){ CultureName = ..., OnlyDynamics = true })`
+
+It then stitches the localization resources back onto the configuration before caching.
+</Step>
+</Steps>
+
+```csharp
+public virtual async Task<ApplicationConfigurationDto> GetAsync()
+{
+    string? cacheKey = null;
+    var httpContext = HttpContextAccessor?.HttpContext;
+    if (httpContext != null && httpContext.Items[ApplicationConfigurationDtoCacheKey] is string key)
+        cacheKey = key;
+
+    if (cacheKey.IsNullOrWhiteSpace())
+    {
+        cacheKey = await CreateCacheKeyAsync();
+        if (httpContext != null)
+            httpContext.Items[ApplicationConfigurationDtoCacheKey] = cacheKey;
+    }
+
+    if (httpContext != null && httpContext.Items[cacheKey] is ApplicationConfigurationDto configuration)
+        return configuration;
+
+    configuration = (await Cache.GetOrAddAsync(
+        cacheKey,
+        async () => await GetRemoteConfigurationAsync(),
+        () => new DistributedCacheEntryOptions
+        {
+            AbsoluteExpirationRelativeToNow = Options.ApplicationConfigurationDtoCacheAbsoluteExpiration
+        }))!;
+
+    if (httpContext != null)
+        httpContext.Items[cacheKey] = configuration;
+    return configuration;
+}
+```
+
+A synchronous `Get()` companion exists for Razor views/tag helpers that cannot await — it
+goes through `AsyncHelper.RunSync` when no cached value is found on `HttpContext.Items`.
+
+## `MvcRemoteTenantStore`
+
+Replaces `NullTenantStore` so resolvers like `HeaderTenantResolveContributor` and
+`DomainTenantResolveContributor` work in the MVC tier without a direct database connection.
+It fans the lookup through the same three-layer cache (HttpContext → distributed → remote):
+
+```csharp
+public class MvcRemoteTenantStore : ITenantStore, ITransientDependency
+{
+    public async Task<TenantConfiguration?> FindAsync(string normalizedName)
+    {
+        var cacheKey = TenantConfigurationCacheItem.CalculateCacheKey(normalizedName);
+        var httpContext = HttpContextAccessor?.HttpContext;
+
+        if (httpContext?.Items[cacheKey] is TenantConfigurationCacheItem inHttp)
+            return inHttp?.Value;
+
+        var tenantConfiguration = await Cache.GetAsync(cacheKey);
+        if (tenantConfiguration?.Value == null)
+        {
+            var tenant = await TenantAppService.FindTenantByNameAsync(normalizedName);
+            tenantConfiguration = await Cache.GetAsync(cacheKey);
+
+            if (tenant.Success && tenantConfiguration?.Value == null)
+            {
+                Logger.LogWarning(
+                    $"Tenant with name '{normalizedName}' was found, but not present in the distributed cache, " +
+                    "Ensure all applications use the same distributed cache and the same cache key prefix");
+            }
+        }
+
+        if (httpContext != null)
+            httpContext.Items[cacheKey] = tenantConfiguration;
+        return tenantConfiguration?.Value;
+    }
+    // FindAsync(Guid id), Find(...) sync overloads, GetListAsync() => Empty…
+}
+```
+
+<Tip>
+The "found but not in distributed cache" warning is your hint that the MVC tier and the
+HTTP API host are not sharing the same Redis/SQL distributed cache — or that they have
+different `AbpDistributedCacheOptions.KeyPrefix` values. The remote lookup populates the
+cache **on the API side**, so the MVC tier needs to read the same Redis instance to see it.
+</Tip>
+
+`GetListAsync(bool includeDetails = false)` always returns `Array.Empty<TenantConfiguration>()`
+— this store never enumerates tenants, it only resolves them by name or id.
+
+## `MvcCurrentApplicationConfigurationCacheResetEventHandler`
+
+Implements `ILocalEventHandler<CurrentApplicationConfigurationCacheResetEventData>`. Two paths:
+
+| Event payload                  | Action                                                                                         |
+| ------------------------------ | ---------------------------------------------------------------------------------------------- |
+| `UserId.HasValue`              | Removes that single user's `ApplicationConfigurationDto` cache entry                            |
+| `UserId == null`               | Removes the global `MvcCachedApplicationVersionCacheItem` — invalidates the entire cache       |
+
+```csharp
+public virtual async Task HandleEventAsync(CurrentApplicationConfigurationCacheResetEventData eventData)
+{
+    if (eventData.UserId.HasValue)
+    {
+        await Cache.RemoveAsync(await CacheHelper.CreateCacheKeyAsync(eventData.UserId));
+    }
+    else
+    {
+        await ApplicationVersionCache.RemoveAsync(MvcCachedApplicationVersionCacheItem.CacheKey);
+    }
+}
+```
+
+Because the cache key bakes in the application version GUID, bumping the version effectively
+invalidates **every** user/culture variation in one shot — useful when global settings or
+permission grants change.
+
+## `AbpAspNetCoreMvcClientCacheOptions`
+
+```csharp
+public class AbpAspNetCoreMvcClientCacheOptions
+{
+    public TimeSpan ApplicationConfigurationDtoCacheAbsoluteExpiration { get; set; }
+
+    public AbpAspNetCoreMvcClientCacheOptions()
+    {
+        ApplicationConfigurationDtoCacheAbsoluteExpiration = TimeSpan.FromSeconds(300);
+    }
+}
+```
+
+Override either inline (`Configure<AbpAspNetCoreMvcClientCacheOptions>(...)`) or via
+`appsettings.json` if you've bound the section. Remember that the module **already** lowers
+this to 5 seconds in `IHostEnvironment.IsDevelopment()` — your `PostConfigure` runs after that.
+
+## Module dependency chart
+
+```mermaid
+flowchart TD
+    Module["AbpAspNetCoreMvcClientModule"]
+    Module --> Common["AbpAspNetCoreMvcClientCommonModule"]
+    Module --> Events["AbpEventBusModule"]
+    Common --> Contracts["AbpAspNetCoreMvcContractsModule"]
+    Common --> Http["AbpHttpClientModule"]
+    Common --> Cache["AbpCachingModule"]
+    Common --> Localization["AbpLocalizationModule"]
+    Common --> Auth["AbpAuthorizationModule"]
+    Common --> Features["AbpFeaturesModule"]
+    Common --> Vfs["AbpVirtualFileSystemModule"]
+```
+
+`AbpEventBusModule` is the only thing this package adds beyond the common one — it powers the
+distributed event invalidation flow.
+
+## Typical wiring in a tiered solution
+
+The MVC tier's module just declares the dependency; ABP's conventional registrar wires the
+rest:
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreMvcClientModule),
+    typeof(AbpAspNetCoreMvcUiBasicThemeModule),
+    typeof(AbpAccountHttpApiClientModule),
+    typeof(AbpIdentityHttpApiClientModule)
+)]
+public class MyProjectWebModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+
+        context.Services.AddAuthentication(...)
+            .AddCookie(...)
+            .AddOpenIdConnect(...);
+
+        Configure<AbpDistributedCacheOptions>(o => o.KeyPrefix = "MyProject:");
+        // Same KeyPrefix as the HTTP API host — see Tip above.
+    }
+}
+```
+
+## Related pages
+
+<Card title="Volo.Abp.AspNetCore.Mvc.Client.Common" href="/aspnetcore/core/aspnetcore-mvc-client-common">
+  Shared client implementation — `RemotePermissionChecker`, `RemoteLanguageProvider`, generated proxies.
+</Card>
+
+<Card title="Volo.Abp.AspNetCore.Mvc.Contracts" href="/aspnetcore/core/aspnetcore-mvc-contracts">
+  The DTOs and `IApplicationService` interfaces exchanged over the wire.
+</Card>
+
+<Card title="MVC integration (server)" href="/aspnetcore/core/aspnetcore-mvc">
+  The host that exposes `IAbpApplicationConfigurationAppService` and friends.
+</Card>

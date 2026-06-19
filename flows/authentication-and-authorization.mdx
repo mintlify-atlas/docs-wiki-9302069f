@@ -1,0 +1,548 @@
+---
+title: "Authentication and Authorization Flow in ABP Framework"
+sidebarTitle: "Auth Flow"
+description: "Follow a request from JWT validation through ICurrentUser, policy evaluation, permission checking, and the AuthorizationInterceptor on app services."
+---
+
+When an ABP host receives a secured request, identity flows through three coordinated layers: ASP.NET Core authentication produces a `ClaimsPrincipal`, ABP wraps that principal in `ICurrentUser`/`ICurrentPrincipalAccessor`, and a permission-aware authorization stack decides whether the call is allowed. This page traces that journey end-to-end using the real classes in `framework/src/Volo.Abp.Authorization`, the JWT/OpenIdConnect adapters, and the dynamic-proxy `AuthorizationInterceptor` that protects application services even when they are invoked outside of MVC.
+
+## Sequence overview
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant AuthN as AuthenticationMiddleware
+    participant Jwt as JwtBearerHandler
+    participant Dyn as AbpDynamicClaimsMiddleware
+    participant CPA as ICurrentPrincipalAccessor
+    participant AuthZ as AuthorizationMiddleware
+    participant Policy as AbpAuthorizationPolicyProvider
+    participant Svc as AbpAuthorizationService
+    participant Handler as PermissionRequirementHandler
+    participant Checker as PermissionChecker
+    participant Defs as PermissionDefinitionManager
+    participant Prov as UserPermissionValueProvider
+    participant Interceptor as AuthorizationInterceptor
+    participant AppSvc as ApplicationService
+
+    Client->>AuthN: Authorization: Bearer <jwt>
+    AuthN->>Jwt: HandleAuthenticateAsync
+    Jwt-->>AuthN: AuthenticationTicket + ClaimsPrincipal
+    AuthN->>Dyn: HttpContext.User assigned
+    Dyn->>CPA: WebRemoteDynamicClaimsPrincipalContributor.merge
+    CPA-->>AuthZ: principal exposed via ICurrentUser
+    AuthZ->>Policy: GetPolicyAsync("BookManagement.Books")
+    Policy->>Defs: GetOrNullAsync("BookManagement.Books")
+    Defs-->>Policy: PermissionDefinition
+    Policy-->>AuthZ: AuthorizationPolicy(PermissionRequirement)
+    AuthZ->>Svc: AuthorizeAsync(user, policy)
+    Svc->>Handler: HandleRequirementAsync
+    Handler->>Checker: IsGrantedAsync(user, "BookManagement.Books")
+    Checker->>Defs: GetOrNullAsync
+    Checker->>Prov: CheckAsync(PermissionValueCheckContext)
+    Prov-->>Checker: PermissionGrantResult.Granted
+    Checker-->>Handler: true
+    Handler-->>Svc: context.Succeed(requirement)
+    Svc-->>AuthZ: AuthorizationResult.Succeeded
+    AuthZ->>Interceptor: invoke endpoint → AppService proxy
+    Interceptor->>Svc: CheckAsync(method policy)
+    Svc-->>Interceptor: success
+    Interceptor->>AppSvc: ProceedAsync()
+```
+
+The diagram telescopes two authorization passes: the **endpoint-level** check executed by `AuthorizationMiddleware`, and the **method-level** check executed by `AuthorizationInterceptor` when application services are resolved through Castle DynamicProxy. Both passes reuse the same `AbpAuthorizationService` and `PermissionChecker` so behaviour is consistent regardless of entry point.
+
+## Stages at a glance
+
+| Stage | File | Function | Purpose |
+| --- | --- | --- | --- |
+| 1. Token validation | `AbpAspNetCoreAuthenticationJwtBearerModule.cs` | `ConfigureServices` | Adds `HttpClient` + dynamic-claims contributor |
+| 2. Dynamic claims | `WebRemoteDynamicClaimsPrincipalContributor.cs` | inherits `RemoteDynamicClaimsPrincipalContributorBase` | Refreshes claims via remote endpoint |
+| 3. Policy lookup | `AbpAuthorizationPolicyProvider.cs` | `GetPolicyAsync` | Builds `PermissionRequirement` policies on demand |
+| 4. Policy execution | `AbpAuthorizationService.cs` | inherits `DefaultAuthorizationService` | Hosts `ICurrentPrincipalAccessor` for dynamic checks |
+| 5. Permission handling | `PermissionRequirementHandler.cs` | `HandleRequirementAsync` | Delegates to `IPermissionChecker` |
+| 6. Permission resolution | `Permissions/PermissionChecker.cs` | `IsGrantedAsync` | Iterates value providers, OR-combines results |
+| 7. Permission definitions | `Permissions/PermissionDefinitionManager.cs` | `GetOrNullAsync` | Resolves static or dynamic permission definitions |
+| 8. Method-level check | `AuthorizationInterceptor.cs` | `InterceptAsync` | Re-checks `[Authorize]` on app-service method calls |
+| 9. Registration heuristic | `AuthorizationInterceptorRegistrar.cs` | `ShouldIntercept` | Attaches the interceptor only when needed |
+
+## Stage 1 — JWT authentication
+
+The JWT module is intentionally minimal. It contributes the HTTP client used by remote dynamic-claims refresh and registers an optional contributor; the actual JWT options (issuer, audience, signing keys) are configured by the host module via `AddJwtBearer(...)`. From [`AbpAspNetCoreAuthenticationJwtBearerModule.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Authentication.JwtBearer/Volo/Abp/AspNetCore/Authentication/JwtBearer/AbpAspNetCoreAuthenticationJwtBearerModule.cs):
+
+```csharp
+[DependsOn(typeof(AbpSecurityModule), typeof(AbpCachingModule), typeof(AbpAspNetCoreAbstractionsModule))]
+public class AbpAspNetCoreAuthenticationJwtBearerModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddHttpClient();
+        context.Services.AddHttpContextAccessor();
+
+        if (context.Services.ExecutePreConfiguredActions<WebRemoteDynamicClaimsPrincipalContributorOptions>().IsEnabled &&
+            context.Services.ExecutePreConfiguredActions<AbpClaimsPrincipalFactoryOptions>().IsRemoteRefreshEnabled)
+        {
+            context.Services.AddTransient<WebRemoteDynamicClaimsPrincipalContributor>();
+            context.Services.AddTransient<WebRemoteDynamicClaimsPrincipalContributorCache>();
+        }
+    }
+}
+```
+
+<Note>
+This module only fires when the host's claims-principal factory has remote refresh enabled. Most ABP application templates wire the JWT bearer scheme inside the gateway/API host and rely on the issuer (typically the OpenIddict authorization server) to ship signing keys via the standard `.well-known/openid-configuration` discovery document.
+</Note>
+
+When `AuthenticationMiddleware` runs, it invokes the standard `JwtBearerHandler` from `Microsoft.AspNetCore.Authentication.JwtBearer`. Successful validation produces a `ClaimsPrincipal` containing at minimum `sub`, `name`, `email`, `role` and the ABP-specific `tenantid` claim (resolved via `AbpClaimTypes`). The principal is attached to `HttpContext.User` before the middleware returns control to the pipeline.
+
+## Stage 2 — OpenID Connect interactive sign-in
+
+For browser-based MVC/Blazor Server hosts the JWT scheme is paired with the OpenID Connect handler bootstrapped by [`AbpAspNetCoreAuthenticationOpenIdConnectModule`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Authentication.OpenIdConnect/Volo/Abp/AspNetCore/Authentication/OpenIdConnect/AbpAspNetCoreAuthenticationOpenIdConnectModule.cs):
+
+```csharp
+[DependsOn(
+    typeof(AbpMultiTenancyModule),
+    typeof(AbpAspNetCoreAuthenticationOAuthModule),
+    typeof(AbpRemoteServicesModule)
+    )]
+public class AbpAspNetCoreAuthenticationOpenIdConnectModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddHttpClient();
+
+        Configure<AbpSecurityHeadersOptions>(options =>
+        {
+            options.IgnoredScriptNoncePaths.Add("/signout-oidc");
+        });
+    }
+}
+```
+
+The OIDC flow runs the cookie handler for session persistence and exchanges authorization codes for tokens against the configured authority. After sign-in the resulting principal is identical in shape to the JWT case — both rely on `AbpClaimTypes` constants to expose `UserId`, `TenantId`, `Email`, `ClientId` and `SessionId` to the rest of the framework.
+
+<Tip>
+ABP separates the **Identity** module (user/role storage, profile management, password policies) from the **OpenIddict** module (token issuance, client credential validation, consent screens). The boundary is the OpenIddict server: it consumes `IdentityUser`/`IdentityRole` from `Volo.Abp.Identity` through ASP.NET Core Identity, but the token format and protocol are owned entirely by OpenIddict. Downstream APIs only ever see the resulting JWT and never reach into Identity tables directly.
+</Tip>
+
+## Stage 3 — Dynamic claims and ICurrentPrincipalAccessor
+
+`AbpDynamicClaimsMiddleware` runs after multi-tenancy and unit-of-work but before authorization. When the JWT module has registered `WebRemoteDynamicClaimsPrincipalContributor`, that contributor hits the user's *application configuration* endpoint to pull the most recent set of claims (roles, custom claims, granted permissions cached on the user). The contributor is declared in [`WebRemoteDynamicClaimsPrincipalContributor.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Authentication.JwtBearer/Volo/Abp/AspNetCore/Authentication/JwtBearer/DynamicClaims/WebRemoteDynamicClaimsPrincipalContributor.cs):
+
+```csharp
+[DisableConventionalRegistration]
+public class WebRemoteDynamicClaimsPrincipalContributor :
+    RemoteDynamicClaimsPrincipalContributorBase<
+        WebRemoteDynamicClaimsPrincipalContributor,
+        WebRemoteDynamicClaimsPrincipalContributorCache>
+{
+}
+```
+
+After the merge, the principal is set on `ICurrentPrincipalAccessor`. Every downstream component — `ICurrentUser`, `ICurrentTenant`, `IPermissionChecker`, audit logging — reads from this accessor, which is why temporarily swapping principals via `ICurrentPrincipalAccessor.Change(...)` instantly changes the effective identity for the duration of the disposable scope.
+
+## Stage 4 — Policy materialisation
+
+`AuthorizationMiddleware` asks the registered `IAuthorizationPolicyProvider` for the policy that matches an endpoint's `[Authorize(Policy = "...")]` attribute. ABP overrides the default provider so permission names can be used as policy names:
+
+```csharp
+public class AbpAuthorizationPolicyProvider : DefaultAuthorizationPolicyProvider, IAbpAuthorizationPolicyProvider, ITransientDependency
+{
+    public override async Task<AuthorizationPolicy?> GetPolicyAsync(string policyName)
+    {
+        var policy = await base.GetPolicyAsync(policyName);
+        if (policy != null)
+        {
+            return policy;
+        }
+
+        var permission = await _permissionDefinitionManager.GetOrNullAsync(policyName);
+        if (permission != null)
+        {
+            var policyBuilder = new AuthorizationPolicyBuilder(Array.Empty<string>());
+            policyBuilder.Requirements.Add(new PermissionRequirement(policyName));
+            return policyBuilder.Build();
+        }
+
+        if ((await _permissionDefinitionManager.GetResourcePermissionsAsync()).Any(x => x.Name == policyName))
+        {
+            var policyBuilder = new AuthorizationPolicyBuilder(Array.Empty<string>());
+            policyBuilder.Requirements.Add(new ResourcePermissionRequirement(policyName));
+            return policyBuilder.Build();
+        }
+
+        return null;
+    }
+}
+```
+
+The base provider first checks `AuthorizationOptions.Policies` for explicitly named policies; if no match is found, the override consults `PermissionDefinitionManager`. When a permission with that exact name exists it synthesises a single-requirement policy carrying a [`PermissionRequirement`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/PermissionRequirement.cs):
+
+```csharp
+public class PermissionRequirement : IAuthorizationRequirement
+{
+    public string PermissionName { get; }
+
+    public PermissionRequirement([NotNull] string permissionName)
+    {
+        Check.NotNull(permissionName, nameof(permissionName));
+        PermissionName = permissionName;
+    }
+}
+```
+
+This is why an attribute such as `[Authorize("BookManagement.Books")]` works without any imperative policy registration — the policy is constructed lazily the first time it is requested.
+
+## Stage 5 — Policy evaluation through AbpAuthorizationService
+
+`AbpAuthorizationService` extends `DefaultAuthorizationService` so that dynamic-proxy interceptors can call into the framework with a principal that is *not* `HttpContext.User`:
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class AbpAuthorizationService : DefaultAuthorizationService, IAbpAuthorizationService, ITransientDependency
+{
+    public ClaimsPrincipal CurrentPrincipal => _currentPrincipalAccessor.Principal;
+
+    private readonly ICurrentPrincipalAccessor _currentPrincipalAccessor;
+
+    public AbpAuthorizationService(
+        IAuthorizationPolicyProvider policyProvider,
+        IAuthorizationHandlerProvider handlers,
+        ILogger<DefaultAuthorizationService> logger,
+        IAuthorizationHandlerContextFactory contextFactory,
+        IAuthorizationEvaluator evaluator,
+        IOptions<AuthorizationOptions> options,
+        ICurrentPrincipalAccessor currentPrincipalAccessor,
+        IServiceProvider serviceProvider)
+        : base(policyProvider, handlers, logger, contextFactory, evaluator, options)
+    {
+        _currentPrincipalAccessor = currentPrincipalAccessor;
+        ServiceProvider = serviceProvider;
+    }
+}
+```
+
+The class itself is intentionally thin: the real work lives in the requirement handlers. The override surfaces `CurrentPrincipal` so extension methods such as `CheckAsync(policy)` can evaluate against the ambient `ICurrentPrincipalAccessor` even outside of an HTTP context (e.g. inside background jobs).
+
+## Stage 6 — PermissionRequirementHandler
+
+ASP.NET Core resolves `AuthorizationHandler<PermissionRequirement>` and invokes [`PermissionRequirementHandler`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/PermissionRequirementHandler.cs):
+
+```csharp
+public class PermissionRequirementHandler : AuthorizationHandler<PermissionRequirement>
+{
+    private readonly IPermissionChecker _permissionChecker;
+
+    public PermissionRequirementHandler(IPermissionChecker permissionChecker)
+    {
+        _permissionChecker = permissionChecker;
+    }
+
+    protected override async Task HandleRequirementAsync(
+        AuthorizationHandlerContext context,
+        PermissionRequirement requirement)
+    {
+        if (await _permissionChecker.IsGrantedAsync(context.User, requirement.PermissionName))
+        {
+            context.Succeed(requirement);
+        }
+    }
+}
+```
+
+If `IsGrantedAsync` returns `true`, the handler calls `context.Succeed(requirement)`. The default `IAuthorizationEvaluator` then reports `Authorized = true` and the middleware proceeds. If the call returns `false`, the handler simply does nothing; the evaluator interprets the absence of `Succeed` as failure and the middleware short-circuits with HTTP 403.
+
+## Stage 7 — PermissionChecker
+
+`PermissionChecker` is the canonical authority on "is this principal granted this permission?". The implementation in [`Permissions/PermissionChecker.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Authorization/Volo/Abp/Authorization/Permissions/PermissionChecker.cs) shows the full pipeline:
+
+```csharp
+public virtual async Task<bool> IsGrantedAsync(
+    ClaimsPrincipal? claimsPrincipal,
+    string name)
+{
+    Check.NotNull(name, nameof(name));
+
+    var permission = await PermissionDefinitionManager.GetOrNullAsync(name);
+    if (permission == null)         return false;
+    if (!permission.IsEnabled)      return false;
+
+    if (!await StateCheckerManager.IsEnabledAsync(permission))
+    {
+        return false;
+    }
+
+    var multiTenancySide = claimsPrincipal?.GetMultiTenancySide()
+                           ?? CurrentTenant.GetMultiTenancySide();
+
+    if (!permission.MultiTenancySide.HasFlag(multiTenancySide))
+    {
+        return false;
+    }
+
+    var isGranted = false;
+    var context = new PermissionValueCheckContext(permission, claimsPrincipal);
+    foreach (var provider in PermissionValueProviderManager.ValueProviders)
+    {
+        if (context.Permission.Providers.Any() &&
+            !context.Permission.Providers.Contains(provider.Name))
+        {
+            continue;
+        }
+
+        var result = await provider.CheckAsync(context);
+
+        if (result == PermissionGrantResult.Granted)
+        {
+            isGranted = true;
+        }
+        else if (result == PermissionGrantResult.Prohibited)
+        {
+            return false;
+        }
+    }
+
+    return isGranted;
+}
+```
+
+The algorithm is:
+
+<Steps>
+<Step title="Resolve the definition">
+Look up the `PermissionDefinition` via `PermissionDefinitionManager`. If the name is unknown the call returns `false` immediately — undefined permissions are treated as denied.
+</Step>
+<Step title="Check enabled flags">
+Both the permission's `IsEnabled` flag and the `ISimpleStateCheckerManager<PermissionDefinition>` (which evaluates feature flags, global features, and other gating logic) must agree the permission is active.
+</Step>
+<Step title="Multi-tenancy side gate">
+The permission's `MultiTenancySide` is bitwise-ANDed with the current side (`Host` vs `Tenant`). A permission declared `Host`-only is invisible to tenants.
+</Step>
+<Step title="Iterate value providers">
+Each `IPermissionValueProvider` registered with `PermissionValueProviderManager` is asked whether it grants or prohibits the permission. Granted = remember; Prohibited = short-circuit immediately.
+</Step>
+<Step title="OR-combine results">
+A permission is granted if **any** provider grants it and **no** provider prohibits it.
+</Step>
+</Steps>
+
+Two providers carry most of the load:
+
+| Provider | File | Claim probed |
+| --- | --- | --- |
+| `UserPermissionValueProvider` (Name = `"U"`) | `Permissions/UserPermissionValueProvider.cs` | `AbpClaimTypes.UserId` |
+| `RolePermissionValueProvider` (Name = `"R"`) | `Permissions/RolePermissionValueProvider.cs` | `AbpClaimTypes.Role` |
+| `ClientPermissionValueProvider` (Name = `"C"`) | `Permissions/ClientPermissionValueProvider.cs` | `AbpClaimTypes.ClientId` |
+
+`UserPermissionValueProvider.CheckAsync` is representative:
+
+```csharp
+public override async Task<PermissionGrantResult> CheckAsync(PermissionValueCheckContext context)
+{
+    var userId = context.Principal?.FindFirst(AbpClaimTypes.UserId)?.Value;
+
+    if (userId == null)
+    {
+        return PermissionGrantResult.Undefined;
+    }
+
+    return await PermissionStore.IsGrantedAsync(context.Permission.Name, Name, userId)
+        ? PermissionGrantResult.Granted
+        : PermissionGrantResult.Undefined;
+}
+```
+
+The provider name (`"U"`, `"R"`, `"C"`) is stored alongside each grant in the permission store, so a single permission can be granted to a user, a role, or a client independently — which is exactly how the permission management UI distinguishes "granted to admin role" from "granted to alice user".
+
+## Stage 8 — PermissionGrantInfo
+
+When the permission store returns the underlying grant record, it does so as a [`PermissionGrantInfo`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/Permissions/PermissionGrantInfo.cs):
+
+```csharp
+public class PermissionGrantInfo
+{
+    public string Name { get; }
+    public bool IsGranted { get; }
+    public string? ProviderName { get; }
+    public string? ProviderKey { get; }
+
+    public PermissionGrantInfo([NotNull] string name, bool isGranted, string? providerName = null, string? providerKey = null)
+    {
+        Check.NotNull(name, nameof(name));
+
+        Name = name;
+        IsGranted = isGranted;
+        ProviderName = providerName;
+        ProviderKey = providerKey;
+    }
+}
+```
+
+`ProviderName` carries the same `"U"`/`"R"`/`"C"` short codes used by the value providers, and `ProviderKey` carries the entity identifier (user id, role name, client id). This dual key is how the UI shows "Granted directly to the admin role" vs. "Granted via the booking_clerk client".
+
+## Stage 9 — PermissionDefinitionManager
+
+The check pipeline relies on a coherent picture of all defined permissions, regardless of whether they were declared in code or stored in the database. `PermissionDefinitionManager` ([`Permissions/PermissionDefinitionManager.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Authorization/Volo/Abp/Authorization/Permissions/PermissionDefinitionManager.cs)) federates the two stores:
+
+```csharp
+public virtual async Task<PermissionDefinition?> GetOrNullAsync(string name)
+{
+    Check.NotNull(name, nameof(name));
+
+    return await _staticStore.GetOrNullAsync(name) ??
+           await _dynamicStore.GetOrNullAsync(name);
+}
+```
+
+Static definitions (those declared in `IPermissionDefinitionProvider`) always win over dynamic ones — useful when an out-of-the-box module declares `Books.Create` and a tenant accidentally adds a dynamic permission with the same name. The merging for collection accessors keeps the same priority:
+
+```csharp
+public virtual async Task<IReadOnlyList<PermissionDefinition>> GetPermissionsAsync()
+{
+    var staticPermissions = await _staticStore.GetPermissionsAsync();
+    var staticPermissionNames = staticPermissions.Select(p => p.Name).ToImmutableHashSet();
+
+    var dynamicPermissions = await _dynamicStore.GetPermissionsAsync();
+
+    /* We prefer static permissions over dynamics */
+    return staticPermissions.Concat(
+        dynamicPermissions.Where(d => !staticPermissionNames.Contains(d.Name))
+    ).ToImmutableList();
+}
+```
+
+## Stage 10 — AuthorizationInterceptor
+
+Endpoint-level checks cover MVC controllers but not, for example, an application service called from a Hangfire job, a hosted service, or another application service. ABP fills the gap by wrapping every relevant class in a Castle DynamicProxy and attaching [`AuthorizationInterceptor`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Authorization/Volo/Abp/Authorization/AuthorizationInterceptor.cs):
+
+```csharp
+public class AuthorizationInterceptor : AbpInterceptor, ITransientDependency
+{
+    private readonly IMethodInvocationAuthorizationService _methodInvocationAuthorizationService;
+
+    public AuthorizationInterceptor(IMethodInvocationAuthorizationService methodInvocationAuthorizationService)
+    {
+        _methodInvocationAuthorizationService = methodInvocationAuthorizationService;
+    }
+
+    public override async Task InterceptAsync(IAbpMethodInvocation invocation)
+    {
+        await AuthorizeAsync(invocation);
+        await invocation.ProceedAsync();
+    }
+
+    protected virtual async Task AuthorizeAsync(IAbpMethodInvocation invocation)
+    {
+        await _methodInvocationAuthorizationService.CheckAsync(
+            new MethodInvocationAuthorizationContext(
+                invocation.Method
+            )
+        );
+    }
+}
+```
+
+The interceptor defers to `MethodInvocationAuthorizationService` which mirrors how `AuthorizationFilter` builds policies inside MVC:
+
+```csharp
+public virtual async Task CheckAsync(MethodInvocationAuthorizationContext context)
+{
+    if (AllowAnonymous(context))
+    {
+        return;
+    }
+
+    var authorizationPolicy = await AuthorizationPolicy.CombineAsync(
+        _abpAuthorizationPolicyProvider,
+        GetAuthorizationDataAttributes(context.Method)
+    );
+
+    if (authorizationPolicy == null)
+    {
+        return;
+    }
+
+    await _abpAuthorizationService.CheckAsync(authorizationPolicy);
+}
+```
+
+`GetAuthorizationDataAttributes` collects `[Authorize]` attributes from both the method and (if the method is public) its declaring type, then `AuthorizationPolicy.CombineAsync` rolls them up using the same logic ASP.NET Core uses for controllers. The end result: regardless of how an application service is invoked, its `[Authorize]` declarations are honoured.
+
+### When is the interceptor attached?
+
+`AuthorizationInterceptorRegistrar.ShouldIntercept` decides whether a service needs the interceptor at registration time:
+
+```csharp
+public static void RegisterIfNeeded(IOnServiceRegistredContext context)
+{
+    if (ShouldIntercept(context.ImplementationType))
+    {
+        context.Interceptors.TryAdd<AuthorizationInterceptor>();
+    }
+}
+
+private static bool ShouldIntercept(Type type)
+{
+    return !DynamicProxyIgnoreTypes.Contains(type) &&
+           (type.IsDefined(typeof(AuthorizeAttribute), true) || AnyMethodHasAuthorizeAttribute(type));
+}
+```
+
+The check is purely metadata-driven: a service with no `[Authorize]` attribute (anywhere) skips the interceptor entirely, which avoids the DynamicProxy cost for purely public services.
+
+<Warning>
+Because the registrar inspects `[AuthorizeAttribute]` only, custom attributes implementing `IAuthorizeData` (without inheriting `AuthorizeAttribute`) will not trigger interception. If you build a custom policy attribute, derive from `AuthorizeAttribute` to ensure the interceptor is attached.
+</Warning>
+
+## Identity module vs OpenIddict module boundary
+
+The two modules are sometimes confused because both touch users and tokens. The boundary is sharp:
+
+<CardGroup cols={2}>
+<Card title="Volo.Abp.Identity" icon="user">
+Owns `IdentityUser`, `IdentityRole`, `IdentityClaim`, password policies, lockout, two-factor, profile pictures, dynamic claims. Surfaces `IdentityUserManager`, `IdentityRoleManager` and a long list of application services. Has **no** opinion on token format.
+</Card>
+<Card title="Volo.Abp.OpenIddict" icon="key">
+Hosts the OpenIddict server (`AbpOpenIddictAspNetCoreModule`), issues JWTs, validates client credentials, manages OpenIddict applications/scopes/tokens stored in the same database. Consumes `IIdentityUserRepository` to authenticate users but never exposes user state to API consumers.
+</Card>
+</CardGroup>
+
+When the JWT bearer handler validates an inbound token it asks OpenIddict's `.well-known/openid-configuration` endpoint for signing keys. Once the token is validated, the principal flows through the rest of this pipeline — and from `PermissionChecker`'s perspective the issuer is irrelevant: only the claims matter.
+
+## End-to-end timeline
+
+For a request `GET /api/app/book` carrying a JWT with `sub=42`, `role=admin`:
+
+1. `JwtBearerHandler` validates the signature against the OpenIddict authority's JWKs.
+2. `WebRemoteDynamicClaimsPrincipalContributor` (if enabled) refreshes claims by calling `/api/abp/application-configuration`.
+3. `MultiTenancyMiddleware` sets `ICurrentTenant` from the `tenantid` claim.
+4. `AuthorizationMiddleware` requests policy `"BookStore.Books"` from `AbpAuthorizationPolicyProvider`.
+5. The provider synthesises a `PermissionRequirement("BookStore.Books")` policy.
+6. `AbpAuthorizationService` invokes `PermissionRequirementHandler`.
+7. The handler calls `PermissionChecker.IsGrantedAsync(user, "BookStore.Books")`.
+8. `RolePermissionValueProvider` finds the `admin` role grant in the permission store, returns `Granted`.
+9. `AbpAuthorizationService` reports success; the request proceeds to MVC's endpoint.
+10. The endpoint dispatches to `BookAppService`. Because `BookAppService` is decorated with `[Authorize(BookStorePermissions.Books.Default)]`, Castle DynamicProxy fires `AuthorizationInterceptor` *before* the real method body executes.
+11. The interceptor calls `MethodInvocationAuthorizationService.CheckAsync` which re-evaluates the same policy through the same `PermissionChecker`. The double-check is a no-op in this scenario but is essential when the service is called from non-HTTP contexts.
+
+## Practical implications
+
+<Tip>
+Always grant permissions at the most natural level (user, role, or client) and let `PermissionChecker` OR-combine the providers. Avoid hardcoding role checks; they bypass the value-provider pipeline and lose the "prohibit" semantics that allow administrators to revoke a single user even when their role would otherwise grant access.
+</Tip>
+
+<Note>
+`AbpAuthorizationService.CurrentPrincipal` makes it possible to authorize against a principal that differs from `HttpContext.User`. The most common use case is impersonation: a background job changes the principal via `ICurrentPrincipalAccessor.Change(principal)` and any subsequent `[Authorize]` checks honour the swapped identity for the duration of the disposable scope.
+</Note>
+
+## Related flows
+
+<CardGroup cols={2}>
+<Card title="HTTP Request Lifecycle" icon="route" href="/flows/http-request-lifecycle">
+See where `AuthenticationMiddleware`, `AbpDynamicClaimsMiddleware`, and `AuthorizationMiddleware` sit in the overall pipeline.
+</Card>
+<Card title="Application Startup" icon="rocket" href="/flows/application-startup">
+Learn how `AbpAuthorizationPolicyProvider` and `PermissionDefinitionManager` are wired during module pre-configure.
+</Card>
+</CardGroup>

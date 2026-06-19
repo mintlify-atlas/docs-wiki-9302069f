@@ -1,0 +1,348 @@
+---
+title: "Connection strings & IConnectionStringResolver"
+sidebarTitle: "Conn Strings"
+description: "How ABP maps named connection strings to modules with [ConnectionStringName], how AbpDbConnectionOptions binds appsettings, and how multi-tenant override resolution composes via IConnectionStringResolver."
+---
+
+ABP's data-access pipeline never asks "what's the connection string?" directly — it asks `IConnectionStringResolver` for the connection string **for a particular module**. That decoupling is what lets a single solution serve one database per tenant, separate databases per module, or any mix.
+
+The contract is:
+
+```mermaid
+flowchart LR
+  A["Application code or repo<br/>(annotated module)"] --> B["IConnectionStringResolver"]
+  B --> C["Resolves name via<br/>ConnectionStringNameAttribute"]
+  C --> D["AbpDbConnectionOptions<br/>(named lookup)"]
+  D --> E["Fallback: Databases mapping"]
+  E --> F["Fallback: ConnectionStrings:Default"]
+  G["IDataSeedContributor / Outbox / Saga"] -.uses.-> B
+  H["Tenant override<br/>(ITenant.ConnectionStrings)"] -.short-circuits.-> B
+```
+
+This page documents the four moving parts:
+
+1. `ConnectionStringNameAttribute` — labelling each `DbContext`/Mongo context.
+2. `AbpDbConnectionOptions` — the central registry bound from `appsettings.json`.
+3. `IConnectionStringResolver` — the runtime question-answer service.
+4. Multi-tenant overrides — how a tenant's stored connection string beats both.
+
+## 1. `ConnectionStringNameAttribute`
+
+Every ABP DbContext / Mongo context that belongs to a redistributable module is tagged:
+
+```csharp framework/src/Volo.Abp.Data/Volo/Abp/Data/ConnectionStringNameAttribute.cs
+public class ConnectionStringNameAttribute : Attribute
+{
+    [NotNull]
+    public string Name { get; }
+
+    public ConnectionStringNameAttribute([NotNull] string name)
+    {
+        Check.NotNull(name, nameof(name));
+        Name = name;
+    }
+
+    public static string GetConnStringName<T>()       => GetConnStringName(typeof(T));
+    public static string GetConnStringName(Type type)
+    {
+        var nameAttribute = type.GetTypeInfo().GetCustomAttribute<ConnectionStringNameAttribute>();
+        return nameAttribute == null ? type.FullName! : nameAttribute.Name;
+    }
+}
+```
+
+Examples used by the official modules:
+
+```csharp
+[ConnectionStringName("AbpIdentity")]
+public class IdentityDbContext : AbpDbContext<IdentityDbContext>, IIdentityDbContext { … }
+
+[ConnectionStringName("AbpAuditLogging")]
+public class AuditLoggingDbContext : AbpDbContext<AuditLoggingDbContext>, IAuditLoggingDbContext { … }
+
+[ConnectionStringName("AbpPermissionManagement")]
+public class PermissionManagementDbContext : AbpDbContext<PermissionManagementDbContext>, … { … }
+```
+
+If a context is **not** tagged, ABP falls back to its full type name as the connection-string key. That's why an out-of-the-box solution with one DbContext just needs `"Default"` in `ConnectionStrings`.
+
+## 2. `AbpDbConnectionOptions`
+
+```csharp framework/src/Volo.Abp.Data/Volo/Abp/Data/AbpDbConnectionOptions.cs
+public class AbpDbConnectionOptions
+{
+    public ConnectionStrings ConnectionStrings { get; set; }
+    public AbpDatabaseInfoDictionary Databases { get; set; }
+
+    public AbpDbConnectionOptions()
+    {
+        ConnectionStrings = new ConnectionStrings();
+        Databases = new AbpDatabaseInfoDictionary();
+    }
+
+    public string? GetConnectionStringOrNull(
+        string connectionStringName,
+        bool fallbackToDatabaseMappings = true,
+        bool fallbackToDefault = true)
+    {
+        var connectionString = ConnectionStrings.GetOrDefault(connectionStringName);
+        if (!connectionString.IsNullOrEmpty()) return connectionString;
+
+        if (fallbackToDatabaseMappings)
+        {
+            var database = Databases.GetMappedDatabaseOrNull(connectionStringName);
+            if (database != null)
+            {
+                connectionString = ConnectionStrings.GetOrDefault(database.DatabaseName);
+                if (!connectionString.IsNullOrEmpty()) return connectionString;
+            }
+        }
+
+        if (fallbackToDefault)
+        {
+            connectionString = ConnectionStrings.Default;
+            if (!connectionString.IsNullOrWhiteSpace()) return connectionString;
+        }
+
+        return null;
+    }
+}
+```
+
+Two collections, three lookup tiers:
+
+| Tier | Source | Configured how |
+| --- | --- | --- |
+| Exact-name match | `ConnectionStrings[name]` | `"ConnectionStrings": { "<Name>": "…" }` in `appsettings.json`. |
+| Database mapping | `Databases[<name>] → DatabaseInfo { DatabaseName, … }`, then `ConnectionStrings[DatabaseName]` | `Configure<AbpDbConnectionOptions>(opts => opts.Databases.Configure<X>(db => db.MapToDatabase("LogsDb")))`. |
+| Final fallback | `ConnectionStrings.Default` | `"ConnectionStrings": { "Default": "…" }`. |
+
+### Binding from `appsettings.json`
+
+ABP modules bind by handing the whole `IConfiguration` to the options:
+
+```csharp inside Volo.Abp.Data module wiring
+context.Services.Configure<AbpDbConnectionOptions>(configuration);
+```
+
+That picks up either of these shapes:
+
+```json appsettings.json (single DB)
+{
+  "ConnectionStrings": {
+    "Default": "Server=(LocalDb)\\MSSQLLocalDB;Database=Acme;Trusted_Connection=True;TrustServerCertificate=True"
+  }
+}
+```
+
+```json appsettings.json (separate-DB-per-module)
+{
+  "ConnectionStrings": {
+    "Default":               "Server=tcp:db,1433;Initial Catalog=AcmeCore;User Id=app;Password=…;Encrypt=False",
+    "AbpAuditLogging":       "Server=tcp:db,1433;Initial Catalog=AcmeAudit;User Id=app;Password=…;Encrypt=False",
+    "AbpSaasManagement":     "Server=tcp:db,1433;Initial Catalog=AcmeSaas;User Id=app;Password=…;Encrypt=False"
+  }
+}
+```
+
+The `Default` line is what the templates emit. From `templates/app/aspnet-core/src/MyCompanyName.MyProjectName.AuthServer/appsettings.json`:
+
+```json
+"ConnectionStrings": {
+  "Default": "Server=(LocalDb)\\MSSQLLocalDB;Database=MyProjectName;Trusted_Connection=True;TrustServerCertificate=True"
+}
+```
+
+### `Databases` (database mappings)
+
+When several module-named connection strings should share a physical database without listing the same connection three times, declare a "database" once and map module names to it:
+
+```csharp
+Configure<AbpDbConnectionOptions>(options =>
+{
+    options.Databases.Configure("AuditLogsDb", db =>
+    {
+        db.MappedConnections.Add("AbpAuditLogging");
+        db.MappedConnections.Add("AbpBackgroundJobs");
+    });
+});
+```
+
+```json
+"ConnectionStrings": {
+  "Default":      "Server=…;Database=AcmeCore;…",
+  "AuditLogsDb":  "Server=…;Database=AcmeAuditLogs;…"
+}
+```
+
+`GetConnectionStringOrNull("AbpAuditLogging")` now:
+
+1. Misses on the exact name.
+2. Finds the mapping to `AuditLogsDb`.
+3. Returns the `AuditLogsDb` connection string.
+
+## 3. `IConnectionStringResolver`
+
+The resolver is the contract every data adapter calls:
+
+```csharp framework/src/Volo.Abp.Data/Volo/Abp/Data/IConnectionStringResolver.cs
+public interface IConnectionStringResolver
+{
+    [NotNull]
+    [Obsolete("Use ResolveAsync method.")]
+    string Resolve(string? connectionStringName = null);
+
+    [NotNull]
+    Task<string> ResolveAsync(string? connectionStringName = null);
+}
+```
+
+The default implementation (`DefaultConnectionStringResolver`) reads `AbpDbConnectionOptions` and is the **non-multi-tenant** answer. The multi-tenant overload — `MultiTenantConnectionStringResolver` — consults the current tenant before delegating.
+
+Typical call sites:
+
+| Caller | Why it asks |
+| --- | --- |
+| `AbpDbContextProvider<TDbContext>` | Decides which connection string to feed to `Microsoft.EntityFrameworkCore.DbContextOptionsBuilder`. |
+| `MongoDbContextProvider<TDbContext>` | Same, for `MongoClient` selection. |
+| `OutboxProcessor` / `InboxProcessor` | Uses its own connection-string name so the outbox can live in a separate database. |
+| Data-seed contributors | Resolve a module-scoped connection. |
+| Connection-string checker (e.g. `SqlServerConnectionStringChecker`) | Pre-flight probe before module install. |
+
+### Resolution decision tree
+
+```mermaid
+flowchart TD
+  A["ResolveAsync(name)"] --> B{"Multi-tenant?"}
+  B -- "No" --> C["AbpDbConnectionOptions.GetConnectionStringOrNull(name)"]
+  B -- "Yes, has CurrentTenant.Id" --> D["Read ITenant.ConnectionStrings"]
+  D --> E{"Tenant has<br/>connection 'name'?"}
+  E -- "Yes" --> F["Return tenant value"]
+  E -- "No" --> G{"Tenant has<br/>'Default'?"}
+  G -- "Yes" --> F2["Return tenant Default"]
+  G -- "No" --> C
+  C --> H{"Match name?"}
+  H -- "Yes" --> I["Return match"]
+  H -- "No, has Databases mapping" --> J["Read mapped DatabaseName, retry"]
+  H -- "No, fall back" --> K["Return ConnectionStrings.Default"]
+```
+
+## 4. Tenant overrides
+
+Tenants are the wildcard. In a multi-tenant solution, `ITenantStore` returns a `TenantConfiguration` with its own `ConnectionStrings` dictionary:
+
+```csharp framework/src/Volo.Abp.MultiTenancy.Abstractions/.../TenantConfiguration.cs
+public class TenantConfiguration
+{
+    public Guid Id { get; }
+    public string? Name { get; set; }
+    public ConnectionStrings ConnectionStrings { get; set; }
+    public bool IsActive { get; set; }
+    // …
+}
+```
+
+The active-tenant pipeline:
+
+1. `ITenantResolver` populates `ICurrentTenant`.
+2. When a `DbContext` is requested, `MultiTenantConnectionStringResolver.ResolveAsync("AbpIdentity")` reads `CurrentTenant.Id`, asks the tenant store for that tenant, and looks up `tenant.ConnectionStrings["AbpIdentity"]`.
+3. If the tenant supplied no override for that name, the resolver falls through to `tenant.ConnectionStrings["Default"]`, then to the host's `AbpDbConnectionOptions` (see the diagram above).
+
+A typical tenant record stored by the SaaS module looks like:
+
+```json (stored in tenant table)
+{
+  "Id":   "5a3…",
+  "Name": "acme",
+  "ConnectionStrings": {
+    "Default":         "Server=tenant-db;Database=Acme;…",
+    "AbpAuditLogging": "Server=tenant-audit;Database=AcmeAudit;…"
+  }
+}
+```
+
+This is the mechanism behind ABP's three database styles:
+
+| `AbpMultiTenancyOptions.DatabaseStyle` | Behaviour |
+| --- | --- |
+| `Single` | All tenants share the host's connection strings. `MultiTenantConnectionStringResolver` never consults the tenant. |
+| `Hybrid` (default) | Tenant rows may or may not supply overrides; missing ones fall back to host strings. |
+| `MultiDatabase` | Every tenant must supply at least `Default`. Used for hard-isolated SaaS. |
+
+`AbpMultiTenancyOptions` itself is just:
+
+```csharp framework/src/Volo.Abp.MultiTenancy.Abstractions/.../AbpMultiTenancyOptions.cs
+public class AbpMultiTenancyOptions
+{
+    public bool IsEnabled { get; set; }
+    public MultiTenancyDatabaseStyle DatabaseStyle { get; set; } = MultiTenancyDatabaseStyle.Hybrid;
+}
+```
+
+## Module-name reference (for the official modules)
+
+| Module | `ConnectionStringName` value |
+| --- | --- |
+| Identity | `AbpIdentity` |
+| OpenIddict | `AbpOpenIddict` |
+| Permission Management | `AbpPermissionManagement` |
+| Setting Management | `AbpSettingManagement` |
+| Feature Management | `AbpFeatureManagement` |
+| Tenant Management | `AbpTenantManagement` |
+| SaaS | `AbpSaas` |
+| Audit Logging | `AbpAuditLogging` |
+| Background Jobs | `AbpBackgroundJobs` |
+| BLOB Storing (DB provider) | `AbpBlobStoring` |
+| CMS Kit | `AbpCmsKit` |
+| LeptonX (commercial) | `AbpLeptonXTheme` |
+
+Each of these strings is set on the matching module's DbContext class (or its Mongo equivalent). To split, say, audit logs onto their own database, only the line for `AbpAuditLogging` needs to exist — every other module silently keeps using `Default`.
+
+## Pre-flight probes
+
+The EF Core provider packages ship an `IConnectionStringChecker` so installer/seed code can detect a malformed connection string before runtime:
+
+```csharp Volo.Abp.EntityFrameworkCore.SqlServer/ConnectionStrings/SqlServerConnectionStringChecker.cs (signature)
+public class SqlServerConnectionStringChecker : IConnectionStringChecker
+{
+    public async Task<AbpConnectionStringCheckResult> CheckAsync(string connectionString)
+    { /* opens SqlConnection, swallows expected exceptions */ }
+}
+```
+
+The MongoDB module has the same shape (`MongoDbConnectionStringChecker`). Both are resolved from DI and used by the OpenIddict / Permission-Management installers.
+
+## What you set in `appsettings*.json` for connection strings
+
+| Key in `ConnectionStrings` | When to set |
+| --- | --- |
+| `Default` | Always. Catch-all for any module that doesn't have its own entry. |
+| `Abp<ModuleName>` | When that module's data must live in a separate database. |
+| `<YourModuleName>` | Your own modules that mark their DbContext with `[ConnectionStringName("…")]`. |
+| `<DatabaseLogicalName>` | When `AbpDbConnectionOptions.Databases.Configure(...)` maps multiple modules to one DB. |
+
+Layered overrides per [appsettings conventions](/reference/config/appsettings-conventions):
+
+```json appsettings.Development.json
+{
+  "ConnectionStrings": {
+    "Default": "Server=(LocalDb)\\MSSQLLocalDB;Database=Acme_Dev;Trusted_Connection=True;TrustServerCertificate=True"
+  }
+}
+```
+
+```json appsettings.Production.json
+{
+  "ConnectionStrings": {
+    "Default":         "Server=tcp:prod-db,1433;Initial Catalog=Acme;User Id=app;Password=…;Encrypt=True",
+    "AbpAuditLogging": "Server=tcp:prod-audit,1433;Initial Catalog=AcmeAudit;User Id=app;Password=…;Encrypt=True"
+  }
+}
+```
+
+## Related references
+
+- [appsettings conventions](/reference/config/appsettings-conventions) — full layered config story.
+- [Module options](/reference/config/abp-module-options) — every `AbpXxxOptions` catalogued.
+- [DB providers](/reference/integrations/database-providers) — the EF Core / Mongo families that consume the resolved string.
+- [Static vs Dyn stores](/reference/config/static-vs-dynamic-stores) — definition store synchroniser uses the resolver for its own DB.

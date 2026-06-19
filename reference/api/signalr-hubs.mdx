@@ -1,0 +1,74 @@
+---
+title: "SignalR Hubs Reference — abpframework/abp"
+sidebarTitle: "SignalR Hubs"
+description: "Catalogue of AbpHub-derived SignalR hubs in the ABP framework and modules, with routes, methods, and authentication policy."
+---
+
+ABP wires SignalR through `Volo.Abp.AspNetCore.SignalR` (`framework/src/Volo.Abp.AspNetCore.SignalR/`). The module registers every `AbpHub`/`AbpHub<T>` subclass discovered in loaded assemblies via `AbpSignalRConventionalRegistrar` and maps them under the route prefix declared by `HubRouteAttribute` (kebab-case by default).
+
+This page catalogues the hubs that ship in the OSS repo — there are very few. Pro modules add several more (Chat, FileManagement, RealTimeNotifications) which are not covered here.
+
+## Hub conventions
+
+| Concern | Default | Source |
+|---|---|---|
+| Base class | `AbpHub` / `AbpHub<TClient>` | `framework/src/Volo.Abp.AspNetCore.SignalR/Volo/Abp/AspNetCore/SignalR/AbpHub.cs` |
+| Route | kebab-case `<HubName>` minus the `Hub` suffix | `HubRouteAttribute` |
+| Authentication | `[Authorize]` not implied — set per hub | — |
+| User id provider | `AbpSignalRUserIdProvider` returns `ICurrentUser.Id` | `framework/src/Volo.Abp.AspNetCore.SignalR/Volo/Abp/AspNetCore/SignalR/AbpSignalRUserIdProvider.cs` |
+| Cross-cutting filters | Authentication, audit, hub-context accessor | `framework/src/Volo.Abp.AspNetCore.SignalR/Volo/Abp/AspNetCore/SignalR/Hubs/Filters/` |
+
+Inside any `AbpHub` subclass the following are injected as properties:
+
+- `ICurrentUser CurrentUser`
+- `ICurrentTenant CurrentTenant`
+- `IStringLocalizerFactory StringLocalizerFactory`
+- `IClock Clock`
+- `Logger`
+
+## Discovered hubs
+
+The OSS repository ships **no** concrete hubs by default. The infrastructure exists for downstream apps to add their own, and Pro modules use it heavily.
+
+| Hub type | Route | Module | Notes |
+|---|---|---|---|
+| `AbpHub` (abstract) | n/a | `Volo.Abp.AspNetCore.SignalR` | Base for application hubs |
+| `AbpHub<TClient>` (abstract) | n/a | `Volo.Abp.AspNetCore.SignalR` | Typed-client variant |
+
+## Adding a hub
+
+```csharp src/MyApp.Web/Hubs/NotificationsHub.cs
+[HubRoute("notifications")]
+[Authorize]
+public class NotificationsHub : AbpHub
+{
+    public async Task BroadcastAsync(string message)
+    {
+        await Clients.All.SendAsync("ReceiveMessage", CurrentUser.UserName, message);
+    }
+}
+```
+
+Register the hub by adding it to `AbpAspNetCoreSignalRModule`'s convention scan — for an app module this happens automatically when the module's assembly is part of the application. The route becomes `/signalr-hubs/notifications` because the host calls `app.MapHubs()` in `OnApplicationInitialization`.
+
+## Client connection
+
+For Angular use `@microsoft/signalr` and `OAuthService.getAccessToken()` from `@abp/ng.oauth`:
+
+```typescript
+import { HubConnectionBuilder } from '@microsoft/signalr';
+
+const conn = new HubConnectionBuilder()
+  .withUrl('/signalr-hubs/notifications', {
+    accessTokenFactory: () => this.oauth.getAccessToken(),
+  })
+  .build();
+```
+
+For Blazor Server hubs run in the same process and `ICurrentUser` is populated from the cookie principal automatically.
+
+## Cross-references
+
+- Server module: [aspnetcore-signalr](../../aspnetcore/core/aspnetcore-signalr)
+- HTTP API conventions: [dynamic-http-api](./dynamic-http-api)
+- Auth flow: [authentication-and-authorization](../../flows/authentication-and-authorization)

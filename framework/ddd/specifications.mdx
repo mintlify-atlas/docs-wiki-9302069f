@@ -1,0 +1,504 @@
+---
+title: "Volo.Abp.Specifications"
+sidebarTitle: "Specifications"
+description: "Specification<T>, composite specifications (And / Or / Not / AndNot), expression conversion, and the IsSatisfiedBy / ToExpression contract that lets domain rules flow into LINQ providers."
+---
+
+## Why specifications?
+
+The **Specification pattern** lets you express a business rule as a first-class object so it can
+be:
+
+- Combined with other rules using boolean logic (`AND`, `OR`, `NOT`, `AND NOT`),
+- Translated to a LINQ `Expression<Func<T, bool>>` and pushed down to the database, *and*
+- Evaluated in memory (`IsSatisfiedBy(entity)`) against an already-loaded object — the same rule
+  object answers both questions.
+
+ABP's implementation lives in `Volo.Abp.Specifications`. The module is intentionally empty; this
+is a pure abstractions package:
+
+```csharp Volo/Abp/Specifications/AbpSpecificationsModule.cs
+public class AbpSpecificationsModule : AbpModule
+{
+}
+```
+
+It is referenced by `AbpDddDomainModule` so every domain layer can use specifications out of the
+box.
+
+<Info>
+The seminal reference for the pattern is
+[Martin Fowler's "Specifications" white paper](http://martinfowler.com/apsupp/spec.pdf), cited
+directly in ABP's `ISpecification<T>` XML docs.
+</Info>
+
+## The contract
+
+```csharp Volo/Abp/Specifications/ISpecification.cs
+public interface ISpecification<T>
+{
+    bool IsSatisfiedBy(T obj);
+    Expression<Func<T, bool>> ToExpression();
+}
+```
+
+Every specification answers two questions:
+
+| Method | Purpose | Typical caller |
+| --- | --- | --- |
+| `IsSatisfiedBy(T obj)` | Is this *in-memory* object a match? | Domain services validating an aggregate before commit. |
+| `ToExpression()` | What's the LINQ representation? | Repositories — `query.Where(spec)` pushes the predicate into SQL/Mongo/EF. |
+
+## The base class
+
+```csharp Volo/Abp/Specifications/Specification.cs
+public abstract class Specification<T> : ISpecification<T>
+{
+    public virtual bool IsSatisfiedBy(T obj)
+        => ToExpression().Compile()(obj);
+
+    public abstract Expression<Func<T, bool>> ToExpression();
+
+    public static implicit operator Expression<Func<T, bool>>(Specification<T> specification)
+        => specification.ToExpression();
+}
+```
+
+Two things to notice:
+
+1. **`IsSatisfiedBy` is defined in terms of `ToExpression`.** A concrete specification only has
+   to implement one method — the expression — and gets in-memory evaluation for free via
+   `.Compile()`.
+2. **Implicit conversion to `Expression<Func<T, bool>>`.** This is what allows
+   `query.Where(spec)` to compile without an explicit `ToExpression()` call — the compiler
+   inserts it.
+
+## Concrete specifications shipped in the box
+
+```mermaid
+classDiagram
+    direction LR
+    class ISpecification~T~
+    class Specification~T~
+    class ICompositeSpecification~T~ {
+        +ISpecification&lt;T&gt; Left
+        +ISpecification&lt;T&gt; Right
+    }
+    class CompositeSpecification~T~
+    class AndSpecification~T~
+    class OrSpecification~T~
+    class AndNotSpecification~T~
+    class NotSpecification~T~
+    class AnySpecification~T~
+    class NoneSpecification~T~
+    class ExpressionSpecification~T~
+
+    ISpecification~T~ <|.. Specification~T~
+    Specification~T~ <|-- CompositeSpecification~T~
+    ICompositeSpecification~T~ <|.. CompositeSpecification~T~
+    CompositeSpecification~T~ <|-- AndSpecification~T~
+    CompositeSpecification~T~ <|-- OrSpecification~T~
+    CompositeSpecification~T~ <|-- AndNotSpecification~T~
+    Specification~T~ <|-- NotSpecification~T~
+    Specification~T~ <|-- AnySpecification~T~
+    Specification~T~ <|-- NoneSpecification~T~
+    Specification~T~ <|-- ExpressionSpecification~T~
+```
+
+| Type | Meaning | `ToExpression()` |
+| --- | --- | --- |
+| `AnySpecification<T>` | Always true. | `o => true` |
+| `NoneSpecification<T>` | Always false. | `o => false` |
+| `ExpressionSpecification<T>` | Wrap a hand-written predicate. | The supplied expression. |
+| `NotSpecification<T>` | Negation. | `Expression.Not(inner.Body)` |
+| `AndSpecification<T>` | Both sides must match. | `left.And(right)` |
+| `OrSpecification<T>` | At least one side matches. | `left.Or(right)` |
+| `AndNotSpecification<T>` | Left matches *and* right does not. | `left.And(Not(right))` |
+
+### `AnySpecification` and `NoneSpecification`
+
+```csharp Volo/Abp/Specifications/AnySpecification.cs
+public sealed class AnySpecification<T> : Specification<T>
+{
+    public override Expression<Func<T, bool>> ToExpression() => o => true;
+}
+```
+
+```csharp Volo/Abp/Specifications/NoneSpecification.cs
+public sealed class NoneSpecification<T> : Specification<T>
+{
+    public override Expression<Func<T, bool>> ToExpression() => o => false;
+}
+```
+
+Useful as **identity / zero elements** when conditionally composing specifications:
+
+```csharp
+ISpecification<Product> spec = new AnySpecification<Product>();
+
+if (input.OnlyActive)
+    spec = spec.And(new ActiveProductSpecification());
+
+if (input.MinPrice.HasValue)
+    spec = spec.And(new ExpressionSpecification<Product>(p => p.Price >= input.MinPrice));
+```
+
+Starting from `AnySpecification` means the chain never has to special-case "no filters" — the
+identity element guarantees correctness.
+
+### `ExpressionSpecification`
+
+```csharp Volo/Abp/Specifications/ExpressionSpecification.cs
+public class ExpressionSpecification<T> : Specification<T>
+{
+    private readonly Expression<Func<T, bool>> _expression;
+
+    public ExpressionSpecification(Expression<Func<T, bool>> expression)
+        => _expression = expression;
+
+    public override Expression<Func<T, bool>> ToExpression() => _expression;
+}
+```
+
+The escape hatch — turn a raw lambda into a participating `ISpecification<T>` so it can be
+combined with other specifications.
+
+### `NotSpecification`
+
+```csharp Volo/Abp/Specifications/NotSpecification.cs
+public class NotSpecification<T> : Specification<T>
+{
+    private readonly ISpecification<T> _specification;
+
+    public NotSpecification(ISpecification<T> specification)
+        => _specification = specification;
+
+    public override Expression<Func<T, bool>> ToExpression()
+    {
+        var expression = _specification.ToExpression();
+        return Expression.Lambda<Func<T, bool>>(
+            Expression.Not(expression.Body),
+            expression.Parameters);
+    }
+}
+```
+
+It uses `Expression.Not` directly on the wrapped expression's body, **reusing the original
+parameter** — important when the resulting expression will be translated to SQL by EF Core,
+because EF requires parameters to be referentially equal across the tree.
+
+## Composite specifications
+
+```csharp Volo/Abp/Specifications/ICompositeSpecification.cs
+public interface ICompositeSpecification<T> : ISpecification<T>
+{
+    ISpecification<T> Left  { get; }
+    ISpecification<T> Right { get; }
+}
+```
+
+```csharp Volo/Abp/Specifications/CompositeSpecification.cs
+public abstract class CompositeSpecification<T> : Specification<T>, ICompositeSpecification<T>
+{
+    protected CompositeSpecification(ISpecification<T> left, ISpecification<T> right)
+    {
+        Left = left;
+        Right = right;
+    }
+
+    public ISpecification<T> Left  { get; }
+    public ISpecification<T> Right { get; }
+}
+```
+
+### `AndSpecification` and `OrSpecification`
+
+```csharp Volo/Abp/Specifications/AndSpecification.cs
+public class AndSpecification<T> : CompositeSpecification<T>
+{
+    public AndSpecification(ISpecification<T> left, ISpecification<T> right) : base(left, right) { }
+    public override Expression<Func<T, bool>> ToExpression()
+        => Left.ToExpression().And(Right.ToExpression());
+}
+```
+
+```csharp Volo/Abp/Specifications/OrSpecification.cs
+public class OrSpecification<T> : CompositeSpecification<T>
+{
+    public OrSpecification(ISpecification<T> left, ISpecification<T> right) : base(left, right) { }
+    public override Expression<Func<T, bool>> ToExpression()
+        => Left.ToExpression().Or(Right.ToExpression());
+}
+```
+
+`AndNotSpecification` is the same shape with a body-level negation on the right:
+
+```csharp Volo/Abp/Specifications/AndNotSpecification.cs
+public class AndNotSpecification<T> : CompositeSpecification<T>
+{
+    public AndNotSpecification(ISpecification<T> left, ISpecification<T> right) : base(left, right) { }
+
+    public override Expression<Func<T, bool>> ToExpression()
+    {
+        var rightExpression = Right.ToExpression();
+        var bodyNot = Expression.Not(rightExpression.Body);
+        var bodyNotExpression = Expression.Lambda<Func<T, bool>>(bodyNot, rightExpression.Parameters);
+        return Left.ToExpression().And(bodyNotExpression);
+    }
+}
+```
+
+## The expression composition machinery
+
+Combining two `Expression<Func<T, bool>>` instances naively (`left.Body && right.Body`) **does
+not work** with LINQ providers — the two expressions have *different* `ParameterExpression`
+instances even when their names match. EF Core, Linq2Db, and similar providers compare parameters
+by reference, so the merged tree must rebind the right side's parameter to the left side's.
+
+ABP solves this with two helpers.
+
+### `ParameterRebinder`
+
+```csharp Volo/Abp/Specifications/ParameterRebinder.cs
+internal class ParameterRebinder : ExpressionVisitor
+{
+    private readonly Dictionary<ParameterExpression, ParameterExpression> _map;
+
+    internal ParameterRebinder(Dictionary<ParameterExpression, ParameterExpression> map)
+        => _map = map ?? new Dictionary<ParameterExpression, ParameterExpression>();
+
+    internal static Expression ReplaceParameters(
+        Dictionary<ParameterExpression, ParameterExpression> map, Expression exp)
+        => new ParameterRebinder(map).Visit(exp);
+
+    protected override Expression VisitParameter(ParameterExpression p)
+    {
+        if (_map.TryGetValue(p, out var replacement))
+            p = replacement;
+        return base.VisitParameter(p);
+    }
+}
+```
+
+An `ExpressionVisitor` that walks an expression tree and replaces parameters according to a
+dictionary.
+
+### `ExpressionFuncExtender`
+
+```csharp Volo/Abp/Specifications/ExpressionFuncExtender.cs
+public static class ExpressionFuncExtender
+{
+    private static Expression<T> Compose<T>(this Expression<T> first, Expression<T> second,
+        Func<Expression, Expression, Expression> merge)
+    {
+        var map = first.Parameters
+            .Select((f, i) => new { f, s = second.Parameters[i] })
+            .ToDictionary(p => p.s, p => p.f);
+
+        var secondBody = ParameterRebinder.ReplaceParameters(map, second.Body);
+
+        return Expression.Lambda<T>(merge(first.Body, secondBody), first.Parameters);
+    }
+
+    public static Expression<Func<T, bool>> And<T>(
+        this Expression<Func<T, bool>> first, Expression<Func<T, bool>> second)
+        => first.Compose(second, Expression.AndAlso);
+
+    public static Expression<Func<T, bool>> Or<T>(
+        this Expression<Func<T, bool>> first, Expression<Func<T, bool>> second)
+        => first.Compose(second, Expression.OrElse);
+}
+```
+
+The `Compose` helper:
+
+1. Builds a map of *second's* parameters → *first's* parameters (positionally).
+2. Rewrites the second expression's body so all parameter references point at first's
+   parameters.
+3. Returns a new lambda whose body is `merge(first.Body, rebound-second-body)` and whose
+   parameters are taken from *first*.
+
+The result is a single, well-formed expression tree that any LINQ provider can translate.
+
+## Fluent extension methods
+
+```csharp Volo/Abp/Specifications/SpecificationExtensions.cs
+public static class SpecificationExtensions
+{
+    public static ISpecification<T> And<T>(
+        this ISpecification<T> specification, ISpecification<T> other)
+    {
+        Check.NotNull(specification, nameof(specification));
+        Check.NotNull(other, nameof(other));
+        return new AndSpecification<T>(specification, other);
+    }
+
+    public static ISpecification<T> Or<T>(
+        this ISpecification<T> specification, ISpecification<T> other)
+    {
+        Check.NotNull(specification, nameof(specification));
+        Check.NotNull(other, nameof(other));
+        return new OrSpecification<T>(specification, other);
+    }
+
+    public static ISpecification<T> AndNot<T>(
+        this ISpecification<T> specification, ISpecification<T> other)
+    {
+        Check.NotNull(specification, nameof(specification));
+        Check.NotNull(other, nameof(other));
+        return new AndNotSpecification<T>(specification, other);
+    }
+
+    public static ISpecification<T> Not<T>(this ISpecification<T> specification)
+    {
+        Check.NotNull(specification, nameof(specification));
+        return new NotSpecification<T>(specification);
+    }
+}
+```
+
+The extension methods make the algebra read like English:
+
+```csharp
+var active     = new ActiveProductSpecification();
+var discounted = new DiscountedProductSpecification();
+var inStock    = new InStockSpecification();
+
+var promo = active.And(discounted).AndNot(new OutOfStockSpecification());
+
+var page = await Repository.GetListAsync(promo);   // ToExpression() is inserted implicitly
+```
+
+## End-to-end example
+
+```csharp
+public class ActiveProductSpecification : Specification<Product>
+{
+    public override Expression<Func<Product, bool>> ToExpression()
+        => p => !p.IsDeleted && p.IsActive;
+}
+
+public class PriceBetweenSpecification : Specification<Product>
+{
+    private readonly decimal _min;
+    private readonly decimal _max;
+
+    public PriceBetweenSpecification(decimal min, decimal max)
+    {
+        _min = min;
+        _max = max;
+    }
+
+    public override Expression<Func<Product, bool>> ToExpression()
+        => p => p.Price >= _min && p.Price <= _max;
+}
+
+public class ProductCatalog
+{
+    private readonly IRepository<Product, Guid> _repo;
+
+    public ProductCatalog(IRepository<Product, Guid> repo) => _repo = repo;
+
+    public async Task<List<Product>> GetActiveInPriceRangeAsync(decimal min, decimal max)
+    {
+        ISpecification<Product> spec = new ActiveProductSpecification()
+            .And(new PriceBetweenSpecification(min, max));
+
+        // Repository call — spec is implicitly converted to Expression<Func<Product, bool>>
+        return await _repo.GetListAsync(spec, includeDetails: false);
+    }
+
+    public bool IsEligibleForPromotion(Product p)
+    {
+        var spec = new ActiveProductSpecification()
+            .And(new PriceBetweenSpecification(10m, 100m));
+
+        return spec.IsSatisfiedBy(p);   // in-memory check, no database call
+    }
+}
+```
+
+The same `spec` object is used in two places. Calling `IsSatisfiedBy` compiles the expression
+once (per instance) and evaluates it; calling the repository with it pushes the predicate down
+to the database.
+
+## `ISpecificationParser` — domain-specific criteria
+
+```csharp Volo/Abp/Specifications/ISpecificationParser.cs
+public interface ISpecificationParser<out TCriteria>
+{
+    TCriteria Parse<T>(ISpecification<T> specification);
+}
+```
+
+This is the extension point for adapters that need to translate a specification into a
+provider-specific shape — for example, NHibernate's `ICriteria`, a MongoDB filter expression, or
+a fluent QueryDSL builder. The framework does not ship implementations, but the contract is
+stable so third-party providers can plug into the specification pipeline.
+
+## Operator overload — implicit conversion
+
+```csharp
+public static implicit operator Expression<Func<T, bool>>(Specification<T> specification)
+    => specification.ToExpression();
+```
+
+This is what makes the following compile without an explicit `.ToExpression()` call:
+
+```csharp
+ISpecification<Product> spec = new ActiveProductSpecification();
+
+var query = await Repository.GetQueryableAsync();
+var actives = query.Where((Specification<Product>)spec);   // works thanks to implicit operator
+```
+
+In practice, you rarely need the cast — pass the specification to `GetListAsync(spec)` and the
+framework does it for you.
+
+## Sequence — what happens at runtime
+
+```mermaid
+sequenceDiagram
+    participant Caller
+    participant Spec as ISpecification&lt;T&gt;
+    participant Repo as IRepository&lt;T,TKey&gt;
+    participant Provider as LINQ provider (EF Core, etc.)
+
+    Caller->>Spec: ToExpression()
+    Spec-->>Caller: Expression&lt;Func&lt;T,bool&gt;&gt;
+    Caller->>Repo: GetListAsync(predicate)
+    Repo->>Provider: queryable.Where(predicate)
+    Provider->>Provider: Translate to SQL / Mongo
+    Provider-->>Repo: List&lt;T&gt;
+    Repo-->>Caller: List&lt;T&gt;
+```
+
+For in-memory evaluation the flow degenerates to:
+
+```mermaid
+sequenceDiagram
+    participant Caller
+    participant Spec as ISpecification&lt;T&gt;
+
+    Caller->>Spec: IsSatisfiedBy(entity)
+    Spec->>Spec: ToExpression().Compile()
+    Spec-->>Caller: bool
+```
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Domain Layer" icon="cube" href="/framework/ddd/domain-layer">
+    Domain services + the `IRepository<TEntity>` family that accepts specifications.
+  </Card>
+  <Card title="App Services" icon="layer-group" href="/framework/ddd/application-services">
+    `ReadOnlyAppService.CreateFilteredQueryAsync` is the natural integration point for
+    composing specifications.
+  </Card>
+  <Card title="Domain-Driven Design" icon="diagram-project" href="/overview/domain-driven-design">
+    Where specifications sit in ABP's overall DDD model.
+  </Card>
+  <Card title="Modularity" icon="cubes" href="/framework/core/modularity">
+    `AbpSpecificationsModule` is included transitively via `AbpDddDomainModule`.
+  </Card>
+</CardGroup>

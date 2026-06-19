@@ -1,0 +1,433 @@
+---
+title: "Blazor.Server.Tiered (and Blazor.WebApp.Tiered)"
+description: "Reference for the tiered Blazor Server / Blazor WebApp host — a presentation-only Blazor host that authenticates via OIDC against a remote AuthServer and consumes a remote HttpApi.Host."
+icon: "layer-group"
+keywords: ["abp", "Blazor Server tiered", "Blazor WebApp tiered", "OIDC", "HttpApi.Client", "remote services", "Redis"]
+---
+
+The **tiered** Blazor templates are the presentation-only sibling of the [non-tiered Blazor Server / Blazor WebApp hosts](./blazor-server). They keep the same Razor Components UI, but the back-end concerns move out of the process:
+
+| Concern | Non-tiered (`Blazor.Server` / `Blazor.WebApp`) | Tiered (`Blazor.Server.Tiered` / `Blazor.WebApp.Tiered`) |
+| --- | --- | --- |
+| Application services + EF Core | In-proc | In a remote `HttpApi.Host` |
+| OpenIddict authorization server | In-proc | In a remote [`AuthServer`](./auth-server) |
+| Auth scheme | Cookie + local OpenIddict | Cookie + OpenID Connect to remote AuthServer |
+| Cache & data-protection | Local (dev) | Redis (Production) |
+| HttpApi.Client referenced | – | ✅ |
+| Mapperly mapper | ✅ | – (mapping lives in the API tier) |
+
+This page covers the `Blazor.Server.Tiered` project's exact shape — the `Blazor.WebApp.Tiered` variant is identical except that `MapRazorComponents<App>()` also calls `AddInteractiveWebAssemblyRenderMode()` and `AdditionalAssemblies` includes the WASM client.
+
+<Info>
+Source: `templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Blazor.Server.Tiered/` and `…/Blazor.WebApp.Tiered/`.
+</Info>
+
+## When you get this project
+
+- `abp new -t app -u blazor-server --tiered` → `Blazor.Server.Tiered`
+- `abp new -t app -u blazor-webapp --tiered` → `Blazor.WebApp.Tiered`
+
+Both ship alongside `HttpApi.Host`, [`AuthServer`](./auth-server), and [`DbMigrator`](./db-migrator).
+
+## Project file
+
+```xml MyCompanyName.MyProjectName.Blazor.Server.Tiered.csproj
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UserSecretsId>MyCompanyName.MyProjectName-4681b4fd-151f-4221-84a4-929d86723e4c</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Blazorise.Bootstrap5" Version="1.8.8" />
+    <PackageReference Include="Blazorise.Icons.FontAwesome" Version="1.8.8" />
+    <PackageReference Include="Serilog.AspNetCore" Version="9.0.0" />
+    <PackageReference Include="Serilog.Sinks.Async" Version="2.1.0" />
+    <PackageReference Include="Microsoft.AspNetCore.DataProtection.StackExchangeRedis" Version="10.0.2" />
+    <PackageReference Include="DistributedLock.Redis" Version="1.1.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Volo.Abp.AspNetCore.Components.Server.LeptonXLiteTheme" Version="5.0.0" />
+    <PackageReference Include="Volo.Abp.AspNetCore.Mvc.UI.Theme.LeptonXLite" Version="5.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.HttpApi.Client\MyCompanyName.MyProjectName.HttpApi.Client.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Caching.StackExchangeRedis\Volo.Abp.Caching.StackExchangeRedis.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.DistributedLocking\Volo.Abp.DistributedLocking.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.AspNetCore.Mvc.Client\Volo.Abp.AspNetCore.Mvc.Client.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.AspNetCore.Authentication.OpenIdConnect\Volo.Abp.AspNetCore.Authentication.OpenIdConnect.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Http.Client.IdentityModel.Web\Volo.Abp.Http.Client.IdentityModel.Web.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Autofac\Volo.Abp.Autofac.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Swashbuckle\Volo.Abp.Swashbuckle.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.AspNetCore.Serilog\Volo.Abp.AspNetCore.Serilog.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\identity\src\Volo.Abp.Identity.Blazor.Server\Volo.Abp.Identity.Blazor.Server.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\tenant-management\src\Volo.Abp.TenantManagement.Blazor.Server\Volo.Abp.TenantManagement.Blazor.Server.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\setting-management\src\Volo.Abp.SettingManagement.Blazor.Server\Volo.Abp.SettingManagement.Blazor.Server.csproj" />
+  </ItemGroup>
+
+</Project>
+```
+
+Compared to the non-tiered project, **all references to `Application`, `EntityFrameworkCore`, `HttpApi`, and `Account.Web.OpenIddict` are gone**. They are replaced by:
+
+| New reference | Purpose |
+| --- | --- |
+| `HttpApi.Client` | Dynamic HTTP client proxies for every application service. |
+| `Volo.Abp.AspNetCore.Mvc.Client` | Makes the host behave as an API client (auto-controllers don't run in-proc). |
+| `Volo.Abp.AspNetCore.Authentication.OpenIdConnect` | ABP's OIDC integration. |
+| `Volo.Abp.Http.Client.IdentityModel.Web` | Token caching + propagation for outgoing API calls. |
+| `Volo.Abp.Caching.StackExchangeRedis` + `DistributedLock.Redis` | Redis distributed cache and lock. |
+| `Microsoft.AspNetCore.DataProtection.StackExchangeRedis` | Redis-backed Data Protection. |
+
+## Program.cs
+
+Same as the other Blazor hosts — Serilog + Autofac + Web Application builder + module bootstrap.
+
+## The module class
+
+```csharp
+[DependsOn(
+    typeof(MyProjectNameHttpApiClientModule),
+    typeof(AbpCachingStackExchangeRedisModule),
+    typeof(AbpDistributedLockingModule),
+    typeof(AbpAspNetCoreMvcClientModule),
+    typeof(AbpAspNetCoreAuthenticationOpenIdConnectModule),
+    typeof(AbpHttpClientIdentityModelWebModule),
+    typeof(AbpAspNetCoreComponentsServerLeptonXLiteThemeModule),
+    typeof(AbpAspNetCoreMvcUiLeptonXLiteThemeModule),
+    typeof(AbpAutofacModule),
+    typeof(AbpSwashbuckleModule),
+    typeof(AbpAspNetCoreSerilogModule),
+    typeof(AbpIdentityBlazorServerModule),
+    typeof(AbpTenantManagementBlazorServerModule),
+    typeof(AbpSettingManagementBlazorServerModule)
+)]
+public class MyProjectNameBlazorModule : AbpModule { /* ... */ }
+```
+
+### PreConfigureServices — much shorter than non-tiered
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    context.Services.PreConfigure<AbpMvcDataAnnotationsLocalizationOptions>(options =>
+    {
+        options.AddAssemblyResource(
+            typeof(MyProjectNameResource),
+            typeof(MyProjectNameDomainSharedModule).Assembly,
+            typeof(MyProjectNameApplicationContractsModule).Assembly,
+            typeof(MyProjectNameBlazorModule).Assembly);
+    });
+
+    PreConfigure<AbpAspNetCoreComponentsWebOptions>(options =>
+    {
+        options.IsBlazorWebApp = true;
+    });
+}
+```
+
+Note what is **gone**:
+
+- No `PreConfigure<OpenIddictBuilder>` — this host is not an OpenIddict server.
+- No production certificate setup — the certificate lives in the AuthServer.
+- The localization resource only sees the `DomainShared` and `ApplicationContracts` assemblies (no `Domain` or `Application`, which live in the API tier).
+
+### ConfigureServices
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    var hostingEnvironment = context.Services.GetHostingEnvironment();
+    var configuration = context.Services.GetConfiguration();
+
+    context.Services.AddRazorComponents()
+        .AddInteractiveServerComponents();
+
+    ConfigureUrls(configuration);
+    ConfigureCache();
+    ConfigureBundles();
+    ConfigureMultiTenancy();
+    ConfigureAuthentication(context, configuration);
+    ConfigureVirtualFileSystem(hostingEnvironment);
+    ConfigureBlazorise(context);
+    ConfigureRouter(context);
+    ConfigureMenu(configuration);
+    ConfigureDataProtection(context, configuration, hostingEnvironment);
+    ConfigureDistributedLocking(context, configuration);
+    ConfigureSwaggerServices(context.Services);
+
+    context.Services.AddMapperlyObjectMapper<MyProjectNameBlazorModule>();
+}
+```
+
+### OIDC authentication
+
+This is the defining block of the tiered topology. Browser → cookie; cookie → OIDC code+PKCE → AuthServer:
+
+```csharp
+private void ConfigureAuthentication(ServiceConfigurationContext context, IConfiguration configuration)
+{
+    context.Services.AddAuthentication(options =>
+        {
+            options.DefaultScheme = "Cookies";
+            options.DefaultChallengeScheme = "oidc";
+        })
+        .AddCookie("Cookies", options =>
+        {
+            options.ExpireTimeSpan = TimeSpan.FromDays(365);
+            options.IntrospectAccessToken();
+        })
+        .AddAbpOpenIdConnect("oidc", options =>
+        {
+            options.Authority = configuration["AuthServer:Authority"];
+            options.RequireHttpsMetadata = configuration.GetValue<bool>("AuthServer:RequireHttpsMetadata");
+            options.ResponseType = OpenIdConnectResponseType.CodeIdToken;
+
+            options.ClientId = configuration["AuthServer:ClientId"];
+            options.ClientSecret = configuration["AuthServer:ClientSecret"];
+
+            options.SaveTokens = true;
+            options.GetClaimsFromUserInfoEndpoint = true;
+
+            options.Scope.Add("roles");
+            options.Scope.Add("email");
+            options.Scope.Add("phone");
+            options.Scope.Add("MyProjectName");
+        });
+```
+
+Differences from [Web.Host](./web-host)'s OIDC block:
+
+- `IntrospectAccessToken()` (instead of `CheckTokenExpiration()`): the cookie middleware calls the AuthServer's `/connect/introspect` endpoint on every authenticated request to detect revoked sessions immediately. That is a tighter posture suitable for Blazor Server because a long-lived SignalR circuit can otherwise hold a "live" user well past sign-out.
+- The `usePkce` option is implicit in `AddAbpOpenIdConnect` defaults.
+
+The containerized-deployment override (issuer/metadata-address swap) ships verbatim from the [Web.Host page](./web-host); both projects emit the same code so internal-DNS deployments work out of the box.
+
+### Data protection + distributed lock
+
+```csharp
+private void ConfigureDataProtection(
+    ServiceConfigurationContext context, IConfiguration configuration, IWebHostEnvironment hostingEnvironment)
+{
+    var dataProtectionBuilder = context.Services.AddDataProtection().SetApplicationName("MyProjectName");
+    if (!hostingEnvironment.IsDevelopment())
+    {
+        var redis = ConnectionMultiplexer.Connect(configuration["Redis:Configuration"]!);
+        dataProtectionBuilder.PersistKeysToStackExchangeRedis(redis, "MyProjectName-Protection-Keys");
+    }
+}
+
+private void ConfigureDistributedLocking(ServiceConfigurationContext context, IConfiguration configuration)
+{
+    context.Services.AddSingleton<IDistributedLockProvider>(sp =>
+    {
+        var connection = ConnectionMultiplexer.Connect(configuration["Redis:Configuration"]!);
+        return new RedisDistributedSynchronizationProvider(connection.GetDatabase());
+    });
+}
+```
+
+The application name (`MyProjectName`) matches the AuthServer's setting so cookies can be issued or refreshed by either host.
+
+### Bundles, router, menu, toolbar
+
+```csharp
+private void ConfigureBundles()
+{
+    Configure<AbpBundlingOptions>(options =>
+    {
+        options.StyleBundles.Configure(LeptonXLiteThemeBundles.Styles.Global,
+            bundle => bundle.AddFiles("/global-styles.css"));
+        options.StyleBundles.Configure(BlazorLeptonXLiteThemeBundles.Styles.Global, bundle =>
+        {
+            bundle.AddFiles("/blazor-global-styles.css");
+            bundle.AddFiles(new BundleFile("/MyCompanyName.MyProjectName.Blazor.Server.Tiered.styles.css", true));
+        });
+    });
+}
+
+private void ConfigureRouter(ServiceConfigurationContext context)
+{
+    Configure<AbpRouterOptions>(options =>
+    {
+        options.AppAssembly = typeof(MyProjectNameBlazorModule).Assembly;
+    });
+}
+
+private void ConfigureMenu(IConfiguration configuration)
+{
+    Configure<AbpNavigationOptions>(options =>
+    {
+        options.MenuContributors.Add(new MyProjectNameMenuContributor(configuration));
+    });
+
+    Configure<AbpToolbarOptions>(options =>
+    {
+        options.Contributors.Add(new MyProjectNameToolbarContributor());
+    });
+}
+```
+
+The tiered project ships a **toolbar contributor** in addition to the menu contributor — typically used to surface a "language picker" or "user menu" item that needs to call the AuthServer.
+
+### OnApplicationInitialization
+
+```csharp
+public override void OnApplicationInitialization(ApplicationInitializationContext context)
+{
+    var env = context.GetEnvironment();
+    var app = context.GetApplicationBuilder();
+
+    if (env.IsDevelopment()) app.UseDeveloperExceptionPage();
+    app.UseAbpRequestLocalization();
+    if (!env.IsDevelopment()) app.UseErrorPage();
+
+    app.UseCorrelationId();
+    app.MapAbpStaticAssets();
+    app.UseRouting();
+    app.UseAuthentication();
+
+    if (MultiTenancyConsts.IsEnabled) app.UseMultiTenancy();
+    app.UseDynamicClaims();
+    app.UseAntiforgery();
+    app.UseAuthorization();
+    app.UseSwagger();
+    app.UseAbpSwaggerUI(options =>
+    {
+        options.SwaggerEndpoint("/swagger/v1/swagger.json", "MyProjectName API");
+    });
+    app.UseAbpSerilogEnrichers();
+    app.UseConfiguredEndpoints(builder =>
+    {
+        builder.MapRazorComponents<App>()
+            .AddInteractiveServerRenderMode()
+            .AddAdditionalAssemblies(
+                builder.ServiceProvider.GetRequiredService<IOptions<AbpRouterOptions>>()
+                    .Value.AdditionalAssemblies.ToArray());
+    });
+}
+```
+
+`UseAbpOpenIddictValidation()` is **not** called — there is no local OpenIddict server here. `app.UseUnitOfWork()` is also gone because there is no in-proc DbContext to participate in unit-of-work.
+
+### Difference for `Blazor.WebApp.Tiered`
+
+```diff
+- builder.MapRazorComponents<App>()
+-     .AddInteractiveServerRenderMode()
+-     .AddAdditionalAssemblies(...);
++ builder.MapRazorComponents<App>()
++     .AddInteractiveServerRenderMode()
++     .AddInteractiveWebAssemblyRenderMode()
++     .AddAdditionalAssemblies(
++         typeof(MyProjectNameBlazorWebAppTieredClientModule).Assembly, /* … */);
+```
+
+The Tiered WebApp also references the `Blazor.WebApp.Tiered.Client` (WASM) project and registers its assembly with the router.
+
+## appsettings.json
+
+```json appsettings.json
+{
+  "App": {
+    "SelfUrl": "https://localhost:44309"
+  },
+  "RemoteServices": {
+    "Default": {
+      "BaseUrl": "https://localhost:44300/"
+    }
+  },
+  "Redis": {
+    "Configuration": "127.0.0.1"
+  },
+  "AuthServer": {
+    "Authority": "https://localhost:44301",
+    "RequireHttpsMetadata": true,
+    "ClientId": "MyProjectName_BlazorServerTiered",
+    "ClientSecret": "1q2w3e*",
+    "IsContainerized": false
+  },
+  "StringEncryption": {
+    "DefaultPassPhrase": "gsKnGZ041HLL4IM8"
+  }
+}
+```
+
+| Port | Tier |
+| --- | --- |
+| `44309` | This host (`Blazor.Server.Tiered` / `Blazor.WebApp.Tiered`) |
+| `44300` | `HttpApi.Host` |
+| `44301` | [`AuthServer`](./auth-server) |
+
+The OpenIddict client ID `MyProjectName_BlazorServerTiered` is seeded by the [DbMigrator](./db-migrator):
+
+```json
+"MyProjectName_BlazorServerTiered": {
+  "ClientId": "MyProjectName_BlazorServerTiered",
+  "ClientSecret": "1q2w3e*",
+  "RootUrl": "https://localhost:44309"
+}
+```
+
+## File layout
+
+```
+MyCompanyName.MyProjectName.Blazor.Server.Tiered/
+├── Components/                  # App.razor, Routes.razor, Pages/
+├── Controllers/                 # Optional custom MVC controllers
+├── Menus/
+│   ├── MyProjectNameMenuContributor.cs
+│   ├── MyProjectNameMenus.cs
+│   └── MyProjectNameToolbarContributor.cs
+├── Properties/launchSettings.json
+├── wwwroot/
+├── appsettings.json
+├── appsettings.Development.json
+├── abp.resourcemapping.js
+├── package.json
+├── web.config
+├── _Imports.razor
+├── MyProjectNameBrandingProvider.cs
+├── MyProjectNameComponentBase.cs
+├── MyProjectNameBlazorModule.cs
+└── Program.cs
+```
+
+## Request flow
+
+```
+Browser ──cookie──▶ Blazor.Server.Tiered ──HTTP+JWT──▶ HttpApi.Host
+                          │
+                          └──OIDC code+PKCE──▶ AuthServer
+                          (introspect access tokens on every request)
+```
+
+## Endpoints exposed
+
+<CardGroup cols={2}>
+  <Card title="Razor Components" icon="atom">
+    `/`, `/Identity/*`, `/TenantManagement/Tenants`, `/SettingManagement` (admin pages all render server-side).
+  </Card>
+  <Card title="OIDC callbacks" icon="key">
+    `/signin-oidc`, `/signout-callback-oidc`, `/Account/Logout`.
+  </Card>
+  <Card title="Swagger" icon="book">
+    `/swagger/index.html` — describes only this host's own endpoints (mostly empty in the tiered topology).
+  </Card>
+  <Card title="No OpenIddict" icon="ban">
+    `/connect/*` is **not** here — those endpoints live on the AuthServer.
+  </Card>
+</CardGroup>
+
+## Related templates
+
+- [Blazor.Server](./blazor-server) — the non-tiered (one-process) variant.
+- [Blazor.WebApp](./blazor-webapp) — Blazor Web App with both render modes, non-tiered.
+- [AuthServer](./auth-server) — the OIDC authority this host delegates to.
+- [DbMigrator](./db-migrator) — seeds the `MyProjectName_BlazorServerTiered` / `MyProjectName_BlazorWebAppTiered` OpenIddict clients.

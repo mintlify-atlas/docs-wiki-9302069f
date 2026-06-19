@@ -1,0 +1,578 @@
+---
+title: "Data Module"
+sidebarTitle: "Data Module"
+description: "Volo.Abp.Data provides connection-string resolution, data seeding, data filters, and the distributed events that orchestrate database migrations across the ABP framework."
+---
+
+`Volo.Abp.Data` is the foundation under every ABP database provider (EF Core, MongoDB, Dapper, in-memory). It is provider-agnostic and exposes the shared abstractions every other data package builds on:
+
+- **Connection strings** — typed configuration, a resolver, and a `ConnectionStringName` attribute that lets a `DbContext`/`MongoDbContext` declare which slot it uses.
+- **Data seeding** — `IDataSeeder` runs `IDataSeedContributor` implementations inside a unit of work.
+- **Data filters** — async-local, opt-out filters such as `ISoftDelete` and `IMultiTenant`.
+- **Migration events** — `ApplyDatabaseMigrationsEto` / `AppliedDatabaseMigrationsEto` decouple migrators from the modules that trigger them.
+- **`AbpDataMigrationEnvironment`** — marker that lets services detect whether the host process is running migrations.
+
+The module depends only on `AbpObjectExtendingModule`, `AbpUnitOfWorkModule`, and `AbpEventBusAbstractionsModule`, so it is safe to pull from any layer.
+
+```csharp Volo/Abp/Data/AbpDataModule.cs
+[DependsOn(
+    typeof(AbpObjectExtendingModule),
+    typeof(AbpUnitOfWorkModule),
+    typeof(AbpEventBusAbstractionsModule)
+)]
+public class AbpDataModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        AutoAddDataSeedContributors(context.Services);
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+        Configure<AbpDbConnectionOptions>(configuration);
+        context.Services.AddSingleton(typeof(IDataFilter<>), typeof(DataFilter<>));
+    }
+
+    public override void PostConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpDbConnectionOptions>(options =>
+        {
+            options.Databases.RefreshIndexes();
+        });
+    }
+}
+```
+
+The `OnRegistered` hook scans the DI container for every `IDataSeedContributor` and adds it to `AbpDataSeedOptions.Contributors` automatically — you never register a seed contributor manually.
+
+## File inventory
+
+<Note>Every type listed below lives under the `Volo.Abp.Data` namespace inside the `Volo.Abp.Data` package.</Note>
+
+| File | Purpose |
+| --- | --- |
+| `AbpDataModule.cs` | Module registration; binds `AbpDbConnectionOptions` to configuration, registers `DataFilter<>`, auto-collects seed contributors. |
+| `AbpDbConnectionOptions.cs` | Strongly-typed options containing `ConnectionStrings` and the `Databases` mapping. |
+| `ConnectionStrings.cs` | `Dictionary<string, string?>` with a `Default` shortcut keyed by `"Default"`. |
+| `ConnectionStringNameAttribute.cs` | Declarative connection name on a `DbContext`/`MongoDbContext` (or any type). |
+| `IConnectionStringResolver.cs` + `DefaultConnectionStringResolver.cs` | Resolve a connection string by name with fallback to database mappings and `Default`. |
+| `ConnectionStringResolverExtensions.cs` | `ResolveAsync<T>()`/`ResolveAsync(Type)` helpers that read `ConnectionStringNameAttribute`. |
+| `AbpDatabaseInfo.cs`, `AbpDatabaseInfoDictionary.cs` | Group multiple connection names under a logical database; supports multi-tenancy. |
+| `IConnectionStringChecker.cs`, `DefaultConnectionStringChecker.cs`, `AbpConnectionStringCheckResult.cs` | Per-provider connectivity probes (replaced by SqlServer/Npgsql/MySql/Sqlite/Oracle modules). |
+| `IDataFilter.cs`, `DataFilter.cs`, `DataFilterState.cs`, `AbpDataFilterOptions.cs` | Async-local, named filter store. |
+| `IDataSeeder.cs`, `DataSeeder.cs`, `IDataSeedContributor.cs`, `DataSeedContext.cs`, `DataSeedContributorList.cs`, `AbpDataSeedOptions.cs`, `DataSeederExtensions.cs` | Seeding pipeline and contributor list. |
+| `ApplyDatabaseMigrationsEto.cs`, `AppliedDatabaseMigrationsEto.cs` | Distributed events used by tenant database migrators. |
+| `AbpDataMigrationEnvironment.cs`, `AbpDataMigrationEnvironmentExtensions.cs` | Marker that gates code paths to "migration only" mode. |
+| `AbpCommonDbProperties.cs` | Global `DbTablePrefix` (`"Abp"`) and `DbSchema` defaults. |
+| `ConcurrencyStampExtensions.cs` | `SetConcurrencyStampIfNotNull` for `IHasConcurrencyStamp` entities. |
+| `AbpDbConcurrencyException.cs` | Wraps EF Core `DbUpdateConcurrencyException` after `SaveChangesAsync` rethrows. |
+
+## Connection strings
+
+### `ConnectionStrings` and `AbpDbConnectionOptions`
+
+`ConnectionStrings` is a dictionary with a typed `Default` slot. `AbpDbConnectionOptions` wraps it together with the `Databases` map used for grouping logical databases.
+
+```csharp Volo/Abp/Data/ConnectionStrings.cs
+[Serializable]
+public class ConnectionStrings : Dictionary<string, string?>
+{
+    public const string DefaultConnectionStringName = "Default";
+
+    public string? Default {
+        get => this.GetOrDefault(DefaultConnectionStringName);
+        set => this[DefaultConnectionStringName] = value;
+    }
+}
+```
+
+```csharp Volo/Abp/Data/AbpDbConnectionOptions.cs
+public class AbpDbConnectionOptions
+{
+    public ConnectionStrings ConnectionStrings { get; set; }
+    public AbpDatabaseInfoDictionary Databases { get; set; }
+
+    public string? GetConnectionStringOrNull(
+        string connectionStringName,
+        bool fallbackToDatabaseMappings = true,
+        bool fallbackToDefault = true)
+    {
+        var connectionString = ConnectionStrings.GetOrDefault(connectionStringName);
+        if (!connectionString.IsNullOrEmpty()) return connectionString;
+
+        if (fallbackToDatabaseMappings)
+        {
+            var database = Databases.GetMappedDatabaseOrNull(connectionStringName);
+            if (database != null)
+            {
+                connectionString = ConnectionStrings.GetOrDefault(database.DatabaseName);
+                if (!connectionString.IsNullOrEmpty()) return connectionString;
+            }
+        }
+
+        if (fallbackToDefault)
+        {
+            connectionString = ConnectionStrings.Default;
+            if (!connectionString.IsNullOrWhiteSpace()) return connectionString;
+        }
+        return null;
+    }
+}
+```
+
+Because `AbpDataModule.ConfigureServices` binds the options to `IConfiguration`, the standard `appsettings.json` shape just works:
+
+```json
+{
+  "ConnectionStrings": {
+    "Default": "Server=localhost;Database=MyApp;...",
+    "AbpAuditLogging": "Server=audit-db;Database=AuditLogs;..."
+  }
+}
+```
+
+### `ConnectionStringNameAttribute`
+
+Tag a `DbContext` (EF Core), `MongoDbContext`, or any type with `[ConnectionStringName("Foo")]` to bind it to a specific connection slot. If the attribute is missing the type's `FullName` is used.
+
+```csharp Volo/Abp/Data/ConnectionStringNameAttribute.cs
+public class ConnectionStringNameAttribute : Attribute
+{
+    public string Name { get; }
+    public ConnectionStringNameAttribute(string name) { Name = name; }
+
+    public static string GetConnStringName<T>() => GetConnStringName(typeof(T));
+
+    public static string GetConnStringName(Type type)
+    {
+        var nameAttribute = type.GetTypeInfo()
+            .GetCustomAttribute<ConnectionStringNameAttribute>();
+        return nameAttribute == null ? type.FullName! : nameAttribute.Name;
+    }
+}
+```
+
+### `IConnectionStringResolver`
+
+`DefaultConnectionStringResolver` is registered as a `Transient` service and resolves through `AbpDbConnectionOptions`. Provider implementations (EF Core, MongoDB) inject it to look up the runtime connection string for each `DbContext`.
+
+```csharp Volo/Abp/Data/IConnectionStringResolver.cs
+public interface IConnectionStringResolver
+{
+    [Obsolete("Use ResolveAsync method.")]
+    string Resolve(string? connectionStringName = null);
+
+    Task<string> ResolveAsync(string? connectionStringName = null);
+}
+```
+
+```csharp Volo/Abp/Data/DefaultConnectionStringResolver.cs
+public class DefaultConnectionStringResolver : IConnectionStringResolver, ITransientDependency
+{
+    protected AbpDbConnectionOptions Options { get; }
+
+    public DefaultConnectionStringResolver(IOptionsMonitor<AbpDbConnectionOptions> options)
+    {
+        Options = options.CurrentValue;
+    }
+
+    public virtual Task<string> ResolveAsync(string? connectionStringName = null)
+    {
+        return Task.FromResult(ResolveInternal(connectionStringName))!;
+    }
+    // ...
+}
+```
+
+The `ResolveAsync<T>()` extension reads the `[ConnectionStringName]` attribute for you:
+
+```csharp
+public static Task<string> ResolveAsync<T>(this IConnectionStringResolver resolver)
+{
+    return resolver.ResolveAsync(typeof(T));
+}
+
+public static Task<string> ResolveAsync(this IConnectionStringResolver resolver, Type type)
+{
+    return resolver.ResolveAsync(ConnectionStringNameAttribute.GetConnStringName(type));
+}
+```
+
+<Tip>Modules that ship a `DbContext` always decorate it with `[ConnectionStringName(...)]` and add the name as a constant (for example, `AbpAuditLoggingDbProperties.ConnectionStringName`). When a host application leaves the slot blank the resolver falls back to `Default`.</Tip>
+
+### Database mappings
+
+`AbpDatabaseInfoDictionary` groups multiple connection names under one logical database. This is how modules such as Identity, Permission Management, and Setting Management share a single connection string while remaining individually configurable.
+
+```csharp Volo/Abp/Data/AbpDatabaseInfo.cs
+public class AbpDatabaseInfo
+{
+    public string DatabaseName { get; }
+    public HashSet<string> MappedConnections { get; }
+    public bool IsUsedByTenants { get; set; } = true;
+
+    public void MapConnection(params string[] connectionNames)
+    {
+        foreach (var name in connectionNames) MappedConnections.AddIfNotContains(name);
+    }
+}
+```
+
+```csharp Volo/Abp/Data/AbpDatabaseInfoDictionary.cs
+public AbpDatabaseInfoDictionary Configure(string databaseName, Action<AbpDatabaseInfo> configure)
+{
+    var info = this.GetOrAdd(databaseName, () => new AbpDatabaseInfo(databaseName));
+    configure(info);
+    return this;
+}
+
+public void RefreshIndexes()
+{
+    ConnectionIndex = new Dictionary<string, AbpDatabaseInfo>();
+    foreach (var db in Values)
+        foreach (var conn in db.MappedConnections)
+        {
+            if (ConnectionIndex.ContainsKey(conn))
+                throw new AbpException($"A connection name can not map to multiple databases: {conn}.");
+            ConnectionIndex[conn] = db;
+        }
+}
+```
+
+The module re-runs `RefreshIndexes()` in `PostConfigureServices` so additions made by other modules are picked up.
+
+Example:
+
+```csharp
+Configure<AbpDbConnectionOptions>(options =>
+{
+    options.Databases.Configure("AbpIdentity", db =>
+    {
+        db.MapConnection("AbpIdentity", "AbpPermissionManagement", "AbpSettingManagement");
+    });
+});
+```
+
+Any module that asks for the `AbpPermissionManagement` connection now silently reuses the `AbpIdentity` connection string.
+
+### Connection-string checker
+
+`IConnectionStringChecker` is a tiny probe used by setup wizards and the public website module to validate user-typed connection strings. The default always returns `false`; concrete providers register replacements:
+
+| Provider | Implementation |
+| --- | --- |
+| SQL Server | `SqlServerConnectionStringChecker` (uses `Microsoft.Data.SqlClient.SqlConnection`) |
+| PostgreSQL | `NpgsqlConnectionStringChecker` |
+| MySQL (Oracle) | `MySQLConnectionStringChecker` |
+| MySQL (Pomelo) | `PomeloMySQLConnectionStringChecker` (uses `MySqlConnector`) |
+| Oracle | `OracleConnectionStringChecker` |
+| Oracle Devart | `OracleDevartConnectionStringChecker` |
+| Sqlite | `SqliteConnectionStringChecker` |
+| MongoDB | `MongoDBConnectionStringChecker` |
+
+```csharp Volo/Abp/Data/IConnectionStringChecker.cs
+public interface IConnectionStringChecker
+{
+    Task<AbpConnectionStringCheckResult> CheckAsync(string connectionString);
+}
+
+public class AbpConnectionStringCheckResult
+{
+    public bool Connected { get; set; }
+    public bool DatabaseExists { get; set; }
+}
+```
+
+## Data seeding
+
+Seeding is intentionally separate from migrations: migrations build schema, seeders populate canonical data (the host tenant admin, the default permission grants, sample blog posts, etc.).
+
+### `IDataSeedContributor`
+
+Each module ships its own contributor. The ABP DI scanner picks them up automatically because `AbpDataModule.PreConfigureServices` calls `services.OnRegistered(...)`:
+
+```csharp Volo/Abp/Data/AbpDataModule.cs
+private static void AutoAddDataSeedContributors(IServiceCollection services)
+{
+    var contributors = new List<Type>();
+    services.OnRegistered(context =>
+    {
+        if (typeof(IDataSeedContributor).IsAssignableFrom(context.ImplementationType))
+            contributors.Add(context.ImplementationType);
+    });
+    services.Configure<AbpDataSeedOptions>(options =>
+    {
+        options.Contributors.AddIfNotContains(contributors);
+    });
+}
+```
+
+A contributor looks like this:
+
+```csharp
+public class TestDataSeedContributor : IDataSeedContributor, ITransientDependency
+{
+    private readonly IBlogRepository _blogs;
+
+    public TestDataSeedContributor(IBlogRepository blogs) { _blogs = blogs; }
+
+    public async Task SeedAsync(DataSeedContext context)
+    {
+        if (await _blogs.GetCountAsync() > 0) return;
+        await _blogs.InsertAsync(new Blog("Welcome"), autoSave: true);
+    }
+}
+```
+
+### `IDataSeeder` and `DataSeeder`
+
+The seeder runs each contributor through DI inside a unit of work. It honours optional per-contributor UoWs when the `__SeedInSeparateUow` key is present in `DataSeedContext.Properties`:
+
+```csharp Volo/Abp/Data/DataSeeder.cs
+public class DataSeeder : IDataSeeder, ITransientDependency
+{
+    [UnitOfWork]
+    public virtual async Task SeedAsync(DataSeedContext context)
+    {
+        using (var scope = ServiceScopeFactory.CreateScope())
+        {
+            if (context.Properties.ContainsKey(DataSeederExtensions.SeedInSeparateUow))
+            {
+                var manager = scope.ServiceProvider.GetRequiredService<IUnitOfWorkManager>();
+                foreach (var type in Options.Contributors)
+                {
+                    var options = context.Properties.TryGetValue(
+                        DataSeederExtensions.SeedInSeparateUowOptions, out var uowOpts)
+                        ? (AbpUnitOfWorkOptions)uowOpts!
+                        : new AbpUnitOfWorkOptions();
+                    var requiresNew = context.Properties.TryGetValue(
+                        DataSeederExtensions.SeedInSeparateUowRequiresNew, out var rn) && (bool)rn!;
+
+                    using (var uow = manager.Begin(options, requiresNew))
+                    {
+                        var contributor = (IDataSeedContributor)scope.ServiceProvider
+                            .GetRequiredService(type);
+                        await contributor.SeedAsync(context);
+                        await uow.CompleteAsync();
+                    }
+                }
+            }
+            else
+            {
+                foreach (var type in Options.Contributors)
+                {
+                    var contributor = (IDataSeedContributor)scope.ServiceProvider
+                        .GetRequiredService(type);
+                    await contributor.SeedAsync(context);
+                }
+            }
+        }
+    }
+}
+```
+
+`DataSeederExtensions` exposes two ergonomic overloads:
+
+```csharp Volo/Abp/Data/DataSeederExtensions.cs
+public static Task SeedAsync(this IDataSeeder seeder, Guid? tenantId = null)
+    => seeder.SeedAsync(new DataSeedContext(tenantId));
+
+public static Task SeedInSeparateUowAsync(
+    this IDataSeeder seeder, Guid? tenantId = null,
+    AbpUnitOfWorkOptions? options = null, bool requiresNew = false)
+{
+    var ctx = new DataSeedContext(tenantId);
+    ctx.WithProperty(SeedInSeparateUow, true);
+    ctx.WithProperty(SeedInSeparateUowOptions, options);
+    ctx.WithProperty(SeedInSeparateUowRequiresNew, requiresNew);
+    return seeder.SeedAsync(ctx);
+}
+```
+
+### `DataSeedContext`
+
+`DataSeedContext` carries the optional `TenantId` and a `Properties` dictionary that contributors use to pass each other arbitrary data (e.g. "the newly-created admin user id"):
+
+```csharp Volo/Abp/Data/DataSeedContext.cs
+public class DataSeedContext
+{
+    public Guid? TenantId { get; set; }
+    public object? this[string name] {
+        get => Properties.GetOrDefault(name);
+        set => Properties[name] = value;
+    }
+    public Dictionary<string, object?> Properties { get; }
+    public DataSeedContext(Guid? tenantId = null) { TenantId = tenantId; Properties = new(); }
+
+    public virtual DataSeedContext WithProperty(string key, object? value)
+    {
+        Properties[key] = value; return this;
+    }
+}
+```
+
+<Note>`DataSeedContributorList` is just `TypeList<IDataSeedContributor>` — it preserves insertion order so contributors that depend on each other run deterministically.</Note>
+
+## `IDataFilter` and `DataFilter<T>`
+
+ABP's "soft delete" and "multi-tenancy" semantics rely on async-local filters that providers translate into query predicates. `IDataFilter` is the public surface; `DataFilter<T>` stores the actual state.
+
+```csharp Volo/Abp/Data/IDataFilter.cs
+public interface IDataFilter
+{
+    IDisposable Enable<TFilter>() where TFilter : class;
+    IDisposable Disable<TFilter>() where TFilter : class;
+    bool IsEnabled<TFilter>() where TFilter : class;
+}
+
+public interface IDataFilter<TFilter> where TFilter : class
+{
+    IDisposable Enable();
+    IDisposable Disable();
+    bool IsEnabled { get; }
+}
+```
+
+The implementation caches one `IDataFilter<T>` per filter type and stores the on/off state in an `AsyncLocal<DataFilterState>`:
+
+```csharp Volo/Abp/Data/DataFilter.cs
+public class DataFilter<TFilter> : IDataFilter<TFilter> where TFilter : class
+{
+    private readonly AbpDataFilterOptions _options;
+    private readonly AsyncLocal<DataFilterState> _filter;
+
+    public IDisposable Disable()
+    {
+        if (!IsEnabled) return NullDisposable.Instance;
+        _filter.Value!.IsEnabled = false;
+        return new DisposeAction(() => Enable());
+    }
+
+    private void EnsureInitialized()
+    {
+        if (_filter.Value != null) return;
+        _filter.Value = _options.DefaultStates
+            .GetOrDefault(typeof(TFilter))?.Clone() ?? new DataFilterState(true);
+    }
+}
+```
+
+`AbpDataFilterOptions.DefaultStates` lets you flip a filter off by default for the whole process — useful in background workers that should ignore tenant scoping:
+
+```csharp
+Configure<AbpDataFilterOptions>(options =>
+{
+    options.DefaultStates[typeof(ISoftDelete)] = new DataFilterState(isEnabled: false);
+});
+```
+
+Typical usage at a call site:
+
+```csharp
+using (_dataFilter.Disable<ISoftDelete>())
+{
+    var all = await _userRepository.GetListAsync();
+}
+```
+
+Because the disposable restores the previous state, filters compose naturally inside nested unit-of-work scopes.
+
+<Note>The two well-known filter interfaces, `ISoftDelete` (`Volo.Abp.Domain.Entities`) and `IMultiTenant` (`Volo.Abp.MultiTenancy`), are recognised by every provider. `Volo.Abp.EntityFrameworkCore` rewrites them as EF Core global query filters; `Volo.Abp.MongoDB` applies them at `MongoDbRepositoryFilterer` query time.</Note>
+
+## Distributed events
+
+Database migrations frequently run out-of-process (a tenant management module asks a migrator service to handle a new tenant). Two distributed events glue the participants together:
+
+```csharp Volo/Abp/Data/ApplyDatabaseMigrationsEto.cs
+[Serializable]
+[EventName("abp.data.apply_database_migrations")]
+public class ApplyDatabaseMigrationsEto : EtoBase
+{
+    public Guid? TenantId { get; set; }
+    public string DatabaseName { get; set; } = default!;
+}
+```
+
+```csharp Volo/Abp/Data/AppliedDatabaseMigrationsEto.cs
+[Serializable]
+[EventName("abp.data.applied_database_migrations")]
+public class AppliedDatabaseMigrationsEto
+{
+    public string DatabaseName { get; set; } = default!;
+    public Guid? TenantId { get; set; }
+}
+```
+
+A handler such as `EfCoreDatabaseMigrationEventHandlerBase` reacts to `ApplyDatabaseMigrationsEto`, runs `Database.MigrateAsync()`, then publishes `AppliedDatabaseMigrationsEto` so observers (search indexers, replication agents, the saas module) can react.
+
+`DatabaseName` matches an entry in `AbpDbConnectionOptions.Databases` — that is how a single message can fan out to multiple modules behind the same logical database.
+
+## `AbpDataMigrationEnvironment`
+
+When you run `dotnet run --project MyApp.DbMigrator` you typically don't want background workers, distributed event subscribers, or scheduled jobs to start. ABP boots the migrator host with `AbpDataMigrationEnvironment` attached so other code can detect it:
+
+```csharp Volo/Abp/Data/AbpDataMigrationEnvironmentExtensions.cs
+public static void AddDataMigrationEnvironment(
+    this AbpApplicationCreationOptions options,
+    AbpDataMigrationEnvironment? environment = null)
+{
+    options.Services.AddDataMigrationEnvironment(
+        environment ?? new AbpDataMigrationEnvironment());
+}
+
+public static bool IsDataMigrationEnvironment(this IServiceCollection services)
+    => services.GetDataMigrationEnvironment() != null;
+
+public static bool IsDataMigrationEnvironment(this IServiceProvider serviceProvider)
+    => serviceProvider.GetDataMigrationEnvironment() != null;
+```
+
+The migrator project bootstraps with:
+
+```csharp
+await AbpApplicationFactory.CreateAsync<MyAppDbMigratorModule>(options =>
+{
+    options.Services.ReplaceConfiguration(configuration);
+    options.UseAutofac();
+    options.AddDataMigrationEnvironment();
+});
+```
+
+Other modules then guard their initialization with:
+
+```csharp
+if (context.Services.IsDataMigrationEnvironment()) return;
+context.Services.AddHostedService<MyBackgroundWorker>();
+```
+
+## Diagram
+
+```mermaid
+flowchart LR
+    config[appsettings.json\nConnectionStrings:*] --> options[AbpDbConnectionOptions]
+    options --> resolver[DefaultConnectionStringResolver]
+    attr[[ConnectionStringName attribute]] -->|GetConnStringName| resolver
+    resolver -->|connection string| dbCtx[DbContext / MongoDbContext]
+    dbCtx --> uow[Unit of Work]
+    seedContrib[IDataSeedContributor n] --> seeder[DataSeeder]
+    seeder -->|[UnitOfWork]| uow
+    filters[IDataFilter ISoftDelete / IMultiTenant] --> dbCtx
+    saas[Tenant management] -->|publish| applyEto[ApplyDatabaseMigrationsEto]
+    applyEto --> migrator[EfCoreDatabaseMigrationEventHandlerBase]
+    migrator -->|publish| appliedEto[AppliedDatabaseMigrationsEto]
+```
+
+## Common patterns
+
+- **Module ships a `DbContext`** — annotate with `[ConnectionStringName("MyModule")]`, expose the constant via `MyModuleDbProperties.ConnectionStringName`, and call `options.Databases.Configure(...)` to map it under a shared logical database when appropriate.
+- **Application seeds data on startup** — depend on `IDataSeeder`, call `await _dataSeeder.SeedAsync()` from `OnApplicationInitializationAsync`; the framework discovers contributors automatically.
+- **Bulk operation needs to ignore soft delete** — wrap the call in `using (_dataFilter.Disable<ISoftDelete>()) { ... }`.
+- **Tenant onboarding** — saas module publishes `ApplyDatabaseMigrationsEto { TenantId, DatabaseName }`; the EF Core migrator subscribes, migrates, and republishes `AppliedDatabaseMigrationsEto`.
+- **Disable background processing in migrator** — call `options.AddDataMigrationEnvironment()` in the migrator host and guard registrations with `IsDataMigrationEnvironment()`.
+
+## Related pages
+
+- [Unit of Work](/framework/data/unit-of-work) — the transactional pipeline `DataSeeder` and EF Core rely on.
+- [EF Core](/framework/data/entity-framework-core) — how `AbpDbContext` translates `IDataFilter` into global query filters and dispatches entity events.
+- [MongoDB](/framework/data/mongodb) — how `MongoDbRepositoryFilterer` consumes the same filter state.

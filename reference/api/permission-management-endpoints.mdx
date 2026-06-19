@@ -1,0 +1,183 @@
+---
+title: "Permission management HTTP endpoints"
+sidebarTitle: "Permission management endpoints"
+description: "Reference for Volo.Abp.PermissionManagement.HttpApi — PermissionsController (admin UI surface) and PermissionIntegrationController (service-to-service is-granted bulk check)."
+icon: "lock"
+keywords:
+  - "PermissionsController"
+  - "PermissionIntegrationController"
+  - "/api/permission-management/permissions"
+  - "/integration-api/permission-management/permissions"
+  - "GetPermissionListResultDto"
+  - "UpdatePermissionsDto"
+  - "IsGrantedRequest"
+  - "Resource-permission grants"
+---
+
+`Volo.Abp.PermissionManagement.HttpApi` exposes the runtime side of the permission system: read and write *granted* permissions per (provider, providerKey) scope. The catalogue side (groups + definitions) is driven by static `PermissionDefinitionProvider`s and the [`PermissionDefinitionRecord`](../models/permission-setting-feature-entities.mdx#permissiondefinitionrecord) table.
+
+Two controllers ship in [`modules/permission-management/src/Volo.Abp.PermissionManagement.HttpApi/Volo/Abp/PermissionManagement/`](https://github.com/abpframework/abp/tree/dev/modules/permission-management/src/Volo.Abp.PermissionManagement.HttpApi/Volo/Abp/PermissionManagement).
+
+| Controller | Route prefix | Purpose |
+| --- | --- | --- |
+| `PermissionsController` | `/api/permission-management/permissions` | Admin UI surface — load tree, set grants, manage resource-scoped permissions. |
+| `PermissionIntegrationController` | `/integration-api/permission-management/permissions` | Bulk "is-granted" checks for inter-service authorisation. |
+
+Common attributes:
+
+```csharp
+[RemoteService(Name = PermissionManagementRemoteServiceConsts.RemoteServiceName)]
+[Area(PermissionManagementRemoteServiceConsts.ModuleName)]
+```
+
+`RemoteServiceName = "AbpPermissionManagement"`, `ModuleName = "permission-management"`.
+
+## `/api/permission-management/permissions` (PermissionsController)
+
+[`PermissionsController.cs`](https://github.com/abpframework/abp/blob/dev/modules/permission-management/src/Volo.Abp.PermissionManagement.HttpApi/Volo/Abp/PermissionManagement/PermissionsController.cs):
+
+```csharp
+[Route("api/permission-management/permissions")]
+public class PermissionsController : AbpControllerBase, IPermissionAppService
+```
+
+### Endpoints
+
+| Verb | Path | Method | Returns |
+| --- | --- | --- | --- |
+| `GET` | `/api/permission-management/permissions?providerName=&providerKey=` | `GetAsync(string providerName, string providerKey)` | `GetPermissionListResultDto` |
+| `GET` | `/api/permission-management/permissions/by-group?groupName=&providerName=&providerKey=` | `GetByGroupAsync(string groupName, string providerName, string providerKey)` | `GetPermissionListResultDto` |
+| `PUT` | `/api/permission-management/permissions?providerName=&providerKey=` | `UpdateAsync(string providerName, string providerKey, UpdatePermissionsDto input)` | `204` |
+| `GET` | `/api/permission-management/permissions/resource-provider-key-lookup-services?resourceName=` | `GetResourceProviderKeyLookupServicesAsync(string resourceName)` | `GetResourceProviderListResultDto` |
+| `GET` | `/api/permission-management/permissions/search-resource-provider-keys?resourceName=&serviceName=&filter=&page=` | `SearchResourceProviderKeyAsync(string, string, string, int page)` | `SearchProviderKeyListResultDto` |
+| `GET` | `/api/permission-management/permissions/resource-definitions?resourceName=` | `GetResourceDefinitionsAsync(string resourceName)` | `GetResourcePermissionDefinitionListResultDto` |
+| `GET` | `/api/permission-management/permissions/resource?resourceName=&resourceKey=` | `GetResourceAsync(string, string)` | `GetResourcePermissionListResultDto` |
+| `GET` | `/api/permission-management/permissions/resource/by-provider?resourceName=&resourceKey=&providerName=&providerKey=` | `GetResourceByProviderAsync(...)` | `GetResourcePermissionWithProviderListResultDto` |
+| `PUT` | `/api/permission-management/permissions/resource?resourceName=&resourceKey=` | `UpdateResourceAsync(string, string, UpdateResourcePermissionsDto input)` | `204` |
+| `DELETE` | `/api/permission-management/permissions/resource?resourceName=&resourceKey=&providerName=&providerKey=` | `DeleteResourceAsync(...)` | `204` |
+
+### Provider key reference
+
+| `providerName` | `providerKey` | Notes |
+| --- | --- | --- |
+| `R` | `IdentityRole.Id` (GUID string) | Role-grant. |
+| `U` | `IdentityUser.Id` (GUID string) | User-grant. |
+| `C` | OAuth `client_id` | Client-grant. |
+| `OU` | `OrganizationUnit.Code` | OU-grant (cascades through descendant OUs). |
+| `E` | Edition id (Pro) | Edition-grant. |
+
+The full list is registered through `PermissionManagementOptions.ProviderPolicies` and the corresponding `IPermissionManagementProvider` implementations.
+
+### `GetPermissionListResultDto`
+
+```csharp
+public class GetPermissionListResultDto
+{
+    public string EntityDisplayName { get; set; }
+    public List<PermissionGroupDto> Groups { get; set; }
+}
+
+public class PermissionGroupDto
+{
+    public string Name { get; set; }
+    public string DisplayName { get; set; }
+    public string DisplayNameKey { get; set; }
+    public string DisplayNameResource { get; set; }
+    public List<PermissionGrantInfoDto> Permissions { get; set; }
+}
+
+public class PermissionGrantInfoDto
+{
+    public string Name { get; set; }
+    public string DisplayName { get; set; }
+    public string DisplayNameKey { get; set; }
+    public string DisplayNameResource { get; set; }
+    public string ParentName { get; set; }
+    public bool AllowedProviders { get; set; }
+    public bool IsGranted { get; set; }
+    public List<ProviderInfoDto> GrantedProviders { get; set; }
+}
+```
+
+### `UpdatePermissionsDto`
+
+```csharp
+public class UpdatePermissionsDto
+{
+    public List<UpdatePermissionDto> Permissions { get; set; }
+}
+
+public class UpdatePermissionDto
+{
+    public string Name { get; set; }     // permission name
+    public bool IsGranted { get; set; }
+}
+```
+
+The endpoint replaces the *full* permission set for the scope. Send the desired final state, not a delta.
+
+### Resource-scoped variants
+
+The `resource*` endpoints are the API surface of [`IResourcePermissionManager`](https://github.com/abpframework/abp/blob/dev/modules/permission-management/src/Volo.Abp.PermissionManagement.Domain/Volo/Abp/PermissionManagement/IResourcePermissionManager.cs) — fine-grained ACLs that grant a *specific* permission on a *specific* resource (e.g. "user X can edit document Y"). These are used by Pro modules such as the Project Management module.
+
+`resourceName` matches the constant stored in `PermissionDefinitionRecord.ResourceName`. `resourceKey` identifies the concrete row (e.g. document id).
+
+## `/integration-api/permission-management/permissions` (PermissionIntegrationController)
+
+[`PermissionIntegrationController.cs`](https://github.com/abpframework/abp/blob/dev/modules/permission-management/src/Volo.Abp.PermissionManagement.HttpApi/Volo/Abp/PermissionManagement/Integration/PermissionIntegrationController.cs):
+
+```csharp
+[Route("integration-api/permission-management/permissions")]
+public class PermissionIntegrationController : AbpControllerBase, IPermissionIntegrationService
+```
+
+| Verb | Path | Method | Returns |
+| --- | --- | --- | --- |
+| `GET` | `/integration-api/permission-management/permissions/is-granted` | `IsGrantedAsync(List<IsGrantedRequest> input)` | `ListResultDto<IsGrantedResponse>` |
+
+Bulk version of `IPermissionChecker.IsGrantedAsync` for service-to-service calls — saves a round-trip when a downstream service needs to evaluate dozens of permissions at once.
+
+```csharp
+public class IsGrantedRequest
+{
+    public string Name { get; set; }
+    public string ProviderName { get; set; }
+    public string ProviderKey { get; set; }
+}
+
+public class IsGrantedResponse
+{
+    public string Name { get; set; }
+    public string ProviderName { get; set; }
+    public string ProviderKey { get; set; }
+    public bool IsGranted { get; set; }
+}
+```
+
+Like all `integration-api` surfaces, the controller is hidden unless `AbpAspNetCoreMvcOptions.ExposeIntegrationServices = true`.
+
+## Authorisation
+
+The admin endpoints require *one* of the *Manage Permissions* permissions defined per-feature module:
+
+| Permission | Where defined |
+| --- | --- |
+| `AbpIdentity.Roles.ManagePermissions` | `IdentityPermissionDefinitionProvider` |
+| `AbpIdentity.Users.ManagePermissions` | same |
+| `AbpTenantManagement.Tenants.ManageConnectionStrings` | `TenantManagementPermissionDefinitionProvider` |
+| (your own) | Your module's permission provider. |
+
+The framework enforces this by registering `PermissionGrantInfoDto.AllowedProviders` against the caller's effective permission set in `PermissionAppService`.
+
+## Caching
+
+`IPermissionStore` caches the granted set per `(providerName, providerKey)` in `IDistributedCache` (`PermissionGrantCacheItem`). `PermissionGrantCacheItemInvalidator` listens to `EntityChangedEventData<PermissionGrant>` so cluster nodes see updates within milliseconds.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Permission/Setting/Feature entities" icon="sliders" href="../models/permission-setting-feature-entities" />
+  <Card title="Setting management endpoints" icon="gear" href="./setting-management-endpoints" />
+  <Card title="Feature management endpoints" icon="toggle-on" href="./feature-management-endpoints" />
+  <Card title="Identity endpoints" icon="user-shield" href="./identity-endpoints" />
+</CardGroup>

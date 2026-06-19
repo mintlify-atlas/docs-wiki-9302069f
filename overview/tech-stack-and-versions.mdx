@@ -1,0 +1,477 @@
+---
+title: "ABP 10.1 Tech Stack: Pinned Package and SDK Versions"
+sidebarTitle: "Tech Stack"
+description: "Every central package version from Directory.Packages.props plus SDK 10.0.100, target net10.0 / net9.0, and the LeptonX 5.1 theme line."
+---
+
+ABP 10.1.0 targets .NET 10 with central package management — all version numbers come from `Directory.Packages.props` (198 lines, 165+ `PackageVersion` entries) and `common.props` at the repository root. The SDK is pinned to `10.0.100` in `global.json` with `rollForward: latestFeature`, so newer 10.x SDK feature bands are accepted. This page enumerates every pinned dependency category by category and points back to the source line in the repo.
+
+<Info>
+  Files cited: `/home/daytona/repos/abpframework/abp/global.json`, `Directory.Build.props`, `Directory.Packages.props`, `common.props`, `configureawait.props`, `latest-versions.json`, plus a sample csproj from `templates/app/aspnet-core/src/MyCompanyName.MyProjectName.HttpApi.Host/`.
+</Info>
+
+## Toolchain pins
+
+| File                          | Setting                                                              | Value                                                       |
+| ----------------------------- | -------------------------------------------------------------------- | ----------------------------------------------------------- |
+| `global.json`                 | `sdk.version`                                                        | `10.0.100`                                                  |
+| `global.json`                 | `sdk.rollForward`                                                    | `latestFeature`                                             |
+| `common.props`                | `<LangVersion>`                                                      | `latest`                                                    |
+| `common.props`                | `<Version>` (NuGet)                                                  | `10.1.0`                                                    |
+| `common.props`                | `<LeptonXVersion>`                                                   | `5.1.0`                                                     |
+| `common.props`                | `<PackageLicenseExpression>`                                          | `LGPL-3.0-only`                                             |
+| `common.props`                | `<PackageProjectUrl>`                                                | `https://abp.io/`                                           |
+| `common.props`                | `<RepositoryUrl>`                                                    | `https://github.com/abpframework/abp/`                      |
+| `common.props`                | `<NoWarn>`                                                            | `$(NoWarn);CS1591;CS0436` (suppresses missing-XML-comment and duplicate-symbol warnings) |
+| `common.props`                | `<GenerateDocumentationFile>`                                        | `true`                                                      |
+| `Directory.Packages.props`    | `<ManagePackageVersionsCentrally>`                                   | `true`                                                      |
+| `Directory.Packages.props`    | `<CentralPackageFloatingVersionsEnabled>`                            | `true`                                                      |
+| `Directory.Build.props`       | `IsTestProject` detection                                            | True for paths containing `test` with name ending `.Tests` or `.TestBase` |
+| `configureawait.props`        | Conditional `ConfigureAwait.Fody` weaving                            | Only in `Configuration == Release`                          |
+
+```json
+// global.json
+{
+  "sdk": {
+    "version": "10.0.100",
+    "rollForward": "latestFeature"
+  }
+}
+```
+
+```xml
+<!-- common.props (excerpt) -->
+<PropertyGroup>
+  <LangVersion>latest</LangVersion>
+  <Version>10.1.0</Version>
+  <LeptonXVersion>5.1.0</LeptonXVersion>
+  <NoWarn>$(NoWarn);CS1591;CS0436</NoWarn>
+  <PackageLicenseExpression>LGPL-3.0-only</PackageLicenseExpression>
+  <RepositoryType>git</RepositoryType>
+  <RepositoryUrl>https://github.com/abpframework/abp/</RepositoryUrl>
+  <PackageReadmeFile>NuGet.md</PackageReadmeFile>
+  <GenerateDocumentationFile>true</GenerateDocumentationFile>
+</PropertyGroup>
+```
+
+```xml
+<!-- configureawait.props -->
+<Project>
+  <ItemGroup Condition="'$(Configuration)' == 'Release'">
+    <PackageReference Include="ConfigureAwait.Fody" PrivateAssets="All" />
+    <PackageReference Include="Fody">
+      <PrivateAssets>All</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+</Project>
+```
+
+## Target frameworks
+
+ABP framework `.csproj` files target `net9.0` for the kernel + most packages (default for shared libs) and `net10.0` for templates and the runtime hosts shipped in `templates/`. Inspection of any standard template csproj confirms `<TargetFramework>net10.0</TargetFramework>`, for instance:
+
+```xml
+<!-- templates/app/aspnet-core/src/MyCompanyName.MyProjectName.HttpApi.Host/MyCompanyName.MyProjectName.HttpApi.Host.csproj -->
+<TargetFramework>net10.0</TargetFramework>
+<Nullable>enable</Nullable>
+<RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+<PreserveCompilationReferences>true</PreserveCompilationReferences>
+```
+
+The Blazor WebAssembly clients (e.g. `MyCompanyName.MyProjectName.Blazor`, `Blazor.Client`, `Blazor.WebApp.Client`) also target `net10.0` and use the Blazor WebAssembly SDK.
+
+## Latest released versions feed
+
+`latest-versions.json` is the file ABP Studio / Suite consult to know which framework + theme versions are stable. Excerpt:
+
+```json
+[
+  { "version": "10.0.1", "releaseDate": "", "type": "stable", "leptonx": { "version": "5.0.1" } },
+  { "version": "10.0.0", "releaseDate": "", "type": "stable", "leptonx": { "version": "5.0.0" } },
+  { "version": "9.3.7",  "releaseDate": "", "type": "stable", "leptonx": { "version": "4.3.7" } }
+]
+```
+
+The repo's *in-flight* version is `common.props`/`<Version>10.1.0</Version>`, which sits above the most recent entry of `latest-versions.json`.
+
+## Central package management
+
+`Directory.Packages.props` (198 lines) enables central package management with `ManagePackageVersionsCentrally=true`. Every framework, module and template csproj uses `<PackageReference Include="X" />` *without* a `Version` attribute and inherits the version from this file. The pins are grouped below.
+
+### Microsoft.Extensions & ASP.NET Core (10.0.2)
+
+Every Microsoft.Extensions / AspNetCore package shares version `10.0.2` (Microsoft's most recent .NET 10 servicing wave at the time of `common.props` cut):
+
+| Package                                                       | Version  |
+| ------------------------------------------------------------- | -------- |
+| `Microsoft.AspNetCore.Authentication.JwtBearer`               | 10.0.2   |
+| `Microsoft.AspNetCore.Authentication.OpenIdConnect`           | 10.0.2   |
+| `Microsoft.AspNetCore.Authorization`                          | 10.0.2   |
+| `Microsoft.AspNetCore.Components`                             | 10.0.2   |
+| `Microsoft.AspNetCore.Components.Authorization`               | 10.0.2   |
+| `Microsoft.AspNetCore.Components.Web`                         | 10.0.2   |
+| `Microsoft.AspNetCore.Components.WebAssembly`                 | 10.0.2   |
+| `Microsoft.AspNetCore.Components.WebAssembly.Server`          | 10.0.2   |
+| `Microsoft.AspNetCore.Components.WebAssembly.Authentication`  | 10.0.2   |
+| `Microsoft.AspNetCore.Components.WebAssembly.DevServer`       | 10.0.2   |
+| `Microsoft.AspNetCore.DataProtection.StackExchangeRedis`      | 10.0.2   |
+| `Microsoft.AspNetCore.Mvc.NewtonsoftJson`                     | 10.0.2   |
+| `Microsoft.AspNetCore.Mvc.Razor.RuntimeCompilation`           | 10.0.2   |
+| `Microsoft.AspNetCore.Mvc.Testing`                            | 10.0.2   |
+| `Microsoft.AspNetCore.TestHost`                               | 10.0.2   |
+| `Microsoft.AspNetCore.WebUtilities`                           | 10.0.2   |
+| `Microsoft.Bcl.AsyncInterfaces`                               | 10.0.2   |
+| `Microsoft.Data.Sqlite`                                       | 10.0.2   |
+| `Microsoft.EntityFrameworkCore`                               | 10.0.2   |
+| `Microsoft.EntityFrameworkCore.Design`                        | 10.0.2   |
+| `Microsoft.EntityFrameworkCore.InMemory`                      | 10.0.2   |
+| `Microsoft.EntityFrameworkCore.Proxies`                       | 10.0.2   |
+| `Microsoft.EntityFrameworkCore.Relational`                    | 10.0.2   |
+| `Microsoft.EntityFrameworkCore.Sqlite`                        | 10.0.2   |
+| `Microsoft.EntityFrameworkCore.SqlServer`                     | 10.0.2   |
+| `Microsoft.EntityFrameworkCore.Tools`                         | 10.0.2   |
+| `Microsoft.Extensions.Caching.Memory`                         | 10.0.2   |
+| `Microsoft.Extensions.Caching.StackExchangeRedis`             | 10.0.2   |
+| `Microsoft.Extensions.Configuration.Binder`                   | 10.0.2   |
+| `Microsoft.Extensions.Configuration.CommandLine`              | 10.0.2   |
+| `Microsoft.Extensions.Configuration.EnvironmentVariables`     | 10.0.2   |
+| `Microsoft.Extensions.Configuration.UserSecrets`              | 10.0.2   |
+| `Microsoft.Extensions.DependencyInjection`                    | 10.0.2   |
+| `Microsoft.Extensions.DependencyInjection.Abstractions`       | 10.0.2   |
+| `Microsoft.Extensions.FileProviders.Composite`                | 10.0.2   |
+| `Microsoft.Extensions.FileProviders.Embedded`                 | 10.0.2   |
+| `Microsoft.Extensions.FileProviders.Physical`                 | 10.0.2   |
+| `Microsoft.Extensions.FileSystemGlobbing`                     | 10.0.2   |
+| `Microsoft.Extensions.Hosting`                                | 10.0.2   |
+| `Microsoft.Extensions.Hosting.Abstractions`                   | 10.0.2   |
+| `Microsoft.Extensions.Http`                                   | 10.0.2   |
+| `Microsoft.Extensions.Identity.Core`                          | 10.0.2   |
+| `Microsoft.Extensions.Localization`                           | 10.0.2   |
+| `Microsoft.Extensions.Logging`                                | 10.0.2   |
+| `Microsoft.Extensions.Logging.Abstractions`                   | 10.0.2   |
+| `Microsoft.Extensions.Logging.Console`                        | 10.0.2   |
+| `Microsoft.Extensions.Options`                                | 10.0.2   |
+| `Microsoft.Extensions.Options.ConfigurationExtensions`        | 10.0.2   |
+
+| Package                                                       | Version       |
+| ------------------------------------------------------------- | ------------- |
+| `Microsoft.Extensions.Caching.Hybrid`                         | 9.9.0         |
+| `Microsoft.AspNetCore.Razor.Language`                         | 6.0.36        |
+| `Microsoft.Data.SqlClient`                                    | 6.1.1         |
+| `Microsoft.AspNetCore.Components.WebView.Maui`                | 10.0.20       |
+| `Microsoft.Maui.Controls`                                     | 10.0.20       |
+
+### System.* packages (10.0.2 unless noted)
+
+| Package                                                       | Version  |
+| ------------------------------------------------------------- | -------- |
+| `System.Collections.Immutable`                                | 10.0.2   |
+| `System.Security.Cryptography.Xml`                            | 10.0.2   |
+| `System.Security.Permissions`                                 | 10.0.2   |
+| `System.Text.Encoding.CodePages`                              | 10.0.2   |
+| `System.Text.Encodings.Web`                                   | 10.0.2   |
+| `System.Text.Json`                                            | 10.0.2   |
+| `System.Management`                                           | 10.0.2   |
+| `System.ComponentModel.Annotations`                           | 5.0.0    |
+| `System.Linq.Dynamic.Core`                                    | 1.6.7    |
+| `System.Linq.Queryable`                                       | 4.3.0    |
+| `System.Runtime.Loader`                                       | 4.3.0    |
+| `System.Security.Principal.Windows`                           | 5.0.0    |
+| `System.Threading.Tasks.Extensions`                           | 4.6.3    |
+| `System.IdentityModel.Tokens.Jwt`                             | 8.14.0   |
+| `Microsoft.IdentityModel.Protocols.OpenIdConnect`             | 8.14.0   |
+| `Microsoft.IdentityModel.Tokens`                              | 8.14.0   |
+| `Microsoft.IdentityModel.JsonWebTokens`                       | 8.14.0   |
+
+### DI containers and AOP
+
+| Package                                  | Version  |
+| ---------------------------------------- | -------- |
+| `Autofac`                                | 8.4.0    |
+| `Autofac.Extensions.DependencyInjection` | 10.0.0   |
+| `Autofac.Extras.DynamicProxy`            | 7.1.0    |
+| `Castle.Core`                            | 5.2.1    |
+| `Castle.Core.AsyncInterceptor`           | 2.1.0    |
+| `ConfigureAwait.Fody`                    | 3.3.2    |
+| `Fody`                                   | 6.9.3    |
+
+### Mapping, validation, serialization
+
+| Package                | Version       |
+| ---------------------- | ------------- |
+| `AutoMapper`           | 14.0.0        |
+| `Riok.Mapperly`        | 4.3.1         |
+| `FluentValidation`     | 12.0.0        |
+| `Newtonsoft.Json`      | 13.0.4        |
+| `Markdig.Signed`       | 0.42.0        |
+| `CommonMark.NET`       | 0.15.1        |
+
+### Persistence
+
+| Package                                       | Version       |
+| --------------------------------------------- | ------------- |
+| `Npgsql.EntityFrameworkCore.PostgreSQL`       | 10.0.0        |
+| `Pomelo.EntityFrameworkCore.MySql`            | 9.0.0         |
+| `MySql.EntityFrameworkCore`                   | 10.0.1        |
+| `Oracle.EntityFrameworkCore`                  | 10.23.26000   |
+| `Devart.Data.Oracle.EFCore`                   | 11.0.0.9      |
+| `Dapper`                                      | 2.1.66        |
+| `MongoDB.Driver`                              | 3.5.2         |
+| `MongoSandbox.Core`                           | 2.0.0         |
+| `MongoSandbox8.runtime.linux-x64`             | 2.0.0         |
+| `MongoSandbox8.runtime.osx-arm64`             | 2.0.0         |
+| `MongoSandbox8.runtime.win-x64`               | 2.0.0         |
+
+### Caching, locking, messaging
+
+| Package                                 | Version  |
+| --------------------------------------- | -------- |
+| `StackExchange.Redis`                   | 2.9.17   |
+| `DistributedLock.Core`                  | 1.0.8    |
+| `DistributedLock.Redis`                 | 1.1.0    |
+| `RabbitMQ.Client`                       | 7.1.2    |
+| `Confluent.Kafka`                       | 2.11.1   |
+| `Azure.Messaging.ServiceBus`            | 7.20.1   |
+| `Azure.Storage.Blobs`                   | 12.25.0  |
+| `Azure.Identity`                        | 1.14.2   |
+| `Rebus`                                 | 8.8.0    |
+| `Rebus.ServiceProvider`                 | 10.5.0   |
+| `Dapr.AspNetCore`                       | 1.16.0   |
+| `Dapr.Client`                           | 1.16.0   |
+
+### Background scheduling
+
+| Package                                    | Version  |
+| ------------------------------------------ | -------- |
+| `Hangfire.AspNetCore`                      | 1.8.21   |
+| `Hangfire.SqlServer`                       | 1.8.21   |
+| `Quartz`                                   | 3.15.0   |
+| `Quartz.Extensions.DependencyInjection`    | 3.15.0   |
+| `Quartz.Plugins.TimeZoneConverter`         | 3.15.0   |
+| `Quartz.Serialization.Json`                | 3.15.0   |
+| `TickerQ`                                  | 2.5.3    |
+| `TickerQ.Dashboard`                        | 2.5.3    |
+| `TickerQ.Utilities`                        | 2.5.3    |
+| `TickerQ.EntityFrameworkCore`              | 2.5.3    |
+| `TimeZoneConverter`                        | 7.2.0    |
+
+### Identity / OpenID Connect
+
+| Package                                      | Version  |
+| -------------------------------------------- | -------- |
+| `OpenIddict.Abstractions`                    | 7.2.0    |
+| `OpenIddict.Core`                            | 7.2.0    |
+| `OpenIddict.Server.AspNetCore`               | 7.2.0    |
+| `OpenIddict.Validation.AspNetCore`           | 7.2.0    |
+| `OpenIddict.Validation.ServerIntegration`    | 7.2.0    |
+| `Duende.IdentityModel`                       | 7.1.0    |
+| `IdentityServer4`                            | 4.1.2    |
+| `IdentityServer4.AspNetIdentity`             | 4.1.2    |
+| `LdapForNet`                                 | 2.7.15   |
+
+### Logging & resilience
+
+| Package                                 | Version  |
+| --------------------------------------- | -------- |
+| `Serilog`                               | 4.3.0    |
+| `Serilog.AspNetCore`                    | 9.0.0    |
+| `Serilog.Extensions.Hosting`            | 9.0.0    |
+| `Serilog.Extensions.Logging`            | 9.0.2    |
+| `Serilog.Sinks.Async`                   | 2.1.0    |
+| `Serilog.Sinks.Console`                 | 6.0.0    |
+| `Serilog.Sinks.File`                    | 7.0.0    |
+| `Polly`                                 | 8.6.3    |
+| `Polly.Extensions.Http`                 | 3.0.0    |
+
+### BLOB storage providers
+
+| Package                                 | Version    |
+| --------------------------------------- | ---------- |
+| `AWSSDK.S3`                             | 4.0.7.2    |
+| `AWSSDK.SecurityToken`                  | 4.0.2.2    |
+| `Google.Cloud.Storage.V1`               | 4.13.0     |
+| `Aliyun.OSS.SDK.NetCore`                | 2.14.1     |
+| `aliyun-net-sdk-sts`                    | 3.1.3      |
+| `AlibabaCloud.SDK.Dysmsapi20170525`     | 4.0.0      |
+| `Minio`                                 | 6.0.5      |
+| `BunnyCDN.Net.Storage`                  | 1.0.4      |
+
+### SMS, email, search
+
+| Package                | Version       |
+| ---------------------- | ------------- |
+| `MailKit`              | 4.13.0        |
+| `TencentCloudSDK.Sms`  | 3.0.1273      |
+| `DeepL.net`            | 1.15.0        |
+| `NEST` (Elasticsearch) | 7.17.5        |
+| `HtmlSanitizer`        | 9.0.886       |
+
+### Imaging
+
+| Package                                 | Version  |
+| --------------------------------------- | -------- |
+| `SixLabors.ImageSharp`                  | 3.1.11   |
+| `SixLabors.ImageSharp.Drawing`          | 2.1.7    |
+| `Magick.NET-Q16-AnyCPU`                 | 14.9.1   |
+| `SkiaSharp`                             | 3.119.0  |
+| `SkiaSharp.NativeAssets.Linux`          | 3.119.0  |
+| `SkiaSharp.NativeAssets.macOS`          | 3.119.0  |
+| `itext7`                                | 9.3.0    |
+| `itext.bouncy-castle-adapter`           | 9.3.0    |
+| `itext7.pdfhtml`                        | 6.2.1    |
+
+### UI (Blazor & MVC)
+
+| Package                                  | Version  |
+| ---------------------------------------- | -------- |
+| `Blazorise`                              | 1.8.8    |
+| `Blazorise.Components`                   | 1.8.8    |
+| `Blazorise.DataGrid`                     | 1.8.8    |
+| `Blazorise.Snackbar`                     | 1.8.8    |
+| `Asp.Versioning.Mvc`                     | 8.1.0    |
+| `Asp.Versioning.Mvc.ApiExplorer`         | 8.1.0    |
+| `Swashbuckle.AspNetCore`                 | 10.0.1   |
+
+### AI & templating
+
+| Package                              | Version          |
+| ------------------------------------ | ---------------- |
+| `Microsoft.SemanticKernel`           | 1.67.1           |
+| `Microsoft.SemanticKernel.Abstractions` | 1.67.1        |
+| `ModelContextProtocol`               | 0.5.0-preview.1  |
+| `Scriban`                            | 6.3.0            |
+
+### CLI / tooling helpers
+
+| Package                              | Version  |
+| ------------------------------------ | -------- |
+| `Spectre.Console`                    | 0.51.1   |
+| `NuGet.Versioning`                   | 6.14.0   |
+| `NUglify`                            | 1.21.17  |
+| `Slugify.Core`                       | 5.1.1    |
+| `Unidecode.NET`                      | 2.1.0    |
+| `LibGit2Sharp`                       | 0.31.0   |
+| `Octokit`                            | 14.0.0   |
+| `SharpZipLib`                        | 1.4.2    |
+| `MyCSharp.HttpUserAgentParser`       | 3.0.28   |
+| `Nito.AsyncEx.Context`               | 5.1.2    |
+| `JetBrains.Annotations`              | 2025.2.2 |
+| `Nullable`                           | 1.3.1    |
+
+### Tests & analyzers
+
+| Package                                       | Version  |
+| --------------------------------------------- | -------- |
+| `xunit`                                       | 2.9.3    |
+| `xunit.extensibility.execution`               | 2.9.3    |
+| `xunit.runner.visualstudio`                   | 3.1.4    |
+| `Shouldly`                                    | 4.3.0    |
+| `NSubstitute`                                 | 5.3.0    |
+| `Microsoft.NET.Test.Sdk`                      | 17.14.1  |
+| `coverlet.collector`                          | 6.0.4    |
+| `Microsoft.SourceLink.GitHub`                 | 8.0.0    |
+| `Microsoft.CodeAnalysis.CSharp`               | 4.5.0    |
+| `Microsoft.CSharp`                            | 4.7.0    |
+| `Microsoft.VisualStudio.Web.CodeGeneration.Design` | 9.0.0 |
+
+## How the pins reach a csproj
+
+A typical host csproj — `templates/app/aspnet-core/src/MyCompanyName.MyProjectName.HttpApi.Host/MyCompanyName.MyProjectName.HttpApi.Host.csproj` — references packages without version attributes:
+
+```xml
+<ItemGroup>
+  <PackageReference Include="Serilog.AspNetCore" Version="9.0.0" />
+  <PackageReference Include="Serilog.Sinks.Async" Version="2.1.0" />
+  <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.2" />
+  <PackageReference Include="Microsoft.AspNetCore.DataProtection.StackExchangeRedis" Version="10.0.2" />
+  <PackageReference Include="DistributedLock.Redis" Version="1.1.0" />
+  ...
+</ItemGroup>
+```
+
+<Warning>
+  Some legacy template csproj files in `templates/app/aspnet-core/src/...` still embed the explicit `Version` attribute (visible above) so the templates work even when the user removes the framework root from their solution. Inside the framework itself, every package version comes from `Directory.Packages.props`.
+</Warning>
+
+`Directory.Build.props` adds `coverlet.collector` to any project whose path contains `test` and whose name ends in `.Tests` or `.TestBase`:
+
+```xml
+<PropertyGroup>
+  <IsTestProject Condition="$(MSBuildProjectFullPath.Contains('test')) and ($(MSBuildProjectName.EndsWith('.Tests')) or $(MSBuildProjectName.EndsWith('.TestBase')))">true</IsTestProject>
+</PropertyGroup>
+
+<ItemGroup>
+  <PackageReference Condition="'$(IsTestProject)' == 'true'" Include="coverlet.collector">
+    <Version Condition="$(MSBuildProjectFullPath.Contains('templates'))">6.0.4</Version>
+    <PrivateAssets>all</PrivateAssets>
+    <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
+  </PackageReference>
+</ItemGroup>
+```
+
+This is why test projects inherit Coverlet without an explicit reference, with the version forced to `6.0.4` only when the test lives under `templates/`.
+
+## Versioning conventions
+
+<Steps>
+  <Step title="Framework SemVer">
+    `common.props` carries a single `<Version>` element. Every package in `framework/src/`, `modules/`, and any template-shipped library inherits it through `common.props` imports.
+  </Step>
+  <Step title="LeptonX">
+    `<LeptonXVersion>` is exported separately (`5.1.0` in current `dev`). It's consumed by the theme NuGet packages shipped by abp.io / Volo.
+  </Step>
+  <Step title="Microsoft packages">
+    All `Microsoft.AspNetCore.*` / `Microsoft.EntityFrameworkCore.*` / `Microsoft.Extensions.*` packages are kept on the same servicing wave — `10.0.2` at this snapshot.
+  </Step>
+  <Step title="IdentityModel">
+    `System.IdentityModel.*` / `Microsoft.IdentityModel.*` packages are pinned to `8.14.0` together; they ship out-of-band of ASP.NET Core.
+  </Step>
+  <Step title="UI vendor libs">
+    `Blazorise 1.8.8`, `Swashbuckle.AspNetCore 10.0.1`, `Asp.Versioning.Mvc 8.1.0` — these align with their own SemVer cadence.
+  </Step>
+  <Step title="Test stack">
+    xunit `2.9.3` with vsRunner `3.1.4`, NSubstitute `5.3.0`, Shouldly `4.3.0`, Microsoft.NET.Test.Sdk `17.14.1`, coverlet.collector `6.0.4`.
+  </Step>
+</Steps>
+
+## Compile-time-only metadata
+
+The kernel csproj `framework/src/Volo.Abp.Core/Volo.Abp.Core.csproj` (and every other) inherits `common.props` which:
+
+- Adds `Microsoft.SourceLink.GitHub` so symbol files map to GitHub.
+- Includes `..\..\NuGet.md` as `PackageReadmeFile`.
+- Adds `*.abppkg.analyze.json` and `*.abppkg` content files for ABP Studio package analysis.
+- Adds embedded `generate-proxy.json` files for any assembly whose name ends in `HttpApi.Client`.
+
+Combined with `configureawait.props`, Release builds run through Fody to inject `.ConfigureAwait(false)` at every awaiter call site, so library packages don't deadlock if consumed from a synchronization-context-bound host.
+
+## Sanity check — what to read first
+
+| If you want to know…                                                | Open…                                                       |
+| ------------------------------------------------------------------- | ----------------------------------------------------------- |
+| Which .NET SDK feature band the repo expects                        | `global.json`                                               |
+| The ABP NuGet version                                               | `common.props` → `<Version>`                                |
+| Whether `ConfigureAwait` is woven in                                | `configureawait.props`                                      |
+| The exact pin of any third-party library                            | `Directory.Packages.props`                                  |
+| The LeptonX theme version                                           | `common.props` → `<LeptonXVersion>` + `latest-versions.json` |
+| Recent stable releases and their compatible theme versions          | `latest-versions.json`                                      |
+| Whether your test project will pick up coverlet automatically       | `Directory.Build.props`                                     |
+| Which packages a host template imports verbatim with explicit Version | `templates/app/aspnet-core/src/*/*.csproj`                |
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Architecture" icon="layer-group" href="/overview/architecture">
+    The stack these versions wire together.
+  </Card>
+  <Card title="Repo layout" icon="folder-tree" href="/overview/repository-layout">
+    Where each `csproj` lives that consumes a pinned package.
+  </Card>
+  <Card title="Solution layout" icon="diagram-project" href="/overview/layered-solution">
+    The template csproj files that include explicit `Version` attributes.
+  </Card>
+  <Card title="Modularity" icon="puzzle-piece" href="/overview/modularity-model">
+    How modules depend on the pinned packages at runtime.
+  </Card>
+</CardGroup>

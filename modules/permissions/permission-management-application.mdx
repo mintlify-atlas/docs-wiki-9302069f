@@ -1,0 +1,291 @@
+---
+title: "Volo.Abp.PermissionManagement.Application"
+sidebarTitle: "Application"
+description: "PermissionAppService, DTOs, and resource-scoped grant flows that expose the permission management module to UIs and remote clients."
+---
+
+## What this package provides
+
+`Volo.Abp.PermissionManagement.Application` is the thin DTO/orchestration layer that sits on top
+of [`PermissionManager`](/modules/permissions/permission-management-domain) and
+`IResourcePermissionManager`. It implements `IPermissionAppService`, which the
+[HTTP API](/modules/permissions/permission-management-http-api) re-exposes one-to-one, and the
+Blazor / MVC permission editors call from the browser.
+
+The Application.Contracts package next to it ships:
+
+- The `IPermissionAppService` interface and every DTO it returns
+- The `Integration` services that other modules (Identity, Tenant Management) can call directly
+- `PermissionManagementRemoteServiceConsts` (`RemoteServiceName = "AbpPermissionManagement"`,
+  `ModuleName  = "abpPermissionManagement"`)
+
+## Module classes
+
+```csharp Volo/Abp/PermissionManagement/AbpPermissionManagementApplicationContractsModule.cs
+[DependsOn(typeof(AbpDddApplicationContractsModule))]
+[DependsOn(typeof(AbpPermissionManagementDomainSharedModule))]
+[DependsOn(typeof(AbpAuthorizationAbstractionsModule))]
+public class AbpPermissionManagementApplicationContractsModule : AbpModule
+{
+}
+```
+
+```csharp Volo/Abp/PermissionManagement/AbpPermissionManagementApplicationModule.cs
+[DependsOn(
+    typeof(AbpPermissionManagementDomainModule),
+    typeof(AbpPermissionManagementApplicationContractsModule),
+    typeof(AbpDddApplicationModule)
+)]
+public class AbpPermissionManagementApplicationModule : AbpModule
+{
+}
+```
+
+The contracts module is a *pure* contract package — it brings in no runtime, only the DTOs and
+interfaces — so client modules (HTTP API clients, Blazor WebAssembly) can depend on it without
+pulling EF Core or the database.
+
+## `IPermissionAppService`
+
+The app service is grouped into three concerns: classic provider-based grants
+(`Get*` / `Update`), resource-scoped grants (`*Resource*`), and provider-key lookup for the UI.
+
+```csharp Volo/Abp/PermissionManagement/IPermissionAppService.cs
+public interface IPermissionAppService : IApplicationService
+{
+    Task<GetPermissionListResultDto> GetAsync(string providerName, string providerKey);
+
+    Task<GetPermissionListResultDto> GetByGroupAsync(string groupName, string providerName, string providerKey);
+
+    Task UpdateAsync(string providerName, string providerKey, UpdatePermissionsDto input);
+
+    Task<GetResourceProviderListResultDto> GetResourceProviderKeyLookupServicesAsync(string resourceName);
+
+    Task<SearchProviderKeyListResultDto> SearchResourceProviderKeyAsync(
+        string resourceName, string serviceName, string filter, int page);
+
+    Task<GetResourcePermissionDefinitionListResultDto> GetResourceDefinitionsAsync(string resourceName);
+
+    Task<GetResourcePermissionListResultDto> GetResourceAsync(string resourceName, string resourceKey);
+
+    Task<GetResourcePermissionWithProviderListResultDto> GetResourceByProviderAsync(
+        string resourceName, string resourceKey, string providerName, string providerKey);
+
+    Task UpdateResourceAsync(string resourceName, string resourceKey, UpdateResourcePermissionsDto input);
+
+    Task DeleteResourceAsync(string resourceName, string resourceKey, string providerName, string providerKey);
+}
+```
+
+| Operation | Purpose |
+| --- | --- |
+| `GetAsync` | All groups & permissions for a `(providerName, providerKey)` principal |
+| `GetByGroupAsync` | Same, scoped to a single group (useful for tabbed UIs) |
+| `UpdateAsync` | Apply an `UpdatePermissionsDto` (a list of `{ Name, IsGranted }`) |
+| `GetResourceAsync` | Resource-scoped grants for a resource/key pair |
+| `GetResourceByProviderAsync` | Filter resource grants by a specific provider |
+| `UpdateResourceAsync` | Bulk write resource grants |
+| `DeleteResourceAsync` | Wipe all resource grants for `(resource, providerName, providerKey)` |
+| `SearchResourceProviderKeyAsync` | Powers the type-ahead provider-key picker |
+
+## The DTO graph
+
+`GetPermissionListResultDto` is the top of the grant tree:
+
+```csharp
+public class GetPermissionListResultDto
+{
+    public string EntityDisplayName { get; set; }
+    public List<PermissionGroupDto> Groups { get; set; }
+}
+
+public class PermissionGrantInfoDto
+{
+    public string Name { get; set; }
+    public string DisplayName { get; set; }
+    public string ParentName { get; set; }
+    public bool IsGranted { get; set; }
+    public List<string> AllowedProviders { get; set; }
+    public List<ProviderInfoDto> GrantedProviders { get; set; }
+}
+```
+
+| DTO | Returned by | Notes |
+| --- | --- | --- |
+| `PermissionGroupDto` | `GetAsync`, `GetByGroupAsync` | Carries display name + the nested permissions |
+| `PermissionGrantInfoDto` | `PermissionGroupDto.Permissions` | One node per permission, with provider chain |
+| `ProviderInfoDto` | `PermissionGrantInfoDto.GrantedProviders` | The provider(s) that contributed the grant |
+| `UpdatePermissionDto` | `UpdatePermissionsDto.Permissions` | `Name` + `IsGranted` write contract |
+| `ResourcePermissionGrantInfoDto` | `GetResourceAsync` | Resource-scoped variant |
+| `SearchProviderKeyInfo` | `SearchResourceProviderKeyAsync` | Type-ahead suggestion item |
+
+## `PermissionAppService` walk-through
+
+```csharp Volo/Abp/PermissionManagement/PermissionAppService.cs
+[Authorize]
+public class PermissionAppService : ApplicationService, IPermissionAppService
+{
+    protected PermissionManagementOptions Options { get; }
+    protected IPermissionManager PermissionManager { get; }
+    protected IPermissionChecker PermissionChecker { get; }
+    protected IResourcePermissionManager ResourcePermissionManager { get; }
+    protected IResourcePermissionGrantRepository ResourcePermissionGrantRepository { get; }
+    protected IPermissionDefinitionManager PermissionDefinitionManager { get; }
+    protected ISimpleStateCheckerManager<PermissionDefinition> SimpleStateCheckerManager { get; }
+
+    public virtual async Task<GetPermissionListResultDto> GetAsync(string providerName, string providerKey)
+        => await GetInternalAsync(null, providerName, providerKey);
+
+    public virtual async Task<GetPermissionListResultDto> GetByGroupAsync(
+        string groupName, string providerName, string providerKey)
+        => await GetInternalAsync(groupName, providerName, providerKey);
+
+    protected virtual async Task<GetPermissionListResultDto> GetInternalAsync(
+        string groupName, string providerName, string providerKey)
+    {
+        await CheckProviderPolicy(providerName);
+
+        var result = new GetPermissionListResultDto
+        {
+            EntityDisplayName = providerKey,
+            Groups = new List<PermissionGroupDto>()
+        };
+
+        var multiTenancySide = CurrentTenant.GetMultiTenancySide();
+
+        foreach (var group in (await PermissionDefinitionManager.GetGroupsAsync())
+            .WhereIf(!groupName.IsNullOrWhiteSpace(), x => x.Name == groupName))
+        {
+            var groupDto = CreatePermissionGroupDto(group);
+            var permissions = group.GetPermissionsWithChildren()
+                .Where(x => x.IsEnabled)
+                .Where(x => !x.Providers.Any() || x.Providers.Contains(providerName))
+                .Where(x => x.MultiTenancySide.HasFlag(multiTenancySide));
+            // … filter by state checkers, then add groupDto to result.Groups
+        }
+
+        return result;
+    }
+}
+```
+
+The class is decorated `[Authorize]`, but the *real* gate is `CheckProviderPolicy(providerName)`,
+which resolves the per-provider policy declared in `PermissionManagementOptions.ProviderPolicies`
+and falls back to `AbpAuthorizationPermissions.GrantPermission`.
+
+Key behaviours:
+
+- **Tree filtering.** Each request filters permissions by `IsEnabled`, by the permission's allowed
+  `Providers` list, and by the current multi-tenancy side, so a tenant user never sees host-only
+  permissions in their UI.
+- **State checkers.** `ISimpleStateCheckerManager<PermissionDefinition>` lets modules dynamically
+  hide a permission (for example: "this feature must be enabled"). Permissions whose parent is not
+  enabled are skipped too.
+- **Provider chain.** `GrantedProviders` returns the *full* chain that contributed the grant, so the
+  UI can render messages like "Inherited from role: admin" alongside an explicit user grant.
+
+## Updating grants
+
+```csharp
+public virtual async Task UpdateAsync(string providerName, string providerKey, UpdatePermissionsDto input)
+{
+    await CheckProviderPolicy(providerName);
+    foreach (var permissionDto in input.Permissions)
+    {
+        await PermissionManager.SetAsync(permissionDto.Name, providerName, providerKey, permissionDto.IsGranted);
+    }
+}
+```
+
+Each item in `UpdatePermissionsDto.Permissions` is forwarded to
+`PermissionManager.SetAsync` — which in turn validates the permission against
+its allowed providers, multi-tenancy side, and state checkers (see the
+[Domain page](/modules/permissions/permission-management-domain)).
+
+## Resource-scoped grants
+
+The "resource" overloads are for **per-document** authorization: granting "Edit" on *this specific
+project* rather than on the Project entity globally. They route through `IResourcePermissionManager`
+and persist into the separate `ResourcePermissionGrant` aggregate.
+
+`GetResourceProviderKeyLookupServicesAsync` and `SearchResourceProviderKeyAsync` exist so an editor
+can let an admin search for, say, *which user/role do I want to grant Edit on this project to* —
+the underlying lookup services are registered via `PermissionManagementOptions.ResourceProviderKeyLookupServices`.
+
+```csharp
+public virtual async Task<SearchProviderKeyListResultDto> SearchResourceProviderKeyAsync(
+    string resourceName, string serviceName, string filter, int page)
+```
+
+The Web/Blazor permission modals consume these to render a searchable picker before the actual
+"grant" toggle list.
+
+## Integration services
+
+`Volo.Abp.PermissionManagement.Application.Contracts/Integration` defines internal-only services
+(`IPermissionAppServiceIntegrationService`) that other ABP modules — most notably Identity and
+Tenant Management — can resolve directly from DI rather than calling over HTTP. They share the same
+DTOs as the public app service.
+
+## Authorization model
+
+By default the app service requires the caller to authenticate (the `[Authorize]` attribute).
+Fine-grained gating is done **per provider** through `PermissionManagementOptions.ProviderPolicies`:
+
+```csharp
+Configure<PermissionManagementOptions>(options =>
+{
+    options.ProviderPolicies[UserPermissionValueProvider.ProviderName]
+        = "AbpIdentity.Users.ManagePermissions";
+
+    options.ProviderPolicies[RolePermissionValueProvider.ProviderName]
+        = "AbpIdentity.Roles.ManagePermissions";
+});
+```
+
+Identity's permission definition provider already declares these — so just depending on the
+Identity Application Contracts module turns the gates on.
+
+## Localization
+
+The app service maps its `LocalizationResource` to `AbpPermissionManagementResource` and its
+`ObjectMapperContext` to `AbpPermissionManagementApplicationModule`, so error messages and DTO
+display values are auto-resolved from `Localization/Resources/AbpPermissionManagement/*.json`.
+
+## Building a custom integration
+
+If you need to *programmatically* sync permissions — for example a CLI that grants a set of
+permissions to a freshly-created role — call the application service directly through DI rather
+than going via the HTTP API:
+
+```csharp
+public class GrantBootstrapService : ITransientDependency
+{
+    private readonly IPermissionAppService _permissions;
+    public GrantBootstrapService(IPermissionAppService permissions) => _permissions = permissions;
+
+    public async Task GrantBaselineAsync(Guid roleId, string[] permissionNames)
+    {
+        await _permissions.UpdateAsync(
+            providerName: RolePermissionValueProvider.ProviderName,
+            providerKey:  roleId.ToString(),
+            input: new UpdatePermissionsDto
+            {
+                Permissions = permissionNames
+                    .Select(n => new UpdatePermissionDto { Name = n, IsGranted = true })
+                    .ToList()
+            });
+    }
+}
+```
+
+The call goes through the same `CheckProviderPolicy` gate and the same `PermissionManager.SetAsync`
+fan-out — there is no "internal" backdoor that skips authorization, so the caller still needs the
+right policy (typically `AbpIdentity.Roles.ManagePermissions`).
+
+## Where to go next
+
+- HTTP transport: [`Volo.Abp.PermissionManagement.HttpApi`](/modules/permissions/permission-management-http-api)
+- Persistence: [`EntityFrameworkCore`](/modules/permissions/permission-management-ef-core) ·
+  [`MongoDB`](/modules/permissions/permission-management-mongodb)
+- Domain internals: [`Volo.Abp.PermissionManagement.Domain`](/modules/permissions/permission-management-domain)

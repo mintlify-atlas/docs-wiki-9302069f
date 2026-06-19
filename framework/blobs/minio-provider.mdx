@@ -1,0 +1,108 @@
+---
+title: "MinIO BLOB provider"
+sidebarTitle: "MinIO"
+description: "Volo.Abp.BlobStoring.Minio stores blobs in MinIO (or any S3‑compatible server) using the official Minio .NET SDK with named HttpClient pooling."
+---
+
+`Volo.Abp.BlobStoring.Minio` is the ABP integration for [MinIO](https://min.io) — a self‑hosted, S3‑compatible object store. It uses the official `Minio` .NET SDK and routes downloads through `IHttpClientFactory` so connection pooling and DNS rotation are handled by `HttpClient` rather than re‑initialised per call.
+
+## Public surface
+
+| Type | Role |
+| --- | --- |
+| `AbpBlobStoringMinioModule` | `[DependsOn(typeof(AbpBlobStoringModule))]` — its `ConfigureServices` adds a named `HttpClient` via `services.AddMinioHttpClient()`. |
+| `MinioBlobProvider` | `BlobProviderBase, ITransientDependency` implementation. |
+| `MinioBlobContainerConfigurationExtensions` | `UseMinio(...)` / `GetMinioConfiguration()`. |
+| `MinioBlobProviderConfiguration` | Typed view: `BucketName`, `EndPoint`, `AccessKey`, `SecretKey`, `WithSSL`, `CreateBucketIfNotExists`, `PresignedGetExpirySeconds`. |
+| `MinioBlobProviderConfigurationNames` | String keys (`"Minio.BucketName"`, …). |
+| `MinioBlobNamingNormalizer` | Enforces S3‑style bucket/object naming. |
+| `IMinioBlobNameCalculator` / `DefaultMinioBlobNameCalculator` | Per‑tenant object key. |
+| `MinioHttpClientFactoryServiceCollectionExtensions` | `AddMinioHttpClient()` / `CreateMinioHttpClient()` over the named client `"__MinioApiClient"`. |
+
+## NuGet dependency
+
+| Package | Purpose |
+| --- | --- |
+| `Volo.Abp.BlobStoring` | Core abstractions. |
+| `Minio` | Official MinIO .NET SDK. |
+
+## Configuration
+
+```csharp
+public static BlobContainerConfiguration UseMinio(
+    this BlobContainerConfiguration containerConfiguration,
+    Action<MinioBlobProviderConfiguration> minioConfigureAction)
+{
+    containerConfiguration.ProviderType = typeof(MinioBlobProvider);
+    containerConfiguration.NamingNormalizers.TryAdd<MinioBlobNamingNormalizer>();
+    minioConfigureAction(new MinioBlobProviderConfiguration(containerConfiguration));
+    return containerConfiguration;
+}
+```
+
+| Option | Type | Default | Config key | Notes |
+| --- | --- | --- | --- | --- |
+| `BucketName` | `string?` | `null` | `Minio.BucketName` | Override the bucket; otherwise the ABP container name is used. |
+| `EndPoint` | `string` | – (required) | `Minio.EndPoint` | URL, hostname, or IP of the MinIO server. Throws on null/whitespace. |
+| `AccessKey` | `string` | – (required) | `Minio.AccessKey` | MinIO access key. |
+| `SecretKey` | `string` | – (required) | `Minio.SecretKey` | MinIO secret key. |
+| `WithSSL` | `bool` | `false` | `Minio.WithSSL` | When `true`, `MinioClient.WithSSL()` is called and the client uses HTTPS. |
+| `CreateBucketIfNotExists` | `bool` | `false` | `Minio.CreateBucketIfNotExists` | Create the bucket on first `SaveAsync` if missing. |
+| `PresignedGetExpirySeconds` | `int` | `7 * 24 * 3600` (7 days) | `Minio.PresignedGetExpirySeconds` | Expiry of the presigned GET URL used by `GetOrNullAsync`. |
+
+```csharp
+Configure<AbpBlobStoringOptions>(options =>
+{
+    options.Containers.ConfigureDefault(container =>
+    {
+        container.UseMinio(minio =>
+        {
+            minio.EndPoint = "minio.internal:9000";
+            minio.AccessKey = configuration["Minio:AccessKey"];
+            minio.SecretKey = configuration["Minio:SecretKey"];
+            minio.BucketName = "my-app-default";
+            minio.CreateBucketIfNotExists = true;
+            minio.WithSSL = true;
+        });
+    });
+});
+```
+
+## Save / read semantics
+
+`SaveAsync` and `DeleteAsync` use the SDK directly:
+
+```csharp
+await client.PutObjectAsync(new PutObjectArgs()
+    .WithBucket(containerName)
+    .WithObject(blobName)
+    .WithStreamData(args.BlobStream)
+    .WithObjectSize(args.BlobStream.Length));
+```
+
+`GetOrNullAsync` is unusual: instead of using `GetObjectAsync` with a callback, the provider generates a **presigned GET URL** and downloads it via the pooled `HttpClient`:
+
+```csharp
+var downloadUrl = await client.PresignedGetObjectAsync(
+    new PresignedGetObjectArgs()
+        .WithBucket(containerName)
+        .WithObject(blobName)
+        .WithExpiry(configuration.PresignedGetExpirySeconds));
+
+var httpClient = HttpClientFactory.CreateMinioHttpClient();
+return await httpClient.GetStreamAsync(downloadUrl, args.CancellationToken);
+```
+
+The named `HttpClient` is registered as `"__MinioApiClient"` by `AddMinioHttpClient()` — configure it via the standard `IServiceCollection.AddHttpClient("__MinioApiClient")` extensions (typed handlers, Polly policies, custom certificates, …) when you need to.
+
+`BlobExistsAsync` first checks `BucketExistsAsync`, then calls `StatObjectAsync`, treating `ObjectNotFoundException` as "missing". Bucket creation happens **only when `CreateBucketIfNotExists` is set** — otherwise `SaveAsync` will fail against a missing bucket with a SDK exception that bubbles up to the caller.
+
+## Bucket naming
+
+`GetContainerName` returns `configuration.BucketName` (normalised via `BlobNormalizeNamingService`) when set, otherwise the ABP container name. Like every other S3‑compatible backend, bucket names must be lowercase, 3–63 characters, contain only letters/digits/hyphens, and not start or end with a hyphen.
+
+## When to use
+
+* Self‑hosted, S3‑compatible object storage — MinIO, Wasabi, Backblaze B2 with S3 API, on‑prem Ceph + RGW.
+* Air‑gapped deployments where AWS/Azure/GCP are off the table.
+* The presigned‑URL based read path makes this provider attractive when the MinIO cluster sits behind a CDN or load balancer that serves objects faster than the API endpoint.

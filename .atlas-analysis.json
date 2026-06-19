@@ -1,0 +1,761 @@
+{
+  "projectType": "framework",
+  "projectName": "ABP Framework",
+  "projectDescription": "Opinionated, modular ASP.NET Core application framework providing DDD scaffolding, multi-tenancy, cross-cutting infrastructure, pre-built modules, UI themes, CLI tooling, and startup templates for enterprise .NET solutions.",
+  "theme": "maple",
+  "primaryColor": "#ba4395",
+  "lightColor": "#ffffff",
+  "darkColor": "#ba4395",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Overview",
+        "groups": [
+          {
+            "group": "Introduction",
+            "pages": [
+              "index",
+              "overview/architecture",
+              "overview/repository-layout",
+              "overview/modularity-model",
+              "overview/domain-driven-design",
+              "overview/layered-solution",
+              "overview/multi-tenancy",
+              "overview/tech-stack-and-versions"
+            ]
+          },
+          {
+            "group": "Key Flows",
+            "pages": [
+              "flows/application-startup",
+              "flows/http-request-lifecycle",
+              "flows/unit-of-work-and-transactions",
+              "flows/authentication-and-authorization",
+              "flows/background-job-execution",
+              "flows/distributed-event-publishing",
+              "flows/dynamic-http-api-and-client-proxies",
+              "flows/data-seeding-and-migration"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Framework Core",
+        "groups": [
+          {
+            "group": "Kernel & Bootstrap",
+            "pages": [
+              "framework/core/volo-abp-core",
+              "framework/core/volo-abp-meta-package",
+              "framework/core/modularity",
+              "framework/core/dependency-injection",
+              "framework/core/dynamic-proxy-and-aspects",
+              "framework/core/exception-handling",
+              "framework/core/options-and-static-definitions",
+              "framework/core/threading-and-async",
+              "framework/core/reflection-and-collections",
+              "framework/core/io-and-content"
+            ]
+          },
+          {
+            "group": "DI Containers & Hosting",
+            "pages": [
+              "framework/hosting/autofac-integration",
+              "framework/hosting/autofac-webassembly"
+            ]
+          },
+          {
+            "group": "DDD Building Blocks",
+            "pages": [
+              "framework/ddd/domain-shared",
+              "framework/ddd/domain-layer",
+              "framework/ddd/application-contracts",
+              "framework/ddd/application-services",
+              "framework/ddd/specifications",
+              "framework/ddd/object-extending",
+              "framework/ddd/object-mapping"
+            ]
+          },
+          {
+            "group": "Data Access",
+            "pages": [
+              "framework/data/data-module",
+              "framework/data/unit-of-work",
+              "framework/data/entity-framework-core",
+              "framework/data/efcore-sqlserver",
+              "framework/data/efcore-postgresql",
+              "framework/data/efcore-mysql",
+              "framework/data/efcore-mysql-pomelo",
+              "framework/data/efcore-oracle",
+              "framework/data/efcore-oracle-devart",
+              "framework/data/efcore-sqlite",
+              "framework/data/mongodb",
+              "framework/data/dapper",
+              "framework/data/memory-db"
+            ]
+          },
+          {
+            "group": "Cross-Cutting Concerns",
+            "pages": [
+              "framework/cross/auditing",
+              "framework/cross/authorization",
+              "framework/cross/validation",
+              "framework/cross/fluent-validation",
+              "framework/cross/caching",
+              "framework/cross/redis-cache",
+              "framework/cross/distributed-locking",
+              "framework/cross/security",
+              "framework/cross/serialization",
+              "framework/cross/guids",
+              "framework/cross/timing",
+              "framework/cross/json"
+            ]
+          },
+          {
+            "group": "Localization & Settings",
+            "pages": [
+              "framework/localization/localization",
+              "framework/localization/text-templating",
+              "framework/localization/multilingual-objects",
+              "framework/localization/settings-module",
+              "framework/localization/features-module",
+              "framework/localization/global-features"
+            ]
+          },
+          {
+            "group": "Multi-Tenancy",
+            "pages": [
+              "framework/multitenancy/multitenancy-core",
+              "framework/multitenancy/aspnet-multitenancy"
+            ]
+          },
+          {
+            "group": "Event Bus",
+            "pages": [
+              "framework/eventbus/local-eventbus",
+              "framework/eventbus/distributed-eventbus",
+              "framework/eventbus/rabbitmq",
+              "framework/eventbus/kafka",
+              "framework/eventbus/azure-servicebus",
+              "framework/eventbus/dapr-eventbus",
+              "framework/eventbus/rebus-eventbus"
+            ]
+          },
+          {
+            "group": "Background Workers & Jobs",
+            "pages": [
+              "framework/jobs/background-jobs-core",
+              "framework/jobs/background-workers",
+              "framework/jobs/hangfire-jobs",
+              "framework/jobs/hangfire-workers",
+              "framework/jobs/quartz-jobs",
+              "framework/jobs/quartz-workers",
+              "framework/jobs/rabbitmq-jobs",
+              "framework/jobs/tickerq-jobs",
+              "framework/jobs/tickerq-workers"
+            ]
+          },
+          {
+            "group": "BLOB Storage Providers",
+            "pages": [
+              "framework/blobs/blob-storing-core",
+              "framework/blobs/file-system-provider",
+              "framework/blobs/azure-provider",
+              "framework/blobs/aws-provider",
+              "framework/blobs/google-provider",
+              "framework/blobs/aliyun-provider",
+              "framework/blobs/minio-provider",
+              "framework/blobs/bunny-provider",
+              "framework/blobs/memory-provider"
+            ]
+          },
+          {
+            "group": "Messaging Infrastructure",
+            "pages": [
+              "framework/messaging/rabbitmq-integration",
+              "framework/messaging/kafka-integration",
+              "framework/messaging/azure-servicebus-integration",
+              "framework/messaging/dapr-integration",
+              "framework/messaging/distributed-locking-dapr"
+            ]
+          },
+          {
+            "group": "HTTP & Remote Services",
+            "pages": [
+              "framework/http/http-module",
+              "framework/http/http-client",
+              "framework/http/http-client-web",
+              "framework/http/http-client-dapr",
+              "framework/http/http-client-identitymodel",
+              "framework/http/identity-model",
+              "framework/http/remote-services",
+              "framework/http/api-versioning"
+            ]
+          },
+          {
+            "group": "Email & SMS",
+            "pages": [
+              "framework/comms/emailing-module",
+              "framework/comms/mailkit-provider",
+              "framework/comms/sms-module",
+              "framework/comms/sms-aliyun",
+              "framework/comms/sms-tencentcloud"
+            ]
+          },
+          {
+            "group": "Imaging",
+            "pages": [
+              "framework/imaging/imaging-abstractions",
+              "framework/imaging/imagesharp-provider",
+              "framework/imaging/skiasharp-provider",
+              "framework/imaging/magicknet-provider",
+              "framework/imaging/imaging-aspnetcore"
+            ]
+          },
+          {
+            "group": "Virtual File System & Logging",
+            "pages": [
+              "framework/vfs/virtual-file-system",
+              "framework/vfs/serilog-integration",
+              "framework/vfs/ldap-integration"
+            ]
+          },
+          {
+            "group": "AI & Studio Integration",
+            "pages": [
+              "framework/ai/ai-abstractions",
+              "framework/ai/ai-module",
+              "framework/ai/studio-integration"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "ASP.NET Core",
+        "groups": [
+          {
+            "group": "Core ASP.NET Core",
+            "pages": [
+              "aspnetcore/core/aspnetcore-module",
+              "aspnetcore/core/aspnetcore-abstractions",
+              "aspnetcore/core/aspnetcore-mvc",
+              "aspnetcore/core/aspnetcore-mvc-abstractions",
+              "aspnetcore/core/aspnetcore-mvc-contracts",
+              "aspnetcore/core/aspnetcore-mvc-client",
+              "aspnetcore/core/aspnetcore-mvc-client-common",
+              "aspnetcore/core/aspnetcore-mvc-newtonsoftjson",
+              "aspnetcore/core/aspnetcore-mvc-multitenancy",
+              "aspnetcore/core/aspnetcore-signalr",
+              "aspnetcore/core/aspnetcore-serilog",
+              "aspnetcore/core/aspnetcore-testbase"
+            ]
+          },
+          {
+            "group": "Authentication",
+            "pages": [
+              "aspnetcore/auth/jwt-bearer",
+              "aspnetcore/auth/oauth",
+              "aspnetcore/auth/openid-connect"
+            ]
+          },
+          {
+            "group": "Bundling & UI Resources",
+            "pages": [
+              "aspnetcore/bundling/bundling-core",
+              "aspnetcore/bundling/mvc-ui-bundling",
+              "aspnetcore/bundling/mvc-ui-bundling-abstractions",
+              "aspnetcore/bundling/mvc-ui-packages",
+              "aspnetcore/bundling/minify",
+              "aspnetcore/bundling/swashbuckle"
+            ]
+          },
+          {
+            "group": "MVC UI Components",
+            "pages": [
+              "aspnetcore/mvc-ui/mvc-ui-core",
+              "aspnetcore/mvc-ui/mvc-ui-bootstrap",
+              "aspnetcore/mvc-ui/mvc-ui-multitenancy",
+              "aspnetcore/mvc-ui/mvc-ui-theme-shared",
+              "aspnetcore/mvc-ui/mvc-ui-widgets"
+            ]
+          },
+          {
+            "group": "Dapr Integration",
+            "pages": [
+              "aspnetcore/dapr/mvc-dapr",
+              "aspnetcore/dapr/mvc-dapr-eventbus"
+            ]
+          },
+          {
+            "group": "Blazor Components",
+            "pages": [
+              "aspnetcore/components/components-core",
+              "aspnetcore/components/components-web",
+              "aspnetcore/components/components-web-theming",
+              "aspnetcore/components/components-server",
+              "aspnetcore/components/components-server-theming",
+              "aspnetcore/components/components-webassembly",
+              "aspnetcore/components/components-webassembly-theming",
+              "aspnetcore/components/components-webassembly-theming-bundling",
+              "aspnetcore/components/components-mauiblazor",
+              "aspnetcore/components/components-mauiblazor-theming",
+              "aspnetcore/components/components-mauiblazor-bundling",
+              "aspnetcore/components/blazorise-ui",
+              "aspnetcore/components/maui-client"
+            ]
+          },
+          {
+            "group": "UI Navigation",
+            "pages": [
+              "aspnetcore/ui/ui-module",
+              "aspnetcore/ui/ui-navigation"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Tooling",
+        "groups": [
+          {
+            "group": "ABP CLI",
+            "pages": [
+              "tooling/cli/cli-overview",
+              "tooling/cli/cli-program",
+              "tooling/cli/new-command",
+              "tooling/cli/build-and-bundle",
+              "tooling/cli/install-libs",
+              "tooling/cli/generate-proxy",
+              "tooling/cli/add-module-and-package",
+              "tooling/cli/update-command",
+              "tooling/cli/login-suite-studio",
+              "tooling/cli/list-templates-and-modules",
+              "tooling/cli/source-and-cache",
+              "tooling/cli/translate-command",
+              "tooling/cli/switch-channel",
+              "tooling/cli/mcp-command"
+            ]
+          },
+          {
+            "group": "AutoMapper & Mapperly",
+            "pages": [
+              "tooling/mappers/automapper",
+              "tooling/mappers/mapperly"
+            ]
+          },
+          {
+            "group": "Test Infrastructure",
+            "pages": [
+              "tooling/tests/testbase",
+              "tooling/tests/aspnetcore-testbase",
+              "tooling/tests/perf-test-harness"
+            ]
+          },
+          {
+            "group": "Build & Deploy Scripts",
+            "pages": [
+              "tooling/build/build-scripts",
+              "tooling/build/deploy-scripts",
+              "tooling/build/nuget-tools",
+              "tooling/build/changelog-generator",
+              "tooling/build/localization-key-synchronizer"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Modules",
+        "groups": [
+          {
+            "group": "Identity & Account",
+            "pages": [
+              "modules/identity/overview",
+              "modules/identity/domain-shared",
+              "modules/identity/domain",
+              "modules/identity/application-contracts",
+              "modules/identity/application",
+              "modules/identity/http-api",
+              "modules/identity/http-api-client",
+              "modules/identity/efcore",
+              "modules/identity/mongodb",
+              "modules/identity/aspnetcore",
+              "modules/identity/web",
+              "modules/identity/blazor",
+              "modules/identity/blazor-server",
+              "modules/identity/blazor-webassembly",
+              "modules/account/overview",
+              "modules/account/application-contracts",
+              "modules/account/application",
+              "modules/account/http-api",
+              "modules/account/web",
+              "modules/account/web-openiddict",
+              "modules/account/web-identityserver",
+              "modules/account/blazor",
+              "modules/users/users-module"
+            ]
+          },
+          {
+            "group": "Authorization, Settings & Features",
+            "pages": [
+              "modules/permission-management/overview",
+              "modules/permission-management/domain",
+              "modules/permission-management/application",
+              "modules/permission-management/http-api",
+              "modules/permission-management/efcore-mongodb",
+              "modules/setting-management/overview",
+              "modules/setting-management/domain-application",
+              "modules/setting-management/persistence",
+              "modules/setting-management/web-blazor",
+              "modules/feature-management/overview",
+              "modules/feature-management/domain-application",
+              "modules/feature-management/persistence",
+              "modules/feature-management/web-blazor"
+            ]
+          },
+          {
+            "group": "Identity Server & OpenIddict",
+            "pages": [
+              "modules/openiddict/overview",
+              "modules/openiddict/domain",
+              "modules/openiddict/aspnetcore",
+              "modules/openiddict/efcore-mongodb",
+              "modules/identityserver/overview",
+              "modules/identityserver/domain",
+              "modules/identityserver/persistence"
+            ]
+          },
+          {
+            "group": "Tenant & Audit",
+            "pages": [
+              "modules/tenant-management/overview",
+              "modules/tenant-management/domain-application",
+              "modules/tenant-management/web-blazor",
+              "modules/audit-logging/overview",
+              "modules/audit-logging/domain-application",
+              "modules/audit-logging/persistence"
+            ]
+          },
+          {
+            "group": "BLOB & Files",
+            "pages": [
+              "modules/blob-storing-database/overview",
+              "modules/blob-storing-database/persistence",
+              "modules/virtual-file-explorer/overview"
+            ]
+          },
+          {
+            "group": "Background Jobs Module",
+            "pages": [
+              "modules/background-jobs/overview",
+              "modules/background-jobs/domain-application",
+              "modules/background-jobs/web-blazor"
+            ]
+          },
+          {
+            "group": "CMS & Content",
+            "pages": [
+              "modules/cms-kit/overview",
+              "modules/cms-kit/domain",
+              "modules/cms-kit/application-public",
+              "modules/cms-kit/application-admin",
+              "modules/cms-kit/http-api",
+              "modules/cms-kit/web",
+              "modules/cms-kit/persistence",
+              "modules/blogging/overview",
+              "modules/docs/overview",
+              "modules/docs/host-app"
+            ]
+          },
+          {
+            "group": "UI Themes",
+            "pages": [
+              "modules/basic-theme/overview",
+              "modules/basic-theme/mvc-theme",
+              "modules/basic-theme/blazor-theme",
+              "modules/client-simulation/overview"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Frontend",
+        "groups": [
+          {
+            "group": "Angular Packages (npm/ng-packs)",
+            "pages": [
+              "frontend/angular/overview",
+              "frontend/angular/core",
+              "frontend/angular/components",
+              "frontend/angular/account",
+              "frontend/angular/account-core",
+              "frontend/angular/identity",
+              "frontend/angular/oauth",
+              "frontend/angular/permission-management",
+              "frontend/angular/feature-management",
+              "frontend/angular/setting-management",
+              "frontend/angular/tenant-management",
+              "frontend/angular/theme-basic",
+              "frontend/angular/theme-shared",
+              "frontend/angular/schematics-and-generators"
+            ]
+          },
+          {
+            "group": "MVC/UI npm Packs",
+            "pages": [
+              "frontend/mvc/overview",
+              "frontend/mvc/core-pack",
+              "frontend/mvc/aspnetcore-mvc-ui",
+              "frontend/mvc/theme-shared",
+              "frontend/mvc/theme-basic",
+              "frontend/mvc/components-server-pack",
+              "frontend/mvc/cms-kit-pack",
+              "frontend/mvc/blogging-pack",
+              "frontend/mvc/docs-pack",
+              "frontend/mvc/third-party-libraries"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Templates",
+        "groups": [
+          {
+            "group": "Solution Templates",
+            "pages": [
+              "templates/overview",
+              "templates/app-layered-overview",
+              "templates/app-aspnet-core",
+              "templates/app-angular",
+              "templates/app-nolayers-overview",
+              "templates/app-nolayers-aspnet-core",
+              "templates/app-nolayers-angular",
+              "templates/module-template",
+              "templates/console-template",
+              "templates/maui-template",
+              "templates/wpf-template"
+            ]
+          },
+          {
+            "group": "Layered Template Projects",
+            "pages": [
+              "templates/projects/domain-shared",
+              "templates/projects/domain",
+              "templates/projects/application-contracts",
+              "templates/projects/application",
+              "templates/projects/efcore",
+              "templates/projects/mongodb",
+              "templates/projects/http-api",
+              "templates/projects/http-api-client",
+              "templates/projects/http-api-host",
+              "templates/projects/http-api-host-with-ids",
+              "templates/projects/auth-server",
+              "templates/projects/web-mvc",
+              "templates/projects/web-host",
+              "templates/projects/blazor",
+              "templates/projects/blazor-server",
+              "templates/projects/blazor-webapp",
+              "templates/projects/blazor-tiered",
+              "templates/projects/db-migrator"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Reference",
+        "groups": [
+          {
+            "group": "Data Models",
+            "pages": [
+              "reference/models/entities-and-aggregates",
+              "reference/models/identity-entities",
+              "reference/models/openiddict-entities",
+              "reference/models/identityserver-entities",
+              "reference/models/tenant-entities",
+              "reference/models/audit-log-entities",
+              "reference/models/background-job-entities",
+              "reference/models/blob-storing-entities",
+              "reference/models/cmskit-entities",
+              "reference/models/blogging-entities",
+              "reference/models/docs-entities",
+              "reference/models/permission-setting-feature-entities"
+            ]
+          },
+          {
+            "group": "Public API Surface",
+            "pages": [
+              "reference/api/application-services-conventions",
+              "reference/api/dynamic-http-api",
+              "reference/api/identity-endpoints",
+              "reference/api/account-endpoints",
+              "reference/api/tenant-management-endpoints",
+              "reference/api/permission-management-endpoints",
+              "reference/api/setting-management-endpoints",
+              "reference/api/feature-management-endpoints",
+              "reference/api/audit-logging-endpoints",
+              "reference/api/cms-kit-endpoints",
+              "reference/api/signalr-hubs",
+              "reference/api/abp-application-configuration-endpoint"
+            ]
+          },
+          {
+            "group": "Configuration & Environment",
+            "pages": [
+              "reference/config/global-json-and-sdk",
+              "reference/config/directory-packages-and-versions",
+              "reference/config/abp-module-options",
+              "reference/config/connection-strings",
+              "reference/config/appsettings-conventions",
+              "reference/config/static-vs-dynamic-stores",
+              "reference/config/ai-rules"
+            ]
+          },
+          {
+            "group": "Build, Test & Deployment",
+            "pages": [
+              "reference/build/solution-and-csproj-layout",
+              "reference/build/build-pipelines",
+              "reference/build/deploy-pipeline",
+              "reference/build/testing-strategy",
+              "reference/build/nuget-and-npm-publishing"
+            ]
+          },
+          {
+            "group": "External Integrations",
+            "pages": [
+              "reference/integrations/database-providers",
+              "reference/integrations/message-brokers",
+              "reference/integrations/blob-providers",
+              "reference/integrations/identity-providers",
+              "reference/integrations/dapr-runtime",
+              "reference/integrations/abp-studio-and-suite"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Modular application bootstrap (AbpApplicationBase, IAbpModule)",
+    "Autofac-based dependency injection with interception",
+    "DDD building blocks: entities, aggregate roots, value objects, repositories, domain services, application services, CRUD app services",
+    "Object extending and dynamic property bag",
+    "Object mapping abstractions with AutoMapper and Mapperly providers",
+    "Unit of Work with ambient context and transaction coordination",
+    "Entity Framework Core integration plus SQL Server, PostgreSQL, MySQL, Pomelo MySQL, Oracle, Devart Oracle, SQLite providers",
+    "MongoDB integration with Bson class maps and repositories",
+    "Dapper and in-memory data providers",
+    "Auditing (interceptor + AuditingManager + audit log contributors)",
+    "Authorization with permission system and policy provider",
+    "Validation (DataAnnotations + FluentValidation)",
+    "Caching abstractions, distributed cache, StackExchange.Redis provider, hybrid cache",
+    "Distributed locking with abstractions and Dapr provider",
+    "Localization with virtual file resources and multilingual objects",
+    "Text templating (Razor + Scriban) providers",
+    "Settings module (definition providers, value providers, encryption)",
+    "Features module and Global Features",
+    "Multi-tenancy core, tenant resolver contributors, AspNetCore middleware",
+    "Local and distributed event bus",
+    "Distributed event bus providers: RabbitMQ, Kafka, Azure Service Bus, Dapr, Rebus",
+    "Background job system with in-memory store",
+    "Background job providers: Hangfire, Quartz, RabbitMQ, TickerQ",
+    "Background workers with Hangfire/Quartz/TickerQ providers",
+    "BLOB storing abstractions and providers: FileSystem, Azure, AWS, Google, Aliyun, MinIO, Bunny, Memory",
+    "Messaging infrastructure libraries: RabbitMQ, Kafka, Azure Service Bus, Dapr",
+    "HTTP module, HTTP client, dynamic client proxies, static client proxies, Dapr HTTP client",
+    "Remote services and IdentityModel-based token clients",
+    "Emailing module + MailKit provider",
+    "SMS module + Aliyun + TencentCloud providers",
+    "Imaging abstractions with ImageSharp, SkiaSharp, MagickNet providers",
+    "Virtual File System (embedded resources, physical, dynamic)",
+    "Serilog and LDAP integrations",
+    "AI module with chat client/kernel abstractions and Studio integration",
+    "ASP.NET Core base module (middleware, exception handling, audit, threading)",
+    "ASP.NET Core MVC (controllers, conventions, model binding, content formatters, anti-forgery)",
+    "ASP.NET Core MVC client (HttpApi.Client base)",
+    "ASP.NET Core authentication: JwtBearer, OAuth, OpenIdConnect",
+    "ASP.NET Core SignalR integration",
+    "ASP.NET Core Serilog integration",
+    "Bundling (CSS/JS), Minify, MVC UI packages, Swashbuckle",
+    "MVC UI Bootstrap theme primitives, MVC UI widgets, multi-tenancy UI",
+    "Blazor components: Web, Server, WebAssembly, MAUI Blazor, with theming variants",
+    "Blazorise UI and MAUI client integration",
+    "UI Navigation and UI module",
+    "ABP CLI commands (new, build, bundle, install-libs, generate-proxy, add-module, update, login, switch-channel, mcp, translate, suite)",
+    "Test infrastructure: TestBase, AspNetCore.TestBase, AbpPerfTest harness",
+    "Build and deploy PowerShell scripts (build, NuGet pack/push, npm publish, GitHub release)",
+    "Tools: github-changelog-generator, localization-key-synchronizer, nuget tools, smtp-prober",
+    "Identity module (users, roles, claims, organization units, sessions, link users, passkeys)",
+    "Account module (login, register, profile, external login, IdentityServer/OpenIddict integrations)",
+    "Users abstractions module",
+    "Permission Management module",
+    "Setting Management module",
+    "Feature Management module",
+    "OpenIddict module",
+    "IdentityServer module",
+    "Tenant Management module",
+    "Audit Logging module",
+    "BLOB Storing Database module",
+    "Virtual File Explorer module",
+    "Background Jobs module (DB-backed)",
+    "CMS Kit module (Blogs, Pages, Menus, Tags, Comments, Reactions, Ratings, Marked items, Media descriptors)",
+    "Blogging module",
+    "Docs module",
+    "Basic Theme module (MVC + Blazor variants)",
+    "Client Simulation module",
+    "Angular npm ng-packs (core, components, account, identity, oauth, permission-management, feature-management, setting-management, tenant-management, theme-basic, theme-shared, schematics, generators)",
+    "MVC npm packs (core, bootstrap, theme-shared, theme-basic, cms-kit, blogging, docs, server-side components)",
+    "Solution templates: app (layered), app-nolayers, console, module, MAUI, WPF",
+    "Layered template projects: Domain.Shared, Domain, Application.Contracts, Application, EntityFrameworkCore, MongoDB, HttpApi, HttpApi.Client, HttpApi.Host, HttpApi.HostWithIds, AuthServer, Web, Web.Host, Blazor/Blazor.Server/Blazor.WebApp + Tiered variants, DbMigrator",
+    "ai-rules collection (common, data, template-specific, testing, ui) used by AI tooling and ABP Studio",
+    "apiSpec reference (Microsoft.AspNetCore.Routing.AbpEndpointRouterOptions)"
+  ],
+  "publicApiSurface": [
+    "framework/src/Volo.Abp.Core/Volo/Abp/AbpApplicationBase.cs",
+    "framework/src/Volo.Abp.Core/Volo/Abp/AbpApplicationFactory.cs",
+    "framework/src/Volo.Abp.Core/Volo/Abp/Modularity/AbpModule.cs",
+    "framework/src/Volo.Abp.Ddd.Domain/Volo/Abp/Domain/Services/DomainService.cs",
+    "framework/src/Volo.Abp.Ddd.Application/Volo/Abp/Application/Services/ApplicationService.cs",
+    "framework/src/Volo.Abp.Ddd.Application/Volo/Abp/Application/Services/CrudAppService.cs",
+    "framework/src/Volo.Abp.Uow/Volo/Abp/Uow/IUnitOfWork.cs",
+    "framework/src/Volo.Abp.EntityFrameworkCore/Volo/Abp/EntityFrameworkCore/AbpDbContext.cs",
+    "framework/src/Volo.Abp.MongoDB/Volo/Abp/MongoDB/AbpMongoDbContext.cs",
+    "framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/AbpController.cs",
+    "framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/AbpAspNetCoreMvcModule.cs",
+    "framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/AuditingManager.cs",
+    "framework/src/Volo.Abp.Authorization/Volo/Abp/Authorization/AbpAuthorizationService.cs",
+    "framework/src/Volo.Abp.Authorization/Volo/Abp/Authorization/Permissions/PermissionDefinitionManager.cs",
+    "framework/src/Volo.Abp.MultiTenancy/Volo/Abp/MultiTenancy/CurrentTenant.cs",
+    "framework/src/Volo.Abp.MultiTenancy/Volo/Abp/MultiTenancy/TenantResolver.cs",
+    "framework/src/Volo.Abp.EventBus/Volo/Abp/EventBus/Local/LocalEventBus.cs",
+    "framework/src/Volo.Abp.EventBus/Volo/Abp/EventBus/Distributed/IDistributedEventBus.cs",
+    "framework/src/Volo.Abp.BackgroundJobs/Volo/Abp/BackgroundJobs/DefaultBackgroundJobManager.cs",
+    "framework/src/Volo.Abp.BackgroundJobs/Volo/Abp/BackgroundJobs/BackgroundJobWorker.cs",
+    "framework/src/Volo.Abp.BlobStoring/Volo/Abp/BlobStoring/BlobContainer.cs",
+    "framework/src/Volo.Abp.Caching/Volo/Abp/Caching/DistributedCache.cs",
+    "framework/src/Volo.Abp.Settings/Volo/Abp/Settings/SettingDefinitionManager.cs",
+    "framework/src/Volo.Abp.Features/Volo/Abp/Features/FeatureChecker.cs",
+    "framework/src/Volo.Abp.Localization/Volo/Abp/Localization/AbpStringLocalizerFactory.cs",
+    "framework/src/Volo.Abp.Cli/Volo/Abp/Cli/Program.cs",
+    "framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/Commands/NewCommand.cs",
+    "framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/Commands/GenerateProxyCommand.cs",
+    "framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/Commands/BundleCommand.cs",
+    "framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/Commands/InstallLibsCommand.cs",
+    "framework/src/Volo.Abp.Http.Client/Volo/Abp/Http/Client/ClientProxying",
+    "framework/src/Volo.Abp.AspNetCore.Authentication.JwtBearer",
+    "framework/src/Volo.Abp.AspNetCore.SignalR",
+    "modules/identity/src/Volo.Abp.Identity.HttpApi",
+    "modules/identity/src/Volo.Abp.Identity.Application/Volo/Abp/Identity",
+    "modules/account/src/Volo.Abp.Account.HttpApi",
+    "modules/account/src/Volo.Abp.Account.Application/Volo/Abp/Account",
+    "modules/tenant-management/src/Volo.Abp.TenantManagement.HttpApi",
+    "modules/permission-management/src/Volo.Abp.PermissionManagement.HttpApi",
+    "modules/setting-management/src/Volo.Abp.SettingManagement.HttpApi",
+    "modules/feature-management/src/Volo.Abp.FeatureManagement.HttpApi",
+    "modules/audit-logging/src/Volo.Abp.AuditLogging.Domain",
+    "modules/cms-kit/src/Volo.CmsKit.HttpApi",
+    "modules/openiddict/src/Volo.Abp.OpenIddict.AspNetCore",
+    "templates/app/aspnet-core/src",
+    "templates/app/angular/src",
+    "npm/ng-packs/packages/core",
+    "npm/packs/core"
+  ]
+}

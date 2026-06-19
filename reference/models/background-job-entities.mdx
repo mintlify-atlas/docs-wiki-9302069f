@@ -1,0 +1,186 @@
+---
+title: "Background job entities"
+sidebarTitle: "Background job entities"
+description: "Reference for Volo.Abp.BackgroundJobs.Domain — the BackgroundJobRecord aggregate root, BackgroundJobPriority enum, repository contract and the relationship with IBackgroundJobManager and the default polling worker."
+icon: "list-check"
+keywords:
+  - "BackgroundJobRecord"
+  - "BackgroundJobPriority"
+  - "IBackgroundJobManager"
+  - "BackgroundJobWorker"
+  - "AbpBackgroundJobs table"
+  - "IBackgroundJobRepository"
+  - "BackgroundJobInfo"
+---
+
+`Volo.Abp.BackgroundJobs.Domain` is ABP's default persistence layer for the background-job subsystem. It defines a single aggregate, `BackgroundJobRecord`, and the repository contract that drives the polling worker shipped in `Volo.Abp.BackgroundJobs`.
+
+Application code never touches the entity directly: it calls [`IBackgroundJobManager.EnqueueAsync(...)`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.BackgroundJobs.Abstractions/Volo/Abp/BackgroundJobs/IBackgroundJobManager.cs) which serialises the job arguments and writes a row.
+
+Source: [`modules/background-jobs/src/Volo.Abp.BackgroundJobs.Domain/Volo/Abp/BackgroundJobs/BackgroundJobRecord.cs`](https://github.com/abpframework/abp/blob/dev/modules/background-jobs/src/Volo.Abp.BackgroundJobs.Domain/Volo/Abp/BackgroundJobs/BackgroundJobRecord.cs).
+
+## `BackgroundJobRecord`
+
+```csharp
+public class BackgroundJobRecord : AggregateRoot<Guid>, IHasCreationTime
+{
+    public virtual string ApplicationName { get; set; }
+    public virtual string JobName { get; set; }
+    public virtual string JobArgs { get; set; }
+    public virtual short TryCount { get; set; }
+    public virtual DateTime CreationTime { get; set; }
+    public virtual DateTime NextTryTime { get; set; }
+    public virtual DateTime? LastTryTime { get; set; }
+    public virtual bool IsAbandoned { get; set; }
+    public virtual BackgroundJobPriority Priority { get; set; }
+
+    protected BackgroundJobRecord() { }
+    public BackgroundJobRecord(Guid id) : base(id) { }
+}
+```
+
+### Properties
+
+| Property | Type | Purpose |
+| --- | --- | --- |
+| `Id` | `Guid` | Inherited. |
+| `ApplicationName` | `string` | The logical application that enqueued the job. Lets a shared DB host jobs for several services. |
+| `JobName` | `string` | `AssemblyQualifiedName` of the job type. The default `JobName` resolver in `BackgroundJobNameAttribute` lets you override the literal stored here. |
+| `JobArgs` | `string` | JSON-serialised job arguments (`IJobSerializer.Serialize`). |
+| `TryCount` | `short` | Number of attempts already made. Starts at `0`. |
+| `CreationTime` | `DateTime` | When the job was first enqueued. |
+| `NextTryTime` | `DateTime` | When the worker may pick the job up next. Adjusted with an exponential back-off after each failure. |
+| `LastTryTime` | `DateTime?` | When the last attempt finished. |
+| `IsAbandoned` | `bool` | `true` after `BackgroundJobOptions.JobRetryCount` failures — the worker stops considering the row. |
+| `Priority` | `BackgroundJobPriority` | Used to order the next-due fetch. |
+
+Inherited from `AggregateRoot<Guid>`:
+
+- `ExtraProperties` — accessible via `entity.SetProperty(...)` for custom metadata (correlation id, originating tenant for cross-tenant fan-out, etc.).
+- `ConcurrencyStamp` — protects against two worker nodes claiming the same row simultaneously.
+
+### `BackgroundJobPriority` enum
+
+```csharp
+public enum BackgroundJobPriority : byte
+{
+    Low = 5,
+    BelowNormal = 10,
+    Normal = 15,
+    AboveNormal = 20,
+    High = 25
+}
+```
+
+`BackgroundJobWorker` orders rows by `Priority DESC, NextTryTime ASC`, so urgent jobs jump in front of older normal-priority ones.
+
+## Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Enqueued: BackgroundJobManager.EnqueueAsync(args, priority, delay)
+    Enqueued --> Picked: worker poll<br/>NextTryTime <= now
+    Picked --> Succeeded: handler returns OK
+    Succeeded --> [*]: row deleted
+    Picked --> Failing: handler throws
+    Failing --> Enqueued: TryCount++<br/>NextTryTime = now + backoff
+    Failing --> Abandoned: TryCount >= JobRetryCount
+    Abandoned --> [*]: row kept with IsAbandoned=true
+```
+
+Steps in code:
+
+1. `IBackgroundJobManager.EnqueueAsync` ➜ `BackgroundJobStore.InsertAsync(jobInfo)` builds a `BackgroundJobRecord` and persists it.
+2. `BackgroundJobWorker.DoWorkAsync` polls every `BackgroundJobOptions.JobPollPeriod` for due jobs (`IBackgroundJobRepository.GetWaitingJobsAsync(maxResultCount)`).
+3. For each row, the `BackgroundJobExecuter` resolves the job type, deserialises `JobArgs`, invokes `ExecuteAsync(...)`.
+4. On success the row is deleted (`IBackgroundJobRepository.DeleteAsync(id)`); on failure `BackgroundJobStore.UpdateAsync` increments `TryCount`, sets a new `NextTryTime`, and — if `TryCount >= JobRetryCount` — sets `IsAbandoned = true`.
+
+## Repository contract
+
+[`IBackgroundJobRepository`](https://github.com/abpframework/abp/blob/dev/modules/background-jobs/src/Volo.Abp.BackgroundJobs.Domain/Volo/Abp/BackgroundJobs/IBackgroundJobRepository.cs) extends the generic `IRepository<BackgroundJobRecord, Guid>` with:
+
+```csharp
+Task<List<BackgroundJobRecord>> GetWaitingListAsync(
+    int maxResultCount,
+    CancellationToken cancellationToken = default);
+```
+
+Implementations:
+
+| Provider | Class |
+| --- | --- |
+| EF Core | `Volo.Abp.BackgroundJobs.EntityFrameworkCore.EfCoreBackgroundJobRepository` |
+| MongoDB | `Volo.Abp.BackgroundJobs.MongoDB.MongoDbBackgroundJobRepository` |
+
+The query filters on `IsAbandoned = false` AND `NextTryTime <= Clock.Now` and orders by `(Priority DESC, NextTryTime ASC)`.
+
+## `IBackgroundJobManager` mapping
+
+`BackgroundJobStore` is the `IBackgroundJobStore` implementation that bridges `IBackgroundJobManager.EnqueueAsync` to the entity:
+
+| `BackgroundJobInfo` field | `BackgroundJobRecord` column |
+| --- | --- |
+| `Id` (generated) | `Id` |
+| `JobName` | `JobName` |
+| `JobArgs` (serialized) | `JobArgs` |
+| `Priority` | `Priority` |
+| `CreationTime` | `CreationTime` |
+| `NextTryTime` (now + delay) | `NextTryTime` |
+
+`ApplicationName` is populated from `AbpBackgroundJobOptions.ApplicationName` (defaults to `AbpHostEnvironmentExtensions.ApplicationName` of the host).
+
+## EF Core mapping
+
+| Class | SQL table | PK | Indexes |
+| --- | --- | --- | --- |
+| `BackgroundJobRecord` | `AbpBackgroundJobs` | `Id` (PK) | Composite `(IsAbandoned, NextTryTime)` to make the polling query a single index seek. |
+
+Column lengths are constrained by [`BackgroundJobRecordConsts`](https://github.com/abpframework/abp/blob/dev/modules/background-jobs/src/Volo.Abp.BackgroundJobs.Domain.Shared/Volo/Abp/BackgroundJobs/BackgroundJobRecordConsts.cs):
+
+| Field | Default max length |
+| --- | --- |
+| `ApplicationName` | 96 |
+| `JobName` | 128 |
+| `JobArgs` | unrestricted (`nvarchar(max)`) |
+
+## MongoDB
+
+The MongoDB document mirrors the SQL columns 1:1. `_id` carries `Id` (`Guid`). A compound index `{ IsAbandoned: 1, NextTryTime: 1, Priority: -1 }` matches the polling query plan.
+
+## Alternative providers
+
+The Domain module defines the entity, but you can swap the runtime by registering a different `IBackgroundJobManager`:
+
+| Manager | Notes |
+| --- | --- |
+| `DefaultBackgroundJobManager` | Uses this `BackgroundJobRecord` + worker. |
+| `HangfireBackgroundJobManager` (Volo.Abp.BackgroundJobs.Hangfire) | Persists jobs in Hangfire's own schema — `BackgroundJobRecord` is unused. |
+| `QuartzBackgroundJobManager` (Volo.Abp.BackgroundJobs.Quartz) | Same — Quartz keeps its own tables. |
+| `RabbitMqBackgroundJobManager` (Volo.Abp.BackgroundJobs.RabbitMq) | Queues messages on RabbitMQ; no DB row. |
+
+When using a non-default manager you can usually remove the `AbpBackgroundJobs` migration from your EF Core context to keep the schema clean.
+
+## Constants
+
+```csharp
+public static class BackgroundJobRecordConsts
+{
+    public const int MaxApplicationNameLength = 96;
+    public const int MaxJobNameLength = 128;
+}
+```
+
+These enforce column lengths in EF Core and `Check.Length` validation in `BackgroundJobStore`.
+
+## Observability
+
+- Failed jobs surface their last exception via the `IExceptionNotifier` pipeline — they are NOT stored on the entity. Use the application's `ILogger` output for diagnostics.
+- An optional `Volo.Abp.BackgroundJobs.Dashboard` Pro module exposes a CRUD UI on top of `IBackgroundJobRepository`.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Background job worker" icon="gauge" href="../../framework/jobs/background-workers" />
+  <Card title="Entities & aggregates" icon="cube" href="./entities-and-aggregates" />
+  <Card title="Blob storing entities" icon="file" href="./blob-storing-entities" />
+</CardGroup>

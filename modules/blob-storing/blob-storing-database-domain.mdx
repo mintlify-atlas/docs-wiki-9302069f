@@ -1,0 +1,425 @@
+---
+title: "Database BLOB Storing Provider Domain Layer Reference"
+sidebarTitle: "BLOB DB Domain"
+description: "Reference for Volo.Abp.BlobStoring.Database.Domain — entities, provider, repositories, and module wiring for the database BLOB provider."
+---
+
+The **`Volo.Abp.BlobStoring.Database.Domain`** package implements an [`IBlobProvider`](../../framework/infrastructure/blob-storing/index.mdx) that persists BLOBs as rows in a relational or document database. It ships the aggregate roots, repository contracts and the [`DatabaseBlobProvider`](#databaseblobprovider) that the BLOB Storing infrastructure resolves at runtime when a container is configured with `UseDatabase()`.
+
+It depends on `Volo.Abp.BlobStoring` for the provider abstractions and `Volo.Abp.Ddd.Domain` for the aggregate root base classes. The companion `Volo.Abp.BlobStoring.Database.Domain.Shared` package contains constants, error codes and localization resources that are safe to reference from any layer.
+
+<Info>
+This module is part of the [BLOB Storing Database Provider](https://docs.abp.io/en/abp/latest/Blob-Storing-Database). Pair it with [`Volo.Abp.BlobStoring.Database.EntityFrameworkCore`](./blob-storing-database-ef-core.mdx) or [`Volo.Abp.BlobStoring.Database.MongoDB`](./blob-storing-database-mongodb.mdx) to provide a concrete data store.
+</Info>
+
+## Package layout
+
+| Package | Purpose |
+| --- | --- |
+| `Volo.Abp.BlobStoring.Database.Domain.Shared` | Constants (`DatabaseBlobConsts`, `DatabaseContainerConsts`), error codes, localization resource. |
+| `Volo.Abp.BlobStoring.Database.Domain` | `DatabaseBlob`, `DatabaseBlobContainer`, repository interfaces, the `DatabaseBlobProvider` and `BlobStoringDatabaseDomainModule`. |
+| `Volo.Abp.BlobStoring.Database.EntityFrameworkCore` | EF Core `DbContext`, model builder extensions, repository implementations. |
+| `Volo.Abp.BlobStoring.Database.MongoDB` | MongoDB `DbContext`, collection mappings, repository implementations. |
+| `Volo.Abp.BlobStoring.Database.Installer` | NuGet metadata module used by the ABP installer/CLI. |
+
+## Module: `BlobStoringDatabaseDomainModule`
+
+The domain module wires the `DatabaseBlobProvider` as the **default provider** for any BLOB container that does not declare a `ProviderType`. It depends on `AbpBlobStoringModule` (the provider abstractions) and on `BlobStoringDatabaseDomainSharedModule`.
+
+```csharp
+[DependsOn(
+    typeof(AbpDddDomainModule),
+    typeof(AbpBlobStoringModule),
+    typeof(BlobStoringDatabaseDomainSharedModule)
+    )]
+public class BlobStoringDatabaseDomainModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpBlobStoringOptions>(options =>
+        {
+            options.Containers.ConfigureDefault(container =>
+            {
+                if (container.ProviderType == null)
+                {
+                    container.UseDatabase();
+                }
+            });
+        });
+    }
+}
+```
+
+Because `ConfigureDefault` runs for every container that is not explicitly configured, simply depending on this module is enough to make every `IBlobContainer<T>` write through the database. To opt one container out, configure it explicitly with a different `UseXxx()` extension before this module runs.
+
+### `DatabaseBlobContainerConfigurationExtensions`
+
+The marker extension applies the provider type so that the BLOB Storing infrastructure resolves `DatabaseBlobProvider` for the container:
+
+```csharp
+public static class DatabaseBlobContainerConfigurationExtensions
+{
+    public static BlobContainerConfiguration UseDatabase(
+        this BlobContainerConfiguration containerConfiguration)
+    {
+        containerConfiguration.ProviderType = typeof(DatabaseBlobProvider);
+        return containerConfiguration;
+    }
+}
+```
+
+You can call it explicitly to pin one container to the database provider:
+
+```csharp
+Configure<AbpBlobStoringOptions>(options =>
+{
+    options.Containers.Configure<ProfilePictureContainer>(container =>
+    {
+        container.UseDatabase();
+    });
+});
+```
+
+## Database properties
+
+`AbpBlobStoringDatabaseDbProperties` exposes the conventions used by the EF Core and MongoDB integrations:
+
+```csharp
+public static class AbpBlobStoringDatabaseDbProperties
+{
+    public static string DbTablePrefix { get; set; } = AbpCommonDbProperties.DbTablePrefix;
+
+    public static string DbSchema { get; set; } = AbpCommonDbProperties.DbSchema;
+
+    public const string ConnectionStringName = "AbpBlobStoring";
+}
+```
+
+| Property | Default | Used for |
+| --- | --- | --- |
+| `DbTablePrefix` | `AbpCommonDbProperties.DbTablePrefix` (`"Abp"`) | Prefix for `AbpBlobContainers` / `AbpBlobs` tables and Mongo collections. |
+| `DbSchema` | `AbpCommonDbProperties.DbSchema` (`null`) | Optional EF Core schema. |
+| `ConnectionStringName` | `"AbpBlobStoring"` | Looked up by `[ConnectionStringName]` on the contexts. |
+
+Set the connection string on application startup:
+
+```csharp
+Configure<AbpDbConnectionOptions>(options =>
+{
+    options.ConnectionStrings["AbpBlobStoring"] =
+        "Server=.;Database=Blobs;Trusted_Connection=True;TrustServerCertificate=True";
+});
+```
+
+## Aggregate roots
+
+### `DatabaseBlobContainer`
+
+Represents a logical container (one row per `BlobContainerName`). It implements `IMultiTenant` so containers are scoped per tenant.
+
+```csharp
+public class DatabaseBlobContainer : AggregateRoot<Guid>, IMultiTenant
+{
+    public virtual Guid? TenantId { get; protected set; }
+
+    public virtual string Name { get; protected set; }
+
+    protected DatabaseBlobContainer()
+    {
+    }
+
+    public DatabaseBlobContainer(Guid id, [NotNull] string name, Guid? tenantId = null)
+        : base(id)
+    {
+        Name = Check.NotNullOrWhiteSpace(name, nameof(name), DatabaseContainerConsts.MaxNameLength);
+        TenantId = tenantId;
+    }
+}
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `Id` | `Guid` | Aggregate root primary key. |
+| `TenantId` | `Guid?` | `null` for the host. |
+| `Name` | `string` | Container name; validated against `DatabaseContainerConsts.MaxNameLength` (128). |
+
+### `DatabaseBlob`
+
+Represents a single BLOB row. The byte payload is decorated with `[DisableAuditing]` so the audit log infrastructure never serialises file content.
+
+```csharp
+public class DatabaseBlob : AggregateRoot<Guid>, IMultiTenant
+{
+    public virtual Guid ContainerId { get; protected set; }
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual string Name { get; protected set; }
+
+    [DisableAuditing]
+    public virtual byte[] Content { get; protected set; }
+
+    public DatabaseBlob(Guid id, Guid containerId, [NotNull] string name,
+        [NotNull] byte[] content, Guid? tenantId = null)
+        : base(id)
+    {
+        Name = Check.NotNullOrWhiteSpace(name, nameof(name), DatabaseBlobConsts.MaxNameLength);
+        ContainerId = containerId;
+        Content = CheckContentLength(content);
+        TenantId = tenantId;
+    }
+
+    public virtual void SetContent(byte[] content)
+    {
+        Content = CheckContentLength(content);
+    }
+
+    protected virtual byte[] CheckContentLength(byte[] content)
+    {
+        Check.NotNull(content, nameof(content));
+
+        if (content.Length >= DatabaseBlobConsts.MaxContentLength)
+        {
+            throw new AbpException(
+                $"Blob content size cannot be more than {DatabaseBlobConsts.MaxContentLength} Bytes.");
+        }
+
+        return content;
+    }
+}
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `Id` | `Guid` | Primary key. |
+| `ContainerId` | `Guid` | Foreign key to `DatabaseBlobContainer`. |
+| `TenantId` | `Guid?` | Multi-tenant discriminator. |
+| `Name` | `string` | Validated against `DatabaseBlobConsts.MaxNameLength` (256). |
+| `Content` | `byte[]` | Raw bytes; max size enforced by `DatabaseBlobConsts.MaxContentLength` (defaults to `int.MaxValue`, i.e. 2 GB). |
+
+### Limits
+
+Override the limits in your host before the modules initialise (for example in `Program.cs` before `AddApplicationAsync`):
+
+```csharp
+DatabaseContainerConsts.MaxNameLength = 256;
+DatabaseBlobConsts.MaxNameLength = 512;
+DatabaseBlobConsts.MaxContentLength = 64 * 1024 * 1024; // 64 MB
+```
+
+| Constant | Default | Notes |
+| --- | --- | --- |
+| `DatabaseContainerConsts.MaxNameLength` | `128` | Container `Name`. |
+| `DatabaseBlobConsts.MaxNameLength` | `256` | BLOB `Name`. |
+| `DatabaseBlobConsts.MaxContentLength` | `int.MaxValue` | BLOB payload bytes (strict less-than check). |
+
+<Warning>
+The check uses `>=`, so set `MaxContentLength` to one byte above the size you actually want to allow.
+</Warning>
+
+## Repository contracts
+
+### `IDatabaseBlobContainerRepository`
+
+```csharp
+public interface IDatabaseBlobContainerRepository
+    : IBasicRepository<DatabaseBlobContainer, Guid>
+{
+    Task<DatabaseBlobContainer> FindAsync(
+        [NotNull] string name,
+        CancellationToken cancellationToken = default);
+}
+```
+
+`IBasicRepository<TEntity, TKey>` exposes `InsertAsync`, `UpdateAsync`, `DeleteAsync`, `GetAsync`, `FindAsync(Guid)` and `GetCountAsync`. The `FindAsync(string)` overload is the lookup the provider uses to resolve a container by name.
+
+### `IDatabaseBlobRepository`
+
+```csharp
+public interface IDatabaseBlobRepository
+    : IBasicRepository<DatabaseBlob, Guid>
+{
+    Task<DatabaseBlob> FindAsync(Guid containerId,
+        [NotNull] string name,
+        CancellationToken cancellationToken = default);
+
+    Task<bool> ExistsAsync(Guid containerId,
+        [NotNull] string name,
+        CancellationToken cancellationToken = default);
+
+    Task<bool> DeleteAsync(Guid containerId,
+        [NotNull] string name,
+        bool autoSave = false,
+        CancellationToken cancellationToken = default);
+}
+```
+
+| Method | Purpose |
+| --- | --- |
+| `FindAsync(containerId, name)` | Returns the matching blob or `null`. Used by `GetOrNullAsync`/`SaveAsync`. |
+| `ExistsAsync(containerId, name)` | Existence check without materialising the blob bytes. |
+| `DeleteAsync(containerId, name, autoSave)` | Deletes a single blob row by composite key; returns `false` when nothing matched. |
+
+## `DatabaseBlobProvider`
+
+The provider derives from `BlobProviderBase` and is registered as `ITransientDependency`. It cooperates with `IDatabaseBlobRepository`, `IDatabaseBlobContainerRepository`, `IGuidGenerator`, and `ICurrentTenant` to handle every BLOB operation:
+
+```csharp
+public class DatabaseBlobProvider : BlobProviderBase, ITransientDependency
+{
+    protected IDatabaseBlobRepository DatabaseBlobRepository { get; }
+    protected IDatabaseBlobContainerRepository DatabaseBlobContainerRepository { get; }
+    protected IGuidGenerator GuidGenerator { get; }
+    protected ICurrentTenant CurrentTenant { get; }
+
+    public DatabaseBlobProvider(
+        IDatabaseBlobRepository databaseBlobRepository,
+        IDatabaseBlobContainerRepository databaseBlobContainerRepository,
+        IGuidGenerator guidGenerator,
+        ICurrentTenant currentTenant)
+    {
+        DatabaseBlobRepository = databaseBlobRepository;
+        DatabaseBlobContainerRepository = databaseBlobContainerRepository;
+        GuidGenerator = guidGenerator;
+        CurrentTenant = currentTenant;
+    }
+}
+```
+
+### `SaveAsync`
+
+```csharp
+public async override Task SaveAsync(BlobProviderSaveArgs args)
+{
+    var container = await GetOrCreateContainerAsync(args.ContainerName, args.CancellationToken);
+
+    var blob = await DatabaseBlobRepository.FindAsync(
+        container.Id, args.BlobName, args.CancellationToken);
+
+    var content = await args.BlobStream.GetAllBytesAsync(args.CancellationToken);
+
+    if (blob != null)
+    {
+        if (!args.OverrideExisting)
+        {
+            throw new BlobAlreadyExistsException(
+                $"Saving BLOB '{args.BlobName}' does already exists in the container " +
+                $"'{args.ContainerName}'! Set {nameof(args.OverrideExisting)} if it should be overwritten.");
+        }
+
+        blob.SetContent(content);
+        await DatabaseBlobRepository.UpdateAsync(blob, autoSave: true);
+    }
+    else
+    {
+        blob = new DatabaseBlob(
+            GuidGenerator.Create(),
+            container.Id,
+            args.BlobName,
+            content,
+            CurrentTenant.Id);
+        await DatabaseBlobRepository.InsertAsync(blob, autoSave: true);
+    }
+}
+```
+
+* `args.BlobStream` is consumed in full via `GetAllBytesAsync` — large files are buffered in memory before being inserted.
+* `OverrideExisting = false` (the default) raises `BlobAlreadyExistsException`. Set it to `true` when you intentionally want to overwrite.
+* The new container/blob inherits the **current tenant** so isolation is automatic across `using (_currentTenant.Change(tenantId))`.
+
+### `GetOrCreateContainerAsync`
+
+```csharp
+protected virtual async Task<DatabaseBlobContainer> GetOrCreateContainerAsync(
+    string name,
+    CancellationToken cancellationToken = default)
+{
+    var container = await DatabaseBlobContainerRepository.FindAsync(name, cancellationToken);
+    if (container != null)
+    {
+        return container;
+    }
+
+    container = new DatabaseBlobContainer(GuidGenerator.Create(), name, CurrentTenant.Id);
+    await DatabaseBlobContainerRepository.InsertAsync(container, cancellationToken: cancellationToken);
+
+    return container;
+}
+```
+
+Containers are created lazily the first time a BLOB is written. Because both the lookup and the insert run within the same `IDatabaseBlobContainerRepository`, you can rely on the active Unit of Work to flush them atomically.
+
+### `DeleteAsync` / `ExistsAsync` / `GetOrNullAsync`
+
+The three read paths all short-circuit on a missing container so a missing key returns `null`/`false` instead of throwing:
+
+```csharp
+public async override Task<bool> DeleteAsync(BlobProviderDeleteArgs args)
+{
+    var container = await DatabaseBlobContainerRepository.FindAsync(
+        args.ContainerName, args.CancellationToken);
+    if (container == null) return false;
+
+    return await DatabaseBlobRepository.DeleteAsync(
+        container.Id, args.BlobName,
+        autoSave: true,
+        cancellationToken: args.CancellationToken);
+}
+
+public async override Task<Stream> GetOrNullAsync(BlobProviderGetArgs args)
+{
+    var container = await DatabaseBlobContainerRepository.FindAsync(
+        args.ContainerName, args.CancellationToken);
+    if (container == null) return null;
+
+    var blob = await DatabaseBlobRepository.FindAsync(
+        container.Id, args.BlobName, args.CancellationToken);
+    if (blob == null) return null;
+
+    return new MemoryStream(blob.Content);
+}
+```
+
+<Note>
+`GetOrNullAsync` returns a non-disposable `MemoryStream` backed by the entity's `Content`. Treat it as read-only — mutating its buffer will not flush back to the database.
+</Note>
+
+## Using a strongly-typed container
+
+Pair the provider with a typed BLOB container so each domain area gets its own DI handle:
+
+```csharp
+[BlobContainerName("profile-pictures")]
+public class ProfilePictureContainer
+{
+}
+
+public class ProfileAppService : ApplicationService
+{
+    private readonly IBlobContainer<ProfilePictureContainer> _pictures;
+
+    public ProfileAppService(IBlobContainer<ProfilePictureContainer> pictures)
+        => _pictures = pictures;
+
+    public Task UploadAsync(Stream stream)
+        => _pictures.SaveAsync(CurrentUser.GetId().ToString(), stream, overrideExisting: true);
+
+    public Task<byte[]> DownloadAsync(Guid userId)
+        => _pictures.GetAllBytesOrNullAsync(userId.ToString());
+}
+```
+
+Because `BlobStoringDatabaseDomainModule.ConfigureDefault` sets `UseDatabase()` for unconfigured containers, the snippet above will route through `DatabaseBlobProvider` without further configuration.
+
+## Localization
+
+`BlobStoringDatabaseDomainSharedModule` registers the `BlobStoringDatabaseResource`, adds the embedded JSON files under `/Volo/Abp/BlobStoring/Database/Localization` and maps the `BlobStoringDatabase` exception namespace so localized exception messages flow through the standard pipeline.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="EF Core implementation" icon="database" href="./blob-storing-database-ef-core.mdx">
+    `BlobStoringDbContext`, mappings, EF Core repositories.
+  </Card>
+  <Card title="MongoDB implementation" icon="leaf" href="./blob-storing-database-mongodb.mdx">
+    `BlobStoringMongoDbContext`, collection setup and Mongo repositories.
+  </Card>
+</CardGroup>

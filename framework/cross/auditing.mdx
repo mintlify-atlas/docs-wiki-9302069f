@@ -1,0 +1,624 @@
+---
+title: "Volo.Abp.Auditing"
+sidebarTitle: "Auditing"
+description: "Automatic capture of who-did-what-when across application services, controllers, and entity changes — interceptor, ambient scope, contributors, and the pluggable IAuditingStore."
+---
+
+## Purpose
+
+The `Volo.Abp.Auditing` package writes **audit logs** for the ABP runtime: an audit-log entry per
+incoming request (or per `BeginScope` call) plus one `AuditLogActionInfo` per intercepted
+method invocation, optionally enriched with `EntityChangeInfo` rows produced by EF Core / Mongo
+change tracking. It depends only on cross-cutting building blocks — data, json, timing,
+security, threading, multi-tenancy and the **contracts** assembly:
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/AbpAuditingModule.cs
+[DependsOn(
+    typeof(AbpDataModule),
+    typeof(AbpJsonModule),
+    typeof(AbpTimingModule),
+    typeof(AbpSecurityModule),
+    typeof(AbpThreadingModule),
+    typeof(AbpMultiTenancyModule),
+    typeof(AbpAuditingContractsModule)
+    )]
+public class AbpAuditingModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.OnRegistered(AuditingInterceptorRegistrar.RegisterIfNeeded);
+    }
+    ...
+}
+```
+
+`AuditingInterceptorRegistrar.RegisterIfNeeded` is installed as a service-registration hook so
+**every** class that ABP registers passes through the auditing decision tree at startup.
+
+<Info>
+The `Volo.Abp.Auditing.Contracts` package owns the **attributes and entity interfaces** that
+domain assemblies need (`AuditedAttribute`, `DisableAuditingAttribute`, `IFullAuditedObject`, …).
+The `Volo.Abp.Auditing` package owns the **runtime** that consumes them. This split lets
+`*.Domain.Shared` reference the contracts without dragging in the full auditing engine.
+</Info>
+
+## Conceptual model
+
+```mermaid
+flowchart LR
+    Req[Incoming call] --> Interceptor[AuditingInterceptor]
+    Interceptor -->|ShouldSaveAudit?| Helper[AuditingHelper]
+    Helper -->|create| Log[AuditLogInfo]
+    Interceptor --> Manager[AuditingManager.BeginScope]
+    Manager --> Scope[(IAuditLogScope ambient)]
+    Interceptor --> Proceed[invocation.ProceedAsync]
+    Proceed --> Action[AuditLogActionInfo added]
+    Action --> Save[saveHandle.SaveAsync]
+    Save --> Store[IAuditingStore]
+    Store --> Sink[(SimpleLogAuditingStore<br/>or your EF Core sink)]
+```
+
+Three primary collaborators run the pipeline:
+
+| Service | Lifetime | Responsibility |
+| --- | --- | --- |
+| [`IAuditingManager`](#auditingmanager) (`AuditingManager`) | Transient | Manages the ambient `IAuditLogScope` and persists the final log via `IAuditingStore`. |
+| [`IAuditingHelper`](#auditinghelper) (`AuditingHelper`) | Transient | Decides whether to log a given method/entity, builds `AuditLogInfo` / `AuditLogActionInfo`, runs **pre-contributors**, and serializes arguments. |
+| [`AuditingInterceptor`](#auditinginterceptor) | Transient | Wraps every audited method invocation, plugs into ABP's dynamic-proxy pipeline, manages the scope when no parent scope exists, and flushes the active `IUnitOfWork`. |
+
+## Options — `AbpAuditingOptions`
+
+The full set of toggles, defaults, and extension points the framework reads. All defaults are set
+in the parameterless constructor.
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/AbpAuditingOptions.cs
+public class AbpAuditingOptions
+{
+    public bool HideErrors { get; set; }
+    public bool IsEnabled { get; set; }
+    public string? ApplicationName { get; set; }
+    public bool IsEnabledForAnonymousUsers { get; set; }
+    public bool AlwaysLogOnException { get; set; }
+    public bool IsEnabledForIntegrationServices { get; set; }
+    public List<Func<AuditLogInfo, Task<bool>>> AlwaysLogSelectors { get; }
+    public List<AuditLogContributor> Contributors { get; }
+    public List<Type> IgnoredTypes { get; }
+    public IEntityHistorySelectorList EntityHistorySelectors { get; }
+    public bool SaveEntityHistoryWhenNavigationChanges { get; set; } = true;
+    public bool IsEnabledForGetRequests { get; set; }
+    public bool DisableLogActionInfo { get; set; }
+
+    public AbpAuditingOptions()
+    {
+        IsEnabled = true;
+        IsEnabledForAnonymousUsers = true;
+        HideErrors = true;
+        AlwaysLogOnException = true;
+        AlwaysLogSelectors = new List<Func<AuditLogInfo, Task<bool>>>();
+        Contributors = new List<AuditLogContributor>();
+        IgnoredTypes = new List<Type>
+        {
+            typeof(Stream),
+            typeof(Expression),
+            typeof(CancellationToken)
+        };
+        EntityHistorySelectors = new EntityHistorySelectorList();
+    }
+}
+```
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `IsEnabled` | `true` | Master switch — when `false`, the interceptor short-circuits. |
+| `HideErrors` | `true` | When `true`, swallow `IAuditingStore` errors instead of bubbling. |
+| `ApplicationName` | `null` | Stamped onto every `AuditLogInfo.ApplicationName`; defaulted from `IServiceCollection.GetApplicationName()` at module init. |
+| `IsEnabledForAnonymousUsers` | `true` | If `false`, anonymous calls are skipped unless an `AlwaysLogSelectors` predicate matches. |
+| `AlwaysLogOnException` | `true` | Force-persist the audit log whenever the action threw, regardless of other gates. |
+| `IsEnabledForIntegrationServices` | `false` | Whether `[IntegrationService]`-decorated services are audited. |
+| `IsEnabledForGetRequests` | `false` | When `false`, `HTTP GET`/`HEAD` and methods whose name starts with `Get` are skipped. |
+| `DisableLogActionInfo` | `false` | When `true`, the interceptor does not build per-call `AuditLogActionInfo` entries — only the top-level `AuditLogInfo` is kept. |
+| `SaveEntityHistoryWhenNavigationChanges` | `true` | Whether navigation-property mutations count as entity changes. |
+| `IgnoredTypes` | `Stream`, `Expression`, `CancellationToken` | Types stripped from parameter serialization and not visited for entity history. |
+| `AlwaysLogSelectors` | empty | `Func<AuditLogInfo, Task<bool>>` predicates that *force* a save (e.g. log all calls to a sensitive endpoint even on `GET`). |
+| `Contributors` | empty | List of `AuditLogContributor` instances run pre- and post-action — see [Contributors](#contributors). |
+| `EntityHistorySelectors` | empty | `Predicate<Type>` selectors that opt entities into change tracking without an `[Audited]` attribute. |
+
+## Domain attributes — Contracts package
+
+These primitives are intentionally factored out into `Volo.Abp.Auditing.Contracts` so domain
+projects can mark up types without referencing the auditing engine.
+
+```csharp framework/src/Volo.Abp.Auditing.Contracts/Volo/Abp/Auditing/AuditedAttribute.cs
+[AttributeUsage(AttributeTargets.Class | AttributeTargets.Method | AttributeTargets.Property)]
+public class AuditedAttribute : Attribute { }
+```
+
+```csharp framework/src/Volo.Abp.Auditing.Contracts/Volo/Abp/Auditing/DisableAuditingAttribute.cs
+[AttributeUsage(AttributeTargets.Class | AttributeTargets.Method | AttributeTargets.Property)]
+public class DisableAuditingAttribute : Attribute
+{
+    public bool UpdateModificationProps { get; set; } = true;
+    public bool PublishEntityEvent { get; set; } = true;
+}
+```
+
+| Attribute / interface | Effect on `ShouldSaveAudit` / `IsEntityHistoryEnabled` |
+| --- | --- |
+| `[Audited]` on **class** | Audits all public methods; tracks entity changes for properties. |
+| `[Audited]` on **method** | Audits this method even if the type opts out. |
+| `[Audited]` on **property** | Marks an entity property as historable — sufficient to opt the entity in. |
+| `[DisableAuditing]` on class/method/property | Opts out, takes precedence over the type-level `[Audited]`. |
+| Implementing `IAuditingEnabled` | Type-level opt-in — used by ABP's `IApplicationService` base. |
+
+`EntityChangeType` (from contracts) is the enum that classifies each row in
+`AuditLogInfo.EntityChanges`:
+
+```csharp framework/src/Volo.Abp.Auditing.Contracts/Volo/Abp/Auditing/EntityChangeType.cs
+public enum EntityChangeType : byte
+{
+    Created = 0,
+    Updated = 1,
+    Deleted = 2
+}
+```
+
+## Models
+
+### `AuditLogInfo`
+
+The aggregate record for one logical request/scope. Implements `IHasExtraProperties` so additional
+data can be attached without subclassing.
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/AuditLogInfo.cs
+[Serializable]
+public class AuditLogInfo : IHasExtraProperties
+{
+    public string? ApplicationName { get; set; }
+    public Guid? UserId { get; set; }
+    public string? UserName { get; set; }
+    public Guid? TenantId { get; set; }
+    public string? TenantName { get; set; }
+    public Guid? ImpersonatorUserId { get; set; }
+    public Guid? ImpersonatorTenantId { get; set; }
+    public string? ImpersonatorUserName { get; set; }
+    public string? ImpersonatorTenantName { get; set; }
+    public DateTime ExecutionTime { get; set; }
+    public int ExecutionDuration { get; set; }
+    public string? ClientId { get; set; }
+    public string? CorrelationId { get; set; }
+    public string? ClientIpAddress { get; set; }
+    public string? ClientName { get; set; }
+    public string? BrowserInfo { get; set; }
+    public string? HttpMethod { get; set; }
+    public int? HttpStatusCode { get; set; }
+    public string? Url { get; set; }
+    public List<AuditLogActionInfo> Actions { get; set; }
+    public List<Exception> Exceptions { get; }
+    public ExtraPropertyDictionary ExtraProperties { get; }
+    public List<EntityChangeInfo> EntityChanges { get; }
+    public List<string> Comments { get; set; }
+    ...
+}
+```
+
+The overridden `ToString` is what `SimpleLogAuditingStore` prints — handy when wiring a new sink.
+
+### `AuditLogActionInfo`
+
+One row per intercepted method.
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/AuditLogActionInfo.cs
+[Serializable]
+public class AuditLogActionInfo : IHasExtraProperties
+{
+    public string ServiceName { get; set; } = default!;
+    public string MethodName { get; set; } = default!;
+    public string Parameters { get; set; } = default!;
+    public DateTime ExecutionTime { get; set; }
+    public int ExecutionDuration { get; set; }
+    public ExtraPropertyDictionary ExtraProperties { get; }
+    ...
+}
+```
+
+`Parameters` is the JSON output of `IAuditSerializer` (`JsonAuditSerializer` by default) — see
+[Argument serialization](#argument-serialization-and-ignored-types).
+
+### `EntityChangeInfo` / `EntityPropertyChangeInfo`
+
+EF Core / Mongo integration packages populate these from the change tracker. The `Merge` method
+on `EntityChangeInfo` is invoked by `AuditingManager.MergeEntityChanges` so multiple updates of
+the same entity inside one scope collapse into a single row.
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/EntityPropertyChangeInfo.cs
+[Serializable]
+public class EntityPropertyChangeInfo
+{
+    public static int MaxPropertyNameLength = 96;
+    public static int MaxValueLength = 512;
+    public static int MaxPropertyTypeFullNameLength = 192;
+
+    public virtual string? NewValue { get; set; }
+    public virtual string? OriginalValue { get; set; }
+    public virtual string PropertyName { get; set; } = default!;
+    public virtual string PropertyTypeFullName { get; set; } = default!;
+}
+```
+
+The static `MaxXxxLength` fields are honored by ABP's entity-change collectors when truncating
+captured values for persistence.
+
+### `AuditLogScope`
+
+A trivial wrapper that the ambient-scope provider passes back to consumers:
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/AuditLogScope.cs
+public class AuditLogScope : IAuditLogScope
+{
+    public AuditLogInfo Log { get; }
+    public AuditLogScope(AuditLogInfo log) { Log = log; }
+}
+```
+
+## `AuditingHelper`
+
+`AuditingHelper` (the `IAuditingHelper` implementation) is responsible for **decisions** and
+**construction** — it does not itself persist anything.
+
+### `ShouldSaveAudit`
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/AuditingHelper.cs
+public virtual bool ShouldSaveAudit(MethodInfo? methodInfo, bool defaultValue = false,
+    bool ignoreIntegrationServiceAttribute = false)
+{
+    if (methodInfo == null) return false;
+    if (!methodInfo.IsPublic) return false;
+    if (methodInfo.IsDefined(typeof(AuditedAttribute), true)) return true;
+    if (methodInfo.IsDefined(typeof(DisableAuditingAttribute), true)) return false;
+
+    var classType = methodInfo.DeclaringType;
+    if (classType != null)
+    {
+        var shouldAudit = AuditingInterceptorRegistrar
+            .ShouldAuditTypeByDefaultOrNull(classType, ignoreIntegrationServiceAttribute);
+        if (shouldAudit != null) return shouldAudit.Value;
+    }
+    return defaultValue;
+}
+```
+
+The precedence — method `[Audited]` → method `[DisableAuditing]` → type-level decision — is the
+same logic the interceptor registrar uses at module init.
+
+### `IsEntityHistoryEnabled`
+
+Mirrors the method-level decision for entities. An entity opts in if:
+
+1. it carries `[Audited]` on the class or any property, **or**
+2. any selector in `Options.EntityHistorySelectors` matches its type.
+
+It opts out if it carries `[DisableAuditing]` or any of `Options.IgnoredTypes` are assignable
+from it.
+
+### `CreateAuditLogInfo`
+
+Hydrates the ambient principal, tenant, client, and correlation context onto a fresh
+`AuditLogInfo`, then runs all registered `AuditLogContributor.PreContribute` callbacks:
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/AuditingHelper.cs
+public virtual AuditLogInfo CreateAuditLogInfo()
+{
+    var auditInfo = new AuditLogInfo
+    {
+        ApplicationName = Options.ApplicationName,
+        TenantId = CurrentTenant.Id,
+        TenantName = CurrentTenant.Name,
+        UserId = CurrentUser.Id,
+        UserName = CurrentUser.UserName,
+        ClientId = CurrentClient.Id,
+        CorrelationId = CorrelationIdProvider.Get(),
+        ExecutionTime = Clock.Now,
+        ImpersonatorUserId = CurrentUser.FindImpersonatorUserId(),
+        ImpersonatorUserName = CurrentUser.FindImpersonatorUserName(),
+        ImpersonatorTenantId = CurrentUser.FindImpersonatorTenantId(),
+        ImpersonatorTenantName = CurrentUser.FindImpersonatorTenantName(),
+    };
+    ExecutePreContributors(auditInfo);
+    return auditInfo;
+}
+```
+
+### Argument serialization and ignored types
+
+`CreateAuditLogAction` invokes `SerializeConvertArguments` which:
+
+- builds a `Dictionary<string,object?>` keyed by parameter name,
+- replaces values whose **runtime type** matches `Options.IgnoredTypes` (default: `Stream`,
+  `Expression`, `CancellationToken`) with `null`,
+- and feeds the dictionary to `IAuditSerializer.Serialize`.
+
+If serialization throws, the helper logs at `Warning` and stores `"{}"` so the audit log itself
+never breaks the calling code.
+
+## `AuditingManager`
+
+`AuditingManager` exposes the ambient scope and provides the disposable save handle.
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/AuditingManager.cs
+public class AuditingManager : IAuditingManager, ITransientDependency
+{
+    private const string AmbientContextKey = "Volo.Abp.Auditing.IAuditLogScope";
+
+    public IAuditLogScope? Current => _ambientScopeProvider.GetValue(AmbientContextKey);
+
+    public IAuditLogSaveHandle BeginScope()
+    {
+        var ambientScope = _ambientScopeProvider.BeginScope(
+            AmbientContextKey,
+            new AuditLogScope(_auditingHelper.CreateAuditLogInfo())
+        );
+        return new DisposableSaveHandle(this, ambientScope, Current!.Log, Stopwatch.StartNew());
+    }
+    ...
+}
+```
+
+The ambient scope uses `IAmbientScopeProvider<IAuditLogScope>` which is `AsyncLocal`-backed, so
+nested calls (e.g. application service A calling application service B) share the same audit
+record — only the **outermost** scope persists the log when `SaveAsync` runs.
+
+### `BeforeSave` and merge
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/AuditingManager.cs
+protected virtual void BeforeSave(DisposableSaveHandle saveHandle)
+{
+    saveHandle.StopWatch.Stop();
+    saveHandle.AuditLog.ExecutionDuration =
+        Convert.ToInt32(saveHandle.StopWatch.Elapsed.TotalMilliseconds);
+    ExecutePostContributors(saveHandle.AuditLog);
+    MergeEntityChanges(saveHandle.AuditLog);
+}
+```
+
+`MergeEntityChanges` groups `EntityChangeType.Updated` rows by `(EntityTypeFullName, EntityId)`
+and calls `EntityChangeInfo.Merge` so a single update is reported even when the framework
+fired multiple updates inside one unit of work.
+
+## `AuditingInterceptor`
+
+The interceptor is the bridge between ABP's dynamic-proxy infrastructure and the rest of the
+auditing engine. The full intercept logic is shown unedited because every branch matters:
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/AuditingInterceptor.cs
+public override async Task InterceptAsync(IAbpMethodInvocation invocation)
+{
+    using (var serviceScope = _serviceScopeFactory.CreateScope())
+    {
+        var auditingHelper = serviceScope.ServiceProvider.GetRequiredService<IAuditingHelper>();
+        var auditingOptions = serviceScope.ServiceProvider
+            .GetRequiredService<IOptions<AbpAuditingOptions>>().Value;
+
+        if (!ShouldIntercept(invocation, auditingOptions, auditingHelper))
+        {
+            await invocation.ProceedAsync();
+            return;
+        }
+
+        var auditingManager = serviceScope.ServiceProvider.GetRequiredService<IAuditingManager>();
+        if (auditingManager.Current != null)
+        {
+            await ProceedByLoggingAsync(invocation, auditingOptions, auditingHelper,
+                auditingManager.Current);
+        }
+        else
+        {
+            var currentUser = serviceScope.ServiceProvider.GetRequiredService<ICurrentUser>();
+            var unitOfWorkManager = serviceScope.ServiceProvider
+                .GetRequiredService<IUnitOfWorkManager>();
+            await ProcessWithNewAuditingScopeAsync(invocation, auditingOptions, currentUser,
+                auditingManager, auditingHelper, unitOfWorkManager);
+        }
+    }
+}
+```
+
+Two paths:
+
+1. **Joiner path** — there is already a `Current` scope. The interceptor adds the
+   `AuditLogActionInfo` to it and proceeds; the outer scope handles the save.
+2. **Owner path** — no scope. `ProcessWithNewAuditingScopeAsync` calls `BeginScope`, proceeds,
+   and on the way out:
+   - calls `unitOfWorkManager.Current.SaveChangesAsync()` so EF Core entity changes have flushed
+     into the audit log before persistence;
+   - calls `saveHandle.SaveAsync()` to push the final `AuditLogInfo` to `IAuditingStore`.
+
+### `ShouldWriteAuditLogAsync`
+
+Final filter before persisting — even an audited call may be dropped:
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/AuditingInterceptor.cs
+foreach (var selector in options.AlwaysLogSelectors)
+    if (await selector(auditLogInfo)) return true;
+
+if (options.AlwaysLogOnException && hasError) return true;
+if (!options.IsEnabledForAnonymousUsers && !currentUser.IsAuthenticated) return false;
+
+if (!options.IsEnabledForGetRequests &&
+    (string.Equals(auditLogInfo.HttpMethod, "Get", StringComparison.OrdinalIgnoreCase) ||
+     string.Equals(auditLogInfo.HttpMethod, "Head", StringComparison.OrdinalIgnoreCase) ||
+     invocation.Method.Name.StartsWith("Get", StringComparison.OrdinalIgnoreCase)))
+    return false;
+
+return true;
+```
+
+### `AuditingInterceptorRegistrar`
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/AuditingInterceptorRegistrar.cs
+public static bool? ShouldAuditTypeByDefaultOrNull(Type type, bool ignoreIntegrationServiceAttribute)
+{
+    if (type.IsDefined(typeof(AuditedAttribute), true)) return true;
+    if (type.IsDefined(typeof(DisableAuditingAttribute), true)) return false;
+    if (typeof(IAuditingEnabled).IsAssignableFrom(type))
+    {
+        if (ignoreIntegrationServiceAttribute ||
+            !IntegrationServiceAttribute.IsDefinedOrInherited(type))
+            return true;
+    }
+    return null;
+}
+```
+
+The `IAuditingEnabled` interface is the conventional opt-in used by ABP base classes like
+`ApplicationService`, which is why **all application services are audited automatically** in a
+default ABP solution.
+
+## Contributors
+
+`AuditLogContributor` is the extension point for enriching the log. The two callbacks run inside
+their own DI scope (`AuditingHelper.ExecutePreContributors`, `AuditingManager.ExecutePostContributors`),
+so contributors can request scoped services without leaking lifetimes:
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/AuditLogContributor.cs
+public abstract class AuditLogContributor
+{
+    public virtual void PreContribute(AuditLogContributionContext context) { }
+    public virtual void PostContribute(AuditLogContributionContext context) { }
+}
+```
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/AuditLogContributionContext.cs
+public class AuditLogContributionContext : IServiceProviderAccessor
+{
+    public IServiceProvider ServiceProvider { get; }
+    public AuditLogInfo AuditInfo { get; }
+    ...
+}
+```
+
+| Hook | When | Typical use |
+| --- | --- | --- |
+| `PreContribute` | Inside `CreateAuditLogInfo`, before the first action runs. | Stamp the HTTP request URL, IP, and headers (the ASP.NET Core integration ships an `AspNetCoreAuditLogContributor`). |
+| `PostContribute` | Inside `BeforeSave`, after the last action ran. | Compute a hash, classify with a rules engine, or drop the entry by clearing `Actions` and `EntityChanges`. |
+
+Register your own by adding to `AbpAuditingOptions.Contributors`:
+
+```csharp
+Configure<AbpAuditingOptions>(options =>
+{
+    options.Contributors.Add(new MyTraceIdContributor());
+    options.AlwaysLogSelectors.Add(log =>
+        Task.FromResult(log.Url?.Contains("/admin/") == true));
+});
+```
+
+## Pluggable sinks — `IAuditingStore` and `IAuditSerializer`
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/IAuditingStore.cs
+public interface IAuditingStore
+{
+    Task SaveAsync(AuditLogInfo auditInfo);
+}
+```
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/IAuditSerializer.cs
+public interface IAuditSerializer
+{
+    string Serialize(object obj);
+}
+```
+
+### `SimpleLogAuditingStore` — the fallback
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/SimpleLogAuditingStore.cs
+[Dependency(TryRegister = true)]
+public class SimpleLogAuditingStore : IAuditingStore, ISingletonDependency
+{
+    public ILogger<SimpleLogAuditingStore> Logger { get; set; }
+    public Task SaveAsync(AuditLogInfo auditInfo)
+    {
+        Logger.LogInformation(auditInfo.ToString());
+        return Task.FromResult(0);
+    }
+}
+```
+
+`[Dependency(TryRegister = true)]` is the important detail — the moment another module (e.g.
+`Volo.Abp.AuditLogging.EntityFrameworkCore`) registers its own `IAuditingStore`, this fallback
+gives way without you having to remove anything.
+
+### `JsonAuditSerializer`
+
+The default `IAuditSerializer` builds a cached `JsonSerializerOptions` that applies the
+`IgnoredTypes` filter and the `[DisableAuditing]` attribute as `ShouldSerialize` predicates:
+
+```csharp framework/src/Volo.Abp.Auditing/Volo/Abp/Auditing/JsonAuditSerializer.cs
+foreach (var property in jsonTypeInfo.Properties)
+{
+    if (Options.IgnoredTypes.Any(t => t.IsAssignableFrom(property.PropertyType)))
+        property.ShouldSerialize = (_, _) => false;
+
+    if (property.AttributeProvider != null &&
+        property.AttributeProvider.GetCustomAttributes(typeof(DisableAuditingAttribute), false).Any())
+        property.ShouldSerialize = (_, _) => false;
+}
+```
+
+This is why marking a property `[DisableAuditing]` is enough to keep PII (passwords, tokens,
+nested DTO fields) out of the persisted `AuditLogActionInfo.Parameters` payload.
+
+## End-to-end example
+
+```csharp
+[Audited]
+public class OrderAppService : ApplicationService, IOrderAppService
+{
+    public async Task<OrderDto> PlaceAsync(PlaceOrderInput input)
+    {
+        // - AuditingInterceptor opens a new IAuditLogScope (HTTP middleware did not)
+        // - CreateAuditLogInfo stamps UserId/TenantId from ICurrentUser/ICurrentTenant
+        // - JsonAuditSerializer serializes `input` into Parameters (sensitive fields
+        //   carrying [DisableAuditing] are stripped)
+        // - The UnitOfWork commits, the EF Core entity-change collector populates
+        //   AuditLogInfo.EntityChanges
+        // - saveHandle.SaveAsync flushes to IAuditingStore
+
+        return await _orders.PlaceAsync(input);
+    }
+}
+```
+
+To opt one method out:
+
+```csharp
+public class PaymentsAppService : ApplicationService
+{
+    [DisableAuditing]                // method-level override
+    public Task<bool> IsHealthyAsync() => Task.FromResult(true);
+}
+```
+
+To manually capture a scope inside a hosted service (no interceptor present):
+
+```csharp
+await using var scope = _serviceProvider.CreateAsyncScope();
+var manager = scope.ServiceProvider.GetRequiredService<IAuditingManager>();
+using var save = manager.BeginScope();
+try
+{
+    await DoWorkAsync();
+}
+finally
+{
+    await save.SaveAsync();
+}
+```
+
+<Tip>
+When troubleshooting "why isn't my call audited?" walk the decision tree in order:
+1. `ShouldIntercept` (interceptor) — is `IsEnabled` on, no `[DisableAuditing]` via
+   `AbpCrossCuttingConcerns.IsApplied`?
+2. `ShouldSaveAudit` (helper) — method public, attribute precedence respected?
+3. `ShouldWriteAuditLogAsync` (interceptor) — not filtered by anonymous-user or GET-request
+   gate, not vetoed by selectors?
+</Tip>

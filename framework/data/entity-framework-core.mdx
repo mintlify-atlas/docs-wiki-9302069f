@@ -1,0 +1,634 @@
+---
+title: "Entity Framework Core"
+sidebarTitle: "EF Core"
+description: "Volo.Abp.EntityFrameworkCore wires DbContext into the ABP unit of work, applies audit fields, soft delete, multi-tenancy filters, entity events, and the distributed event outbox."
+---
+
+`Volo.Abp.EntityFrameworkCore` is the canonical "open the database" integration in ABP. It supplies:
+
+- `AbpDbContext<TDbContext>` — an abstract base that overrides `SaveChangesAsync` to apply audit fields, soft-delete semantics, ABP concepts, and to publish entity events through the current unit of work.
+- `EfCoreRepository<TDbContext, TEntity, TKey>` — a generic repository that satisfies the ABP `IRepository<TEntity, TKey>` contract.
+- A custom `IAsyncQueryProvider` (`AbpEntityQueryProvider`) and `AbpEfCoreNavigationHelper` to make EF Core compose cleanly with ABP's async-local filter state.
+- A distributed event outbox (`DbContextEventOutbox`) and inbox (`DbContextEventInbox`) keyed by `IHasEventOutbox` / `IHasEventInbox` marker interfaces on your `DbContext`.
+- Value converters for soft-delete-aware DateTime normalization, JSON properties, and `ExtraProperties` storage.
+
+Provider-specific packages (`Volo.Abp.EntityFrameworkCore.SqlServer`, `…PostgreSql`, `…MySQL`, etc.) layer on top, mostly via extension methods such as `context.UseSqlServer(...)`.
+
+## File inventory
+
+| Path | Purpose |
+| --- | --- |
+| `AbpEntityFrameworkCoreModule.cs` | Module registration; binds `AbpDbContextOptions`, registers outbox/inbox, ignores outbox event records in distributed entity events. |
+| `AbpDbContext.cs` | The abstract `DbContext` base, ~1000 lines of overrides. |
+| `AbpDbContextOptions.cs` | Per-`DbContext` configuration: `PreConfigure`, `Configure`, `Configure<TDbContext>`, model-creating and convention hooks. |
+| `AbpDbContextOptionsExtension.cs` | EF Core extension that replaces the query provider with `AbpEntityQueryProvider` and registers `AbpCompiledQueryCacheKeyGenerator`. |
+| `AbpEntityQueryProvider.cs` | Threads `AbpEfCoreCurrentDbContext` through compiled query execution. |
+| `EfCoreAsyncQueryableProvider.cs` | Wraps `IQueryable` async LINQ extensions so generic repositories can call them without a hard reference to EF Core. |
+| `EfCoreDatabaseProvider.cs` | Enum: `SqlServer`, `MySql`, `Oracle`, `PostgreSql`, `Sqlite`, `InMemory`, `Cosmos`, `Firebird`. |
+| `Domain/Repositories/EntityFrameworkCore/EfCoreRepository.cs` | The repository implementation (500 lines). |
+| `Domain/Repositories/EntityFrameworkCore/IEfCoreRepository.cs` | Repository contract with `GetDbContextAsync()` / `GetDbSetAsync()`. |
+| `Domain/Repositories/EntityFrameworkCore/IEfCoreBulkOperationProvider.cs` | Plug-point used by EF Core extension packages (e.g. EFCore.BulkExtensions) to override `InsertManyAsync`/`UpdateManyAsync`/`DeleteManyAsync`. |
+| `ChangeTrackers/AbpEfCoreNavigationHelper.cs` + `AbpEntityEntry.cs` | Tracks navigation modifications between `Tracked`, `StateChanged`, and `SaveChanges`. |
+| `EntityHistory/EntityHistoryHelper.cs`, `IEntityHistoryHelper.cs`, `NullEntityHistoryHelper.cs` | Maps EF Core change tracking to ABP audit-log entity changes. |
+| `GlobalFilters/AbpCompiledQueryCacheKeyGenerator.cs` | Adds `IDataFilter`/`ICurrentTenant` state to the EF Core compiled-query cache key so the same query with different filter states does not collide. |
+| `GlobalFilters/AbpEfCoreCurrentDbContext.cs`, `IAbpEfCoreDbFunctionContext.cs`, `AbpEfCoreDataFilterDbFunctionMethods.cs`, `AbpEfCoreGlobalFilterOptions.cs` | "User-defined function" alternative to query filters, enabled by SQL Server / PostgreSQL / MySQL / Oracle / Sqlite provider modules. |
+| `DistributedEvents/DbContextEventInbox.cs`, `DbContextEventOutbox.cs`, `IncomingEventRecord.cs`, `OutgoingEventRecord.cs`, `IHasEventInbox.cs`, `IHasEventOutbox.cs`, `EventInboxDbContextModelBuilderExtensions.cs`, `EventOutboxDbContextModelBuilderExtensions.cs`, `EfCoreInboxConfigExtensions.cs`, `EfCoreOutboxConfigExtensions.cs` | Distributed event outbox/inbox implementation. |
+| `ValueConverters/AbpDateTimeValueConverter.cs` | Normalises DateTime values through `IClock` on read and write. |
+| `ValueConverters/AbpJsonValueConverter.cs` | Serialises any property to a JSON string. |
+| `ValueConverters/ExtraPropertiesValueConverter.cs` | Serialises `IHasExtraProperties.ExtraProperties` to JSON. |
+| `Modeling/AbpEntityTypeBuilderExtensions.cs`, `NamedEntityConfigurer.cs`, `AbpModelBuilderConfigurationOptions.cs`, `AbpModelBuilderObjectExtensions.cs` | `ConfigureByConvention()` etc. used inside `OnModelCreating`. |
+| `Migrations/EfCoreDatabaseMigrationEventHandlerBase.cs`, `EfCoreRuntimeDatabaseMigratorBase.cs` | Listens to `ApplyDatabaseMigrationsEto` and runs `Database.MigrateAsync()`. |
+| `Design/...` | Design-time `DbContext` factories used by `dotnet ef` tools. |
+| `DependencyInjection/...` | `AbpDbContextRegistrationOptionsBuilder`, the conventional repository registrar, etc. |
+
+## `AbpEntityFrameworkCoreModule`
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpEntityFrameworkCoreModule.cs
+[DependsOn(typeof(AbpDddDomainModule))]
+public class AbpEntityFrameworkCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpDbContextOptions>(options =>
+        {
+            options.PreConfigure(abpCtx =>
+            {
+                abpCtx.DbContextOptions
+                    .ConfigureWarnings(warnings =>
+                    {
+                        warnings.Ignore(CoreEventId.LazyLoadOnDisposedContextWarning);
+                    });
+            });
+        });
+
+        context.Services.TryAddTransient(typeof(IDbContextProvider<>),
+            typeof(UnitOfWorkDbContextProvider<>));
+        context.Services.AddTransient(typeof(IDbContextEventOutbox<>),
+            typeof(DbContextEventOutbox<>));
+        context.Services.AddTransient(typeof(IDbContextEventInbox<>),
+            typeof(DbContextEventInbox<>));
+
+        Configure<AbpDistributedEntityEventOptions>(options =>
+        {
+            options.IgnoredEventSelectors.Add<OutgoingEventRecord>();
+            options.IgnoredEventSelectors.Add<IncomingEventRecord>();
+        });
+    }
+}
+```
+
+Three things worth noting:
+
+1. `IDbContextProvider<TDbContext>` is implemented by `UnitOfWorkDbContextProvider<TDbContext>` — that's how the `EfCoreRepository` always returns the same `DbContext` instance during the lifetime of the current UoW.
+2. The outbox/inbox bindings are open generic — any `DbContext` that implements `IHasEventOutbox`/`IHasEventInbox` automatically gets a working implementation.
+3. The two distributed entity event ignores prevent infinite recursion: a write to `OutgoingEventRecord` should *not* itself produce another distributed event.
+
+## `AbpDbContext<TDbContext>`
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpDbContext.cs (excerpt)
+public abstract class AbpDbContext<TDbContext>
+    : DbContext, IAbpEfCoreDbContext, IAbpEfCoreDbFunctionContext, ITransientDependency
+    where TDbContext : DbContext
+{
+    public IAbpLazyServiceProvider LazyServiceProvider { get; set; } = default!;
+
+    protected virtual Guid? CurrentTenantId => CurrentTenant?.Id;
+    protected virtual bool IsMultiTenantFilterEnabled => DataFilter?.IsEnabled<IMultiTenant>() ?? false;
+    protected virtual bool IsSoftDeleteFilterEnabled => DataFilter?.IsEnabled<ISoftDelete>() ?? false;
+
+    public ICurrentTenant CurrentTenant => LazyServiceProvider.LazyGetRequiredService<ICurrentTenant>();
+    public IDataFilter DataFilter => LazyServiceProvider.LazyGetRequiredService<IDataFilter>();
+    public IGuidGenerator GuidGenerator => LazyServiceProvider.LazyGetService<IGuidGenerator>(SimpleGuidGenerator.Instance);
+    public IAuditPropertySetter AuditPropertySetter => LazyServiceProvider.LazyGetRequiredService<IAuditPropertySetter>();
+    public IUnitOfWorkManager UnitOfWorkManager => LazyServiceProvider.LazyGetRequiredService<IUnitOfWorkManager>();
+    public IClock Clock => LazyServiceProvider.LazyGetRequiredService<IClock>();
+    public IDistributedEventBus DistributedEventBus => LazyServiceProvider.LazyGetRequiredService<IDistributedEventBus>();
+    public ILocalEventBus LocalEventBus => LazyServiceProvider.LazyGetRequiredService<ILocalEventBus>();
+    public AbpEfCoreNavigationHelper AbpEfCoreNavigationHelper => LazyServiceProvider.LazyGetRequiredService<AbpEfCoreNavigationHelper>();
+    // ...
+}
+```
+
+`LazyServiceProvider` is property-injected by ABP after `DbContext` is resolved. All collaborators are pulled lazily so design-time `dotnet ef` tools — which never set `LazyServiceProvider` — can still build the model.
+
+### Detecting the provider
+
+`OnModelCreating` automatically tags the model with the matching `EfCoreDatabaseProvider` so global-filter helpers can branch on it without inspecting the connection string:
+
+```csharp
+protected virtual EfCoreDatabaseProvider? GetDatabaseProviderOrNull(ModelBuilder modelBuilder)
+{
+    switch (Database.ProviderName)
+    {
+        case "Microsoft.EntityFrameworkCore.SqlServer": return EfCoreDatabaseProvider.SqlServer;
+        case "Npgsql.EntityFrameworkCore.PostgreSQL":   return EfCoreDatabaseProvider.PostgreSql;
+        case "Pomelo.EntityFrameworkCore.MySql":
+        case "MySql.Data.MySqlClient":                  return EfCoreDatabaseProvider.MySql;
+        case "Oracle.EntityFrameworkCore":
+        case "Devart.Data.Oracle.Entity.EFCore":        return EfCoreDatabaseProvider.Oracle;
+        case "Microsoft.EntityFrameworkCore.Sqlite":    return EfCoreDatabaseProvider.Sqlite;
+        case "Microsoft.EntityFrameworkCore.InMemory":  return EfCoreDatabaseProvider.InMemory;
+        case "FirebirdSql.EntityFrameworkCore.Firebird":return EfCoreDatabaseProvider.Firebird;
+        case "Microsoft.EntityFrameworkCore.Cosmos":    return EfCoreDatabaseProvider.Cosmos;
+        default: return null;
+    }
+}
+```
+
+### `SaveChangesAsync` pipeline
+
+The override is where almost every ABP concept lights up. The steps, in order:
+
+1. **`PublishEventsForChangedEntityOnSaveChangeAsync`** — uses `AbpEfCoreNavigationHelper` to detect entities whose navigations changed; queues entity-updated/deleted events.
+2. **Capture audit-log change list** — if an `IAuditingManager` is active, `EntityHistoryHelper.CreateChangeList(ChangeTracker.Entries())` captures the before-state.
+3. **`HandlePropertiesBeforeSave`** — runs `ApplyAbpConceptsForAddedEntity` / `ApplyAbpConceptsForModifiedEntity` / `ApplyAbpConceptsForDeletedEntity`:
+   - generates a GUID id when the entity has none (`IGuidGenerator`),
+   - sets `IMultiTenant.TenantId` from `CurrentTenant`,
+   - sets audit fields (`CreationTime`, `CreatorId`, `LastModificationTime`, `LastModifierId`, `DeletionTime`, `DeleterId`) via `AuditPropertySetter`,
+   - turns hard-deletes of `ISoftDelete` entities into modified+`IsDeleted = true`,
+   - regenerates `IHasConcurrencyStamp.ConcurrencyStamp`.
+4. **`CreateEventReport`** — gathers buffered domain events from aggregate roots into an `EntityEventReport`.
+5. **`base.SaveChangesAsync(...)`** — actually executes SQL.
+6. **`PublishEntityEvents(eventReport)`** — pushes local and distributed events onto the current UoW.
+7. **Append the entity-change list to the audit log**.
+8. On `DbUpdateConcurrencyException` it logs each conflicting entry and rethrows `AbpDbConcurrencyException` (a friendlier exception type from `Volo.Abp.Data`).
+
+```csharp
+public async override Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken ct = default)
+{
+    try
+    {
+        await PublishEventsForChangedEntityOnSaveChangeAsync();
+
+        var auditLog = AuditingManager?.Current?.Log;
+        List<EntityChangeInfo>? entityChangeList = null;
+        if (auditLog != null)
+        {
+            EntityHistoryHelper.InitializeNavigationHelper(AbpEfCoreNavigationHelper);
+            entityChangeList = EntityHistoryHelper.CreateChangeList(ChangeTracker.Entries().ToList());
+        }
+
+        HandlePropertiesBeforeSave();
+        var eventReport = CreateEventReport();
+
+        var result = await base.SaveChangesAsync(acceptAllChangesOnSuccess, ct);
+
+        PublishEntityEvents(eventReport);
+
+        if (entityChangeList != null)
+        {
+            EntityHistoryHelper.UpdateChangeList(entityChangeList);
+            auditLog!.EntityChanges.AddRange(entityChangeList);
+        }
+        return result;
+    }
+    catch (DbUpdateConcurrencyException ex)
+    {
+        // log entries...
+        throw new AbpDbConcurrencyException(ex.Message, ex);
+    }
+    finally
+    {
+        ChangeTracker.AutoDetectChangesEnabled = true;
+        AbpEfCoreNavigationHelper.ResetChangedFlags();
+        if (UnitOfWorkManager.Current != null)
+        {
+            UnitOfWorkManager.Current.OnCompleted(() =>
+            {
+                AbpEfCoreNavigationHelper.Clear();
+                return Task.CompletedTask;
+            });
+        }
+        else AbpEfCoreNavigationHelper.Clear();
+    }
+}
+```
+
+`PublishEntityEvents` pushes events onto the current UoW so they fire only after the entire UoW commits:
+
+```csharp
+protected virtual void PublishEntityEvents(EntityEventReport changeReport)
+{
+    foreach (var localEvent in changeReport.DomainEvents)
+        UnitOfWorkManager.Current?.AddOrReplaceLocalEvent(
+            new UnitOfWorkEventRecord(localEvent.EventData.GetType(),
+                localEvent.EventData, localEvent.EventOrder));
+
+    foreach (var distributedEvent in changeReport.DistributedEvents)
+        UnitOfWorkManager.Current?.AddOrReplaceDistributedEvent(
+            new UnitOfWorkEventRecord(distributedEvent.EventData.GetType(),
+                distributedEvent.EventData, distributedEvent.EventOrder));
+}
+```
+
+### `Initialize`
+
+When the UoW resolves the `DbContext` it calls `Initialize(AbpEfCoreDbContextInitializationContext)`. This is where ABP wires the change tracker, applies the per-UoW command timeout, and disables EF Core's auto-transaction behaviour for tests:
+
+```csharp
+public virtual void Initialize(AbpEfCoreDbContextInitializationContext ctx)
+{
+    if (ctx.UnitOfWork.Options.Timeout.HasValue
+        && Database.IsRelational()
+        && !Database.GetCommandTimeout().HasValue)
+    {
+        Database.SetCommandTimeout(TimeSpan.FromMilliseconds(ctx.UnitOfWork.Options.Timeout.Value));
+    }
+
+    ChangeTracker.CascadeDeleteTiming = CascadeTiming.OnSaveChanges;
+    ChangeTracker.Tracked += ChangeTracker_Tracked;
+    ChangeTracker.StateChanged += ChangeTracker_StateChanged;
+
+    if (UnitOfWorkManager is AlwaysDisableTransactionsUnitOfWorkManager)
+        Database.AutoTransactionBehavior = AutoTransactionBehavior.Never;
+}
+```
+
+### Tracking hooks
+
+`ChangeTracker_Tracked` does three things every time an entity enters the tracker:
+
+```csharp
+protected virtual void ChangeTracker_Tracked(object? sender, EntityTrackedEventArgs e)
+{
+    AbpEfCoreNavigationHelper.ChangeTracker_Tracked(sender, e);  // record navigation snapshot
+    FillExtraPropertiesForTrackedEntities(e);                    // backfill IHasExtraProperties
+    PublishEventsForTrackedEntity(e.Entry);                      // emit EntityCreated event when inserted
+}
+```
+
+`FillExtraPropertiesForTrackedEntities` runs only for entries loaded from a query (`e.FromQuery`). It reads `ObjectExtensionManager` and copies any extra-property values into the entity's `ExtraProperties` bag — that's how the property extension system survives round-trips through EF Core.
+
+## `AbpDbContextOptions`
+
+`AbpDbContextOptions` is the bridge between the ABP module system and EF Core's `DbContextOptionsBuilder`. Modules register a "configure" delegate; the runtime invokes it inside `UnitOfWorkDbContextProvider` after resolving the connection string.
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpDbContextOptions.cs
+public class AbpDbContextOptions
+{
+    public void PreConfigure(Action<AbpDbContextConfigurationContext> action) { /*...*/ }
+    public void Configure(Action<AbpDbContextConfigurationContext> action) { /*...*/ }
+    public void Configure<TDbContext>(Action<AbpDbContextConfigurationContext<TDbContext>> action)
+        where TDbContext : AbpDbContext<TDbContext> { /*...*/ }
+
+    public void ConfigureDefaultOnModelCreating(
+        Action<DbContext, ModelBuilder> action, bool overrideExisting = false) { /*...*/ }
+
+    public void ConfigureOnModelCreating<TDbContext>(
+        Action<TDbContext, ModelBuilder> action)
+        where TDbContext : AbpDbContext<TDbContext> { /*...*/ }
+
+    public void ConfigureDefaultOnConfiguring(
+        Action<DbContext, DbContextOptionsBuilder> action, bool overrideExisting = false) { /*...*/ }
+
+    public void ConfigureConventions<TDbContext>(
+        Action<TDbContext, ModelConfigurationBuilder> action)
+        where TDbContext : AbpDbContext<TDbContext> { /*...*/ }
+}
+```
+
+Typical host configuration:
+
+```csharp
+Configure<AbpDbContextOptions>(options =>
+{
+    options.UseSqlServer();                          // global default
+    options.Configure<MyAppDbContext>(ctx =>
+    {
+        ctx.UseSqlServer(b => b.MigrationsAssembly("MyApp.MigrationsAssembly"));
+    });
+});
+```
+
+## `AbpDbContextOptionsExtension`
+
+Every `DbContextOptionsBuilder` ABP creates carries an `AbpDbContextOptionsExtension`. It tweaks EF Core's internal service provider:
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpDbContextOptionsExtension.cs
+public void ApplyServices(IServiceCollection services)
+{
+    // Replace EF Core's compiled-query cache key generator
+    var serviceDescriptor = services.FirstOrDefault(
+        x => x.ServiceType == typeof(ICompiledQueryCacheKeyGenerator));
+    if (serviceDescriptor?.ImplementationType != null)
+    {
+        services.Remove(serviceDescriptor);
+        services.AddScoped(serviceDescriptor.ImplementationType);
+        services.Add(ServiceDescriptor.Scoped<ICompiledQueryCacheKeyGenerator>(provider =>
+            ActivatorUtilities.CreateInstance<AbpCompiledQueryCacheKeyGenerator>(
+                provider,
+                provider.GetRequiredService(serviceDescriptor.ImplementationType)
+                        .As<ICompiledQueryCacheKeyGenerator>())));
+    }
+
+    // Replace IAsyncQueryProvider with AbpEntityQueryProvider
+    services.Replace(ServiceDescriptor.Scoped<IAsyncQueryProvider, AbpEntityQueryProvider>());
+    services.AddSingleton(typeof(AbpEfCoreCurrentDbContext));
+}
+```
+
+Two outcomes:
+
+- The compiled query cache key now includes `IDataFilter`/`ICurrentTenant` state (so toggling a filter does not return a stale plan).
+- Every `IQueryable` execution flows through `AbpEntityQueryProvider`, which pushes the current `IAbpEfCoreDbFunctionContext` onto an `AsyncLocal` (`AbpEfCoreCurrentDbContext`). User-defined DB functions can then read the filter state.
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpEntityQueryProvider.cs
+public override TResult Execute<TResult>(Expression expression)
+{
+    using (AbpEfCoreCurrentDbContext.Use(CurrentDbContext.Context as IAbpEfCoreDbFunctionContext))
+        return base.Execute<TResult>(expression);
+}
+```
+
+## `EfCoreRepository`
+
+```csharp Domain/Repositories/EntityFrameworkCore/IEfCoreRepository.cs
+public interface IEfCoreRepository<TEntity> : IRepository<TEntity>
+    where TEntity : class, IEntity
+{
+    [Obsolete("Use GetDbContextAsync() method.")] DbContext DbContext { get; }
+    [Obsolete("Use GetDbSetAsync() method.")] DbSet<TEntity> DbSet { get; }
+    Task<DbContext> GetDbContextAsync();
+    Task<DbSet<TEntity>> GetDbSetAsync();
+}
+
+public interface IEfCoreRepository<TEntity, TKey>
+    : IEfCoreRepository<TEntity>, IRepository<TEntity, TKey>
+    where TEntity : class, IEntity<TKey> { }
+```
+
+`EfCoreRepository<TDbContext, TEntity, TKey>` extends `RepositoryBase<TEntity, TKey>` and adds EF Core specifics. Some highlights from the source:
+
+```csharp Domain/Repositories/EntityFrameworkCore/EfCoreRepository.cs (excerpts)
+protected virtual Task<TDbContext> GetDbContextAsync()
+{
+    if (!EntityHelper.IsMultiTenant<TEntity>())
+    {
+        using (CurrentTenant.Change(null))
+            return _dbContextProvider.GetDbContextAsync();
+    }
+    return _dbContextProvider.GetDbContextAsync();
+}
+
+protected async Task<IDbConnection> GetDbConnectionAsync()
+{
+    return (await GetDbContextAsync()).Database.GetDbConnection();
+}
+```
+
+Bulk operations delegate to an optional `IEfCoreBulkOperationProvider` so add-on packages can hook custom strategies (e.g. EFCore.BulkExtensions):
+
+```csharp Domain/Repositories/EntityFrameworkCore/IEfCoreBulkOperationProvider.cs
+public interface IEfCoreBulkOperationProvider
+{
+    Task InsertManyAsync<TDbContext, TEntity>(IEfCoreRepository<TEntity> repository,
+        IEnumerable<TEntity> entities, bool autoSave, CancellationToken cancellationToken)
+        where TDbContext : IEfCoreDbContext where TEntity : class, IEntity;
+
+    Task UpdateManyAsync<TDbContext, TEntity>(IEfCoreRepository<TEntity> repository,
+        IEnumerable<TEntity> entities, bool autoSave, CancellationToken cancellationToken)
+        where TDbContext : IEfCoreDbContext where TEntity : class, IEntity;
+
+    Task DeleteManyAsync<TDbContext, TEntity>(IEfCoreRepository<TEntity> repository,
+        IEnumerable<TEntity> entities, bool autoSave, CancellationToken cancellationToken)
+        where TDbContext : IEfCoreDbContext where TEntity : class, IEntity;
+}
+```
+
+### LINQ method support
+
+Because `EfCoreRepository` returns an `IQueryable<TEntity>`, every LINQ extension Entity Framework Core supports is available out of the box:
+
+| Method | EF Core async overload exposed by `EfCoreAsyncQueryableProvider` |
+| --- | --- |
+| `Where`, `Select`, `OrderBy`, `GroupBy`, `Join` | Synchronous LINQ |
+| `ToListAsync`, `ToArrayAsync`, `ToDictionaryAsync` | ✅ |
+| `FirstOrDefaultAsync`, `SingleOrDefaultAsync` | ✅ |
+| `AnyAsync`, `AllAsync`, `CountAsync`, `LongCountAsync` | ✅ |
+| `SumAsync`, `AverageAsync`, `MinAsync`, `MaxAsync` | ✅ |
+| `ContainsAsync` | ✅ |
+| `Include`, `ThenInclude` (via `WithDetailsAsync`) | ✅ |
+| `AsNoTracking`, `AsTracking` | ✅ |
+| `ExecuteUpdateAsync`, `ExecuteDeleteAsync` (EF Core 7+) | ✅ |
+
+`EfCoreAsyncQueryableProvider` is the bridge: it implements the same async LINQ methods on the abstract `IAsyncQueryableProvider` so generic repositories can stay provider-agnostic.
+
+## `AbpEfCoreNavigationHelper`
+
+The navigation helper closes a long-standing EF Core gap: `EntityState.Unchanged` entries can still have *navigation* changes (e.g. clearing a collection). ABP needs to know about those to emit `EntityUpdatedEvent`. The helper subscribes to `Tracked`/`StateChanged` and snapshots navigation values, then reports them at `SaveChanges` time.
+
+`PublishEventsForChangedEntityOnSaveChangeAsync` inside `AbpDbContext` consults it:
+
+```csharp
+foreach (var entityEntry in AbpEfCoreNavigationHelper.GetChangedEntityEntries())
+{
+    if (EntityChangeOptions.Value.PublishEntityUpdatedEventWhenNavigationChanges) { /* ... */ }
+}
+```
+
+`EntityChangeOptions` lets you opt out for noisy entity types via `IgnoredNavigationEntitySelectors` and `IgnoredUpdateAggregateRootSelectors`.
+
+## Value converters
+
+```csharp ValueConverters/AbpDateTimeValueConverter.cs
+public class AbpDateTimeValueConverter : ValueConverter<DateTime, DateTime>
+{
+    public AbpDateTimeValueConverter(IClock clock, ConverterMappingHints? hints = null)
+        : base(x => clock.Normalize(x), x => clock.Normalize(x), hints) { }
+}
+
+public class AbpNullableDateTimeValueConverter : ValueConverter<DateTime?, DateTime?>
+{
+    public AbpNullableDateTimeValueConverter(IClock clock, ConverterMappingHints? hints = null)
+        : base(x => x.HasValue ? clock.Normalize(x.Value) : x,
+               x => x.HasValue ? clock.Normalize(x.Value) : x, hints) { }
+}
+```
+
+Configure your `Clock` (Local vs UTC) once and every DateTime column round-trips correctly without manual `DateTime.SpecifyKind`.
+
+```csharp ValueConverters/AbpJsonValueConverter.cs
+public class AbpJsonValueConverter<TPropertyType> : ValueConverter<TPropertyType, string>
+{
+    public AbpJsonValueConverter()
+        : base(d => SerializeObject(d), s => DeserializeObject(s)) { }
+
+    private static string SerializeObject(TPropertyType d) => JsonSerializer.Serialize(d, SerializeOptions);
+    private static TPropertyType DeserializeObject(string s) => JsonSerializer.Deserialize<TPropertyType>(s, DeserializeOptions)!;
+}
+```
+
+`ExtraPropertiesValueConverter` is what makes `IHasExtraProperties.ExtraProperties` survive a database round-trip — entries are serialised to a single JSON column.
+
+## Global query filters
+
+`AbpDbContext.ConfigureBaseProperties` calls into `ShouldFilterEntity<TEntity>` and `CreateFilterExpression<TEntity>` to install global query filters for `ISoftDelete` (when `IsSoftDeleteFilterEnabled`) and `IMultiTenant` (when `IsMultiTenantFilterEnabled`). The filter reads the *live* async-local state via `DataFilter` so toggling the filter at runtime works without rebuilding the model.
+
+Two strategies coexist:
+
+- **Expression-tree filter** (default for InMemory, Sqlite when `UseDbFunction = false`): the filter expression directly references `DataFilter.IsEnabled<ISoftDelete>()`.
+- **DB-function filter** (enabled by SqlServer/PostgreSql/MySQL/Oracle/Sqlite modules): the filter calls `AbpEfCoreDataFilterDbFunctionMethods.SoftDeleteFilter(...)`, a stub function mapped to SQL via `HasDbFunction`. Because the function is parameterised, EF Core can cache a single compiled plan and bind the runtime filter state per execution.
+
+```csharp GlobalFilters/AbpEfCoreDataFilterDbFunctionMethods.cs
+public static class AbpEfCoreDataFilterDbFunctionMethods
+{
+    public static bool SoftDeleteFilter(bool isDeleted, bool boolParam)
+        => throw new NotSupportedException(NotSupportedExceptionMessage);
+
+    public static bool MultiTenantFilter(Guid? tenantId, Guid? currentTenantId, bool boolParam)
+        => throw new NotSupportedException(NotSupportedExceptionMessage);
+}
+```
+
+The compiled-query cache is keyed by current filter state so the same `IQueryable` does not collide between "filter on" and "filter off" callers:
+
+```csharp GlobalFilters/AbpCompiledQueryCacheKeyGenerator.cs (excerpt)
+public object GenerateCacheKey(Expression query, bool async)
+{
+    var cacheKey = InnerCacheKeyGenerator.GenerateCacheKey(query, async);
+    if (AbpEfCoreCurrentDbContext.Context == null) return cacheKey;
+    return new AbpCompiledQueryCacheKey(cacheKey,
+        AbpEfCoreCurrentDbContext.Context.GetCompiledQueryCacheKey());
+}
+```
+
+`IAbpEfCoreDbFunctionContext.GetCompiledQueryCacheKey()` (implemented by `AbpDbContext`) returns a short string such as `"SD:1;MT:1;TenantId:..."`.
+
+`AbpEfCoreGlobalFilterOptions.UseDbFunction` is the master switch. Every relational provider module flips it on in `ConfigureServices`:
+
+```csharp
+Configure<AbpEfCoreGlobalFilterOptions>(options =>
+{
+    options.UseDbFunction = true;
+});
+```
+
+## Distributed events: outbox / inbox
+
+Two `DbContext` marker interfaces declare participation:
+
+```csharp DistributedEvents/IHasEventOutbox.cs
+public interface IHasEventOutbox : IEfCoreDbContext
+{
+    DbSet<OutgoingEventRecord> OutgoingEvents { get; set; }
+}
+```
+
+```csharp DistributedEvents/IHasEventInbox.cs
+public interface IHasEventInbox : IEfCoreDbContext
+{
+    DbSet<IncomingEventRecord> IncomingEvents { get; set; }
+}
+```
+
+Call `modelBuilder.ConfigureEventOutbox()` / `ConfigureEventInbox()` in `OnModelCreating` to map the tables.
+
+`DbContextEventOutbox<TDbContext>` implements ABP's `IEventOutbox`:
+
+- `EnqueueAsync(IncomingEventInfo)` inserts an `OutgoingEventRecord`.
+- `GetWaitingEventsAsync(maxCount)` reads the oldest unprocessed records.
+- `MarkAsProcessedAsync(id)` flips the processed flag.
+- `DeleteOldEventsAsync()` removes the tail.
+
+`DbContextEventInbox<TDbContext>` is the symmetric "is this event already processed?" check on the consumer side, gating idempotency.
+
+Registration is opt-in via the standard distributed event configurator:
+
+```csharp
+context.Services.AddDistributedEventBus(...);
+Configure<AbpDistributedEventBusOptions>(options =>
+{
+    options.Outboxes.Configure(config =>
+    {
+        config.UseDbContext<MyAppDbContext>();
+    });
+    options.Inboxes.Configure(config =>
+    {
+        config.UseDbContext<MyAppDbContext>();
+    });
+});
+```
+
+The two `UseDbContext` extensions are tiny:
+
+```csharp DistributedEvents/EfCoreOutboxConfigExtensions.cs
+public static void UseDbContext<TDbContext>(this OutboxConfig outboxConfig)
+    where TDbContext : IHasEventOutbox
+{
+    outboxConfig.ImplementationType = typeof(IDbContextEventOutbox<TDbContext>);
+    outboxConfig.DatabaseName = ConnectionStringNameAttribute.GetConnStringName<TDbContext>();
+}
+```
+
+<Note>Because `DatabaseName` is the connection-string name, the outbox automatically lives in the same database as the producing entity — that's how ABP guarantees the entity write and the event row commit together.</Note>
+
+## Migration events
+
+`EfCoreDatabaseMigrationEventHandlerBase<TDbContext>` is the canonical handler for `ApplyDatabaseMigrationsEto`. Tenant management or any other module publishes the event; the handler resolves the right tenant connection string, runs `Database.MigrateAsync()`, then publishes `AppliedDatabaseMigrationsEto`.
+
+`EfCoreRuntimeDatabaseMigratorBase<TDbContext>` is the helper used by web hosts that want to migrate on first request via the standard runtime migration model.
+
+## Repository interfaces
+
+A typical module exposes both flavours:
+
+```csharp
+public interface IBookRepository : IRepository<Book, Guid>
+{
+    Task<List<Book>> GetByCategoryAsync(string category);
+}
+
+public interface IBookEfCoreRepository : IEfCoreRepository<Book, Guid>
+{
+    Task<List<Book>> GetByCategoryAsync(string category);
+}
+```
+
+| Interface | Lives in | Use it when |
+| --- | --- | --- |
+| `IRepository<TEntity, TKey>` | `Volo.Abp.Ddd.Domain` | Domain/Application code that should stay provider-agnostic. |
+| `IEfCoreRepository<TEntity, TKey>` | `Volo.Abp.EntityFrameworkCore` | EF Core-specific extensions; gives access to `GetDbContextAsync()` and `GetDbSetAsync()`. |
+
+The infrastructure layer implements both with one repository class:
+
+```csharp
+public class BookRepository
+    : EfCoreRepository<MyAppDbContext, Book, Guid>, IBookRepository, IBookEfCoreRepository
+{
+    public BookRepository(IDbContextProvider<MyAppDbContext> provider) : base(provider) { }
+}
+```
+
+## Diagram
+
+```mermaid
+flowchart TB
+    subgraph DI[DI container]
+        Module[AbpEntityFrameworkCoreModule]
+        Options[AbpDbContextOptions]
+        Resolver[IConnectionStringResolver]
+        Provider[UnitOfWorkDbContextProvider]
+    end
+    Module --> Options
+    Module --> Provider
+    Provider --> Resolver
+    Provider --> UoW[UnitOfWorkManager.Current]
+    UoW -->|GetOrAddDatabaseApi| DbApi[EfCoreDatabaseApi]
+    UoW -->|GetOrAddTransactionApi| TxApi[EfCoreTransactionApi]
+    Provider -->|Initialize| Ctx[AbpDbContext]
+    Ctx -->|ChangeTracker.Tracked| Nav[AbpEfCoreNavigationHelper]
+    Ctx -->|OnModelCreating| Filters[Global query filters\nISoftDelete / IMultiTenant]
+    Ctx -->|SaveChangesAsync| Events[PublishEntityEvents]
+    Events --> UoW
+    UoW -->|CompleteAsync| Publisher[IUnitOfWorkEventPublisher]
+    Ctx --> Outbox[OutgoingEventRecord]
+    Outbox --> DistEvents[DbContextEventOutbox]
+    Repo[EfCoreRepository] --> Provider
+    Repo -->|GetDbSetAsync| Ctx
+```
+
+## Related pages
+
+- [Data Module](/framework/data/data-module) — connection strings, filters, seeding.
+- [Unit of Work](/framework/data/unit-of-work) — the transactional pipeline `AbpDbContext.SaveChangesAsync` plugs into.
+- [SQL Server](/framework/data/efcore-sqlserver), [PostgreSQL](/framework/data/efcore-postgresql), [MySQL](/framework/data/efcore-mysql), [MySQL.Pomelo](/framework/data/efcore-mysql-pomelo), [Oracle](/framework/data/efcore-oracle), [Oracle.Devart](/framework/data/efcore-oracle-devart), [SQLite](/framework/data/efcore-sqlite) — provider-specific extension packages.

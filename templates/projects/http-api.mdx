@@ -1,0 +1,235 @@
+---
+title: "HttpApi Project"
+description: "The HttpApi project hosts MVC controllers — both abstract base controllers and any explicit ones — and exposes the application services as HTTP endpoints through ABP's auto controller infrastructure."
+seoTitle: "ABP HttpApi Project — Controllers, Auto API, Localization"
+seoDescription: "Anatomy of MyCompanyName.MyProjectName.HttpApi: csproj references, MyProjectNameHttpApiModule, MyProjectNameController base class, AbpUiResource localization, and how conventional controllers expose application services."
+---
+
+## Purpose
+
+`MyCompanyName.MyProjectName.HttpApi` is the **MVC surface** of your application. Two kinds of code live here:
+
+1. **An abstract base controller (`MyProjectNameController`)** that every explicit controller inherits from — primarily to set `LocalizationResource = typeof(MyProjectNameResource)` once.
+2. **Optional explicit controllers** for endpoints you don't want to expose via the auto‑controller infrastructure (think custom file uploads, OAuth callbacks, webhook receivers).
+
+For the majority of your application services you don't write controllers at all — the host module enables ABP's auto‑controller convention (`ConventionalControllers.Create(...)`) which turns every `IApplicationService` interface in the `Application` assembly into a REST endpoint at runtime.
+
+<Info>
+This project does **not** reference `Application` or any persistence layer. It is intentionally light so that the `HttpApi.Client` project can reference it (or only `Application.Contracts`) without dragging in domain code.
+</Info>
+
+## Project file layout
+
+| Path                                            | Purpose                                                                  |
+| ----------------------------------------------- | ------------------------------------------------------------------------ |
+| `MyProjectNameHttpApiModule.cs`                 | ABP module — depends on every `*.HttpApi` module + localization wiring.  |
+| `Controllers/MyProjectNameController.cs`        | Abstract base controller; sets localization resource.                    |
+| `Models/Test/TestModel.cs`                      | Sample DTO used by templating / smoke tests.                             |
+
+## csproj — package references
+
+```xml MyCompanyName.MyProjectName.HttpApi.csproj
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Application.Contracts\MyCompanyName.MyProjectName.Application.Contracts.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Volo.Abp.Account.HttpApi" />
+    <PackageReference Include="Volo.Abp.Identity.HttpApi" />
+    <PackageReference Include="Volo.Abp.PermissionManagement.HttpApi" />
+    <PackageReference Include="Volo.Abp.TenantManagement.HttpApi" />
+    <PackageReference Include="Volo.Abp.FeatureManagement.HttpApi" />
+    <PackageReference Include="Volo.Abp.SettingManagement.HttpApi" />
+  </ItemGroup>
+
+</Project>
+```
+
+| Reference                                       | What it brings                                                          |
+| ----------------------------------------------- | ----------------------------------------------------------------------- |
+| `MyProjectName.Application.Contracts`           | The service interfaces and DTOs that controllers expose / clients call. |
+| `Volo.Abp.Account.HttpApi`                      | `AccountController` for register / send‑password‑reset endpoints.       |
+| `Volo.Abp.Identity.HttpApi`                     | Users, roles, claim types endpoints.                                    |
+| `Volo.Abp.PermissionManagement.HttpApi`         | `GET/PUT /api/permission-management/permissions` endpoints.             |
+| `Volo.Abp.TenantManagement.HttpApi`             | Tenant CRUD endpoints.                                                  |
+| `Volo.Abp.FeatureManagement.HttpApi`            | Feature management endpoints.                                           |
+| `Volo.Abp.SettingManagement.HttpApi`            | Email / timezone / global settings endpoints.                           |
+
+The project does **not** reference `Microsoft.AspNetCore.App` directly — it's brought in transitively from `Volo.Abp.AspNetCore.Mvc` (a dependency of `Volo.Abp.Account.HttpApi`).
+
+## The `MyProjectNameHttpApiModule`
+
+```csharp MyProjectNameHttpApiModule.cs
+[DependsOn(
+    typeof(MyProjectNameApplicationContractsModule),
+    typeof(AbpAccountHttpApiModule),
+    typeof(AbpIdentityHttpApiModule),
+    typeof(AbpPermissionManagementHttpApiModule),
+    typeof(AbpTenantManagementHttpApiModule),
+    typeof(AbpFeatureManagementHttpApiModule),
+    typeof(AbpSettingManagementHttpApiModule)
+)]
+public class MyProjectNameHttpApiModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        ConfigureLocalization();
+    }
+
+    private void ConfigureLocalization()
+    {
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Resources
+                .Get<MyProjectNameResource>()
+                .AddBaseTypes(
+                    typeof(AbpUiResource)
+                );
+        });
+    }
+}
+```
+
+A small but important detail: `AddBaseTypes(typeof(AbpUiResource))` makes `MyProjectNameResource` **inherit** the keys defined in `AbpUiResource` (used by the AbpUi assets — toast messages, table column headers, paging controls). That way, when your controllers / Razor pages do `L["Save"]`, they get the translation from `AbpUiResource` without having to redefine it.
+
+`MyProjectNameDomainSharedModule` already added `AbpValidationResource` as a base; this module adds `AbpUiResource`. The chain at runtime is:
+
+```
+MyProjectNameResource
+  ├── AbpValidationResource   (added by Domain.Shared)
+  └── AbpUiResource           (added by HttpApi)
+```
+
+## The base controller
+
+```csharp Controllers/MyProjectNameController.cs
+public abstract class MyProjectNameController : AbpControllerBase
+{
+    protected MyProjectNameController()
+    {
+        LocalizationResource = typeof(MyProjectNameResource);
+    }
+}
+```
+
+Just like `MyProjectNameAppService` is the base for application services, `MyProjectNameController` is the base for any explicit controllers you add. Inheriting from it gets you:
+
+- A pre‑configured `LocalizationResource` (so `L["..."]` works).
+- All the inherited services from `AbpControllerBase`: `CurrentUser`, `CurrentTenant`, `Logger`, `ObjectMapper`, `LazyServiceProvider`, etc.
+- The `AbpController` lifecycle (action filters for validation, authorization, audit).
+
+A real controller looks like:
+
+```csharp
+[Route("api/external/books")]
+public class BooksController : MyProjectNameController
+{
+    private readonly IBookAppService _bookAppService;
+
+    public BooksController(IBookAppService bookAppService)
+        => _bookAppService = bookAppService;
+
+    [HttpGet]
+    [Authorize(MyProjectNamePermissions.Books.Default)]
+    public Task<PagedResultDto<BookDto>> GetListAsync(PagedAndSortedResultRequestDto input)
+        => _bookAppService.GetListAsync(input);
+}
+```
+
+Most of the time, you don't need this — auto controllers cover it.
+
+## The sample `TestModel`
+
+```csharp Models/Test/TestModel.cs
+public class TestModel
+{
+    public string? Name { get; set; }
+
+    public DateTime BirthDate { get; set; }
+}
+```
+
+A trivial smoke‑test DTO. It exists so the template's CI tests have something concrete to serialize / deserialize against; you can delete it.
+
+## Auto controllers: how this project becomes REST
+
+The actual auto‑controller wiring lives in the **host** module (typically `MyProjectNameHttpApiHostModule`), not here:
+
+```csharp
+Configure<AbpAspNetCoreMvcOptions>(options =>
+{
+    options.ConventionalControllers.Create(typeof(MyProjectNameApplicationModule).Assembly);
+});
+```
+
+That single call:
+
+1. Scans the `MyProjectName.Application` assembly for every concrete class implementing `IApplicationService` (which means every `XxxAppService`).
+2. Generates a controller at runtime that delegates each public method to the service.
+3. Applies ABP's routing convention: `IBookAppService.GetListAsync` becomes `GET /api/app/book` (the `app` prefix and `book` segment come from the default `ConventionalControllerSetting`).
+
+The HttpApi project's job is to **bring in the dependent modules' controllers** (Account, Identity, OpenIddict, etc.) and to be the project you put explicit controllers in when the convention isn't enough.
+
+## Localization key resolution path
+
+When a controller (or auto controller) executes `L["SomeKey"]`, ABP looks for the key in this order:
+
+1. The configured resource for the action (defaults to `MyProjectNameResource`).
+2. Any culture fallback chain (e.g. `de-DE` → `de` → default).
+3. Any `BaseTypes` registered on the resource — which is why `AddBaseTypes(typeof(AbpUiResource))` matters: it lets `L["PagerInfo"]` resolve even though *you* never defined `PagerInfo` in any of `MyProjectName/*.json`.
+
+If the key isn't found, ABP returns the key itself in `[OnNotFound]` mode by default — so you'll see `[SomeKey]` in the UI, which is a clear signal you need to add a translation.
+
+## Versioning, routing, and conventions
+
+The default `AbpAspNetCoreMvcOptions.ConventionalControllers` setting (in `Volo.Abp.AspNetCore.Mvc`) produces routes like:
+
+| Application service method                 | Generated route                        | HTTP verb |
+| ------------------------------------------- | -------------------------------------- | --------- |
+| `BookAppService.GetAsync(Guid id)`          | `/api/app/book/{id}`                   | GET       |
+| `BookAppService.GetListAsync(...)`          | `/api/app/book`                        | GET       |
+| `BookAppService.CreateAsync(...)`           | `/api/app/book`                        | POST      |
+| `BookAppService.UpdateAsync(Guid, ...)`     | `/api/app/book/{id}`                   | PUT       |
+| `BookAppService.DeleteAsync(Guid id)`       | `/api/app/book/{id}`                   | DELETE    |
+
+You can customize the prefix or segment by passing settings to `ConventionalControllers.Create`:
+
+```csharp
+options.ConventionalControllers.Create(typeof(MyProjectNameApplicationModule).Assembly, opts =>
+{
+    opts.RootPath = "books";
+});
+```
+
+## Conventions
+
+<CardGroup cols={2}>
+  <Card title="Prefer auto controllers" icon="bolt">
+    The default convention covers ~95% of cases — write explicit controllers only for non‑CRUD endpoints (webhooks, raw file streams, OAuth handlers).
+  </Card>
+  <Card title="Inherit `MyProjectNameController`" icon="sitemap">
+    For explicit controllers, derive from the base so localization, logging, and current‑user services are pre‑wired.
+  </Card>
+  <Card title="Don't reference `Application`" icon="ban">
+    Keeping `HttpApi → Application.Contracts` ensures controllers and `HttpApi.Client` can compile without domain or persistence code.
+  </Card>
+  <Card title="Localization base types" icon="globe">
+    Layer `AbpUiResource` and `AbpValidationResource` via `AddBaseTypes` — never copy translation keys into your own resource.
+  </Card>
+</CardGroup>
+
+## Where this project flows next
+
+- **`HttpApi.Host`** — references `HttpApi` and `Application`, hosts the controllers, wires Swagger and authentication.
+- **`HttpApi.Client`** — references **only** `Application.Contracts` (not this project) but conceptually the client of these endpoints; `AddHttpClientProxies` generates the matching HTTP client.
+- **`Web` / `Blazor`** — UI projects can reference `HttpApi` directly when running an integrated (non‑tiered) deployment, sharing the same in‑process controllers.

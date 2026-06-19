@@ -1,0 +1,455 @@
+---
+title: "GitHub Changelog Generator — Milestone-Driven Release Notes"
+sidebarTitle: "Changelog"
+description: "Layout of tools/github-changelog-generator (Go CLI built on Cobra + Viper + go-github), the config.yaml schema (repo, milestone, tag range, groups, template), how the generate command queries the GitHub REST API and groups issues by label, and how to override the default Markdown template."
+---
+
+## Purpose
+
+[`tools/github-changelog-generator/`](https://github.com/abpframework/abp/tree/dev/tools/github-changelog-generator)
+is a small Go CLI that calls the GitHub REST API and produces a Markdown changelog scoped
+to a milestone or a tag range. Maintainers run it before each ABP release and paste the
+output into the GitHub release body (the
+[release pipeline](/tooling/build/deploy-scripts#7-publish-github-release) does **not**
+auto-generate notes — it sends `body = ''` and the human fills them in).
+
+```
+tools/github-changelog-generator/
+├── README.md
+├── config.yaml             # Default config (sample shipped with repo)
+├── generator.exe           # Pre-built Windows binary
+└── src/GithubChangelogGenerator/
+    ├── main.go             # Entry point: cmd.Execute()
+    ├── cmd/
+    │   ├── root.go         # Cobra root + Viper config init
+    │   ├── generate.go     # `generate` subcommand
+    │   ├── helpers.go      # executeTemplate, er()
+    │   └── version.go      # `version` subcommand (v0.2.0)
+    ├── internal/
+    │   ├── config.go       # YAML-bound Config struct
+    │   └── issues.go       # Group-by-label logic
+    ├── pkg/repo.go         # GitHub API client wrapper
+    ├── go.mod              # cobra, viper, go-github, oauth2
+    └── go.sum
+```
+
+The current version is **0.2.0** (from `cmd/version.go`). The Windows binary
+`generator.exe` is committed to the repo so maintainers don't have to install Go just to
+cut a release.
+
+<Info>
+  This is one of only three tools written outside the .NET ecosystem in the entire ABP
+  monorepo (the others are the `_jmeter/` test plans and the `plink.exe` SSH client in
+  `deploy/`). The Go choice predates GitHub's own release-notes automation; it's kept
+  because the YAML-driven label grouping is more flexible than what GitHub provides.
+</Info>
+
+## Usage at a glance
+
+```
+.\generator.exe generate [flags] > changelog.md
+```
+
+Generate the 0.19 milestone notes for the ABP repo:
+
+```
+.\generator.exe generate -r abpframework/abp -m "0.19" > changelog.md
+```
+
+Subcommands:
+
+- `generate` — produce the changelog (the only subcommand you'll typically use).
+- `version` — print `0.2.0` and exit.
+
+Flags accepted by `generate`:
+
+| Flag | Long | Effect |
+| --- | --- | --- |
+| `-r` | `--repo` | Repository in `owner/repo` form. **Required** unless set in YAML. |
+| `-m` | `--milestone` | Milestone title to scope to. |
+| `-t` | `--token` | Personal access token. Required for private repos and to dodge rate limits. |
+| `-s` | `--state` | `open`, `closed`, or `all`. Defaults to `closed`. |
+|      | `--since-tag` | Tag name; include issues closed **after** the commit that tag points at. |
+|      | `--until-tag` | Tag name; include issues closed **before** the commit that tag points at. |
+| `-h` | `--help` | Standard Cobra help. |
+
+Global:
+
+- `--config <file>` — path to an alternate YAML config (default: `./config.yaml`).
+
+## The Cobra root + Viper bootstrap
+
+```go src/GithubChangelogGenerator/cmd/root.go
+var rootCmd = &cobra.Command{
+    Use:   "GithubChangelogGenerator",
+    Short: "Changelog generator",
+    Long:  `This application is a tool to generate changelog from a Github milestone.`,
+}
+
+func Execute() {
+    if err := rootCmd.Execute(); err != nil {
+        fmt.Println(err)
+        os.Exit(1)
+    }
+}
+
+func init() {
+    cobra.OnInitialize(initConfig)
+    rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default is config.yaml)")
+}
+
+func initConfig() {
+    if cfgFile != "" {
+        viper.SetConfigFile(cfgFile)
+    } else {
+        viper.AddConfigPath(".")
+        viper.SetConfigName("config")
+    }
+
+    viper.AutomaticEnv()
+
+    if err := viper.ReadInConfig(); err == nil {
+        // silent on success
+    }
+}
+```
+
+Two things to note:
+
+1. **Implicit YAML discovery.** With no `--config`, Viper looks for `config.{yaml,yml,toml,json,…}`
+   in the **current working directory**. Run it from `tools/github-changelog-generator/`
+   and the shipped `config.yaml` is picked up automatically.
+2. **Environment variable fallback.** `viper.AutomaticEnv()` means you can set
+   `TOKEN=ghp_xxx` in the shell and the `token` config field will be populated without
+   touching YAML — handy for CI.
+
+## The `config.yaml` schema
+
+```yaml tools/github-changelog-generator/config.yaml
+repo: abpframework/abp
+# token:
+milestone: 0.18.1
+# since-tag: 0.18.0
+# until-tag: 0.17.0
+state: closed
+groups:
+  - labels:
+      - breaking change
+    title: "Breaking Changes"
+
+  - labels:
+      - feature
+    title: "Features"
+
+  - labels:
+      - enhancement
+    title: "Enhancements"
+
+  - labels:
+      - bug
+    title: "Bug Fixes"
+
+  - labels:
+    title: "Others"
+```
+
+Bound to this struct:
+
+```go src/GithubChangelogGenerator/internal/config.go
+type Config struct {
+    Repo      string   `mapstructure:"repo"`
+    Token     string   `mapstructure:"token"`
+    Milestone string   `mapstructure:"milestone"`
+    SinceTag  string   `mapstructure:"since-tag"`
+    UntilTag  string   `mapstructure:"until-tag"`
+    State     string   `mapstructure:"state"`
+    Groups    []*Group `mapstructure:"groups"`
+    Template  string   `mapstructure:"template"`
+}
+
+type Group struct {
+    Labels []string `mapstructure:"labels"`
+    Title  string   `mapstructure:"title"`
+}
+```
+
+Three observations on the shipped YAML:
+
+- **`token:` is commented out.** The maintainer pastes a PAT inline or passes `-t` on the
+  command line. Both work; the inline-YAML form leaks into shell history less easily.
+- **The last group has no labels.** That's deliberate — it's the catch-all bucket. Any
+  issue whose labels don't match an earlier group lands in "Others". The grouping logic
+  treats an empty `labels` array as "match everything left over" (see below).
+- **Milestone vs tag range are alternatives, not stacked.** When `milestone` is set you
+  use it; when `since-tag` is set you use the tag-range path. The two paths cohabit but
+  feed independent sections of the output template.
+
+## How `generate` actually runs
+
+```go src/GithubChangelogGenerator/cmd/generate.go (excerpt)
+Run: func(cmd *cobra.Command, args []string) {
+    c := &internal.Config{}
+    err := viper.Unmarshal(c)
+    if err != nil { er(err) }
+
+    repo, err := pkg.NewRepo(c.Repo, c.Token)
+    if err != nil { er(err) }
+
+    issuesByMilestone, err := repo.IssuesByMilestone(c.Milestone, c.State)
+    if err != nil { er(err) }
+    milestone, err := repo.Milestone(c.Milestone)
+    if err != nil { er(err) }
+    sinceTagCommit, err := repo.TagCommit(c.SinceTag)
+    if err != nil { er(err) }
+    untilTagCommit, err := repo.TagCommit(c.UntilTag)
+    if err != nil { er(err) }
+
+    var issuesByTag []*github.Issue
+    switch {
+    case sinceTagCommit != nil:
+        issuesByTag, err = repo.IssuesSince(sinceTagCommit.Committer.GetDate())
+        if err != nil { er(err) }
+        if c.UntilTag != "" {
+            issuesByTag = pkg.FilterUntil(issuesByTag, untilTagCommit.Committer.GetDate())
+        }
+    case untilTagCommit != nil:
+        issuesByTag, err = repo.AllIssues(c.State)
+        if err != nil { er(err) }
+        issuesByTag = pkg.FilterUntil(issuesByTag, untilTagCommit.Committer.GetDate())
+    }
+
+    groupedIssuesByMilestone := internal.GroupIssues(c.Groups, issuesByMilestone)
+    groupedIssuesByTag := internal.GroupIssues(c.Groups, issuesByTag)
+
+    err = writeChangelog(os.Stdout, &TemplateData{
+        Repository:        repo.Repository(),
+        IssuesByMilestone: groupedIssuesByMilestone,
+        IssuesByTag:       groupedIssuesByTag,
+        Milestone:         milestone,
+        SinceTag:          c.SinceTag,
+        SinceTagCommit:    sinceTagCommit,
+        UntilTag:          c.UntilTag,
+        UntilTagCommit:    untilTagCommit,
+    })
+    if err != nil { er(err) }
+},
+```
+
+Read it as three phases:
+
+1. **Resolve.** Translate `milestone`, `since-tag`, and `until-tag` into actual API
+   handles. `TagCommit(name)` returns the commit pointed to by `refs/tags/<name>` — and
+   throws a helpful error listing available tags if you mistyped:
+
+   ```go src/GithubChangelogGenerator/pkg/repo.go (excerpt)
+   if sha == "" {
+       return nil, fmt.Errorf("you didn't pass a valid tag name. the available tags are: %s", tags)
+   }
+   ```
+
+2. **Fetch.** `IssuesByMilestone` paginates `Issues.ListByRepo` until exhausted:
+
+   ```go src/GithubChangelogGenerator/pkg/repo.go (excerpt)
+   opt := &github.IssueListByRepoOptions{
+       Milestone:   strconv.Itoa(mil.GetNumber()),
+       State:       "closed",
+       ListOptions: github.ListOptions{PerPage: 100},
+   }
+   for {
+       issues, resp, err := client.Issues.ListByRepo(context.Background(), gr.repoOwner, gr.repoName, opt)
+       if err != nil { return nil, err }
+       allIssues = append(allIssues, issues...)
+       if resp.NextPage == 0 { break }
+       opt.Page = resp.NextPage
+   }
+   ```
+
+   `IssuesSince` does the same against a `Since: time.Time` filter; `FilterUntil` is a
+   simple in-memory `closed_at < until` filter.
+
+3. **Group.** `internal.GroupIssues` walks the configured groups and assigns each issue:
+
+   ```go src/GithubChangelogGenerator/internal/issues.go
+   func GroupIssues(groups []*Group, issues []*github.Issue) []*GroupedIssues {
+       if issues == nil { return nil }
+       var result []*GroupedIssues
+       grouped := make(map[string][]*github.Issue)
+
+       for _, issue := range issues {
+           if i, ok := containsAny(issue.Labels, AllLabels(groups)); ok {
+               grouped[groups[i].Title] = append(grouped[groups[i].Title], issue)
+           } else {
+               grouped["no_label"] = append(grouped["no_label"], issue)
+           }
+       }
+
+       for _, group := range groups {
+           if len(group.Labels) == 0 {
+               result = append(result, &GroupedIssues{Title: group.Title, Issues: grouped["no_label"]})
+               continue
+           }
+           result = append(result, &GroupedIssues{Title: group.Title, Issues: grouped[group.Title]})
+       }
+
+       return result
+   }
+   ```
+
+   Note how a group with an empty `labels` array binds to the synthetic `"no_label"`
+   bucket — that's how the shipped `"Others"` group works.
+
+   Label matching supports regex:
+
+   ```go
+   func match(a, rx string) bool {
+       if a == rx { return true }
+       re, err := regexp.Compile(fmt.Sprintf("^%s$", rx))
+       if err != nil { return false }
+       return re.MatchString(a)
+   }
+   ```
+
+   So `labels: ["bug.*"]` matches `bug-frontend`, `bug-cli`, etc. — useful when a project
+   has fine-grained label taxonomies.
+
+## The default Markdown template
+
+When `template:` is unset in YAML, this hard-coded one wins:
+
+```go src/GithubChangelogGenerator/cmd/generate.go (template literal)
+{{if .Milestone}}## {{.Milestone.GetTitle}} ({{.Milestone.GetClosedAt.Format "2006-01-02"}}){{end -}}
+{{if .IssuesByMilestone}}
+{{range .IssuesByMilestone}}
+### {{.Title}}
+{{range .Issues}}
+{{if .IsPullRequest -}}
+- PR [\#{{.GetNumber}}]({{.GetHTMLURL}}): {{.GetTitle}} (by [{{.GetUser.GetLogin}}]({{.GetUser.GetHTMLURL}}))
+{{- else -}}
+- ISSUE [\#{{.GetNumber}}]({{.GetHTMLURL}}): {{.GetTitle}}
+{{- end -}}
+{{end}}
+{{end}}
+{{end -}}
+{{if .SinceTagCommit}}## {{.SinceTag}}{{if .UntilTagCommit}} - {{.UntilTag}}{{end}}{{end -}}
+{{if .IssuesByTag}}
+{{range .IssuesByTag}}
+### {{.Title}}
+{{range .Issues}}
+{{if .IsPullRequest -}}
+- PR [\#{{.GetNumber}}]({{.GetHTMLURL}}): {{.GetTitle}} (by [{{.GetUser.GetLogin}}]({{.GetUser.GetHTMLURL}}))
+{{- else -}}
+- ISSUE [\#{{.GetNumber}}]({{.GetHTMLURL}}): {{.GetTitle}}
+{{- end -}}
+{{end}}
+{{end}}
+{{- end -}}
+```
+
+The TemplateData fields the template receives:
+
+```go src/GithubChangelogGenerator/cmd/generate.go
+type TemplateData struct {
+    Repository        *github.Repository
+    IssuesByMilestone []*internal.GroupedIssues
+    IssuesByTag       []*internal.GroupedIssues
+    Milestone         *github.Milestone
+    SinceTag          string
+    SinceTagCommit    *github.Commit
+    UntilTag          string
+    UntilTagCommit    *github.Commit
+}
+```
+
+`{{.IsPullRequest}}` is a `go-github` accessor that returns true when the issue has a
+linked pull request — that's how the output differentiates `- PR` lines from `- ISSUE`
+lines. The `(by [@login])` annotation only attaches to PRs, since issue authors are not
+typically the contributors getting credit.
+
+### Overriding the template
+
+The shipped `config.yaml` keeps the template block commented out. Uncomment, and your
+template wins:
+
+```yaml config.yaml (excerpt)
+template: |-
+  # Release {{.Milestone.GetTitle}}
+  Released: {{.Milestone.GetClosedAt.Format "Jan 2, 2006"}}
+  {{range .IssuesByMilestone}}
+  ## {{.Title}}
+  {{range .Issues}}
+  - [#{{.GetNumber}}]({{.GetHTMLURL}}) {{.GetTitle}}
+  {{- end}}
+  {{end}}
+```
+
+YAML's `|-` block scalar keeps newlines but strips the trailing one. Go's `text/template`
+syntax applies as documented at https://pkg.go.dev/text/template.
+
+## Rate limits and tokens
+
+`pkg/repo.go` ships a `checkrate()` helper that's not currently wired into the `generate`
+command — but the `client.RateLimits(context.Background())` call inside it is the canonical
+way to inspect remaining budget. Anonymous calls get 60/hour; authenticated calls get
+5,000/hour. For a milestone with hundreds of issues you want authenticated mode:
+
+```bash
+# Inline
+.\generator.exe generate -r abpframework/abp -m 9.0 -t ghp_xxx > changelog.md
+
+# Or via env var (Viper picks up TOKEN automatically)
+$env:TOKEN = "ghp_xxx"
+.\generator.exe generate -r abpframework/abp -m 9.0 > changelog.md
+```
+
+## Where the output goes
+
+`writeChangelog` writes to `os.Stdout`:
+
+```go src/GithubChangelogGenerator/cmd/generate.go (excerpt)
+func writeChangelog(w io.WriteCloser, td *TemplateData) error {
+    template := viper.GetString("template")
+    if template == "" {
+        template = `…default template…`
+    }
+
+    result, err := executeTemplate(template, td)
+    if err != nil { return err }
+    _, err = fmt.Fprintf(w, "%s", result)
+    if err != nil { return err }
+
+    return w.Close()
+}
+```
+
+Note the trailing `w.Close()` — when `w` is `os.Stdout` (it is, in the `generate` path),
+the close call is a no-op on Windows. The signature accepts `io.WriteCloser` to make the
+tool unit-testable against a buffered closer.
+
+Pipe stdout into a file (`> changelog.md`) or paste directly into a GitHub release body.
+
+## Maintainer workflow
+
+The canonical pattern for an ABP release:
+
+1. **Cut the release in `deploy/`** as documented in
+   [Deploy Scripts](/tooling/build/deploy-scripts). Step 7 creates a GitHub release with
+   an empty body.
+2. **Run the changelog generator** against the milestone you just closed:
+
+   ```
+   cd tools\github-changelog-generator
+   .\generator.exe generate -r abpframework/abp -m 9.0.0-rc.2 -t $env:GITHUB_TOKEN > changelog.md
+   ```
+
+3. **Paste** `changelog.md` into the release on github.com and click Update.
+
+The headline `## 9.0.0-rc.2 (YYYY-MM-DD)` line is dropped because GitHub already shows it
+in the release header — most maintainers trim it before posting.
+
+## Related
+
+- [Deploy Scripts](/tooling/build/deploy-scripts) — the release pipeline whose GitHub
+  release body the changelog fills in.
+- [Build Scripts](/tooling/build/build-scripts) — what produces the artifacts those releases
+  contain.
+- [NuGet Tools](/tooling/build/nuget-tools) — `tools/nuget/` neighbour.

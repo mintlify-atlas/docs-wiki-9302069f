@@ -1,0 +1,239 @@
+---
+title: "SkiaSharp Provider — Native Resize via Skia"
+sidebarTitle: "SkiaSharp"
+description: "How Volo.Abp.Imaging.SkiaSharp adapts Google's Skia engine to ABP's IImageResizerContributor, including SKSamplingOptions and quality tuning."
+---
+
+## Overview
+
+`Volo.Abp.Imaging.SkiaSharp` provides an [`IImageResizerContributor`](/framework/imaging/imaging-abstractions#the-contributor-chain)
+backed by Google's [Skia](https://skia.org/) engine via the
+[SkiaSharp](https://github.com/mono/SkiaSharp) bindings. Skia is the rendering
+backend used by Chrome and Android; on Linux containers it is consistently the
+fastest option for large-batch JPEG/PNG/WebP resizing.
+
+The package is intentionally small — **only resize** is implemented. For
+compression, pair it with the
+[ImageSharp](/framework/imaging/imagesharp-provider) or
+[Magick.NET](/framework/imaging/magicknet-provider) compressor contributor.
+
+| File | Role |
+| --- | --- |
+| `AbpImagingSkiaSharpModule.cs` | `AbpModule` depending on `AbpImagingAbstractionsModule`. |
+| `SkiaSharpResizerOptions.cs` | `SKSamplingOptions` + `Quality` knobs. |
+| `SkiaSharpImageResizerContributor.cs` | The `IImageResizerContributor`. |
+
+## `AbpImagingSkiaSharpModule`
+
+```csharp
+[DependsOn(typeof(AbpImagingAbstractionsModule))]
+public class AbpImagingSkiaSharpModule : AbpModule
+{
+}
+```
+
+Empty module — the contributor registers itself via `ITransientDependency`.
+
+## `SkiaSharpResizerOptions`
+
+```csharp
+public class SkiaSharpResizerOptions
+{
+    public SKSamplingOptions SKSamplingOptions { get; set; }
+    public int               Quality           { get; set; }
+
+    public SkiaSharpResizerOptions()
+    {
+        SKSamplingOptions = SKSamplingOptions.Default;
+        Quality           = 75;
+    }
+}
+```
+
+| Property | Default | Purpose |
+| --- | --- | --- |
+| `SKSamplingOptions` | `SKSamplingOptions.Default` | Skia's sampling filter — controls quality vs CPU. Pre-built constants: `SKSamplingOptions.Default`, `new SKSamplingOptions(SKCubicResampler.Mitchell)`, etc. |
+| `Quality` | `75` | The integer passed to `SKImage.Encode(format, quality)`. Range 0-100; affects lossy formats only. |
+
+A higher-quality configuration looks like:
+
+```csharp
+Configure<SkiaSharpResizerOptions>(o =>
+{
+    o.SKSamplingOptions = new SKSamplingOptions(SKCubicResampler.Mitchell);
+    o.Quality           = 90;
+});
+```
+
+## `SkiaSharpImageResizerContributor`
+
+### Supported MIME types
+
+```csharp
+protected virtual bool CanResize(string? mimeType)
+{
+    return mimeType switch {
+        MimeTypes.Image.Jpeg => true,
+        MimeTypes.Image.Png  => true,
+        MimeTypes.Image.Webp => true,
+        _ => false
+    };
+}
+```
+
+Three formats — JPEG, PNG and WebP. GIF and TIFF are *not* supported by Skia
+and will return `ImageProcessState.Unsupported`.
+
+### Stream pipeline
+
+```csharp
+public virtual async Task<ImageResizeResult<Stream>> TryResizeAsync(
+    Stream stream, ImageResizeArgs resizeArgs,
+    string? mimeType = null, CancellationToken cancellationToken = default)
+{
+    if (!mimeType.IsNullOrWhiteSpace() && !CanResize(mimeType))
+        return new ImageResizeResult<Stream>(stream, ImageProcessState.Unsupported);
+
+    var (memoryBitmapStream, memorySkCodecStream) = await CreateMemoryStream(stream);
+
+    using var original = SKBitmap.Decode(memoryBitmapStream);
+    using var resized  = original.Resize(
+        new SKImageInfo((int)resizeArgs.Width, (int)resizeArgs.Height),
+        Options.SKSamplingOptions);
+    using var image    = SKImage.FromBitmap(resized);
+    using var codec    = SKCodec.Create(memorySkCodecStream);
+
+    var memoryStream  = new MemoryStream();
+    using var skData  = image.Encode(codec.EncodedFormat, Options.Quality);
+    skData.SaveTo(memoryStream);
+    return new ImageResizeResult<Stream>(memoryStream, ImageProcessState.Done);
+}
+```
+
+The interesting parts:
+
+* **Two memory streams** — `SKBitmap.Decode` consumes a stream to get pixels;
+  `SKCodec.Create` consumes a stream to read the encoded format. SkiaSharp
+  cannot share a single stream between these two steps because each rewinds and
+  reads independently. `CreateMemoryStream` duplicates the input.
+* **`SKImageInfo((int)Width, (int)Height)`** — Skia takes the explicit target
+  dimensions you pass in `ImageResizeArgs`. **Skia does *not* derive a missing
+  dimension from the aspect ratio**: if you pass `Width=240, Height=0` the
+  output will be 240×0 (i.e. invalid). The MagickNet and ImageSharp contributors
+  handle this case differently. Always pass both dimensions when using the
+  SkiaSharp provider.
+* **`codec.EncodedFormat`** — output format is whatever the codec detected from
+  the source, so JPEG-in/JPEG-out, PNG-in/PNG-out, etc.
+
+### Resize mode is ignored
+
+Unlike the [ImageSharp](/framework/imaging/imagesharp-provider) and
+[Magick.NET](/framework/imaging/magicknet-provider) contributors, the SkiaSharp
+contributor does **not** read `ImageResizeArgs.Mode`. Skia's `SKBitmap.Resize`
+always performs a "stretch" — direct rescale to the target dimensions. If you
+need `Crop`, `Pad`, `BoxPad`, `Min` or `Max` semantics, choose ImageSharp or
+Magick.NET, or wrap your own logic on top of the SkiaSharp output.
+
+### `CreateMemoryStream`
+
+```csharp
+protected virtual async Task<(MemoryStream, MemoryStream)> CreateMemoryStream(Stream stream)
+{
+    var streamPosition = stream.Position;
+
+    var memoryBitmapStream  = new MemoryStream();
+    var memorySkCodecStream = new MemoryStream();
+
+    await stream.CopyToAsync(memoryBitmapStream);
+    stream.Position = streamPosition;
+    await stream.CopyToAsync(memorySkCodecStream);
+    stream.Position = streamPosition;
+
+    memoryBitmapStream.Position  = 0;
+    memorySkCodecStream.Position = 0;
+
+    return (memoryBitmapStream, memorySkCodecStream);
+}
+```
+
+Note: the source position is restored after each copy so the orchestrator can
+hand the same stream to the next contributor if SkiaSharp deferred. The
+returned streams are at position 0 — ready for Skia to read.
+
+### Byte-array overload
+
+```csharp
+public virtual async Task<ImageResizeResult<byte[]>> TryResizeAsync(
+    byte[] bytes, ImageResizeArgs resizeArgs, string? mimeType = null,
+    CancellationToken cancellationToken = default)
+{
+    if (!mimeType.IsNullOrWhiteSpace() && !CanResize(mimeType))
+        return new ImageResizeResult<byte[]>(bytes, ImageProcessState.Unsupported);
+
+    using var memoryStream = new MemoryStream(bytes);
+    var result = await TryResizeAsync(memoryStream, resizeArgs, mimeType, cancellationToken);
+
+    if (result.State != ImageProcessState.Done)
+        return new ImageResizeResult<byte[]>(bytes, result.State);
+
+    var newBytes = await result.Result.GetAllBytesAsync(cancellationToken);
+    result.Result.Dispose();
+    return new ImageResizeResult<byte[]>(newBytes, result.State);
+}
+```
+
+Forwards to the stream overload, copies the output into a byte array, and
+disposes the intermediate stream — the byte-array caller never sees the
+`MemoryStream`.
+
+## Native dependency
+
+SkiaSharp brings a native shared library — `libSkiaSharp.so` on Linux,
+`libSkiaSharp.dylib` on macOS, `libSkiaSharp.dll` on Windows. The package's
+runtime targets typically pull the right binary, but in stripped Docker images
+you may need to install dependencies (often `libfontconfig1` on slim Debian
+images). On Alpine Linux you need a `musl`-compatible build.
+
+If you see `DllNotFoundException: libSkiaSharp` at startup, this is the cause.
+
+## Wiring example
+
+```csharp
+[DependsOn(
+    typeof(AbpImagingAbstractionsModule),
+    typeof(AbpImagingSkiaSharpModule),
+    typeof(AbpImagingImageSharpModule))]   // for compression
+public class MyModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<SkiaSharpResizerOptions>(o =>
+        {
+            o.SKSamplingOptions = new SKSamplingOptions(SKCubicResampler.Mitchell);
+            o.Quality           = 85;
+        });
+    }
+}
+```
+
+Because `IImageResizer` walks contributors in reverse-registration order, this
+arrangement makes SkiaSharp the active resizer while ImageSharp continues to
+handle compression. Format coverage falls through cleanly: WebP/JPEG/PNG hit
+Skia, GIF/BMP/TIFF fall through to the next contributor.
+
+## Choosing SkiaSharp
+
+| Use SkiaSharp when | Avoid SkiaSharp when |
+| --- | --- |
+| You resize many large JPEG/PNG/WebP images per second. | You need GIF, BMP or TIFF support. |
+| You're running on Linux containers and can install native deps. | You need ABP's `ImageResizeMode` (`Crop`, `Pad`, `Max`, `Min`, `BoxPad`). |
+| You want the fastest possible resize and accept a stretch-only semantic. | You're targeting AOT/trimmed Blazor WebAssembly. |
+
+## Related pages
+
+* [Imaging abstractions](/framework/imaging/imaging-abstractions) — interfaces
+  and `ImageResizeMode` semantics that this provider intentionally bypasses.
+* [ImageSharp provider](/framework/imaging/imagesharp-provider) — managed
+  alternative with full mode support.
+* [Magick.NET provider](/framework/imaging/magicknet-provider) — ImageMagick
+  alternative for the broadest format coverage.

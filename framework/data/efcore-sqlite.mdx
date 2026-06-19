@@ -1,0 +1,322 @@
+---
+title: "EF Core SQLite provider"
+sidebarTitle: "EF Core – SQLite"
+description: "Volo.Abp.EntityFrameworkCore.Sqlite wires Microsoft.EntityFrameworkCore.Sqlite into AbpDbContext with a busy-timeout interceptor, DB-function global filters, and a test-only thread-safe connection helper."
+---
+
+`Volo.Abp.EntityFrameworkCore.Sqlite` adapts `Microsoft.EntityFrameworkCore.Sqlite` for ABP. Beyond the usual extension methods it ships two unique pieces: a `SaveChangesInterceptor` that sets `PRAGMA busy_timeout` on every commit (working around [efcore #29514](https://github.com/dotnet/efcore/issues/29514)), and an `AbpUnitTestSqliteConnection` wrapper that serialises command access so concurrent unit tests don't trip SQLite's single-writer rule.
+
+## Package contents
+
+| File | Purpose |
+| --- | --- |
+| `Volo/Abp/EntityFrameworkCore/Sqlite/AbpEntityFrameworkCoreSqliteModule.cs` | Module registration; pre-configures `AbpSqliteOptions.BusyTimeout = 5000`, registers the busy-timeout interceptor, enables DB-function filters. |
+| `Volo/Abp/EntityFrameworkCore/AbpDbContextConfigurationContextSqliteExtensions.cs` | `context.UseSqlite(...)` overloads — string- or `DbConnection`-based. |
+| `Volo/Abp/EntityFrameworkCore/AbpDbContextOptionsSqliteExtensions.cs` | `options.UseSqlite(...)` / `options.UseSqlite<TDbContext>(...)`. |
+| `Volo/Abp/EntityFrameworkCore/AbpSqliteOptions.cs` | One option: `BusyTimeout` (ms). |
+| `Volo/Abp/EntityFrameworkCore/Interceptors/SqliteBusyTimeoutSaveChangesInterceptor.cs` | Executes `PRAGMA busy_timeout=...` before each `SaveChanges`. |
+| `Volo/Abp/EntityFrameworkCore/Sqlite/AbpUnitTestSqliteConnection.cs` | Thread-safe `SqliteConnection` for in-process tests. |
+| `Microsoft/EntityFrameworkCore/AbpSqliteModelBuilderExtensions.cs` | `modelBuilder.UseSqlite()` — marks the model with `EfCoreDatabaseProvider.Sqlite`. |
+| `Volo/Abp/EntityFrameworkCore/ConnectionStrings/SqliteConnectionStringChecker.cs` | `Microsoft.Data.Sqlite`-based `IConnectionStringChecker`. |
+
+## .NET dependencies
+
+| Package | Why |
+| --- | --- |
+| `Microsoft.EntityFrameworkCore.Sqlite` | EF Core SQLite provider. |
+| `Microsoft.Data.Sqlite` | Used by `AbpUnitTestSqliteConnection` and the connection-string probe. |
+| `Volo.Abp.EntityFrameworkCore` | Provides `AbpDbContext<>`, options, modeling extensions. |
+
+## `AbpEntityFrameworkCoreSqliteModule`
+
+```csharp Volo/Abp/EntityFrameworkCore/Sqlite/AbpEntityFrameworkCoreSqliteModule.cs
+[DependsOn(typeof(AbpEntityFrameworkCoreModule))]
+public class AbpEntityFrameworkCoreSqliteModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<AbpSqliteOptions>(options =>
+        {
+            options.BusyTimeout = 5000;
+        });
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpEfCoreGlobalFilterOptions>(options =>
+        {
+            options.UseDbFunction = true;
+        });
+
+        var sqliteOptions = context.Services.ExecutePreConfiguredActions<AbpSqliteOptions>();
+        if (sqliteOptions.BusyTimeout.HasValue)
+        {
+            Configure<AbpDbContextOptions>(options =>
+            {
+                options.ConfigureDefaultOnConfiguring((dbContext, dbContextOptionsBuilder) =>
+                {
+                    if (dbContextOptionsBuilder.Options.Extensions.Any(extension => extension is SqliteOptionsExtension))
+                    {
+                        dbContextOptionsBuilder.AddInterceptors(
+                            new SqliteBusyTimeoutSaveChangesInterceptor(sqliteOptions.BusyTimeout.Value));
+                    }
+                }, overrideExisting: false);
+            });
+        }
+    }
+}
+```
+
+Three behaviours:
+
+- `PreConfigure<AbpSqliteOptions>` lets hosts override the default `BusyTimeout` before `ConfigureServices` runs. Set it to `null` to disable the interceptor entirely.
+- The interceptor only attaches when the `DbContextOptions` actually contain a `SqliteOptionsExtension` — that is, only when the running `DbContext` targets SQLite. Hosts that mix providers (e.g. SQLite in tests, SQL Server in production) won't accidentally execute `PRAGMA` against the wrong database.
+- `UseDbFunction = true` so soft-delete and multi-tenant filters compile to SQLite scalar functions. The framework registers them through `HasDbFunction`.
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpSqliteOptions.cs
+public class AbpSqliteOptions
+{
+    public int? BusyTimeout { get; set; }
+}
+```
+
+## `SqliteBusyTimeoutSaveChangesInterceptor`
+
+```csharp Volo/Abp/EntityFrameworkCore/Interceptors/SqliteBusyTimeoutSaveChangesInterceptor.cs
+public class SqliteBusyTimeoutSaveChangesInterceptor : SaveChangesInterceptor
+{
+    private readonly string _pragmaCommand;
+
+    public SqliteBusyTimeoutSaveChangesInterceptor(int timeoutMilliseconds)
+    {
+        _pragmaCommand = $"PRAGMA busy_timeout={timeoutMilliseconds};";
+    }
+
+    public override InterceptionResult<int> SavingChanges(
+        DbContextEventData eventData, InterceptionResult<int> result)
+    {
+        if (eventData.Context != null)
+            eventData.Context.Database.ExecuteSqlRaw(_pragmaCommand);
+        return result;
+    }
+
+    public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+        DbContextEventData eventData, InterceptionResult<int> result,
+        CancellationToken cancellationToken = default)
+    {
+        if (eventData.Context != null)
+            await eventData.Context.Database.ExecuteSqlRawAsync(_pragmaCommand, cancellationToken: cancellationToken);
+        return await base.SavingChangesAsync(eventData, result, cancellationToken);
+    }
+}
+```
+
+`PRAGMA busy_timeout` tells SQLite to retry `SQLITE_BUSY` errors internally for up to `N` ms instead of giving up immediately. Without this, concurrent EF Core writes from background workers will randomly fail.
+
+## `context.UseSqlite(...)`
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpDbContextConfigurationContextSqliteExtensions.cs
+public static class AbpDbContextConfigurationContextSqliteExtensions
+{
+    public static DbContextOptionsBuilder UseSqlite(
+        this AbpDbContextConfigurationContext context,
+        Action<SqliteDbContextOptionsBuilder>? sqliteOptionsAction = null)
+    {
+        if (context.ExistingConnection != null)
+        {
+            return context.DbContextOptions.UseSqlite(context.ExistingConnection, optionsBuilder =>
+            {
+                optionsBuilder.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+                sqliteOptionsAction?.Invoke(optionsBuilder);
+            });
+        }
+        else
+        {
+            return context.DbContextOptions.UseSqlite(context.ConnectionString, optionsBuilder =>
+            {
+                optionsBuilder.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+                sqliteOptionsAction?.Invoke(optionsBuilder);
+            });
+        }
+    }
+
+    public static DbContextOptionsBuilder UseSqlite(
+        this AbpDbContextConfigurationContext context,
+        DbConnection connection,
+        Action<SqliteDbContextOptionsBuilder>? sqliteOptionsAction = null)
+    {
+        if (context.ExistingConnection != null)
+        {
+            return context.DbContextOptions.UseSqlite(context.ExistingConnection, optionsBuilder =>
+            {
+                optionsBuilder.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+                sqliteOptionsAction?.Invoke(optionsBuilder);
+            });
+        }
+        else
+        {
+            return context.DbContextOptions.UseSqlite(connection, optionsBuilder =>
+            {
+                optionsBuilder.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+                sqliteOptionsAction?.Invoke(optionsBuilder);
+            });
+        }
+    }
+}
+```
+
+The two-overload story exists so tests can hand-build an in-memory connection (`new SqliteConnection("DataSource=:memory:")` or `AbpUnitTestSqliteConnection`) and reuse it across `DbContext` instances.
+
+## `options.UseSqlite(...)`
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpDbContextOptionsSqliteExtensions.cs
+public static class AbpDbContextOptionsSqliteExtensions
+{
+    public static void UseSqlite(
+        this AbpDbContextOptions options,
+        Action<SqliteDbContextOptionsBuilder>? sqliteOptionsAction = null)
+        => options.Configure(context => context.UseSqlite(sqliteOptionsAction));
+
+    public static void UseSqlite<TDbContext>(
+        this AbpDbContextOptions options,
+        Action<SqliteDbContextOptionsBuilder>? sqliteOptionsAction = null)
+        where TDbContext : AbpDbContext<TDbContext>
+        => options.Configure<TDbContext>(context => context.UseSqlite(sqliteOptionsAction));
+}
+```
+
+## `AbpUnitTestSqliteConnection`
+
+```csharp Volo/Abp/EntityFrameworkCore/Sqlite/AbpUnitTestSqliteConnection.cs
+public class AbpUnitTestSqliteConnection : SqliteConnection
+{
+    public AbpUnitTestSqliteConnection(string connectionString) : base(connectionString) { }
+
+    public override SqliteCommand CreateCommand()
+    {
+        return new AbpSqliteCommand
+        {
+            Connection = this,
+            CommandTimeout = DefaultTimeout,
+            Transaction = Transaction
+        };
+    }
+}
+
+internal class AbpSqliteCommand : SqliteCommand
+{
+    private readonly static SemaphoreSlim Semaphore = new SemaphoreSlim(1, 1);
+
+    public override SqliteConnection? Connection
+    {
+        get => base.Connection;
+        set
+        {
+            using (Semaphore.Lock())
+                base.Connection = value;
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        using (Semaphore.Lock())
+            base.Dispose(disposing);
+    }
+}
+```
+
+Use this in `xUnit`/`MSTest` fixtures to share a single in-memory database across concurrent collections without `SQLITE_BUSY` flakes:
+
+```csharp
+var connection = new AbpUnitTestSqliteConnection("DataSource=:memory:");
+connection.Open();   // keep open for the test lifetime
+options.UseSqlite(connection);
+```
+
+## `modelBuilder.UseSqlite()`
+
+```csharp Microsoft/EntityFrameworkCore/AbpSqliteModelBuilderExtensions.cs
+public static class AbpSqliteModelBuilderExtensions
+{
+    public static void UseSqlite(this ModelBuilder modelBuilder)
+    {
+        modelBuilder.SetDatabaseProvider(EfCoreDatabaseProvider.Sqlite);
+    }
+}
+```
+
+## Connection-string probe
+
+```csharp Volo/Abp/EntityFrameworkCore/ConnectionStrings/SqliteConnectionStringChecker.cs
+[Dependency(ReplaceServices = true)]
+public class SqliteConnectionStringChecker : IConnectionStringChecker, ITransientDependency
+{
+    public virtual async Task<AbpConnectionStringCheckResult> CheckAsync(string connectionString)
+    {
+        var result = new AbpConnectionStringCheckResult();
+        try
+        {
+            await using var conn = new SqliteConnection(connectionString);
+            await conn.OpenAsync();
+            result.Connected = true;
+            result.DatabaseExists = true;
+            await conn.CloseAsync();
+            return result;
+        }
+        catch (Exception)
+        {
+            return result;
+        }
+    }
+}
+```
+
+SQLite doesn't have a "database doesn't exist" failure mode for file-based databases — `OpenAsync()` will create one if missing. The probe therefore reports `Connected = DatabaseExists` for any reachable target.
+
+## Provider quirks
+
+- **Single writer** — SQLite serialises writes. `PRAGMA busy_timeout=5000` (the default) avoids spurious failures, but production hosts with high write contention should pick a different provider.
+- **In-memory tests** — keep the `SqliteConnection` open for the test lifetime; closing it drops the database. Combine `AbpUnitTestSqliteConnection` with xUnit `IClassFixture` for stable shared state.
+- **`DateOnly` / `TimeOnly`** — supported via `Microsoft.EntityFrameworkCore.Sqlite` 7.0+ with stored-as-`TEXT` semantics. ABP's `AbpDateTimeValueConverter` does not currently round-trip these; convert manually inside the entity if needed.
+- **Migrations** — SQLite lacks `ALTER COLUMN`. Migration scenarios like "change a column type" require the EF Core "rebuild table" workaround. Plan ahead for production data.
+- **`UseDbFunction = true`** — soft-delete and multi-tenant filters compile to SQLite scalar functions (`abp_soft_delete_filter`, `abp_multi_tenant_filter`). EF Core registers them on every connection automatically.
+- **DateTime kind** — SQLite stores values as `TEXT`. Pair `IClock.Kind = DateTimeKind.Utc` with `AbpDateTimeValueConverter` for consistent round-trip.
+
+## Typical wiring
+
+```csharp Production
+[DependsOn(typeof(AbpEntityFrameworkCoreSqliteModule))]
+public class MyAppEntityFrameworkCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<MyAppDbContext>(options =>
+        {
+            options.AddDefaultRepositories(includeAllEntities: true);
+        });
+
+        Configure<AbpDbContextOptions>(options => options.UseSqlite());
+    }
+}
+```
+
+```csharp Test fixture
+public class SqliteFixture : IDisposable
+{
+    public AbpUnitTestSqliteConnection Connection { get; }
+
+    public SqliteFixture()
+    {
+        Connection = new AbpUnitTestSqliteConnection("DataSource=:memory:");
+        Connection.Open();
+    }
+
+    public void Dispose() => Connection.Dispose();
+}
+```
+
+## Related pages
+
+- [EF Core](/framework/data/entity-framework-core) — base `AbpDbContext` behaviour.
+- [Data Module](/framework/data/data-module) — connection-string lookup.
+- [Unit of Work](/framework/data/unit-of-work) — how the busy-timeout interceptor cooperates with the UoW transaction commit.

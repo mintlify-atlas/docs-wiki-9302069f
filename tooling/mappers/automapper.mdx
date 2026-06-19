@@ -1,0 +1,475 @@
+---
+title: "Volo.Abp.AutoMapper — IObjectMapper backed by AutoMapper"
+sidebarTitle: "AutoMapper"
+description: "How AbpAutoMapperModule wires AutoMapper into ABP's IObjectMapper abstraction: AbpAutoMapperOptions for profile registration, AutoMapperAutoObjectMappingProvider, IMapperAccessor, and AbpAutoMapperConventionalRegistrar for value resolvers."
+---
+
+## Purpose
+
+`Volo.Abp.AutoMapper` is the default implementation behind ABP's `IObjectMapper`
+abstraction. Bringing in `AbpAutoMapperModule` gives you:
+
+- A singleton `IConfigurationProvider` whose `MapperConfiguration` is built from one or
+  more AutoMapper `Profile` classes you register through `AbpAutoMapperOptions`.
+- A transient `IMapper`, exposed through `IMapperAccessor` and consumed by
+  `AutoMapperAutoObjectMappingProvider : IAutoObjectMappingProvider`.
+- Convention-based registration of every type that implements `IValueResolver<,,>`,
+  `IMemberValueResolver<,,,>`, `ITypeConverter<,>`, `IValueConverter<,>` or
+  `IMappingAction<,>`.
+- A long list of `Ignore*Properties()` extension methods for skipping audit/soft-delete
+  properties when mapping DTOs onto entities.
+
+All sources live under
+`framework/src/Volo.Abp.AutoMapper/Volo/Abp/AutoMapper/`.
+
+## `AbpAutoMapperModule`
+
+```csharp Volo/Abp/AutoMapper/AbpAutoMapperModule.cs
+[DependsOn(
+    typeof(AbpObjectMappingModule),
+    typeof(AbpObjectExtendingModule),
+    typeof(AbpAuditingModule)
+)]
+public class AbpAutoMapperModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddConventionalRegistrar(new AbpAutoMapperConventionalRegistrar());
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAutoMapperObjectMapper();
+
+        context.Services.AddSingleton<IConfigurationProvider>(sp =>
+        {
+            using (var scope = sp.CreateScope())
+            {
+                var options = scope.ServiceProvider
+                    .GetRequiredService<IOptions<AbpAutoMapperOptions>>().Value;
+
+                var mapperConfigurationExpression = sp
+                    .GetRequiredService<IOptions<MapperConfigurationExpression>>().Value;
+                var autoMapperConfigurationContext = new AbpAutoMapperConfigurationContext(
+                    mapperConfigurationExpression, scope.ServiceProvider);
+
+                foreach (var configurator in options.Configurators)
+                {
+                    configurator(autoMapperConfigurationContext);
+                }
+
+                var mapperConfiguration = new MapperConfiguration(mapperConfigurationExpression);
+
+                foreach (var profileType in options.ValidatingProfiles)
+                {
+                    mapperConfiguration.Internal().AssertConfigurationIsValid(
+                        ((Profile)Activator.CreateInstance(profileType)!).ProfileName);
+                }
+
+                return mapperConfiguration;
+            }
+        });
+
+        context.Services.AddTransient<IMapper>(sp =>
+            sp.GetRequiredService<IConfigurationProvider>().CreateMapper(sp.GetService));
+
+        context.Services.AddTransient<MapperAccessor>(sp => new MapperAccessor()
+        {
+            Mapper = sp.GetRequiredService<IMapper>()
+        });
+        context.Services.AddTransient<IMapperAccessor>(provider =>
+            provider.GetRequiredService<MapperAccessor>());
+    }
+}
+```
+
+Three module-level responsibilities:
+
+1. **Depend on `AbpObjectMappingModule`** — that module contributes the
+   `IObjectMapper` / `IAutoObjectMappingProvider` contracts that this module implements.
+2. **Register `AbpAutoMapperConventionalRegistrar`** in `PreConfigureServices` so that the
+   later module-discovery sweep picks up resolvers / converters / actions automatically.
+3. **Build the singleton `IConfigurationProvider`** in `ConfigureServices` by invoking
+   every `Configurators` action stored on `AbpAutoMapperOptions`, then optionally asserting
+   the configuration for any profile listed in `ValidatingProfiles`.
+
+The `IMapper` is registered as **transient** because AutoMapper resolves value resolvers
+and type converters via the `IServiceProvider` it captures, and the per-request scope is
+where DI-scoped resolvers live. `MapperAccessor` is a thin wrapper exposing the current
+`IMapper` to the auto-mapping provider.
+
+## `AbpAutoMapperOptions`
+
+```csharp Volo/Abp/AutoMapper/AbpAutoMapperOptions.cs
+public class AbpAutoMapperOptions
+{
+    public List<Action<IAbpAutoMapperConfigurationContext>> Configurators { get; }
+    public ITypeList<Profile> ValidatingProfiles { get; set; }
+
+    public AbpAutoMapperOptions()
+    {
+        Configurators = new List<Action<IAbpAutoMapperConfigurationContext>>();
+        ValidatingProfiles = new TypeList<Profile>();
+    }
+
+    public void AddMaps<TModule>(bool validate = false)
+    {
+        var assembly = typeof(TModule).Assembly;
+
+        Configurators.Add(context =>
+        {
+            context.MapperConfiguration.AddMaps(assembly);
+        });
+
+        if (validate)
+        {
+            var profileTypes = assembly
+                .DefinedTypes
+                .Where(type => typeof(Profile).IsAssignableFrom(type)
+                            && !type.IsAbstract
+                            && !type.IsGenericType);
+
+            foreach (var profileType in profileTypes)
+            {
+                ValidatingProfiles.Add(profileType);
+            }
+        }
+    }
+
+    public void AddProfile<TProfile>(bool validate = false)
+        where TProfile : Profile, new()
+    {
+        Configurators.Add(context =>
+        {
+            context.MapperConfiguration.AddProfile<TProfile>();
+        });
+
+        if (validate)
+        {
+            ValidateProfile(typeof(TProfile));
+        }
+    }
+
+    public void ValidateProfile<TProfile>(bool validate = true)
+        where TProfile : Profile
+    {
+        ValidateProfile(typeof(TProfile), validate);
+    }
+
+    public void ValidateProfile(Type profileType, bool validate = true)
+    {
+        if (validate)
+        {
+            ValidatingProfiles.AddIfNotContains(profileType);
+        }
+        else
+        {
+            ValidatingProfiles.Remove(profileType);
+        }
+    }
+}
+```
+
+Two mental models for using it:
+
+### `AddMaps<TModule>()` — scan an assembly
+
+Calling
+
+```csharp
+Configure<AbpAutoMapperOptions>(options =>
+{
+    options.AddMaps<MyModule>();
+});
+```
+
+is shorthand for AutoMapper's own `cfg.AddMaps(assembly)`. Every public `Profile` subclass
+in that assembly is picked up. Passing `validate: true` also registers each profile for
+runtime configuration assertion, which is invaluable when you want to fail-fast on missing
+maps.
+
+### `AddProfile<TProfile>()` — explicit registration
+
+For full control:
+
+```csharp
+Configure<AbpAutoMapperOptions>(options =>
+{
+    options.AddProfile<MyApplicationAutoMapperProfile>(validate: true);
+});
+```
+
+`validate: true` adds the profile to `ValidatingProfiles`, which the module then
+applies via `mapperConfiguration.Internal().AssertConfigurationIsValid(profileName)` at
+startup.
+
+## `IAbpAutoMapperConfigurationContext`
+
+```csharp Volo/Abp/AutoMapper/IAbpAutoMapperConfigurationContext.cs
+public interface IAbpAutoMapperConfigurationContext
+{
+    IMapperConfigurationExpression MapperConfiguration { get; }
+    IServiceProvider ServiceProvider { get; }
+}
+```
+
+```csharp Volo/Abp/AutoMapper/AbpAutoMapperConfigurationContext.cs
+public class AbpAutoMapperConfigurationContext : IAbpAutoMapperConfigurationContext
+{
+    public IMapperConfigurationExpression MapperConfiguration { get; }
+    public IServiceProvider ServiceProvider { get; }
+
+    public AbpAutoMapperConfigurationContext(
+        IMapperConfigurationExpression mapperConfigurationExpression,
+        IServiceProvider serviceProvider)
+    {
+        MapperConfiguration = mapperConfigurationExpression;
+        ServiceProvider = serviceProvider;
+    }
+}
+```
+
+The context is what every `Configurators` action sees. Two pieces:
+
+- **`MapperConfiguration`** — the underlying AutoMapper expression you can mutate.
+- **`ServiceProvider`** — a scoped provider, so configurators can resolve services to do
+  conditional registration (e.g. only add a map when a feature flag is on).
+
+## `AutoMapperAutoObjectMappingProvider`
+
+```csharp Volo/Abp/AutoMapper/AutoMapperAutoObjectMappingProvider.cs
+public class AutoMapperAutoObjectMappingProvider<TContext>
+    : AutoMapperAutoObjectMappingProvider, IAutoObjectMappingProvider<TContext>
+{
+    public AutoMapperAutoObjectMappingProvider(IMapperAccessor mapperAccessor)
+        : base(mapperAccessor) { }
+}
+
+public class AutoMapperAutoObjectMappingProvider : IAutoObjectMappingProvider
+{
+    public IMapperAccessor MapperAccessor { get; }
+
+    public AutoMapperAutoObjectMappingProvider(IMapperAccessor mapperAccessor)
+    {
+        MapperAccessor = mapperAccessor;
+    }
+
+    public virtual TDestination Map<TSource, TDestination>(object source)
+    {
+        return MapperAccessor.Mapper.Map<TDestination>(source);
+    }
+
+    public virtual TDestination Map<TSource, TDestination>(TSource source, TDestination destination)
+    {
+        return MapperAccessor.Mapper.Map(source, destination);
+    }
+}
+```
+
+Two important points:
+
+1. **Generic context overload.** ABP's `IObjectMapper` supports a context (`TContext`) to
+   let the same source / destination pair map differently in different modules. The
+   generic provider is a marker subclass — your code resolves
+   `IObjectMapper<MyModule>` and gets the same `IMapper` underneath, but DI keeps the
+   contexts separate.
+2. **Pure delegation.** All mapping decisions live in AutoMapper. The provider just
+   forwards through `IMapperAccessor.Mapper`.
+
+## `IMapperAccessor` and `MapperAccessor`
+
+```csharp Volo/Abp/AutoMapper/IMapperAccessor.cs
+public interface IMapperAccessor
+{
+    IMapper Mapper { get; }
+}
+```
+
+```csharp Volo/Abp/AutoMapper/MapperAccessor.cs
+internal class MapperAccessor : IMapperAccessor
+{
+    public IMapper Mapper { get; set; } = default!;
+}
+```
+
+`MapperAccessor` is **internal** and only constructed by the module. The interface is the
+public contract — useful in tests when you want to substitute a fake `IMapper`.
+
+## `AbpAutoMapperConventionalRegistrar`
+
+```csharp Volo/Abp/AutoMapper/AbpAutoMapperConventionalRegistrar.cs
+public class AbpAutoMapperConventionalRegistrar : DefaultConventionalRegistrar
+{
+    protected readonly Type[] OpenTypes =
+    {
+        typeof(IValueResolver<,,>),
+        typeof(IMemberValueResolver<,,,>),
+        typeof(ITypeConverter<,>),
+        typeof(IValueConverter<,>),
+        typeof(IMappingAction<,>)
+    };
+
+    protected override bool IsConventionalRegistrationDisabled(Type type)
+    {
+        return !type.GetInterfaces().Any(x =>
+            x.IsGenericType && OpenTypes.Contains(x.GetGenericTypeDefinition()))
+            || base.IsConventionalRegistrationDisabled(type);
+    }
+
+    protected override ServiceLifetime? GetDefaultLifeTimeOrNull(Type type)
+    {
+        return ServiceLifetime.Transient;
+    }
+}
+```
+
+When ABP scans your assembly for classes to register, this registrar **only accepts** types
+that implement one of the five open generic interfaces above — which is exactly the set of
+extension points AutoMapper provides for DI. Everything is registered transient, matching
+AutoMapper's expectation that resolvers are short-lived.
+
+## Ignore extensions
+
+`AutoMapperExpressionExtensions` ships a battery of helpers that simplify "DTO → Entity"
+maps by ignoring framework-managed fields:
+
+```csharp Volo/Abp/AutoMapper/AutoMapperExpressionExtensions.cs
+public static IMappingExpression<TSource, TDestination> IgnoreAuditedObjectProperties<TSource, TDestination>(
+    this IMappingExpression<TSource, TDestination> mappingExpression)
+    where TDestination : IAuditedObject
+{
+    return mappingExpression
+        .IgnoreCreationAuditedObjectProperties()
+        .IgnoreModificationAuditedObjectProperties();
+}
+
+public static IMappingExpression<TSource, TDestination> IgnoreFullAuditedObjectProperties<TSource, TDestination>(
+    this IMappingExpression<TSource, TDestination> mappingExpression)
+    where TDestination : IFullAuditedObject
+{
+    return mappingExpression
+        .IgnoreAuditedObjectProperties()
+        .IgnoreDeletionAuditedObjectProperties();
+}
+```
+
+The full ladder, from primitive to compound:
+
+| Helper | Ignores |
+| --- | --- |
+| `IgnoreHasCreationTimeProperties` | `CreationTime` |
+| `IgnoreMayHaveCreatorProperties` | `CreatorId` (+ `Creator` in the `<TUser>` form) |
+| `IgnoreCreationAuditedObjectProperties` | the two above |
+| `IgnoreHasModificationTimeProperties` | `LastModificationTime` |
+| `IgnoreModificationAuditedObjectProperties` | + `LastModifierId` (+ `LastModifier`) |
+| `IgnoreAuditedObjectProperties` | creation + modification |
+| `IgnoreSoftDeleteProperties` | `IsDeleted` |
+| `IgnoreHasDeletionTimeProperties` | + `DeletionTime` |
+| `IgnoreDeletionAuditedObjectProperties` | + `DeleterId` (+ `Deleter`) |
+| `IgnoreFullAuditedObjectProperties` | the lot |
+
+Typical usage in a profile:
+
+```csharp
+public class BookStoreApplicationAutoMapperProfile : Profile
+{
+    public BookStoreApplicationAutoMapperProfile()
+    {
+        CreateMap<CreateBookDto, Book>()
+            .IgnoreAuditedObjectProperties()
+            .Ignore(x => x.Id);
+
+        CreateMap<UpdateBookDto, Book>()
+            .IgnoreFullAuditedObjectProperties()
+            .Ignore(x => x.Id);
+
+        CreateMap<Book, BookDto>();
+    }
+}
+```
+
+## End-to-end wiring
+
+```mermaid
+flowchart TB
+    A[AbpAutoMapperModule.ConfigureServices] --> B[Build MapperConfigurationExpression]
+    B --> C[Run every AbpAutoMapperOptions.Configurators]
+    C --> D[new MapperConfiguration → IConfigurationProvider]
+    D --> E[Assert ValidatingProfiles]
+    E --> F[Transient IMapper]
+    F --> G[MapperAccessor.Mapper]
+    G --> H[AutoMapperAutoObjectMappingProvider]
+    H --> I["IObjectMapper / IObjectMapper&lt;TContext&gt;"]
+    I --> J[ApplicationService.ObjectMapper]
+```
+
+The endpoint of the graph — `ApplicationService.ObjectMapper` — is what your domain code
+actually touches. Everything else above it is plumbing this module sets up automatically.
+
+## Recipes
+
+<AccordionGroup>
+<Accordion title="Register all profiles in a module assembly with validation">
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    Configure<AbpAutoMapperOptions>(options =>
+    {
+        options.AddMaps<BookStoreApplicationModule>(validate: true);
+    });
+}
+```
+
+</Accordion>
+
+<Accordion title="Register a single profile">
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    Configure<AbpAutoMapperOptions>(options =>
+    {
+        options.AddProfile<MyAutoMapperProfile>(validate: true);
+    });
+}
+```
+
+</Accordion>
+
+<Accordion title="Use a DI-resolved value resolver">
+
+```csharp
+public class BookCoverResolver : IValueResolver<Book, BookDto, string>, ITransientDependency
+{
+    private readonly IBookCoverService _covers;
+    public BookCoverResolver(IBookCoverService covers) => _covers = covers;
+
+    public string Resolve(Book source, BookDto dest, string destMember, ResolutionContext context)
+        => _covers.GetCoverUrl(source.Id);
+}
+```
+
+`AbpAutoMapperConventionalRegistrar` picks it up automatically. AutoMapper resolves it via
+the `IServiceProvider` captured by `IMapper`.
+
+</Accordion>
+
+<Accordion title="Map onto an audited entity safely">
+
+```csharp
+CreateMap<UpdateBookDto, Book>()
+    .IgnoreFullAuditedObjectProperties()
+    .Ignore(x => x.Id);
+```
+
+Without the ignores AutoMapper would null-overwrite `CreationTime`, `CreatorId`, etc.
+
+</Accordion>
+</AccordionGroup>
+
+## Related
+
+- [Mapperly integration](/tooling/mappers/mapperly) — the source-generator-based
+  alternative to AutoMapper, also implementing `IAutoObjectMappingProvider`.
+- `Volo.Abp.ObjectMapping` — the abstraction this module implements (`IObjectMapper`).

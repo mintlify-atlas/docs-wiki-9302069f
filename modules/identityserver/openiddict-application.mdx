@@ -1,0 +1,344 @@
+---
+title: "OpenIddict Application Layer"
+description: "Where the OpenIddict module's application services live, what the Pro variant exposes, and how to roll your own admin services on top of the open-source domain."
+icon: "cube"
+keywords: ["openiddict application service", "Volo.Abp.OpenIddict.Application", "openiddict admin api", "abp openiddict crud", "openiddict scope service"]
+---
+
+<Warning>
+**There is no `Volo.Abp.OpenIddict.Application` or `Volo.Abp.OpenIddict.Application.Contracts` package in the open-source ABP repository.** The OpenIddict module is intentionally shipped without an application layer in OSS — both ship as part of the commercial Pro module set: `Volo.Abp.OpenIddict.Pro.Application.Contracts`, `Volo.Abp.OpenIddict.Pro.Application`, `Volo.Abp.OpenIddict.Pro.HttpApi`, `Volo.Abp.OpenIddict.Pro.HttpApi.Client`, and the Pro UI packages.
+
+This page documents:
+
+1. The **OSS state** (what is and isn't there).
+2. The **Pro application surface** as advertised in the official documentation.
+3. **How to roll your own application layer** on top of the OSS domain — most users only need this.
+</Warning>
+
+## State of OSS
+
+```
+modules/openiddict/src/
+├── Volo.Abp.OpenIddict.AspNetCore/
+├── Volo.Abp.OpenIddict.Domain/
+├── Volo.Abp.OpenIddict.Domain.Shared/
+├── Volo.Abp.OpenIddict.EntityFrameworkCore/
+├── Volo.Abp.OpenIddict.Installer/
+├── Volo.Abp.OpenIddict.MongoDB/
+└── Volo.Abp.PermissionManagement.Domain.OpenIddict/
+```
+
+You will notice there is no `Volo.Abp.OpenIddict.Application` folder. This is by design — the open-source module focuses on:
+
+- The **OAuth/OIDC server** itself (Domain + AspNetCore).
+- The **persistence** of clients, scopes, authorizations and tokens (EF Core / Mongo).
+- The integration with **ABP permission management**.
+
+There are no DTOs, no `IApplicationService`-derived contracts, and no HTTP API surfaces shipped with OSS.
+
+## What Pro layers on top
+
+The Pro Application Contracts package (private repo) exposes administrative DTOs and service interfaces approximately matching the table below. These are the contracts you would consume from a Razor / Angular / Blazor admin UI:
+
+| Service | Purpose | Backed by (OSS) |
+| --- | --- | --- |
+| `IApplicationApplicationService` | CRUD over OpenIddict applications (clients/relying parties). | `IAbpApplicationManager`, `IOpenIddictApplicationRepository`. |
+| `IScopeApplicationService` | CRUD over OpenIddict scopes (API resources). | `IOpenIddictScopeManager`, `IOpenIddictScopeRepository`. |
+| `IOpenIddictApplicationLookupAppService` | Search / dropdown helpers. | `IOpenIddictApplicationRepository.GetListAsync(...)`. |
+
+DTOs roughly mirror the persisted entities described in [openiddict-domain](./openiddict-domain): a `CreateOpenIddictApplicationDto` carries `ClientId`, `ClientSecret`, `ClientType`, `ConsentType`, `ApplicationType`, `RedirectUris[]`, `PostLogoutRedirectUris[]`, `GrantTypes[]`, `Permissions[]`, `Scopes[]`, `DisplayName`, `DisplayNames`, `Settings`, `FrontChannelLogoutUri`, `ClientUri`, `LogoUri`, and corresponds 1:1 to the entity columns.
+
+The HTTP API package (`Volo.Abp.OpenIddict.Pro.HttpApi`) wires these services as `[Route("api/openiddict/applications")]` and `[Route("api/openiddict/scopes")]` controllers.
+
+## Build your own application layer on top of OSS
+
+The OSS domain primitives are powerful enough to build a thin admin layer in 100 LoC. Below is a complete skeleton using only OSS dependencies.
+
+### 1. Define the DTOs
+
+```csharp
+public class OpenIddictApplicationDto : EntityDto<Guid>, IHasExtraProperties
+{
+    public string ClientId        { get; set; }
+    public string DisplayName     { get; set; }
+    public string ClientType      { get; set; }
+    public string ApplicationType { get; set; }
+    public string ConsentType     { get; set; }
+    public List<string> RedirectUris          { get; set; } = new();
+    public List<string> PostLogoutRedirectUris { get; set; } = new();
+    public List<string> GrantTypes            { get; set; } = new();
+    public List<string> Scopes                { get; set; } = new();
+    public List<string> Permissions           { get; set; } = new();
+    public string FrontChannelLogoutUri { get; set; }
+    public string ClientUri { get; set; }
+    public string LogoUri   { get; set; }
+    public ExtraPropertyDictionary ExtraProperties { get; set; } = new();
+}
+
+public class CreateUpdateOpenIddictApplicationDto : OpenIddictApplicationDto
+{
+    public string ClientSecret { get; set; }
+}
+
+public class GetOpenIddictApplicationListInput : PagedAndSortedResultRequestDto
+{
+    public string Filter { get; set; }
+}
+```
+
+### 2. Declare the service contract
+
+```csharp
+public interface IOpenIddictApplicationAppService :
+    ICrudAppService<
+        OpenIddictApplicationDto,
+        Guid,
+        GetOpenIddictApplicationListInput,
+        CreateUpdateOpenIddictApplicationDto>
+{
+}
+```
+
+### 3. Implement it on top of the OSS domain
+
+```csharp
+public class OpenIddictApplicationAppService : ApplicationService, IOpenIddictApplicationAppService
+{
+    protected IOpenIddictApplicationRepository Repository  { get; }
+    protected IAbpApplicationManager           Manager     { get; }
+
+    public OpenIddictApplicationAppService(
+        IOpenIddictApplicationRepository repository,
+        IAbpApplicationManager manager)
+    {
+        Repository = repository;
+        Manager    = manager;
+    }
+
+    public virtual async Task<OpenIddictApplicationDto> GetAsync(Guid id)
+    {
+        var entity = await Repository.GetAsync(id);
+        return ToDto(entity);
+    }
+
+    public virtual async Task<PagedResultDto<OpenIddictApplicationDto>> GetListAsync(
+        GetOpenIddictApplicationListInput input)
+    {
+        var totalCount = await Repository.GetCountAsync(input.Filter);
+        var items      = await Repository.GetListAsync(input.Sorting, input.SkipCount,
+                              input.MaxResultCount, input.Filter);
+        return new PagedResultDto<OpenIddictApplicationDto>(
+            totalCount, items.Select(ToDto).ToList());
+    }
+
+    public virtual async Task<OpenIddictApplicationDto> CreateAsync(
+        CreateUpdateOpenIddictApplicationDto input)
+    {
+        var descriptor = new AbpApplicationDescriptor
+        {
+            ApplicationType = input.ApplicationType,
+            ClientId        = input.ClientId,
+            ClientSecret    = input.ClientSecret,
+            ClientType      = input.ClientType,
+            ConsentType     = input.ConsentType,
+            DisplayName     = input.DisplayName,
+            ClientUri       = input.ClientUri,
+            LogoUri         = input.LogoUri
+        };
+
+        foreach (var uri in input.RedirectUris)
+            descriptor.RedirectUris.Add(new Uri(uri));
+
+        foreach (var uri in input.PostLogoutRedirectUris)
+            descriptor.PostLogoutRedirectUris.Add(new Uri(uri));
+
+        foreach (var p in input.Permissions) descriptor.Permissions.Add(p);
+        foreach (var g in input.GrantTypes)
+            descriptor.Permissions.Add(OpenIddictConstants.Permissions.Prefixes.GrantType + g);
+        foreach (var s in input.Scopes)
+            descriptor.Permissions.Add(OpenIddictConstants.Permissions.Prefixes.Scope + s);
+
+        await Manager.CreateAsync(descriptor);
+
+        var created = await Repository.FindByClientIdAsync(input.ClientId);
+        return ToDto(created);
+    }
+
+    public virtual async Task<OpenIddictApplicationDto> UpdateAsync(
+        Guid id, CreateUpdateOpenIddictApplicationDto input)
+    {
+        // 1. Look up the runtime model
+        var model = await Manager.FindByIdAsync(id.ToString());
+
+        // 2. Re-populate from a descriptor
+        var descriptor = new AbpApplicationDescriptor();
+        await Manager.PopulateAsync(descriptor, (OpenIddictApplicationModel)model);
+
+        descriptor.DisplayName     = input.DisplayName;
+        descriptor.ConsentType     = input.ConsentType;
+        descriptor.ClientType      = input.ClientType;
+        descriptor.ApplicationType = input.ApplicationType;
+        descriptor.ClientUri       = input.ClientUri;
+        descriptor.LogoUri         = input.LogoUri;
+
+        if (!string.IsNullOrEmpty(input.ClientSecret))
+            descriptor.ClientSecret = input.ClientSecret;
+
+        // 3. Apply
+        await Manager.UpdateAsync(model, descriptor);
+
+        var entity = await Repository.GetAsync(id);
+        return ToDto(entity);
+    }
+
+    public virtual async Task DeleteAsync(Guid id)
+    {
+        var model = await Manager.FindByIdAsync(id.ToString());
+        if (model is not null)
+        {
+            await Manager.DeleteAsync(model);
+        }
+    }
+
+    protected virtual OpenIddictApplicationDto ToDto(OpenIddictApplication e)
+    {
+        if (e is null) return null;
+        return new OpenIddictApplicationDto
+        {
+            Id              = e.Id,
+            ClientId        = e.ClientId,
+            DisplayName     = e.DisplayName,
+            ClientType      = e.ClientType,
+            ApplicationType = e.ApplicationType,
+            ConsentType     = e.ConsentType,
+            RedirectUris    = DeserializeStrings(e.RedirectUris),
+            PostLogoutRedirectUris = DeserializeStrings(e.PostLogoutRedirectUris),
+            Permissions     = DeserializeStrings(e.Permissions),
+            FrontChannelLogoutUri = e.FrontChannelLogoutUri,
+            ClientUri       = e.ClientUri,
+            LogoUri         = e.LogoUri
+        };
+    }
+
+    private static List<string> DeserializeStrings(string json)
+        => string.IsNullOrEmpty(json)
+            ? new List<string>()
+            : JsonSerializer.Deserialize<List<string>>(json);
+}
+```
+
+That's it — the service is fully functional on OSS dependencies only.
+
+## Mapping checklist
+
+| Persisted column | Source of truth | UI input | Notes |
+| --- | --- | --- | --- |
+| `ClientId` | Entity | Required text input. | Unique. |
+| `ClientSecret` | Entity (hashed) | Set on create, optional on update. | Pass through `AbpApplicationDescriptor.ClientSecret`; `AbpApplicationManager` hashes it. |
+| `ClientType` | Entity | Dropdown: `confidential` / `public`. | Affects whether `ClientSecret` is required. |
+| `ApplicationType` | Entity | Dropdown: `web` / `native`. | |
+| `ConsentType` | Entity | Dropdown: `explicit` / `implicit` / `external` / `systematic`. | Drives the consent flow in `AuthorizeController`. |
+| `RedirectUris` | JSON array | Repeating text input. | Push into `AbpApplicationDescriptor.RedirectUris`. |
+| `PostLogoutRedirectUris` | JSON array | Repeating text input. | |
+| `Permissions` | JSON array | Multi-select. | Mix of `OpenIddictConstants.Permissions.*` strings. |
+| `Requirements` | JSON array | Multi-select. | E.g. `OpenIddictConstants.Requirements.Features.ProofKeyForCodeExchange`. |
+| `Scopes` | JSON array of `permissions: scp:*` strings | Multi-select. | |
+| `Settings` | JSON object | Token lifetime fields. | Use `OpenIddictConstants.Settings.TokenLifetimes.*`. |
+| `DisplayName` / `DisplayNames` | Entity | Text + localized dictionary. | |
+| `FrontChannelLogoutUri` | Entity (ABP-only) | Text input. | Validated by `AbpApplicationManager.PopulateAsync`. |
+| `ClientUri` / `LogoUri` | Entity (ABP-only) | Text input. | Passed through `AbpApplicationDescriptor`. |
+
+## Scopes — same pattern
+
+The scope service follows the same shape — call `IOpenIddictScopeManager.CreateAsync(OpenIddictScopeDescriptor)` and read back with `IOpenIddictScopeRepository.FindByNameAsync`:
+
+```csharp
+public class OpenIddictScopeAppService : ApplicationService
+{
+    protected IOpenIddictScopeRepository Repository { get; }
+    protected IOpenIddictScopeManager    Manager    { get; }
+
+    public OpenIddictScopeAppService(IOpenIddictScopeRepository repository,
+                                     IOpenIddictScopeManager manager)
+    {
+        Repository = repository;
+        Manager    = manager;
+    }
+
+    public virtual async Task CreateAsync(string name, string displayName,
+        string description, IEnumerable<string> resources)
+    {
+        var descriptor = new OpenIddictScopeDescriptor
+        {
+            Name        = name,
+            DisplayName = displayName,
+            Description = description,
+        };
+        foreach (var r in resources) descriptor.Resources.Add(r);
+
+        await Manager.CreateAsync(descriptor);
+    }
+}
+```
+
+## Authorization & token admin endpoints
+
+You will probably also want read endpoints over authorizations and tokens for security audit:
+
+```csharp
+public class OpenIddictAuthorizationAppService : ApplicationService
+{
+    protected IOpenIddictAuthorizationRepository Repository { get; }
+
+    public Task<List<OpenIddictAuthorization>> GetBySubjectAsync(string subject)
+        => Repository.FindBySubjectAsync(subject);
+}
+
+public class OpenIddictTokenAppService : ApplicationService
+{
+    protected IOpenIddictTokenRepository Repository { get; }
+
+    public Task<List<OpenIddictToken>> GetByAuthorizationAsync(Guid authorizationId)
+        => Repository.FindByAuthorizationIdAsync(authorizationId);
+}
+```
+
+Pair these with read-only DTOs to expose them via HTTP.
+
+## Security: authorization policies
+
+Whatever you build, gate the management endpoints on a permission. The Pro module declares (and OSS recommends):
+
+```csharp
+public class MyOpenIddictPermissionDefinitionProvider : PermissionDefinitionProvider
+{
+    public override void Define(IPermissionDefinitionContext context)
+    {
+        var group = context.AddGroup("OpenIddict");
+        var apps  = group.AddPermission("OpenIddict.Applications");
+        apps.AddChild("OpenIddict.Applications.Create");
+        apps.AddChild("OpenIddict.Applications.Update");
+        apps.AddChild("OpenIddict.Applications.Delete");
+
+        var scopes = group.AddPermission("OpenIddict.Scopes");
+        scopes.AddChild("OpenIddict.Scopes.Create");
+        scopes.AddChild("OpenIddict.Scopes.Update");
+        scopes.AddChild("OpenIddict.Scopes.Delete");
+    }
+}
+```
+
+Decorate the services with `[Authorize("OpenIddict.Applications.Create")]` etc.
+
+## Why not just use the Pro packages?
+
+If your project already includes the Pro modules (or you have a commercial license), depend on `Volo.Abp.OpenIddict.Pro.Application.Contracts` and inject `IApplicationApplicationService` / `IScopeApplicationService` directly. The HTTP API is auto-mounted by `Volo.Abp.OpenIddict.Pro.HttpApi`, and the management UI is shipped as MVC / Angular / Blazor in `Volo.Abp.OpenIddict.Pro.Web*`.
+
+If you don't have a license, the recipe above gives you 80% of the same functionality with very little code.
+
+## Related pages
+
+- [openiddict-domain](./openiddict-domain) — the entities, managers and repository contracts these services rely on.
+- [openiddict-pro-domain](./openiddict-pro-domain) — what Pro adds at the domain layer.
+- [openiddict-aspnetcore](./openiddict-aspnetcore) — server-side controllers (token / authorize / userinfo / endsession).
+- [openiddict-module](./openiddict-module) — module overview.

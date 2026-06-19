@@ -1,0 +1,385 @@
+---
+title: "Hangfire Workers — Recurring Jobs from ABP Background Workers"
+sidebarTitle: "Hangfire Workers"
+description: "Reference for Volo.Abp.BackgroundWorkers.Hangfire: HangfireBackgroundWorkerManager, IHangfireBackgroundWorker, HangfireBackgroundWorkerBase, HangfirePeriodicBackgroundWorkerAdapter<TWorker>, AbpHangfirePeriodicBackgroundWorkerAdapterOptions, AbpBackgroundWorkersHangfireModule."
+---
+
+## Purpose
+
+`Volo.Abp.BackgroundWorkers.Hangfire` swaps in a Hangfire-backed `IBackgroundWorkerManager` so the same `[BackgroundWorkerName]`-tagged `AsyncPeriodicBackgroundWorkerBase` you would have run via `AbpAsyncTimer` becomes a Hangfire **recurring job**. Hangfire then owns scheduling, distributed coordination, retries, and the dashboard view; ABP only owns the worker class and its `DoWork(Async)` body.
+
+The package supports three shapes:
+
+| Worker shape | How it is scheduled |
+| --- | --- |
+| `IHangfireBackgroundWorker` (or `HangfireBackgroundWorkerBase`) | `RecurringJob.AddOrUpdate(...)` calls the worker's own `DoWorkAsync(ct)`. |
+| `AsyncPeriodicBackgroundWorkerBase` / `PeriodicBackgroundWorkerBase` | Wrapped in a `HangfirePeriodicBackgroundWorkerAdapter<TWorker>`; the adapter is what Hangfire calls. |
+| Anything else (raw `IBackgroundWorker`) | Falls back to base `BackgroundWorkerManager.AddAsync` (in-process). |
+
+Source:
+[`framework/src/Volo.Abp.BackgroundWorkers.Hangfire/Volo/Abp/BackgroundWorkers/Hangfire/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.BackgroundWorkers.Hangfire/Volo/Abp/BackgroundWorkers/Hangfire).
+
+## Key types
+
+| Type | File | Role |
+| --- | --- | --- |
+| `IHangfireBackgroundWorker` | `IHangfireBackgroundWorker.cs` | Worker contract that carries `RecurringJobId`, `CronExpression`, `TimeZone`, `Queue` and a `DoWorkAsync(ct)` method. |
+| `HangfireBackgroundWorkerBase` | `HangfireBackgroundWorkerBase.cs` | Abstract `BackgroundWorkerBase` + `IHangfireBackgroundWorker` with sensible defaults. |
+| `HangfireBackgroundWorkerManager` | `HangfireBackgroundWorkerManager.cs` | The replacement `IBackgroundWorkerManager`. |
+| `HangfirePeriodicBackgroundWorkerAdapter<TWorker>` | `HangfirePeriodicBackgroundWorkerAdapter.cs` | Adapts `Async/PeriodicBackgroundWorkerBase` to `IHangfireBackgroundWorker`. |
+| `AbpHangfirePeriodicBackgroundWorkerAdapterOptions` | `AbpHangfirePeriodicBackgroundWorkerAdapterOptions.cs` | Default `TimeZone` and `Queue` for the adapter. |
+| `AbpBackgroundWorkersHangfireModule` | `AbpBackgroundWorkersHangfireModule.cs` | Wires the open-generic adapter + bootstraps the manager. |
+
+## `IHangfireBackgroundWorker`
+
+```csharp
+public interface IHangfireBackgroundWorker : IBackgroundWorker
+{
+    string? RecurringJobId   { get; set; }
+    string  CronExpression   { get; set; }
+    TimeZoneInfo? TimeZone   { get; set; }
+    string  Queue            { get; set; }
+    Task    DoWorkAsync(CancellationToken cancellationToken = default);
+}
+```
+
+If you implement this directly, Hangfire calls **your** `DoWorkAsync` — there is no adapter, no per-tick ABP scope, just whatever DI scope Hangfire's `JobActivator` creates.
+
+## `HangfireBackgroundWorkerBase`
+
+```csharp
+public abstract class HangfireBackgroundWorkerBase : BackgroundWorkerBase, IHangfireBackgroundWorker
+{
+    public string? RecurringJobId { get; set; }
+    public string  CronExpression { get; set; } = default!;
+    public TimeZoneInfo? TimeZone { get; set; } = TimeZoneInfo.Utc;
+    public string  Queue          { get; set; } = default!;
+
+    public abstract Task DoWorkAsync(CancellationToken cancellationToken = default);
+}
+```
+
+Workflow:
+
+```csharp
+[BackgroundWorkerName("Reports/Nightly")]
+public class NightlyReportsWorker : HangfireBackgroundWorkerBase
+{
+    public NightlyReportsWorker()
+    {
+        RecurringJobId  = "reports.nightly";
+        CronExpression  = Cron.Daily();
+        TimeZone        = TimeZoneInfo.FindSystemTimeZoneById("Europe/London");
+        Queue           = "reports"; // becomes "{prefix}reports"
+    }
+
+    public override async Task DoWorkAsync(CancellationToken ct = default)
+    {
+        var reports = ServiceProvider.GetRequiredService<IReportingService>();
+        await reports.RunNightlyAsync(ct);
+    }
+}
+```
+
+## `HangfireBackgroundWorkerManager`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+[ExposeServices(typeof(IBackgroundWorkerManager), typeof(HangfireBackgroundWorkerManager))]
+public class HangfireBackgroundWorkerManager : BackgroundWorkerManager, ISingletonDependency
+{
+    public override async Task AddAsync(IBackgroundWorker worker, CancellationToken ct = default)
+    {
+        var abpHangfireOptions = ServiceProvider.GetRequiredService<IOptions<AbpHangfireOptions>>().Value;
+        var defaultQueuePrefix = abpHangfireOptions.DefaultQueuePrefix;
+        var defaultQueue       = abpHangfireOptions.DefaultQueue;
+
+        switch (worker)
+        {
+            case IHangfireBackgroundWorker hangfireWorker:
+            {
+                var unProxy = ProxyHelper.UnProxy(hangfireWorker);
+                var queueName = hangfireWorker.Queue.IsNullOrWhiteSpace()
+                    ? defaultQueue
+                    : defaultQueuePrefix + hangfireWorker.Queue;
+
+                if (!JobStorage.Current.HasFeature(JobStorageFeatures.JobQueueProperty))
+                {
+                    Logger.LogError("Storage doesn't support queue property; use [Queue] instead.");
+                    RecurringJob.AddOrUpdate(
+                        hangfireWorker.RecurringJobId,
+                        () => ((IHangfireBackgroundWorker)unProxy).DoWorkAsync(ct),
+                        hangfireWorker.CronExpression,
+                        new RecurringJobOptions { TimeZone = hangfireWorker.TimeZone });
+                }
+                else
+                {
+                    RecurringJob.AddOrUpdate(
+                        hangfireWorker.RecurringJobId,
+                        queueName,
+                        () => ((IHangfireBackgroundWorker)unProxy).DoWorkAsync(ct),
+                        hangfireWorker.CronExpression,
+                        new RecurringJobOptions { TimeZone = hangfireWorker.TimeZone });
+                }
+                break;
+            }
+            case AsyncPeriodicBackgroundWorkerBase or PeriodicBackgroundWorkerBase:
+            {
+                int? period = null;
+                string? cronExpression = null;
+
+                if (worker is AsyncPeriodicBackgroundWorkerBase a)  { period = a.Period; cronExpression = a.CronExpression; }
+                if (worker is PeriodicBackgroundWorkerBase     p)   { period = p.Period; cronExpression = p.CronExpression; }
+
+                if (period == null && cronExpression.IsNullOrWhiteSpace())
+                {
+                    Logger.LogError("Both Period and CronExpression are not set; skipping.");
+                    return;
+                }
+
+                var adapter = (IHangfireBackgroundWorker)ServiceProvider.GetRequiredService(
+                    typeof(HangfirePeriodicBackgroundWorkerAdapter<>).MakeGenericType(ProxyHelper.GetUnProxiedType(worker)));
+
+                Expression<Func<Task>> methodCall = () => adapter.DoWorkAsync(ct);
+                var recurringJobId = !adapter.RecurringJobId.IsNullOrWhiteSpace()
+                    ? adapter.RecurringJobId
+                    : GetRecurringJobId(worker, methodCall);
+
+                var queueName = adapter.Queue.IsNullOrWhiteSpace() ? defaultQueue : defaultQueuePrefix + adapter.Queue;
+
+                RecurringJob.AddOrUpdate(
+                    recurringJobId, queueName, methodCall,
+                    cronExpression ?? GetCron(period!.Value),
+                    new RecurringJobOptions { TimeZone = adapter.TimeZone });
+                break;
+            }
+            default:
+                await base.AddAsync(worker, ct);
+                break;
+        }
+    }
+}
+```
+
+A few details worth highlighting:
+
+* The manager **does not** override `StartAsync` / `StopAsync` — those just walk the `_backgroundWorkers` list. The actual recurring schedule lives inside Hangfire's storage and survives application restarts.
+* `ProxyHelper.UnProxy` / `GetUnProxiedType` is used so workers wrapped in ABP's interception dynamic proxy still serialise correctly into Hangfire's job storage.
+* When the storage **doesn't** support per-job queues (older Redis storages), the manager logs an error and falls back to `RecurringJob.AddOrUpdate` without a queue. Use `[Queue("...")]` on the worker class as a backup.
+
+### `GetRecurringJobId`
+
+```csharp
+protected virtual string? GetRecurringJobId(IBackgroundWorker worker, Expression<Func<Task>> methodCall)
+{
+    string? recurringJobId = null;
+    if (GetRecurringJobIdMethodInfo != null)
+    {
+        var job = Job.FromExpression(methodCall);
+        recurringJobId = (string)GetRecurringJobIdMethodInfo.Invoke(null, [job])!;
+    }
+    if (recurringJobId.IsNullOrWhiteSpace())
+        recurringJobId = $"HangfirePeriodicBackgroundWorkerAdapter<{worker.GetType().Name}>.DoWorkAsync";
+    return recurringJobId;
+}
+```
+
+The manager reflects Hangfire's internal `RecurringJob.GetRecurringJobId` to mirror Hangfire's own naming. If that ever changes, the fallback `HangfirePeriodicBackgroundWorkerAdapter<TWorker>.DoWorkAsync` keeps registrations unique.
+
+### `GetCron` — `Period` → cron mapping
+
+```csharp
+if (time.TotalSeconds <= 59) cron = $"*/{time.TotalSeconds} * * * * *";
+else if (time.TotalMinutes <= 59) cron = $"*/{time.TotalMinutes} * * * *";
+else if (time.TotalHours <= 23) cron = $"0 */{time.TotalHours} * * *";
+else if (time.TotalDays <= 31) cron = $"0 0 0 1/{time.TotalDays} * *";
+else throw new AbpException("Cannot convert period to cron; use HangfireBackgroundWorkerBase");
+```
+
+Note that the seconds branch produces a **six-field** Hangfire cron expression (with seconds). For better readability set `CronExpression` explicitly using `Hangfire.Cron.*` helpers (e.g. `Cron.Hourly()`, `Cron.Daily(2, 30)`).
+
+## `HangfirePeriodicBackgroundWorkerAdapter<TWorker>`
+
+```csharp
+public class HangfirePeriodicBackgroundWorkerAdapter<TWorker> : HangfireBackgroundWorkerBase
+    where TWorker : IBackgroundWorker
+{
+    public HangfirePeriodicBackgroundWorkerAdapter(IOptions<AbpHangfirePeriodicBackgroundWorkerAdapterOptions> options)
+    {
+        TimeZone        = options.Value.TimeZone;
+        Queue           = options.Value.Queue;
+        RecurringJobId  = BackgroundWorkerNameAttribute.GetNameOrNull<TWorker>();
+
+        _doWorkAsyncMethod = typeof(TWorker).GetMethod("DoWorkAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        _doWorkMethod      = typeof(TWorker).GetMethod("DoWork",      BindingFlags.Instance | BindingFlags.NonPublic)!;
+    }
+
+    public override async Task DoWorkAsync(CancellationToken cancellationToken = default)
+    {
+        var workerContext = new PeriodicBackgroundWorkerContext(ServiceProvider, cancellationToken);
+        var worker = ServiceProvider.GetRequiredService<TWorker>();
+
+        switch (worker)
+        {
+            case AsyncPeriodicBackgroundWorkerBase async:
+                await (Task)(_doWorkAsyncMethod.Invoke(async, [workerContext])!);
+                break;
+            case PeriodicBackgroundWorkerBase sync:
+                _doWorkMethod.Invoke(sync, [workerContext]);
+                break;
+        }
+    }
+}
+```
+
+Key behaviours:
+
+* `RecurringJobId` defaults to `BackgroundWorkerNameAttribute.GetNameOrNull<TWorker>()`. A worker without `[BackgroundWorkerName]` will fall back to the manager's `GetRecurringJobId` heuristic.
+* The adapter resolves `TWorker` **per Hangfire job execution**, which means `TWorker` benefits from a fresh DI scope (Hangfire's `JobActivator` creates one) instead of using the worker singleton ABP registered.
+* `DoWorkAsync` / `DoWork` are called via reflection because they are `protected` on `Async/PeriodicBackgroundWorkerBase`.
+
+## `AbpHangfirePeriodicBackgroundWorkerAdapterOptions`
+
+```csharp
+public class AbpHangfirePeriodicBackgroundWorkerAdapterOptions
+{
+    public TimeZoneInfo TimeZone { get; set; } = TimeZoneInfo.Utc;
+    public string Queue { get; set; } = default!;
+}
+```
+
+Set these once to apply defaults to every adapter-wrapped worker:
+
+```csharp
+Configure<AbpHangfirePeriodicBackgroundWorkerAdapterOptions>(o =>
+{
+    o.TimeZone = TimeZoneInfo.FindSystemTimeZoneById("UTC");
+    o.Queue    = "background"; // becomes "{prefix}background"
+});
+```
+
+## `AbpBackgroundWorkersHangfireModule`
+
+```csharp
+[DependsOn(
+    typeof(AbpBackgroundWorkersModule),
+    typeof(AbpHangfireModule))]
+public class AbpBackgroundWorkersHangfireModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddSingleton(typeof(HangfirePeriodicBackgroundWorkerAdapter<>));
+    }
+
+    public override void OnPreApplicationInitialization(ApplicationInitializationContext context)
+    {
+        var options = context.ServiceProvider.GetRequiredService<IOptions<AbpBackgroundWorkerOptions>>().Value;
+        if (!options.IsEnabled)
+        {
+            var hangfireOptions = context.ServiceProvider.GetRequiredService<IOptions<AbpHangfireOptions>>().Value;
+            context.ServiceProvider.GetRequiredService<JobStorage>();
+            hangfireOptions.BackgroundJobServerFactory = _ => null;
+        }
+
+        context.ServiceProvider.GetRequiredService<HangfireBackgroundWorkerManager>().Initialize();
+    }
+}
+```
+
+Two effects:
+
+1. `HangfirePeriodicBackgroundWorkerAdapter<TWorker>` is registered as an open-generic singleton so `ServiceProvider.GetRequiredService(typeof(HangfirePeriodicBackgroundWorkerAdapter<>).MakeGenericType(...))` resolves immediately.
+2. If `AbpBackgroundWorkerOptions.IsEnabled == false`, the Hangfire server is disabled (`BackgroundJobServerFactory = _ => null`) — workers will still **register** but nothing executes them on this host.
+
+## Worker registrations table
+
+| Worker class | Detected branch | What ends up in Hangfire |
+| --- | --- | --- |
+| `MyHangfireWorker : HangfireBackgroundWorkerBase` (sets `CronExpression`, `Queue`) | `IHangfireBackgroundWorker` | `RecurringJob.AddOrUpdate(RecurringJobId, queueName, () => worker.DoWorkAsync(ct), CronExpression, { TimeZone })` |
+| `MyPeriodicWorker : AsyncPeriodicBackgroundWorkerBase` (sets `Timer.Period`) | adapter | `RecurringJob.AddOrUpdate(adapter.RecurringJobId, queueName, () => adapter.DoWorkAsync(ct), GetCron(Period), { TimeZone })` |
+| `MyPeriodicWorker : AsyncPeriodicBackgroundWorkerBase` (sets `CronExpression`) | adapter | `RecurringJob.AddOrUpdate(adapter.RecurringJobId, queueName, () => adapter.DoWorkAsync(ct), CronExpression, { TimeZone })` |
+| Anything else | base `AddAsync` | Worker is just `StartAsync`ed in-process — Hangfire does not see it. |
+| `Period == null && CronExpression == null` | adapter | Skipped with an error log. |
+
+## End-to-end example
+
+```csharp
+[DependsOn(
+    typeof(AbpBackgroundWorkersHangfireModule),
+    typeof(AbpAspNetCoreModule))]
+public class MyWebModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<IGlobalConfiguration>(c =>
+            c.UseSqlServerStorage(_configuration.GetConnectionString("Default")));
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpHangfireOptions>(o =>
+        {
+            o.DefaultQueuePrefix = "myapp";
+            o.ServerOptions = new BackgroundJobServerOptions
+            {
+                WorkerCount = 4,
+                Queues = new[] { "default", "reports", "background" }
+            };
+        });
+
+        Configure<AbpHangfirePeriodicBackgroundWorkerAdapterOptions>(o => o.Queue = "background");
+    }
+
+    public override async Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+    {
+        await context.AddBackgroundWorkerAsync<NightlyReportsWorker>();   // IHangfireBackgroundWorker
+        await context.AddBackgroundWorkerAsync<StockReconcilerWorker>();  // AsyncPeriodicBackgroundWorkerBase
+
+        var app = context.GetApplicationBuilder();
+        app.UseHangfireDashboard();
+    }
+}
+```
+
+On boot Hangfire records two recurring jobs:
+
+| Recurring job | Cron | Queue |
+| --- | --- | --- |
+| `reports.nightly` | `0 0 * * *` | `myapp_reports` |
+| `Inventory/StockReconciler` (or `HangfirePeriodicBackgroundWorkerAdapter<StockReconcilerWorker>.DoWorkAsync`) | derived from `Period` / `CronExpression` | `myapp_background` |
+
+## Troubleshooting
+
+<AccordionGroup>
+<Accordion title="My recurring job is missing from the dashboard">
+
+Confirm `AbpHangfireOptions.ServerOptions.Queues` contains the worker's resolved queue name (prefix + worker queue). The manager logs an error if it cannot apply the queue and falls back to the default queue when the storage lacks per-job queue support.
+
+</Accordion>
+<Accordion title="Both Period and CronExpression are null">
+
+The manager logs `"Cannot add periodic background worker {Name} … both Period and CronExpression are not set."` and returns early. Set `Timer.Period` in the constructor or assign `CronExpression`.
+
+</Accordion>
+<Accordion title="Worker runs twice per execution">
+
+Likely you added the worker **both** through `context.AddBackgroundWorkerAsync<TWorker>()` *and* through a manual `RecurringJob.AddOrUpdate(...)` with a different ID. Inspect Hangfire's `[HangFire].[Set]` table (or storage equivalent) for two entries.
+
+</Accordion>
+<Accordion title="Stop scheduling on a single host">
+
+```csharp
+Configure<AbpBackgroundWorkerOptions>(o => o.IsEnabled = false);
+```
+
+Workers are still registered but the Hangfire server is set to `null` on this host, so it pulls no jobs from storage.
+
+</Accordion>
+</AccordionGroup>
+
+## Related pages
+
+* [Background Workers](./background-workers) — the worker abstractions Hangfire wraps.
+* [Hangfire Jobs](./hangfire-jobs) — Hangfire as a `IBackgroundJobManager`.
+* [Quartz Workers](./quartz-workers) — alternative scheduler.
+* [TickerQ Workers](./tickerq-workers) — alternative scheduler with EF persistence.

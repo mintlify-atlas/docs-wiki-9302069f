@@ -1,0 +1,400 @@
+---
+title: "HTTP Client"
+description: "Volo.Abp.Http.Client implements dynamic and static HTTP client proxies for ABP application services, including authentication, multi-tenancy, correlation IDs, and API versioning."
+sidebarTitle: "HTTP Client"
+keywords: ["ABP HTTP Client", "DynamicHttpProxyInterceptor", "ClientProxyBase", "AddHttpClientProxies", "Castle DynamicProxy"]
+---
+
+## Overview
+
+`Volo.Abp.Http.Client` is the package that turns *application service interfaces* into remote callers. Two complementary mechanisms live side by side:
+
+- **Dynamic proxies** — Castle DynamicProxy intercepts every interface call at runtime, downloads the API description from the server (`/api/abp/api-definition`), matches the method on the fly, and dispatches the HTTP request.
+- **Static proxies** — Source-generated `ClientProxyBase<T>` subclasses produced by `abp generate-proxy` use a pre-shipped `generate-proxy.json` and skip the discovery roundtrip — ideal for AOT and tight bandwidth.
+
+Both paths share the same `RemoteServiceConfiguration`, the same `IRemoteServiceHttpClientAuthenticator`, the same header pipeline (correlation id, tenant id, timezone, culture, API version), and the same exception translation.
+
+<Info>
+Use **dynamic proxies** during early development and inner-loop iteration — there's nothing to regenerate when a contract changes. Use **static proxies** in production builds and Blazor WebAssembly — the descriptor file is shipped as an embedded resource, so startup is fast and no extra HTTP roundtrip is required.
+</Info>
+
+## Module Registration
+
+```csharp
+[DependsOn(
+    typeof(AbpHttpModule),
+    typeof(AbpCastleCoreModule),
+    typeof(AbpThreadingModule),
+    typeof(AbpMultiTenancyModule),
+    typeof(AbpValidationModule),
+    typeof(AbpExceptionHandlingModule),
+    typeof(AbpRemoteServicesModule),
+    typeof(AbpEventBusModule)
+)]
+public class AbpHttpClientModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddHttpClient();
+        context.Services.AddTransient(typeof(DynamicHttpProxyInterceptorClientProxy<>));
+
+        Configure<AbpHttpClientProxyingOptions>(options =>
+        {
+            options.QueryStringConverts.Add(typeof(ExtraPropertyDictionary), typeof(ExtraPropertyDictionaryToQueryString));
+            options.FormDataConverts.Add(typeof(ExtraPropertyDictionary), typeof(ExtraPropertyDictionaryToFormData));
+        });
+    }
+}
+```
+
+The module also wires the validation interceptor in front of the proxy interceptor so server-bound DTOs are validated *client-side* before the request is sent.
+
+## Registering Proxies
+
+The extension methods in `ServiceCollectionHttpClientProxyExtensions` are the entry-points:
+
+| Method | Result |
+| ------ | ------ |
+| `AddHttpClientProxies(assembly, remoteServiceConfigurationName, asDefaultServices, applicationServiceTypes)` | Registers **dynamic** proxies for every public, non-generic interface in `assembly` that implements `IRemoteService`. |
+| `AddHttpClientProxy<T>(remoteServiceConfigurationName, asDefaultService)` / `AddHttpClientProxy(Type, …)` | Registers a single **dynamic** proxy. |
+| `AddStaticHttpClientProxies(assembly, remoteServiceConfigurationName, applicationServiceTypes)` | Registers configurations for **static** proxies (the proxy classes themselves are emitted at build time by `abp generate-proxy`). |
+
+The `applicationServiceTypes` parameter filters by `ApplicationServiceTypes` enum (`All`, `ApplicationServices`, `IntegrationServices`).
+
+### Typical bootstrap
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    context.Services.AddHttpClientProxies(
+        typeof(MyApplicationContractsModule).Assembly,
+        remoteServiceConfigurationName: "Default"
+    );
+}
+```
+
+Inject the contract interface anywhere — the request goes over HTTP:
+
+```csharp
+public class MyConsumer
+{
+    private readonly IBookAppService _books;
+    public MyConsumer(IBookAppService books) => _books = books;
+
+    public Task<BookDto> ReadAsync(Guid id) => _books.GetAsync(id);
+}
+```
+
+## Options Reference
+
+| Option | Purpose | Key members |
+| ------ | ------- | ----------- |
+| `AbpHttpClientOptions` | Registry of proxied service types and per-remote-service pre-send actions. | `HttpClientProxies : Dictionary<Type, HttpClientProxyConfig>`, `ProxyHttpClientPreSendActions`, `AddPreSendAction(name, action)` |
+| `AbpHttpClientBuilderOptions` | Hooks into the named `HttpClient` builder pipeline (used by Dapr, Polly integrations, etc.). | `ProxyClientBuildActions : List<Action<string, IHttpClientBuilder>>`, `ProxyClientActions`, `ProxyClientHandlerActions`, `ConfiguredProxyClients` |
+| `AbpHttpClientProxyingOptions` | Custom `IObjectToQueryString`/`IObjectToFormData`/`IObjectToPath` converters keyed by DTO type. | `QueryStringConverts`, `FormDataConverts`, `PathConverts` |
+| `AbpHttpClientStaticProxyingOptions` | Static-proxy server-side hint: types that should be bound from query string. | `BindingFromQueryTypes` |
+| `HttpClientProxyConfig` | One row in `HttpClientProxies`. | `Type`, `RemoteServiceName` |
+
+### Adding a pre-send action
+
+```csharp
+Configure<AbpHttpClientOptions>(options =>
+{
+    options.AddPreSendAction("Default", (config, ctx, client) =>
+    {
+        client.DefaultRequestHeaders.Add("X-Source", "MyApp");
+    });
+});
+```
+
+The action runs *just before* `client.SendAsync`, after authentication and header building, so it can override anything that was set earlier.
+
+### Customising the underlying `HttpClient`
+
+```csharp
+PreConfigure<AbpHttpClientBuilderOptions>(options =>
+{
+    options.ProxyClientBuildActions.Add((remoteServiceName, builder) =>
+    {
+        builder.AddPolicyHandler(GetRetryPolicy());
+    });
+
+    options.ProxyClientHandlerActions.Add((remoteServiceName, sp, handler) =>
+    {
+        handler.AllowAutoRedirect = false;
+    });
+});
+```
+
+Because `AbpHttpClientBuilderOptions` is consumed during `services.AddHttpClient(…)`, configuration must happen in `PreConfigureServices` of a module that runs *before* `AbpHttpClientModule`.
+
+## Dynamic Proxying
+
+The dynamic path is the one wired by `AddHttpClientProxies`. The implementation revolves around four collaborating types:
+
+| Type | Lifecycle | Responsibility |
+| ---- | --------- | -------------- |
+| `DynamicHttpProxyInterceptor<TService>` | Transient | Castle interceptor that fires on every interface call. |
+| `DynamicHttpProxyInterceptorClientProxy<TService>` | Transient | Concrete `ClientProxyBase<TService>` used by the interceptor. |
+| `IApiDescriptionFinder` / `ApiDescriptionFinder` | Transient | Looks the action up in the cached `ApplicationApiDescriptionModel`. |
+| `IApiDescriptionCache` / `ApiDescriptionCache` | Singleton | Caches the per-`baseUrl` `ApplicationApiDescriptionModel`. |
+| `IProxyHttpClientFactory` / `DefaultProxyHttpClientFactory` | Transient | Wraps `IHttpClientFactory.CreateClient(name)`. |
+| `IHttpClientProxy<T>` / `HttpClientProxy<T>` | Transient | Wrapper exposed when `asDefaultService = false`, so the proxy can be requested explicitly alongside a local implementation. |
+
+### Invocation flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Caller
+    participant Castle as Castle DynamicProxy
+    participant Interceptor as DynamicHttpProxyInterceptor<T>
+    participant Finder as IApiDescriptionFinder
+    participant Cache as IApiDescriptionCache
+    participant Server as Remote service
+    participant Proxy as DynamicHttpProxyInterceptorClientProxy<T>
+    participant Auth as IRemoteServiceHttpClientAuthenticator
+    participant Http as HttpClient
+
+    Caller->>Castle: bookService.GetAsync(id)
+    Castle->>Interceptor: InterceptAsync(invocation)
+    Interceptor->>Finder: FindActionAsync(client, baseUrl, T, MethodInfo)
+    Finder->>Cache: GetAsync(baseUrl)
+    alt cache miss
+        Cache->>Server: GET /api/abp/api-definition
+        Server-->>Cache: ApplicationApiDescriptionModel
+    end
+    Cache-->>Finder: ApplicationApiDescriptionModel
+    Finder-->>Interceptor: ActionApiDescriptionModel
+    Interceptor->>Proxy: CallRequestAsync(ClientProxyRequestContext)
+    Proxy->>Proxy: Build URL, payload, headers
+    Proxy->>Auth: Authenticate(context)
+    Proxy->>Http: SendAsync(request)
+    Http-->>Proxy: HttpResponseMessage
+    Proxy-->>Interceptor: HttpContent
+    Interceptor-->>Castle: deserialised result
+    Castle-->>Caller: BookDto
+```
+
+### `DynamicHttpProxyInterceptor<TService>`
+
+```csharp
+public override async Task InterceptAsync(IAbpMethodInvocation invocation)
+{
+    var context = new ClientProxyRequestContext(
+        await GetActionApiDescriptionModel(invocation),
+        invocation.ArgumentsDictionary,
+        typeof(TService));
+
+    if (invocation.Method.ReturnType.GenericTypeArguments.IsNullOrEmpty())
+    {
+        await InterceptorClientProxy.CallRequestAsync(context);
+    }
+    else
+    {
+        var returnType = invocation.Method.ReturnType.GenericTypeArguments[0];
+        var result = (Task)CallRequestAsyncMethod
+            .MakeGenericMethod(returnType)
+            .Invoke(this, new object[] { context })!;
+
+        invocation.ReturnValue = await GetResultAsync(result, returnType);
+    }
+}
+```
+
+Notice that the open-generic `CallRequestAsync<T>` is reflected once into a static `MethodInfo` so each invocation only pays for `MakeGenericMethod`.
+
+### `ApiDescriptionFinder`
+
+```csharp
+public async Task<ActionApiDescriptionModel> FindActionAsync(
+    HttpClient client, string baseUrl, Type serviceType, MethodInfo method)
+{
+    var apiDescription = await GetApiDescriptionAsync(client, baseUrl);
+
+    var methodParameters = method.GetParameters();
+    foreach (var module in apiDescription.Modules.Values)
+    foreach (var controller in module.Controllers.Values)
+    {
+        if (!controller.Implements(serviceType)) continue;
+        foreach (var action in controller.Actions.Values)
+        {
+            if (action.Name == method.Name &&
+                action.ParametersOnMethod.Count == methodParameters.Length &&
+                methodParameters.Select((p, i) => TypeMatches(action.ParametersOnMethod[i], p)).All(x => x))
+                return action;
+        }
+    }
+    throw new AbpException($"Could not find remote action for method: {method} on the URL: {baseUrl}");
+}
+```
+
+The descriptor request itself sends the same correlation/tenant/culture metadata that subsequent requests will use, so a multi-tenant client never accidentally hits the host's schema:
+
+```csharp
+requestMessage.Headers.Add(AbpCorrelationIdOptions.HttpHeaderName, correlationId);
+requestMessage.Headers.Add(TenantResolverConsts.DefaultTenantKey, CurrentTenant.Id.Value.ToString());
+requestMessage.Headers.AcceptLanguage.Add(new StringWithQualityHeaderValue(currentCulture));
+requestMessage.Headers.Add("X-Requested-With", "XMLHttpRequest");
+```
+
+## Static Proxying
+
+A static proxy is a hand-rolled (or `abp generate-proxy`-generated) subclass of `ClientProxyBase<TService>`:
+
+```csharp
+public class BookClientProxy : ClientProxyBase<IBookAppService>, IBookAppService
+{
+    public Task<BookDto> GetAsync(Guid id) =>
+        RequestAsync<BookDto>(nameof(GetAsync),
+            new ClientProxyRequestTypeValue { { typeof(Guid), id } });
+}
+```
+
+The base class supplies everything else — URL templating, payload building, header injection, exception translation, and `IAsyncEnumerable<T>` streaming.
+
+### `ClientProxyBase<TService>` features
+
+| Member | Purpose |
+| ------ | ------- |
+| `RequestAsync(string methodName, ClientProxyRequestTypeValue? arguments = null)` | Fire-and-forget (void return). |
+| `RequestAsync<T>(string methodName, ClientProxyRequestTypeValue? arguments = null)` | Returns a deserialised `T`. |
+| `RequestAsyncEnumerable<T>(string methodName, …)` | Streams JSON array responses item-by-item. |
+| `RequestAsync(ClientProxyRequestContext)` | Low-level entry that returns the raw `HttpContent`. |
+| `GetCancellationToken(arguments)` | Picks up a trailing `CancellationToken` argument or falls back to `ICancellationTokenProvider.Token`. |
+| `AddHeaders(...)` | Adds `accept`/`api-version`, route-`Header` parameters, correlation id, tenant id, culture, `X-Requested-With`, timezone. |
+| `ThrowExceptionForResponseAsync(response)` | Publishes `ClientProxyExceptionEventData` and throws `AbpRemoteCallException`. |
+| `GetApiVersionInfoAsync` / `FindBestApiVersionAsync` | Resolves `ApiVersionInfo` honouring `ICurrentApiVersionInfo`, the per-remote `Version`, and `ActionApiDescriptionModel.SupportedVersions`. |
+
+### Streaming responses
+
+`IAsyncEnumerable<T>` is wired straight to `System.Text.Json.JsonSerializer.DeserializeAsyncEnumerable<T>`:
+
+```csharp
+protected virtual async IAsyncEnumerable<T> RequestAsyncEnumerable<T>(
+    string methodName, ClientProxyRequestTypeValue? arguments = null)
+{
+    var requestContext = BuildHttpProxyClientProxyContext(methodName, arguments);
+    var responseContent = await RequestAsync(requestContext);
+    var options = SystemTextJsonSerializerOptions?.Value.JsonSerializerOptions;
+    var stream = await responseContent.ReadAsStreamAsync();
+    var items = options != null
+        ? JsonSerializer.DeserializeAsyncEnumerable<T>(stream, options)
+        : JsonSerializer.DeserializeAsyncEnumerable<T>(stream);
+    await foreach (var item in items)
+        yield return item!;
+}
+```
+
+### Binary downloads
+
+When `T` is `IRemoteStreamContent` or `RemoteStreamContent`, the base wraps the response stream so the GC keeps the `HttpResponseMessage` alive until the caller finishes reading:
+
+```csharp
+return (T)(object)new RemoteStreamContent(
+    await responseContent.ReadAsStreamAsync(),
+    responseContent.Headers?.ContentDisposition?.FileNameStar ??
+        RemoveQuotes(responseContent.Headers?.ContentDisposition?.FileName).ToString(),
+    responseContent.Headers?.ContentType?.ToString(),
+    responseContent.Headers?.ContentLength);
+```
+
+### `ClientProxyApiDescriptionFinder`
+
+Static proxies don't hit `/api/abp/api-definition` — they read every embedded `generate-proxy.json` file from the virtual file system at startup:
+
+```csharp
+protected virtual void Initialize()
+{
+    ApplicationApiDescriptionModel = GetApplicationApiDescriptionModel();
+    var controllers = ApplicationApiDescriptionModel.Modules
+        .SelectMany(x => x.Value.Controllers.Values).ToList();
+
+    foreach (var controller in controllers.Where(x => x.Interfaces.Any()))
+    {
+        var appServiceType = controller.Interfaces.Last().Type;
+        foreach (var actionItem in controller.Actions.Values)
+        {
+            var key = $"{appServiceType}.{actionItem.Name}." +
+                      $"{string.Join("-", actionItem.ParametersOnMethod.Select(x => x.Type))}";
+            ActionApiDescriptionModels.TryAdd(key, actionItem);
+        }
+    }
+}
+```
+
+Lookups are O(1) at runtime — perfect for cold-start-sensitive scenarios.
+
+## Authentication
+
+| Type | Purpose |
+| ---- | ------- |
+| `IRemoteServiceHttpClientAuthenticator` | Single-method abstraction (`Authenticate(RemoteServiceHttpClientAuthenticateContext)`); the seam every auth integration plugs into. |
+| `NullRemoteServiceHttpClientAuthenticator` | Default no-op so unauthenticated calls still work. |
+| `RemoteServiceHttpClientAuthenticateContext` | Carries the `HttpClient`, in-flight `HttpRequestMessage`, the resolved `RemoteServiceConfiguration`, and the remote-service name. |
+| `IAbpAccessTokenProvider` | Returns the current user's access token (used by the `Web`, `WebAssembly`, and `MauiBlazor` variants of the IdentityModel integration). |
+| `NullAbpAccessTokenProvider` | Default no-op. |
+
+The `ClientProxyBase` invokes the authenticator only when `Action.AllowAnonymous != true`:
+
+```csharp
+if (requestContext.Action.AllowAnonymous != true)
+{
+    await ClientAuthenticator.Authenticate(
+        new RemoteServiceHttpClientAuthenticateContext(
+            client, requestMessage, remoteServiceConfig, clientConfig.RemoteServiceName));
+}
+```
+
+See [Client IdentityModel](./http-client-identitymodel) for the OpenID Connect–backed implementation.
+
+## Exception Translation
+
+When `response.IsSuccessStatusCode == false`, `ClientProxyBase` does the following:
+
+1. Parses `error`, `error_description`, `error_uri` out of the `WWW-Authenticate` header (RFC 6750).
+2. Publishes a `ClientProxyExceptionEventData` to the local event bus — so global handlers can react (e.g. logout dialog, telemetry).
+3. If the response carries the `_AbpErrorFormat` header (`AbpHttpConsts.AbpErrorFormat`), deserialises the body into `RemoteServiceErrorResponse` and throws `AbpRemoteCallException(errorResponse.Error)`.
+4. Otherwise wraps `ReasonPhrase`/`StatusCode`/`error_description` in a fresh `RemoteServiceErrorInfo` and throws.
+
+Both branches set `HttpStatusCode` on the exception, so global filters can map it back to a response.
+
+## URL, Headers, and Multi-tenancy
+
+For every request, `ClientProxyBase.AddHeaders` injects:
+
+| Header | Source |
+| ------ | ------ |
+| `accept: …; v={Version}` and `api-version: {Version}` | Resolved `ApiVersionInfo` (see [API Versioning](./api-versioning)). |
+| `X-Correlation-Id` (configurable name) | `ICorrelationIdProvider`. |
+| `__tenant` (configurable name) | `ICurrentTenant.Id` when present. |
+| `Accept-Language: {CurrentUICulture}` | `CultureInfo.CurrentUICulture`. |
+| `X-Requested-With: XMLHttpRequest` | Constant. |
+| `__timezone` | `ICurrentTimezoneProvider`. |
+| Header-bound action parameters | `ParameterApiDescriptionModel.BindingSourceId == "Header"`. |
+
+Multi-tenant URL substitution happens *before* the request is built — `RemoteServiceConfigurationProvider` consults `IMultiTenantUrlProvider`:
+
+```csharp
+var baseUrl = await MultiTenantUrlProvider.GetUrlAsync(configuration.BaseUrl);
+```
+
+So if `BaseUrl = "https://{0}.example.com"` and the current tenant is `acme`, the runtime base becomes `https://acme.example.com`.
+
+## Choosing dynamic vs static
+
+| Factor | Dynamic | Static |
+| ------ | ------- | ------ |
+| Build-time generation | Not required | Required (`abp generate-proxy`) |
+| First call latency | One extra roundtrip (`/api/abp/api-definition`) | None |
+| AOT (Blazor WASM, NativeAOT) | Castle DynamicProxy ↦ partial support | Fully supported |
+| Schema drift | Detected at runtime (`AbpException`) | Detected at build time |
+| Bandwidth | Bigger startup (schema download) | Smaller |
+| Debuggability | Reflection-heavy; harder stack traces | Straight C# methods |
+| Customisation | Override the interceptor | Override the generated proxy directly |
+
+## Companion integrations
+
+- [Client Web](./http-client-web) — host the generated client-proxy controllers as ASP.NET Core MVC endpoints.
+- [Client Dapr](./http-client-dapr) — route every proxy call through the Dapr sidecar.
+- [Client IdentityModel](./http-client-identitymodel) — wire OpenID Connect / OAuth 2.0 token acquisition into `IRemoteServiceHttpClientAuthenticator`.

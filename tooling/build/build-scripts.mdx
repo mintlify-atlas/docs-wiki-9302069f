@@ -1,0 +1,305 @@
+---
+title: "Build Scripts — build-all, build-all-release, common, test-all"
+sidebarTitle: "Build Scripts"
+description: "Walk-through of the four PowerShell scripts in build/ that drive ABP's local and release builds: build-all.ps1, build-all-release.ps1, common.ps1 (development vs full solution list), and test-all.ps1 with XPlat code coverage."
+---
+
+## Purpose
+
+Everything under [`build/`](https://github.com/abpframework/abp/tree/dev/build) at the repo
+root is a small PowerShell-based orchestrator that compiles or tests every solution in the
+ABP mono-repo in sequence. It is **not** the CI definition (that lives in
+`.github/workflows/`) and it is **not** the release pipeline (that lives in
+[`deploy/`](/tooling/build/deploy-scripts)). The four scripts here exist for one job:
+"build the entire repo from a clean checkout, locally, with one command".
+
+```
+build/
+├── common.ps1               # Shared variables: $rootFolder, $solutionPaths
+├── build-all.ps1            # dotnet build (Debug) over every solution
+├── build-all-release.ps1    # dotnet build -c Release over every solution
+└── test-all.ps1             # dotnet test --collect XPlat Code Coverage
+```
+
+All four are intended to be invoked from the `build/` folder itself — they assume the
+working directory is `<repo>/build` and use `..` to resolve sibling paths.
+
+<Info>
+  These scripts target **PowerShell 5+** (Windows PowerShell) but use no Windows-only APIs.
+  Only `build-all.ps1` has a single Windows-specific branch — the `wpf` template — and it
+  guards it with `if ($env:OS -eq "Windows_NT")`.
+</Info>
+
+## `common.ps1` — the shared header
+
+Every script's first line is `. ".\common.ps1" $args[0]` — dot-source it so the
+`$rootFolder` and `$solutionPaths` variables land in the caller's scope. The script accepts
+a single optional argument: pass `-f` for the **full** solution list, omit it for the
+**development** subset.
+
+```powershell build/common.ps1
+$full = $args[0]
+
+# COMMON PATHS
+
+$rootFolder = (Get-Item -Path "./" -Verbose).FullName
+
+# List of solutions used only in development mode
+$solutionPaths = @(
+    "../framework",
+    "../modules/basic-theme",
+    "../modules/users",
+    "../modules/permission-management",
+    "../modules/setting-management",
+    "../modules/feature-management",
+    "../modules/identity",
+    "../modules/identityserver",
+    "../modules/openiddict",
+    "../modules/tenant-management",
+    "../modules/audit-logging",
+    "../modules/background-jobs",
+    "../modules/account",
+    "../modules/cms-kit",
+    "../modules/blob-storing-database"
+)
+
+if ($full -eq "-f")
+{
+    # List of additional solutions required for full build
+    $solutionPaths += (
+        "../modules/client-simulation",
+        "../modules/virtual-file-explorer",
+        "../modules/docs",
+        "../modules/blogging",
+        "../templates/module/aspnet-core",
+        "../templates/app/aspnet-core",
+        "../templates/console",
+        "../templates/app-nolayers/aspnet-core",
+        "../abp_io/AbpIoLocalization",
+        "../source-code"
+    )
+    if ($env:OS -eq "Windows_NT") {
+        $solutionPaths += "../templates/wpf"
+    }
+}else{
+    Write-host ""
+    Write-host ":::::::::::::: !!! You are in development mode !!! ::::::::::::::" `
+        -ForegroundColor red -BackgroundColor yellow
+    Write-host ""
+}
+```
+
+### Two modes, by design
+
+| Mode | Trigger | Solutions | Why |
+| --- | --- | --- | --- |
+| **Development** | no argument | 15 solutions — the framework, the 14 most-frequently changed modules. | A working set most contributors touch. ~5 minutes to build clean. |
+| **Full** | `-f` | 26 solutions — adds peripheral modules, every template, the abp.io localization solution, and the `source-code` test bed. | What the release scripts use. ~15–20 minutes. |
+
+The big red banner you see when running in development mode is intentional — when you
+forget `-f` and merge a PR that breaks a non-default solution, CI will catch it but local
+"green" will lie to you.
+
+### Helper functions
+
+`common.ps1` (the script in `build/`, not the one in `nupkg/`) **only** sets variables. The
+release pipeline has a separate `nupkg/common.ps1` that adds `Write-Info`, `Write-Error`,
+`Seperator`, `Get-Current-Version`, `Get-Current-Branch`, and `Read-File`. The release
+scripts dot-source **that** one, not this one. Don't confuse the two — they share a
+filename but live in different folders and play different roles.
+
+## `build-all.ps1` — Debug build of every solution
+
+```powershell build/build-all.ps1
+$full = $args[0]
+
+. ".\common.ps1" $full
+
+# Build all solutions
+
+Write-Host $solutionPaths
+
+foreach ($solutionPath in $solutionPaths) {
+    $solutionAbsPath = (Join-Path $rootFolder $solutionPath)
+    Set-Location $solutionAbsPath
+    dotnet build
+    if (-Not $?) {
+        Write-Host ("Build failed for the solution: " + $solutionPath)
+        Set-Location $rootFolder
+        exit $LASTEXITCODE
+    }
+}
+
+Set-Location $rootFolder
+```
+
+Line-by-line:
+
+| Line | Behaviour |
+| --- | --- |
+| `$full = $args[0]` | Capture the first script argument so it can be forwarded to `common.ps1`. |
+| `. ".\common.ps1" $full` | Dot-source the variables. After this line `$rootFolder` and `$solutionPaths` exist in this scope. |
+| `Write-Host $solutionPaths` | Echo the list — useful for confirming you're running in dev vs full mode. |
+| `foreach ($solutionPath in $solutionPaths)` | Iterate in the order they're declared (framework first; modules in dependency order). |
+| `$solutionAbsPath = (Join-Path $rootFolder $solutionPath)` | Resolve the relative path. `Join-Path` handles trailing-slash quirks for free. |
+| `Set-Location $solutionAbsPath` | `cd` into the solution folder. `dotnet build` discovers the `.sln`/`.slnx` from the current directory. |
+| `dotnet build` | Default configuration (Debug), default verbosity. **No `--no-restore`** — each solution restores on its own. |
+| `if (-Not $?)` | `$?` is `$true` when the last command succeeded. On failure: print which solution broke, return to `$rootFolder`, and propagate `$LASTEXITCODE`. |
+| `Set-Location $rootFolder` (final) | Even on success, reset the cwd so a chained script starts from a known location. |
+
+Two practical notes:
+
+- `exit $LASTEXITCODE` propagates the **dotnet** exit code, not a PowerShell one — that's
+  what CI runners expect.
+- The script does **not** parallelise. ABP's project graph has tight dependency ordering;
+  a parallel build would race the framework against modules that depend on it.
+
+## `build-all-release.ps1` — clean Debug + Release build, full mode
+
+```powershell build/build-all-release.ps1
+$full = $args[0]
+
+. ".\common.ps1" $full
+
+# Build all solutions
+
+Write-Host $solutionPaths
+
+foreach ($solutionPath in $solutionPaths) {
+    $solutionAbsPath = (Join-Path $rootFolder $solutionPath)
+    Set-Location $solutionAbsPath
+    dotnet build
+    if (-Not $?) {
+        Write-Host ("Build failed for the solution: " + $solutionPath)
+        Set-Location $rootFolder
+        exit $LASTEXITCODE
+    }
+}
+
+Set-Location $rootFolder
+. ".\common.ps1" -f
+
+# Build all solutions
+
+foreach ($solutionPath in $solutionPaths) {
+    $solutionAbsPath = (Join-Path $rootFolder $solutionPath)
+    Set-Location $solutionAbsPath
+    dotnet build --configuration Release -- /maxcpucount
+    if (-Not $?) {
+        Write-Host ("Build failed for the solution: " + $solutionPath)
+        Set-Location $rootFolder
+        exit $LASTEXITCODE
+    }
+}
+
+Set-Location $rootFolder
+```
+
+### What's going on
+
+The script runs **two passes**. The first is identical to `build-all.ps1` and uses whatever
+mode the caller passed in. The second re-loads `common.ps1` with `-f` hard-coded, so the
+Release pass always runs against the **full** solution list — every module, every
+template.
+
+The Release pass does three things differently:
+
+1. **`--configuration Release`** — what NuGet packing in
+   [`deploy/2-nuget-pack.ps1`](/tooling/build/deploy-scripts#2-nuget-pack) consumes.
+2. **`-- /maxcpucount`** — the `--` separates dotnet arguments from MSBuild arguments, then
+   `/maxcpucount` tells MSBuild to use every logical core for project-level parallelism
+   inside each solution. (`dotnet build` itself runs solutions one at a time — see above.)
+3. **No incremental cache reuse between Debug and Release.** Because the first pass already
+   restored every project, the Release pass benefits from a warm NuGet cache but produces a
+   fresh `bin/Release/`.
+
+### Why two passes?
+
+The Debug pass is the practical "did this commit break anything at all?" check — it's
+faster (no AOT, no ReadyToRun, no IL trimming guards) and catches most compile errors. The
+Release pass is what `deploy/1-fetch-and-build.ps1` calls, and it's the only build whose
+artifacts are guaranteed to match the published NuGets.
+
+If the Debug pass fails, the script exits before the Release pass starts — saving 10
+minutes.
+
+## `test-all.ps1` — run every test project with code coverage
+
+```powershell build/test-all.ps1
+$full = $args[0]
+
+. ".\common.ps1" $full
+
+# Test all solutions
+
+foreach ($solutionPath in $solutionPaths) {
+    $solutionAbsPath = (Join-Path $rootFolder $solutionPath)
+    Set-Location $solutionAbsPath
+    dotnet test --no-build --no-restore --collect:"XPlat Code Coverage"
+    if (-Not $?) {
+        Write-Host ("Test failed for the solution: " + $solutionPath)
+        Set-Location $rootFolder
+        exit $LASTEXITCODE
+    }
+}
+
+Set-Location $rootFolder
+```
+
+Three important flags on the `dotnet test` line:
+
+| Flag | Effect |
+| --- | --- |
+| `--no-build` | Assume the assemblies are already compiled. Combined with the build script above, you can do `build-all-release.ps1 -f; test-all.ps1 -f` and avoid re-compiling 26 solutions. |
+| `--no-restore` | Skip NuGet restore. Same reasoning. |
+| `--collect:"XPlat Code Coverage"` | Use Coverlet's cross-platform collector. Emits a `coverage.cobertura.xml` per test project under `TestResults/<guid>/`. |
+
+The script does **not** aggregate coverage results — that's left to the caller (CI scoops
+the per-project files and feeds them to `reportgenerator` or a third-party service).
+
+### Typical full-cycle invocation
+
+```powershell
+cd build
+.\build-all-release.ps1 -f
+.\test-all.ps1 -f
+```
+
+Roughly 20–30 minutes on an 8-core dev box. CI runs them in parallel jobs sharded by
+solution to keep wall-clock time down.
+
+## Failure modes worth knowing
+
+- **`$LASTEXITCODE` is 0 after a build failure.** PowerShell sometimes resets the variable
+  between commands. The `-Not $?` check uses the prior-command success flag instead, which
+  is more reliable, but if you're chaining these scripts in `bash` via `pwsh -File …`,
+  always check the script's exit code directly.
+- **A subfolder leftover from `cd`.** If a script fails *between* `Set-Location` and the
+  `Set-Location $rootFolder` cleanup, the next script you run will be relative to the wrong
+  folder. The error-handling branch handles this explicitly; the success branch does too.
+- **Working with a single solution.** Don't edit `common.ps1` — just `cd` into that solution
+  folder and run `dotnet build` directly. The orchestrator exists for full-repo builds; for
+  one-off work the raw SDK is faster.
+
+## Relationship to the deploy pipeline
+
+`deploy/1-fetch-and-build.ps1` calls `.\build-all-release.ps1` (no arguments → goes
+straight to the full Release pass after a development-mode warm-up). The Release pass is
+the source of truth for the NuGet payload that
+[`deploy/2-nuget-pack.ps1`](/tooling/build/deploy-scripts#2-nuget-pack) then packs.
+
+```powershell deploy/1-fetch-and-build.ps1 (excerpt)
+Write-Info "Building ABP repository"
+cd build
+.\build-all-release.ps1
+```
+
+So a contributor's `build-all-release.ps1 -f` and the release pipeline's call execute the
+same code path — there are no separate "production build" instructions.
+
+## Related
+
+- [Deploy Scripts](/tooling/build/deploy-scripts) — what consumes the Release artifacts.
+- [NuGet Tools](/tooling/build/nuget-tools) — the `tools/nuget` folder.
+- [Changelog Generator](/tooling/build/changelog-generator) — runs alongside the release
+  cut.

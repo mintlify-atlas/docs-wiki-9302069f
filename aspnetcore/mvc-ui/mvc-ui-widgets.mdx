@@ -1,0 +1,384 @@
+---
+title: "Volo.Abp.AspNetCore.Mvc.UI.Widgets view component widgets"
+sidebarTitle: "Widgets"
+description: "IWidgetManager, WidgetDefinition, WidgetAttribute, AbpViewComponentHelper and the IPageWidgetManager pipeline that turns ABP view components into reloadable dashboard widgets."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Mvc.UI.Widgets` upgrades ASP.NET MVC view components into **first-class
+widgets** with:
+
+- Declarative resource declaration via `[Widget(...)]` — each widget tells the host which JS / CSS bundle contributors it needs.
+- Authorization that drops the widget rendering (returns empty content) when the user is not allowed.
+- Per-request tracking via `IPageWidgetManager` so the `<vc:widget-scripts />` and `<vc:widget-styles />` slots in the layout know which dependencies to render.
+- An override of `IViewComponentHelper` (`AbpViewComponentHelper`) that wraps the view component output in a `.abp-widget-wrapper` div carrying refresh / auto-init data attributes.
+
+These primitives are what dashboards and the CMS Kit's modular pages are built on.
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreMvcUiBootstrapModule),
+    typeof(AbpAspNetCoreMvcUiBundlingModule)
+)]
+public class AbpAspNetCoreMvcUiWidgetsModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<IMvcBuilder>(mvcBuilder =>
+            mvcBuilder.AddApplicationPartIfNotExists(typeof(AbpAspNetCoreMvcUiWidgetsModule).Assembly));
+
+        AutoAddWidgets(context.Services);
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddTransient<DefaultViewComponentHelper>();
+        Configure<AbpVirtualFileSystemOptions>(o => o.FileSets.AddEmbedded<AbpAspNetCoreMvcUiWidgetsModule>());
+    }
+
+    private static void AutoAddWidgets(IServiceCollection services)
+    {
+        var widgetTypes = new List<Type>();
+
+        services.OnRegistered(context =>
+        {
+            if (WidgetAttribute.IsWidget(context.ImplementationType))
+                widgetTypes.Add(context.ImplementationType);
+        });
+
+        services.Configure<AbpWidgetOptions>(options =>
+        {
+            foreach (var widgetType in widgetTypes)
+                options.Widgets.Add(new WidgetDefinition(widgetType));
+        });
+    }
+}
+```
+
+`services.OnRegistered(...)` is ABP's hook into the DI registration pipeline. Every type that
+gets registered while loading subsequent modules is checked: if it derives from
+`ViewComponent` and carries `[Widget]`, a `WidgetDefinition` is produced and added to
+`AbpWidgetOptions.Widgets`. **No manual registration needed.**
+
+`DefaultViewComponentHelper` is the MVC stock implementation; it's registered as transient
+so `AbpViewComponentHelper` (the replacement) can compose it.
+
+## Public surface
+
+<CardGroup cols={2}>
+  <Card title="WidgetAttribute" icon="tag">Declarative marker on a ViewComponent with assets and policies.</Card>
+  <Card title="WidgetDefinition" icon="cube">Runtime metadata derived from the attribute.</Card>
+  <Card title="IWidgetManager" icon="shield">Permission/policy check (`IsGrantedAsync`).</Card>
+  <Card title="IPageWidgetManager" icon="list-check">Per-request set of widgets used; drives resource emission.</Card>
+</CardGroup>
+
+| Type | Kind | Lifetime | Role |
+| --- | --- | --- | --- |
+| `WidgetAttribute` | attribute | — | Declarative metadata on view component classes. |
+| `WidgetDefinition` | class | — | Runtime representation; `Name`, `DisplayName`, `RequiredPolicies`, `Styles`, `Scripts`, `RefreshUrl`, `AutoInitialize`. |
+| `WidgetDefinitionCollection` | class | — | Dictionary keyed by both `Name` and `ViewComponentType`. |
+| `AbpWidgetOptions` | options | — | `Widgets` collection. |
+| `IWidgetManager` / `WidgetManager` | interface / class | Transient | `IsGrantedAsync` by `Type` or `name`. |
+| `IPageWidgetManager` / `PageWidgetManager` | interface / class | Scoped | Tracks widgets used in the current request via `HttpContext.Items["__AbpCurrentWidgets"]`. |
+| `WidgetResourceItem` | class | — | Either a file `Src` or a bundle contributor `Type`. |
+| `WidgetDimensions` | class | — | `Width` / `Height` (used by dashboard hosts that grid widgets). |
+| `AbpViewComponentHelper` | helper | Transient | DI override of `IViewComponentHelper` that wraps widget output. |
+| `WidgetScriptsViewComponent` | view component | Transient | Renders `<script>` tags for every widget seen in the request. |
+| `WidgetStylesViewComponent` | view component | Transient | Same for `<link>` tags. |
+| `WidgetResourcesViewModel` | view model | — | Carries the widget list to the resource views. |
+
+## `WidgetAttribute`
+
+```csharp
+[AttributeUsage(AttributeTargets.Class)]
+public class WidgetAttribute : Attribute
+{
+    public string[]? StyleFiles  { get; set; }
+    public Type[]?   StyleTypes  { get; set; }
+    public string[]? ScriptFiles { get; set; }
+    public Type[]?   ScriptTypes { get; set; }
+
+    public string?   DisplayName         { get; set; }
+    public Type?     DisplayNameResource { get; set; }
+    public string[]? RequiredPolicies    { get; set; }
+    public bool      RequiresAuthentication { get; set; }
+    public string?   RefreshUrl          { get; set; }
+    public bool      AutoInitialize      { get; set; }
+
+    public static bool IsWidget(Type type)
+        => type.IsSubclassOf(typeof(ViewComponent)) &&
+           type.IsDefined(typeof(WidgetAttribute), true);
+
+    public static WidgetAttribute Get(Type viewComponentType)
+        => viewComponentType.GetCustomAttribute<WidgetAttribute>(true)
+           ?? throw new AbpException($"Given type '{viewComponentType.AssemblyQualifiedName}' does not declare a {typeof(WidgetAttribute).AssemblyQualifiedName}");
+}
+```
+
+Declaring a widget:
+
+```csharp
+[Widget(
+    StyleFiles  = new[] { "/Pages/Dashboard/sales-widget.css" },
+    ScriptTypes = new[] { typeof(ChartjsScriptContributor) },
+    ScriptFiles = new[] { "/Pages/Dashboard/sales-widget.js" },
+    DisplayName = "SalesWidget",
+    DisplayNameResource = typeof(MyAppResource),
+    RequiredPolicies = new[] { "MyApp.Dashboard.Sales" },
+    RefreshUrl  = "/Dashboard/RefreshSalesWidget",
+    AutoInitialize = true
+)]
+public class SalesWidgetViewComponent : AbpViewComponent
+{
+    public IViewComponentResult Invoke() => View();
+}
+```
+
+## `WidgetDefinition`
+
+```csharp
+public class WidgetDefinition
+{
+    public string Name { get; }
+    public WidgetAttribute WidgetAttribute { get; }
+    public ILocalizableString DisplayName { get; set; }
+    public Type ViewComponentType { get; }
+    public List<string> RequiredPolicies { get; }
+    public bool RequiresAuthentication { get; set; }
+    public List<WidgetResourceItem> Styles  { get; }
+    public List<WidgetResourceItem> Scripts { get; }
+    public string? RefreshUrl { get; set; }
+    public bool AutoInitialize { get; set; }
+}
+```
+
+`Name` is taken from `[ViewComponent(Name = ...)]` if present, otherwise from the class name
+with `"ViewComponent"` stripped off. `DisplayName` becomes a `LocalizableString` when
+`DisplayNameResource` is set, a `FixedLocalizableString` otherwise.
+
+Fluent helpers let you keep configuration in C# rather than the attribute:
+
+```csharp
+public WidgetDefinition WithRequiredPolicies(params string[] policyNames);
+public WidgetDefinition WithRequiresAuthentication(bool value = true);
+public WidgetDefinition WithStyles(params string[] files);
+public WidgetDefinition WithStyles(params Type[] bundleContributorTypes);
+public WidgetDefinition WithScripts(params string[] files);
+public WidgetDefinition WithScripts(params Type[] bundleContributorTypes);
+public WidgetDefinition WithRefreshUrl(string refreshUrl);
+```
+
+Used either at `Configure<AbpWidgetOptions>(...)` time or in a custom registrar that
+intercepts auto-discovered widgets.
+
+## `WidgetDefinitionCollection`
+
+```csharp
+public class WidgetDefinitionCollection
+{
+    public void Add(WidgetDefinition widget);
+    public WidgetDefinition Add<TViewComponent>(ILocalizableString? displayName = null);
+    public WidgetDefinition Add(Type viewComponentType, ILocalizableString? displayName = null);
+
+    public WidgetDefinition? Find(string name);
+    public WidgetDefinition? Find<TViewComponent>();
+    public WidgetDefinition? Find(Type viewComponentType);
+
+    public IReadOnlyCollection<WidgetDefinition> GetAll();
+}
+```
+
+Internally two dictionaries — keyed by `Name` and `ViewComponentType` — so `Find` is O(1)
+from either side.
+
+## `IWidgetManager`
+
+```csharp
+public interface IWidgetManager : ITransientDependency
+{
+    Task<bool> IsGrantedAsync(Type widgetComponentType);
+    Task<bool> IsGrantedAsync(string name);
+}
+
+public class WidgetManager : IWidgetManager
+{
+    private async Task<bool> IsGrantedAsyncInternal(WidgetDefinition? widget, string wantedWidgetName)
+    {
+        if (widget == null)
+            throw new ArgumentNullException(wantedWidgetName);
+
+        if (widget.RequiredPolicies.Any())
+        {
+            foreach (var requiredPolicy in widget.RequiredPolicies)
+                if (!(await AuthorizationService.AuthorizeAsync(requiredPolicy)).Succeeded)
+                    return false;
+        }
+        else if (widget.RequiresAuthentication && !CurrentUser.IsAuthenticated)
+            return false;
+
+        return true;
+    }
+}
+```
+
+Two-tier check:
+
+1. If `RequiredPolicies` is non-empty, **all** policies must pass.
+2. Otherwise, if `RequiresAuthentication` is true, the user must be authenticated.
+3. Otherwise, the widget is public.
+
+The check runs only when an explicit `IsGrantedAsync` call is made — usually by a dashboard
+host that wants to skip rendering certain widgets without invoking them.
+
+## `IPageWidgetManager`
+
+```csharp
+public class PageWidgetManager : IPageWidgetManager, IScopedDependency
+{
+    public const string HttpContextItemName = "__AbpCurrentWidgets";
+
+    public bool TryAdd(WidgetDefinition widget) => GetWidgetList().AddIfNotContains(widget);
+
+    public IReadOnlyList<WidgetDefinition> GetAll() => GetWidgetList().ToImmutableArray();
+
+    private List<WidgetDefinition> GetWidgetList()
+    {
+        var httpContext = _httpContextAccessor.HttpContext
+            ?? throw new AbpException($"{typeof(PageWidgetManager).AssemblyQualifiedName} should be used in a web request!");
+
+        var widgets = httpContext.Items[HttpContextItemName] as List<WidgetDefinition>;
+        if (widgets == null)
+        {
+            widgets = new List<WidgetDefinition>();
+            httpContext.Items[HttpContextItemName] = widgets;
+        }
+
+        return widgets;
+    }
+}
+```
+
+`AbpViewComponentHelper.InvokeWidgetAsync` calls `TryAdd(widget)` as soon as the widget is
+invoked, regardless of policy outcome. The `<vc:widget-scripts />` / `<vc:widget-styles />`
+slots in the layout iterate `GetAll()` to emit the union of all widget resources.
+
+Two widgets that share a bundle contributor are deduplicated downstream — the shared
+[`IWebRequestResources`](/aspnetcore/bundling/mvc-ui-bundling) registry strips duplicate
+`<script>` tags across the request.
+
+## `AbpViewComponentHelper`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class AbpViewComponentHelper : IViewComponentHelper, IViewContextAware, ITransientDependency
+{
+    public virtual async Task<IHtmlContent> InvokeAsync(string name, object? arguments)
+    {
+        var widget = Options.Widgets.Find(name);
+        if (widget == null)
+            return await DefaultViewComponentHelper.InvokeAsync(name, arguments);
+
+        return await InvokeWidgetAsync(arguments, widget);
+    }
+
+    protected virtual async Task<IHtmlContent> InvokeWidgetAsync(object? arguments, WidgetDefinition widget)
+    {
+        PageWidgetManager.TryAdd(widget);
+
+        var wrapperAttributesBuilder = new StringBuilder($"class=\"abp-widget-wrapper\" data-widget-name=\"{widget.Name}\"");
+        if (widget.RefreshUrl != null)
+            wrapperAttributesBuilder.Append($" data-refresh-url=\"{widget.RefreshUrl}\"");
+        if (widget.AutoInitialize)
+            wrapperAttributesBuilder.Append(" data-widget-auto-init=\"true\"");
+
+        return new HtmlContentBuilder()
+            .AppendHtml($"<div {wrapperAttributesBuilder}>")
+            .AppendHtml(await DefaultViewComponentHelper.InvokeAsync(widget.ViewComponentType, arguments))
+            .AppendHtml("</div>");
+    }
+}
+```
+
+Every `await Component.InvokeAsync(...)` from Razor flows through this override. If the
+target component is registered as a widget, the output is wrapped in:
+
+```html
+<div class="abp-widget-wrapper"
+     data-widget-name="SalesWidget"
+     data-refresh-url="/Dashboard/RefreshSalesWidget"
+     data-widget-auto-init="true">
+    <!-- view-component output -->
+</div>
+```
+
+The shared widget JS (`widget-manager.js` shipped by Theme.Shared) listens for `[data-widget-auto-init]`
+on document ready, takes a snapshot of `RefreshUrl`, and provides a JS API
+(`abp.WidgetManager.refresh("SalesWidget")`) to swap the contents in place.
+
+## Resource emission — view components
+
+```csharp
+public class WidgetScriptsViewComponent : AbpViewComponent
+{
+    public virtual IViewComponentResult Invoke()
+        => View("~/Volo/Abp/AspNetCore/Mvc/UI/Widgets/Components/WidgetScripts/Default.cshtml",
+            new WidgetResourcesViewModel { Widgets = PageWidgetManager.GetAll() });
+}
+
+public class WidgetStylesViewComponent : AbpViewComponent { /* same shape, .css output */ }
+```
+
+The layout invokes both in `<head>` and at the end of `<body>`. The Razor template walks
+`Widgets` and for each `WidgetResourceItem`:
+
+- if `Src != null`, emits a `<script>` / `<link>` tag for that file;
+- if `Type != null`, emits an `<abp-script type="..." />` / `<abp-style type="..." />` so the contributor's files participate in the standard bundling pipeline.
+
+`AbpScriptTagHelper` then deduplicates against `IWebRequestResources` so the same Chart.js
+contributor used by three widgets ends up as a single `<script>` tag.
+
+## Widget dimensions
+
+```csharp
+public class WidgetDimensions
+{
+    public int Width  { get; }
+    public int Height { get; }
+}
+```
+
+Not consumed by this module — it's a DTO for dashboard hosts (LeptonX, custom layouts) that
+arrange widgets on a grid. The host walks `Options.Widgets.GetAll()`, reads each widget's
+dimensions out of its own attribute or configuration, and lays them out accordingly.
+
+## End-to-end flow
+
+1. Module loads → `AutoAddWidgets` scans every `[Widget]`-decorated view component into `AbpWidgetOptions.Widgets`.
+2. A Razor page calls `Component.InvokeAsync(typeof(SalesWidgetViewComponent))`.
+3. `AbpViewComponentHelper` finds the matching `WidgetDefinition`, registers it with `IPageWidgetManager`, wraps the output.
+4. `<vc:widget-scripts />` / `<vc:widget-styles />` in the layout pull every widget out of the page manager and emit the union of resources.
+5. The shared widget JS auto-initializes any element with `data-widget-auto-init="true"`.
+
+## Lifetime summary
+
+| Service | Lifetime |
+| --- | --- |
+| `IWidgetManager` (`WidgetManager`) | Transient |
+| `IPageWidgetManager` (`PageWidgetManager`) | Scoped |
+| `AbpViewComponentHelper` (`IViewComponentHelper`) | Transient |
+| `WidgetScriptsViewComponent` / `WidgetStylesViewComponent` | Transient |
+| `DefaultViewComponentHelper` | Transient (registered by the module) |
+
+The scoped `PageWidgetManager` is what makes per-request deduplication work — invoking the
+same widget twice on one page produces one tracked entry in `__AbpCurrentWidgets` and one
+emitted resource set.
+
+<Tip>
+Widgets that need to refresh themselves periodically (e.g. a live chart) set
+`AutoInitialize = true` and `RefreshUrl = "/path/that/returns/the/widget/html"`. The
+client-side `widget-manager.js` polls the URL on the configured cadence and `outerHTML`-swaps
+the result into the wrapper div, preserving the surrounding markup.
+</Tip>

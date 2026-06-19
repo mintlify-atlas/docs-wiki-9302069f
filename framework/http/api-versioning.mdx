@@ -1,0 +1,260 @@
+---
+title: "API Versioning"
+description: "Volo.Abp.ApiVersioning.Abstractions provides the ambient IRequestedApiVersion accessor that decouples ABP modules from a concrete API versioning implementation."
+sidebarTitle: "API Versioning"
+keywords: ["API Versioning", "IRequestedApiVersion", "AbpApiVersioningAbstractionsModule", "ABP versioning abstractions"]
+---
+
+## Overview
+
+`Volo.Abp.ApiVersioning.Abstractions` is the smallest possible package in the family — three files, no dependencies beyond `Volo.Abp.Core`. Its single concern is to expose an **ambient signal** for "what API version is the current call asking for?", so any ABP module can react to versioning without coupling to a specific implementation (`Asp.Versioning.Mvc`, `Microsoft.AspNetCore.Mvc.Versioning`, or a custom resolver).
+
+When a host integrates a real versioning library, that library implements `IRequestedApiVersion` and replaces the registration. Until then, the bundled `NullRequestedApiVersion` returns `null` so calls cleanly degrade to "no version requested".
+
+<Info>
+This is an *abstractions-only* assembly by design — every ABP module that needs to read the requested version can take a dependency on it without dragging in MVC or Swashbuckle. The concrete integration (e.g. `Volo.Abp.AspNetCore.Mvc.Versioning`) plugs in at the host level.
+</Info>
+
+## Module Registration
+
+```csharp
+public class AbpApiVersioningAbstractionsModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddSingleton<IRequestedApiVersion>(NullRequestedApiVersion.Instance);
+    }
+}
+```
+
+That's the entire module. A no-op default is registered as a singleton — concrete versioning modules call `services.Replace(…)` to substitute their own implementation.
+
+## Public Types
+
+### `IRequestedApiVersion`
+
+```csharp
+public interface IRequestedApiVersion
+{
+    string? Current { get; }
+}
+```
+
+One property:
+
+| Member | Meaning |
+| ------ | ------- |
+| `Current` | The version string the caller asked for (e.g. `"1.0"`, `"2024-08-13"`, `"v3-beta"`) or `null` if no version was negotiated. |
+
+Returning `string?` (instead of an `ApiVersion` type) keeps the abstraction decoupled from any specific versioning scheme. Integrations are free to surface dates, semver strings, named profiles — the consumer compares against `ActionApiDescriptionModel.SupportedVersions`, which is also `IList<string>`.
+
+### `NullRequestedApiVersion`
+
+```csharp
+public class NullRequestedApiVersion : IRequestedApiVersion
+{
+    public static NullRequestedApiVersion Instance = new();
+
+    public string? Current => null;
+
+    private NullRequestedApiVersion() {}
+}
+```
+
+A textbook null-object — `Current` always returns `null` and the constructor is private so callers can only consume the singleton. Replacing it costs one `services.Replace(…)`.
+
+### `AbpApiVersioningAbstractionsModule`
+
+The module itself. No dependencies. No `OnApplicationInitialization`, no `PreConfigure`. Take a dependency on it from any module that *reads* `IRequestedApiVersion` (e.g. an integration service that wants per-version behaviour) so the null default is always available even when the host hasn't configured a real versioning library.
+
+## How ABP HTTP Client Uses It
+
+`Volo.Abp.Http.Client.ClientProxyBase<TService>` has a sibling concept — `ICurrentApiVersionInfo` — that lets a *caller* pin a specific version for an outgoing batch of requests:
+
+```csharp
+protected ICurrentApiVersionInfo CurrentApiVersionInfo
+    => LazyServiceProvider.LazyGetRequiredService<ICurrentApiVersionInfo>();
+```
+
+`CurrentApiVersionInfo` and `IRequestedApiVersion` are *not* the same thing:
+
+| Concern | `IRequestedApiVersion` | `ICurrentApiVersionInfo` |
+| ------- | ---------------------- | ------------------------ |
+| Lives in | `Volo.Abp.ApiVersioning.Abstractions` | `Volo.Abp.Http.Client` |
+| Direction | Server-side: "what did the incoming call ask for?" | Client-side: "what version should I send on outgoing calls?" |
+| Implemented by | Asp.Versioning integration | `CurrentApiVersionInfo` (AsyncLocal) |
+| Read by | Application/Integration services | `ClientProxyBase.GetApiVersionInfoAsync` |
+
+Together they let you build *version-passing* call chains: when a v2 caller invokes your service, you can pin v2 on every downstream call you make.
+
+## Building a Concrete Integration
+
+The simplest integration is "read the version from the route value":
+
+```csharp
+public class RouteValueRequestedApiVersion : IRequestedApiVersion, IScopedDependency
+{
+    private readonly IHttpContextAccessor _accessor;
+
+    public RouteValueRequestedApiVersion(IHttpContextAccessor accessor)
+        => _accessor = accessor;
+
+    public string? Current
+        => _accessor.HttpContext?.GetRouteValue("apiVersion")?.ToString();
+}
+```
+
+Plug it in:
+
+```csharp
+[DependsOn(typeof(AbpApiVersioningAbstractionsModule))]
+public class MyVersioningModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.Replace(
+            ServiceDescriptor.Scoped<IRequestedApiVersion, RouteValueRequestedApiVersion>());
+    }
+}
+```
+
+Because the abstractions module registered the null default as a *singleton*, your `Replace` call works regardless of lifetime — the runtime picks the most recently registered descriptor.
+
+## Consumer Example
+
+A reporting service that pivots its DTO shape per requested version:
+
+```csharp
+public class ReportAppService : ApplicationService, IReportAppService
+{
+    private readonly IRequestedApiVersion _requested;
+
+    public ReportAppService(IRequestedApiVersion requested) => _requested = requested;
+
+    public async Task<object> GetSalesReportAsync()
+    {
+        // Could also be ICurrentApiVersionInfo if this service initiates client proxy calls.
+        return _requested.Current switch
+        {
+            "2.0" => await GetSalesReportV2Async(),
+            _     => await GetSalesReportV1Async(),
+        };
+    }
+}
+```
+
+Because `IRequestedApiVersion` is *always* registered (even if it returns `null`), the service is robust against unconfigured hosts — the `_ =>` branch wins.
+
+## Interaction with `ActionApiDescriptionModel.SupportedVersions`
+
+The HTTP client side compares the requested version with the action descriptor:
+
+```csharp
+protected virtual async Task<string> FindBestApiVersionAsync(ClientProxyRequestContext requestContext)
+{
+    var configuredVersion = await GetConfiguredApiVersionAsync(requestContext);
+
+    if (requestContext.Action.SupportedVersions.IsNullOrEmpty())
+        return configuredVersion ?? "1.0";
+
+    if (requestContext.Action.SupportedVersions!.Contains(configuredVersion!))
+        return configuredVersion!;
+
+    return requestContext.Action.SupportedVersions.Last(); //TODO: Ensure to get the latest version!
+}
+```
+
+Note that this side uses `GetConfiguredApiVersionAsync` (which reads `RemoteServiceConfiguration.Version`), not `IRequestedApiVersion`. The server-side abstraction is *the inbound side of the same coin*; on outbound, `ICurrentApiVersionInfo` and `RemoteServiceConfiguration.Version` cover the same ground.
+
+## Reference
+
+| Type | Lifecycle | Lives in |
+| ---- | --------- | -------- |
+| `AbpApiVersioningAbstractionsModule` | – | `Volo.Abp.ApiVersioning.Abstractions/Volo/Abp/ApiVersioning/AbpApiVersioningAbstractionsModule.cs` |
+| `IRequestedApiVersion` | – | `Volo.Abp.ApiVersioning.Abstractions/Volo/Abp/ApiVersioning/IRequestedApiVersion.cs` |
+| `NullRequestedApiVersion` | singleton (default registration) | `Volo.Abp.ApiVersioning.Abstractions/Volo/Abp/ApiVersioning/NullRequestedApiVersion.cs` |
+
+## End-to-End Flow
+
+The combination of `IRequestedApiVersion` (server side), `ICurrentApiVersionInfo` (caller side), `RemoteServiceConfiguration.Version` (per-remote default), and `ActionApiDescriptionModel.SupportedVersions` (per-action metadata) produces a complete version negotiation:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client as Caller (Browser / Service)
+    participant MVC as ASP.NET Core MVC + Versioning
+    participant Req as IRequestedApiVersion
+    participant App as Application Service
+    participant CP as ClientProxyBase (outbound)
+    participant CAVI as ICurrentApiVersionInfo
+    participant Down as Downstream service
+
+    Client->>MVC: GET /api/app/foo?api-version=2.0
+    MVC->>Req: Current = "2.0"
+    MVC->>App: invoke
+    App->>Req: Current?
+    Req-->>App: "2.0"
+    Note over App: branch behaviour on version
+    App->>CP: call IBarAppService.Get()
+    CP->>CAVI: ApiVersionInfo?
+    CAVI-->>CP: null
+    CP->>CP: FindBestApiVersionAsync()<br/>checks RemoteServiceConfiguration.Version<br/>against Action.SupportedVersions
+    CP->>Down: GET /api/...; api-version: 2.0
+    Down-->>Client: result
+```
+
+The two sides — *what version was asked for* (`IRequestedApiVersion`) and *what version we'll send* (`ICurrentApiVersionInfo`) — sit in different packages on purpose. An integration service may want to pin v1 on the downstream regardless of what the caller asked for; or it may want to forward the inbound version. With both abstractions available, both patterns are first-class.
+
+## Pinning the Outbound Version
+
+If you want to forward the caller's version transparently:
+
+```csharp
+public class PassThroughService : ApplicationService, IPassThroughService
+{
+    private readonly IRequestedApiVersion _requested;
+    private readonly ICurrentApiVersionInfo _current;
+    private readonly IDownstreamAppService _downstream;
+
+    public PassThroughService(
+        IRequestedApiVersion requested,
+        ICurrentApiVersionInfo current,
+        IDownstreamAppService downstream)
+    {
+        _requested = requested;
+        _current = current;
+        _downstream = downstream;
+    }
+
+    public async Task<FooDto> GetAsync()
+    {
+        // Pin outbound version to the inbound request's version.
+        using (_current.Change(new ApiVersionInfo(
+            bindingSource: "Query",
+            version: _requested.Current ?? "1.0")))
+        {
+            return await _downstream.GetAsync();
+        }
+    }
+}
+```
+
+`ICurrentApiVersionInfo.Change` returns an `IDisposable` — the version pin is automatically released at the end of the `using` block, even if the downstream throws.
+
+## Concrete Integrations in the ABP Tree
+
+The companion packages in the ABP repository that build on this abstraction:
+
+| Package | Notes |
+| ------- | ----- |
+| `Volo.Abp.AspNetCore.Mvc.Versioning` | Wraps `Asp.Versioning.Mvc` to expose ABP-style options and feeds the requested version back into `IRequestedApiVersion`. |
+| `Volo.Abp.AspNetCore.Mvc.Swashbuckle` | When versioning is enabled, builds per-version Swagger documents and consumes `ActionApiDescriptionModel.SupportedVersions`. |
+| `Volo.Abp.Http.Client` | Honours `RemoteServiceConfiguration.Version` and `ICurrentApiVersionInfo` on every outbound call. |
+
+You can mix and match — e.g. use this abstraction in a worker that doesn't host MVC at all, with a custom implementation of `IRequestedApiVersion` that reads from a queue message header.
+
+## See also
+
+- [HTTP Module](./http-module) — defines `ActionApiDescriptionModel.SupportedVersions`, the list `FindBestApiVersionAsync` checks against.
+- [HTTP Client](./http-client) — describes `ICurrentApiVersionInfo` and the per-request `ApiVersionInfo` resolution.
+- [Remote Services](./remote-services) — `RemoteServiceConfiguration.Version` is the outbound default consumed alongside `IRequestedApiVersion`.

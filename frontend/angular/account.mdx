@@ -1,0 +1,288 @@
+---
+title: "@abp/ng.account — Account UI Module"
+sidebarTitle: "NG Account"
+description: "The @abp/ng.account library — login, register, forgot/reset password, and manage profile screens wired into the /account/* route tree."
+---
+
+`@abp/ng.account` ships the default `/account/*` route tree that every ABP-Angular application
+boots with: **Login**, **Register**, **Forgot Password**, **Reset Password**, and **Manage
+Profile**. The five pages are standalone components, replaceable per-route via
+`ReplaceableRouteContainerComponent`, and extensible through form-prop contributors.
+
+Folder — [`packages/account/src/lib/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/account/src/lib):
+
+```text
+components/         enums/       guards/       models/
+resolvers/          services/    tokens/       utils/
+account.module.ts   account.routes.ts   account-routing.module.ts   defaults/
+```
+
+The package has two public entry points:
+
+| Entry point | What it exposes |
+| --- | --- |
+| `@abp/ng.account` | Components, services, tokens, `createRoutes(options)`, `provideAccount(options)`. |
+| `@abp/ng.account/config` | `provideAccountConfig()` — registers route metadata (icons, layouts, order) with `RoutesService` so the menu picks them up. |
+
+## Routes — `createRoutes(options)`
+
+The route factory in
+[`account.routes.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/account/src/lib/account.routes.ts)
+is the modern entry point. The old `AccountModule.forLazy` / `AccountModule.forChild` are flagged
+`@deprecated`.
+
+```ts account.routes.ts
+export function provideAccount(options: AccountConfigOptions = {}): Provider[] {
+  return [
+    { provide: ACCOUNT_CONFIG_OPTIONS, useValue: options },
+    {
+      provide: 'ACCOUNT_OPTIONS',
+      useFactory: accountConfigOptionsFactory,
+      deps: [ACCOUNT_CONFIG_OPTIONS],
+    },
+    {
+      provide: RE_LOGIN_CONFIRMATION_TOKEN,
+      useValue: options.isPersonalSettingsChangedConfirmationActive ?? true,
+    },
+    {
+      provide: ACCOUNT_EDIT_FORM_PROP_CONTRIBUTORS,
+      useValue: options.editFormPropContributors,
+    },
+  ];
+}
+
+const canActivate = [authenticationFlowGuard];
+
+export const createRoutes = (options: AccountConfigOptions = {}): Routes => [
+  {
+    path: '',
+    component: RouterOutletComponent,
+    providers: provideAccount(options),
+    children: [
+      { path: '', pathMatch: 'full', redirectTo: 'login' },
+      {
+        path: 'login',
+        component: ReplaceableRouteContainerComponent,
+        canActivate,
+        data: {
+          replaceableComponent: {
+            key: eAccountComponents.Login,
+            defaultComponent: LoginComponent,
+          } as ReplaceableComponents.RouteData<LoginComponent>,
+        },
+        title: 'AbpAccount::Login',
+      },
+      // register, forgot-password, reset-password, manage ...
+    ],
+  },
+];
+```
+
+The pattern is the same for every route:
+
+1. The actual `path` always points at **`ReplaceableRouteContainerComponent`** (from
+   `@abp/ng.core`), not the component itself.
+2. `data.replaceableComponent.key` is a string from `eAccountComponents`; the host can override the
+   component for that key via `ReplaceableComponentsService.add(...)`.
+3. `data.replaceableComponent.defaultComponent` is what's rendered if no override is registered.
+4. `title` is a localization key fed to the `AbpTitleStrategy` from `@abp/ng.core`.
+
+The reset-password route sets `tenantBoxVisible: false` (consumed by `AuthWrapperService` from
+[`@abp/ng.account.core`](/frontend/angular/account-core)) so the tenant switcher disappears when
+the user followed an emailed link.
+
+## Routes table
+
+The shipped route map:
+
+| Path | Component key | Guard | Layout (from `@abp/ng.account/config`) |
+| --- | --- | --- | --- |
+| `/account/login` | `eAccountComponents.Login` | `authenticationFlowGuard` | account |
+| `/account/register` | `eAccountComponents.Register` | `authenticationFlowGuard` | account |
+| `/account/forgot-password` | `eAccountComponents.ForgotPassword` | `authenticationFlowGuard` | account |
+| `/account/reset-password` | `eAccountComponents.ResetPassword` | — (token in URL) | account |
+| `/account/manage` | `eAccountComponents.ManageProfile` | `authGuard` | application |
+
+## `authenticationFlowGuard`
+
+The login/register/forgot routes are guarded by `authenticationFlowGuard` — it asks
+[`AuthFlowStrategy`](/frontend/angular/oauth) whether the current OAuth setup uses **internal**
+authentication (password flow → render the form) or **external** (code flow → kick the browser to
+the OIDC issuer).
+
+This is why the route tree works unchanged with both flows: the same `/account/login` URL either
+renders `LoginComponent` or redirects to the issuer depending on `environment.oAuthConfig`.
+
+## `LoginComponent`
+
+Source —
+[`components/login/login.component.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/account/src/lib/components/login):
+
+```ts components/login/login.component.ts (excerpt)
+@Component({
+  selector: 'abp-login',
+  templateUrl: './login.component.html',
+  imports: [
+    ReactiveFormsModule, RouterLink, LocalizationPipe,
+    ButtonComponent, NgxValidateCoreModule, AutofocusDirective,
+  ],
+})
+export class LoginComponent implements OnInit {
+  protected injector = inject(Injector);
+  protected fb = inject(UntypedFormBuilder);
+  protected toasterService = inject(ToasterService);
+  protected authService = inject(AuthService);
+  // ...
+}
+```
+
+Note the `AuthService` injection — that's the *abstract* token from `@abp/ng.core`. The actual
+implementation is `AbpOAuthService` from `@abp/ng.oauth`, bound via `provideAbpOAuth()`.
+
+The form has username, password, and "Remember me" controls; the submit handler calls
+`authService.login({ username, password, rememberMe, tenant })` and lets the OAuth strategy
+dispatch the token request.
+
+## Other shipped components
+
+| Component | Selector | Notes |
+| --- | --- | --- |
+| `RegisterComponent` | `abp-register` | Reads `Abp.Account.IsSelfRegistrationEnabled` setting via `ConfigStateService.getSetting$`. |
+| `ForgotPasswordComponent` | `abp-forgot-password` | Calls `AccountService.sendPasswordResetCode`. |
+| `ResetPasswordComponent` | `abp-reset-password` | Reads `userId`, `resetToken`, `returnUrl` from query params; uses `ResetPasswordService` from `@abp/ng.oauth`. |
+| `ManageProfileComponent` | `abp-manage-profile` | Hosts the **Personal Settings** and **Change Password** tabs. Reads `ManageProfileStateService`. |
+| `PersonalSettingsComponent` | `abp-personal-settings` | Extensible form with `ACCOUNT_EDIT_FORM_PROP_CONTRIBUTORS`. |
+| `ChangePasswordComponent` | `abp-change-password` | Posts to `ProfileService.changePassword`. |
+
+## `AccountConfigOptions`
+
+The options bag passed to `provideAccount` / `createRoutes`:
+
+| Field | Type | Effect |
+| --- | --- | --- |
+| `isPersonalSettingsChangedConfirmationActive` | `boolean` (default `true`) | When true, changing your username/email triggers a re-login modal (`RE_LOGIN_CONFIRMATION_TOKEN`). |
+| `editFormPropContributors` | Contributor map | Adds / removes / reorders fields on Personal Settings via `EditFormPropContributorCallback` from `@abp/ng.components/extensible`. |
+| `redirectUrl` | `string` | Where to send the user after a successful login (default: previously requested URL or `/`). |
+
+```ts utils/redirect.ts (signature)
+export function getRedirectUrl(injector: Injector): string;
+```
+
+`getRedirectUrl` is what `LoginComponent` uses — it reads the cached `returnUrl` from
+`SessionStateService` if present, otherwise the configured default.
+
+## Extension hooks — tokens
+
+[`src/lib/tokens/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/account/src/lib/tokens):
+
+| Token | Purpose |
+| --- | --- |
+| `ACCOUNT_CONFIG_OPTIONS` | The raw `AccountConfigOptions` object. |
+| `RE_LOGIN_CONFIRMATION_TOKEN` | Boolean. Toggles the post-edit re-login confirmation modal. |
+| `ACCOUNT_EDIT_FORM_PROP_CONTRIBUTORS` | Form-prop contributors for Personal Settings. |
+
+## `ManageProfileStateService`
+
+The one stateful service in this library — it caches the `ProfileDto` that the
+Manage Profile screen edits, so the tabs (Personal Settings, Change Password) can share it
+without re-fetching. Source —
+[`services/manage-profile.state.service.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/account/src/lib/services).
+
+## `@abp/ng.account/config` — wiring routes into the menu
+
+The secondary entry point exists so a host can register the account routes in
+`RoutesService` *without* importing the heavyweight account components. That's the difference: the
+main entry point ships components, the `/config` entry point ships only metadata.
+
+```ts account/config/src/providers/account-config.provider.ts
+export function provideAccountConfig() {
+  return makeEnvironmentProviders([
+    ACCOUNT_ROUTE_PROVIDERS,
+    {
+      provide: NAVIGATE_TO_MANAGE_PROFILE,
+      useFactory: navigateToManageProfileFactory,
+      deps: [Injector],
+    },
+  ]);
+}
+```
+
+`ACCOUNT_ROUTE_PROVIDERS` runs an app initializer that calls `RoutesService.add(...)` with the
+five routes:
+
+```ts account/config/src/providers/route.provider.ts (excerpt)
+routes.add([
+  {
+    path: undefined,
+    name: eAccountRouteNames.Account,
+    invisible: true,
+    layout: eLayoutType.account,
+    breadcrumbText: eAccountRouteNames.Account,
+    iconClass: 'bi bi-person-fill-gear',
+    order: 1,
+  },
+  { path: '/account/login',    name: eAccountRouteNames.Login,    parentName: ..., order: 1 },
+  { path: '/account/register', name: eAccountRouteNames.Register, parentName: ..., order: 2 },
+  { path: '/account/manage',   name: eAccountRouteNames.ManageProfile, layout: eLayoutType.application, /* in app shell */ },
+  { path: '/account/forgot-password', name: eAccountRouteNames.ForgotPassword, /* ... */ },
+]);
+```
+
+Two things to notice:
+
+- `manage` uses **`eLayoutType.application`** while the rest use **`eLayoutType.account`**. The
+  application's `DynamicLayoutComponent` from `@abp/ng.core` reads `layout` and renders the
+  matching layout component from `DEFAULT_DYNAMIC_LAYOUTS`.
+- `NAVIGATE_TO_MANAGE_PROFILE` is the token theme packages use when the user clicks "My Account"
+  in the top-right menu — providing it from this config package keeps `@abp/ng.theme.basic` and
+  `@abp/ng.core` unaware of where the manage-profile route actually lives.
+
+## Replacing a default component
+
+To replace, say, `LoginComponent` with your own:
+
+```ts
+import { ReplaceableComponentsService } from '@abp/ng.core';
+import { eAccountComponents } from '@abp/ng.account';
+import { MyLoginComponent } from './my-login.component';
+
+@Component({ /* ... */ })
+export class AppComponent {
+  constructor(rcs: ReplaceableComponentsService) {
+    rcs.add({
+      key: eAccountComponents.Login,
+      component: MyLoginComponent,
+    });
+  }
+}
+```
+
+`ReplaceableRouteContainerComponent` looks up the key at navigation time, so the next visit to
+`/account/login` renders `MyLoginComponent` instead — without touching the route table or
+re-exporting the module.
+
+## Standard wiring in a host
+
+```ts main.ts
+import { provideAbpCore, withOptions } from '@abp/ng.core';
+import { provideAbpOAuth } from '@abp/ng.oauth';
+import { provideAccountConfig } from '@abp/ng.account/config';
+import { createRoutes as createAccountRoutes } from '@abp/ng.account';
+
+const routes = [
+  // ...
+  { path: 'account', children: createAccountRoutes({ /* options */ }) },
+];
+
+bootstrapApplication(AppComponent, {
+  providers: [
+    provideAbpCore(withOptions({ environment })),
+    provideAbpOAuth(),
+    provideAccountConfig(), // registers /account/* in RoutesService
+    provideRouter(routes),
+  ],
+});
+```
+
+That gives you the full login/register/forgot/reset/manage flow, themed by whichever
+`@abp/ng.theme.*` is also wired in.

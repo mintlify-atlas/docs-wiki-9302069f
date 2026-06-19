@@ -1,0 +1,261 @@
+---
+title: "ABP Studio Integration — AbpStudioAnalyzeHelper and Source-Code Distribution"
+sidebarTitle: "Studio"
+description: "The framework-side surfaces that ABP Studio uses: the AbpStudioAnalyzeHelper flag in Volo.Abp.Core, the source-code/ and studio/source-codes/ NuGet-packaged source archives, and how they fit together."
+---
+
+## Overview
+
+ABP Studio is a desktop IDE that scaffolds, runs and manages ABP solutions.
+Most of Studio lives outside this repository, but the **framework-side
+hooks** Studio relies on are intentionally small and live in the open-source
+repo. This page covers what *exists in `framework/src/Volo.Abp.Core/Volo/Abp/Studio/`*
+and the *source-code archive projects* (`source-code/` and
+`studio/source-codes/`) that Studio uses to extract a copy of a module's
+source into the user's solution.
+
+There are three artefacts to know about:
+
+| Artefact | Location in repo | Purpose |
+| --- | --- | --- |
+| `AbpStudioAnalyzeHelper` | `framework/src/Volo.Abp.Core/Volo/Abp/Studio/AbpStudioAnalyzeHelper.cs` | A global flag the host process can flip to signal "we're running under Studio's static analyser, not a real boot." |
+| `source-code/*.SourceCode/` | `source-code/` (19 projects + a `SourceCodes.slnx`) | Build-side packaging projects that emit NuGet packages whose `content/` carries a `.zip` of the module's source. |
+| `studio/source-codes/*.SourceCode/` | `studio/source-codes/` (the same 19 modules) | Studio-specific variant of the same packaging, used by Studio's "Replace package reference with source" command. |
+
+> The framework does not define an `AbpStudioConsts` class or an
+> `IAbpStudioContext` interface in `Volo.Abp.Core`. The only public type in
+> the `Volo.Abp.Studio` namespace is `AbpStudioAnalyzeHelper`.
+
+## `AbpStudioAnalyzeHelper`
+
+The entire file:
+
+```csharp
+namespace Volo.Abp.Studio;
+
+public static class AbpStudioAnalyzeHelper
+{
+    public static bool IsInAnalyzeMode { get; set; }
+}
+```
+
+That is the whole API surface in the framework — a single mutable
+`static bool` in a static helper. Its purpose is to let host code branch
+when the application is being **statically analysed** by Studio (for the
+solution-graph, module-tree and dependency views) rather than being run for
+real users.
+
+### Why a global flag?
+
+A truly clean implementation would use ambient state per `IAbpApplication`,
+but Studio's analyser starts the host very early — before DI is built — to
+discover assemblies and module types. The flag lets framework and module
+code skip work that is unsafe during analysis:
+
+* Database migrations.
+* Background job registration.
+* HTTP listeners.
+* External system probes (LDAP bind tests, Redis ping, etc.).
+
+Module authors can read the flag from anywhere:
+
+```csharp
+public override void OnApplicationInitialization(ApplicationInitializationContext context)
+{
+    if (AbpStudioAnalyzeHelper.IsInAnalyzeMode)
+    {
+        return;          // skip heavy initialisation when Studio is just probing
+    }
+
+    // ... real boot work
+}
+```
+
+Conversely Studio's host sets the flag before calling
+`AbpApplicationFactory.Create(...)`:
+
+```csharp
+AbpStudioAnalyzeHelper.IsInAnalyzeMode = true;
+using var app = await AbpApplicationFactory.CreateAsync<MyModule>();
+await app.InitializeAsync();
+// inspect the resolved module graph here
+```
+
+### Reset semantics
+
+The property is a plain setter — Studio is responsible for setting it back
+to `false` (or leaving it `true` for the lifetime of that analyser process).
+If a single OS process spins up multiple analyses sequentially, Studio must
+toggle the flag manually around each one.
+
+## Source-code archive projects
+
+The repository ships **two parallel trees** of `.SourceCode` packaging
+projects:
+
+### Tree #1 — `source-code/`
+
+```
+source-code/
+├── SourceCodes.slnx
+├── Volo.Abp.Account.SourceCode/
+│   ├── FodyWeavers.xml
+│   ├── FodyWeavers.xsd
+│   ├── Volo.Abp.Account.SourceCode.csproj
+│   └── Volo.Abp.Account.SourceCode.zip
+├── Volo.Abp.AuditLogging.SourceCode/
+├── Volo.Abp.BackgroundJobs.SourceCode/
+├── Volo.Abp.BasicTheme.SourceCode/
+├── Volo.Abp.BlobStoring.Database.SourceCode/
+├── Volo.Abp.FeatureManagement.SourceCode/
+├── Volo.Abp.Identity.SourceCode/
+├── Volo.Abp.IdentityServer.SourceCode/
+├── Volo.Abp.OpenIddict.SourceCode/
+├── Volo.Abp.PermissionManagement.SourceCode/
+├── Volo.Abp.SettingManagement.SourceCode/
+├── Volo.Abp.TenantManagement.SourceCode/
+├── Volo.Abp.Users.SourceCode/
+├── Volo.Abp.VirtualFileExplorer.SourceCode/
+├── Volo.Blogging.SourceCode/
+├── Volo.ClientSimulation.SourceCode/
+├── Volo.CmsKit.SourceCode/
+└── Volo.Docs.SourceCode/
+```
+
+### Tree #2 — `studio/source-codes/`
+
+```
+studio/
+└── source-codes/
+    ├── Volo.Abp.Account.SourceCode/
+    │   ├── Volo.Abp.Account.SourceCode.csproj
+    │   └── Volo.Abp.Account.SourceCode.zip
+    ├── Volo.Abp.AuditLogging.SourceCode/
+    ...
+    (same 19 modules)
+```
+
+Both trees package **the same set of 19 modules** — the open-source pro/UI
+extensions that Studio offers to "replace package reference with source." The
+csproj layout is intentionally minimal. From `Volo.Abp.Identity.SourceCode.csproj`:
+
+```xml
+<Project Sdk="Microsoft.NET.Sdk">
+    <Import Project="..\..\configureawait.props" />
+    <Import Project="..\..\common.props" />
+
+    <PropertyGroup>
+        <TargetFramework>net6.0</TargetFramework>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <None Remove="Volo.Abp.Identity.SourceCode.zip" />
+        <Content Include="Volo.Abp.Identity.SourceCode.zip">
+            <Pack>true</Pack>
+            <PackagePath>content\</PackagePath>
+        </Content>
+    </ItemGroup>
+</Project>
+```
+
+The Studio variant is identical except the relative path to the shared props
+files goes up one extra level (`..\..\..\configureawait.props`).
+
+### How the zip is consumed
+
+Each `.SourceCode.zip` contains the .NET source tree of the corresponding
+module exactly as it shipped in the latest release. The csproj declares it as
+`<Content>` under `PackagePath="content\"`, which means when the project is
+packed (`dotnet pack`) and the resulting NuGet is referenced by a consumer
+project, the zip ends up in the NuGet package's `content/` folder. Studio
+then:
+
+1. Extracts the zip into the user's solution at a path the user chose
+   (typically `aspnet-core/modules/`).
+2. Removes the `PackageReference` line.
+3. Adds a `ProjectReference` to the extracted projects.
+4. Updates the solution file.
+
+The same flow runs whether Studio is invoked through the desktop UI or the
+[`abp source-code login-suite-studio`](/tooling/cli/login-suite-studio) CLI
+helper.
+
+### Why two trees?
+
+Both trees package the same module list, but they exist for different
+distribution chains:
+
+| Tree | Distribution |
+| --- | --- |
+| `source-code/` | Historical pipeline; the projects predate Studio. Used by the CLI's source-code download command and by Suite (the web-based scaffolder). |
+| `studio/source-codes/` | Studio-specific pipeline. Same content, but isolated so Studio can ship its own packaging cadence without touching the older pipeline. |
+
+A future consolidation is possible — for now, both trees publish to
+`abp.io`'s private NuGet feed under different package IDs.
+
+### Inventory
+
+The shared module set in both trees:
+
+| Module | Layer it ships |
+| --- | --- |
+| `Volo.Abp.Account` | Identity UI (registration, password reset, profile). |
+| `Volo.Abp.AuditLogging` | Audit log domain + EF + UI. |
+| `Volo.Abp.BackgroundJobs` | Background-job persistence + UI. |
+| `Volo.Abp.BasicTheme` | The free MVC theme. |
+| `Volo.Abp.BlobStoring.Database` | Database-backed blob storage provider. |
+| `Volo.Abp.FeatureManagement` | Feature management domain + UI. |
+| `Volo.Abp.Identity` | Users / roles domain + UI. |
+| `Volo.Abp.IdentityServer` | IdentityServer4 host (legacy). |
+| `Volo.Abp.OpenIddict` | OpenIddict host (replacement for IdentityServer). |
+| `Volo.Abp.PermissionManagement` | Permission grants storage + UI. |
+| `Volo.Abp.SettingManagement` | Setting storage + UI. |
+| `Volo.Abp.TenantManagement` | Tenant CRUD + UI. |
+| `Volo.Abp.Users` | User store abstractions. |
+| `Volo.Abp.VirtualFileExplorer` | VFS browser tool. |
+| `Volo.Blogging` | Blogging sample module. |
+| `Volo.ClientSimulation` | Client simulator. |
+| `Volo.CmsKit` | CMS Kit (pages, blogs, comments, ratings). |
+| `Volo.Docs` | docs.abp.io engine. |
+
+Closed-source/commercial modules (`Volo.Saas`, `Volo.AuditLogging.UI`, etc.)
+are not in this tree — their source-code zips are produced from a separate,
+private build.
+
+## How it fits together
+
+In a typical Studio workflow:
+
+1. The user opens a solution in Studio. Studio uses
+   `AbpStudioAnalyzeHelper.IsInAnalyzeMode = true` to discover the module
+   graph without booting databases or background jobs.
+2. Studio renders the module tree and shows referenced ABP modules.
+3. The user right-clicks `Volo.Abp.Identity` → **Replace with source**.
+4. Studio downloads the `Volo.Abp.Identity.SourceCode` NuGet package from
+   the configured feed, extracts the embedded zip into the solution, and
+   rewrites references.
+5. Studio re-runs the analyser (still under `IsInAnalyzeMode = true`) to
+   confirm the swap is consistent.
+
+## Layering with the AI module
+
+This section sits in the documentation under **AI & Studio Integration**
+because Studio is the orchestration surface that wires
+[`Volo.Abp.AI`](/framework/ai/ai-module) workspaces into a developer's solution
+(model picker, key management, prompt scaffolding). The framework-side
+pieces — `AbpStudioAnalyzeHelper` and the source-code packaging — exist
+independently of AI, but they are the **only** Studio touchpoints inside
+this repository.
+
+## Related references
+
+* [AI abstractions](/framework/ai/ai-abstractions) — `IChatClient`,
+  `IChatClientAccessor`, `WorkspaceNameAttribute`.
+* [AI module](/framework/ai/ai-module) — `AbpAIModule`,
+  `AbpAIWorkspaceOptions`, `WorkspaceConfigurationDictionary`.
+* [`abp source-code login-suite-studio`](/tooling/cli/login-suite-studio) —
+  CLI helper that authenticates against the abp.io feed so Studio (and the
+  Suite scaffolder) can download the `.SourceCode` NuGet packages described
+  above.
+* [ABP Studio and Suite integration reference](/reference/integrations/abp-studio-and-suite) —
+  end-to-end guide for plugging an existing solution into Studio.

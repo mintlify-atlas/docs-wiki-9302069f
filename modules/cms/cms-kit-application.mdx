@@ -1,0 +1,257 @@
+---
+title: "CMS Kit Admin Application Services Reference"
+sidebarTitle: "CMS App"
+description: "Reference for Volo.CmsKit.Admin.Application — administrator-side application services, DTOs, permissions, and feature gates for the CMS Kit module."
+---
+
+The **`Volo.CmsKit.Admin.Application`** package is the **administrator-facing** application layer of the CMS Kit. It exposes the application services that the **Admin** UI (and any external admin client) calls to **create, edit, moderate and delete** the aggregates defined in [`Volo.CmsKit.Domain`](./cms-kit-domain.mdx): pages, blogs, blog posts, comments, tags, menu items, media descriptors and global resources.
+
+Every admin app service is decorated with three orthogonal attributes that gate access at three different layers:
+
+* `[Authorize(CmsKitAdminPermissions.*)]` — checks an [ABP permission](../../framework/architecture/authorization/permissions.mdx).
+* `[RequiresFeature(CmsKitFeatures.*Enable)]` — checks a per-tenant [feature](../../framework/architecture/features/index.mdx) so a tenant can be billed for individual CMS capabilities.
+* `[RequiresGlobalFeature(typeof(*Feature))]` — checks a [Global Feature](../../framework/infrastructure/global-features.mdx) so the host can disable an entire pillar at build time.
+
+The contracts (DTOs and service interfaces) live in **`Volo.CmsKit.Admin.Application.Contracts`** and are consumed by [`Volo.CmsKit.Admin.HttpApi`](./cms-kit-web.mdx) and [`Volo.CmsKit.Admin.HttpApi.Client`](./cms-kit-web.mdx) so that admin Razor pages, Blazor screens or Angular apps all share the same surface.
+
+<Info>
+For the storefront-facing equivalent that **end users** call see [`Volo.CmsKit.Public.Application`](./cms-kit-public-application.mdx). The two layers share the same domain aggregates but expose different DTOs and permissions.
+</Info>
+
+## Module dependencies
+
+```csharp
+[DependsOn(
+    typeof(CmsKitDomainModule),
+    typeof(CmsKitCommonApplicationModule),
+    typeof(CmsKitAdminApplicationContractsModule),
+    typeof(AbpDddApplicationModule),
+    typeof(AbpAutoMapperModule),
+    typeof(AbpFeatureManagementApplicationModule),
+    typeof(AbpBlobStoringModule))]
+public class CmsKitAdminApplicationModule : AbpModule { … }
+```
+
+`CmsKitAdminApplicationMappers` registers AutoMapper profiles that convert `Page ↔ PageDto`, `BlogPost ↔ BlogPostDto / BlogPostListDto`, `Comment ↔ CommentWithAuthorDto`, etc.
+
+## Admin app services
+
+| App service | Interface | Default permission | Feature gates |
+| --- | --- | --- | --- |
+| `PageAdminAppService` | `IPageAdminAppService` | `CmsKitAdminPermissions.Pages.*` | `PageEnable` + `PagesFeature` |
+| `BlogAdminAppService` | `IBlogAdminAppService` | `CmsKitAdminPermissions.Blogs.*` | `BlogEnable` + `BlogsFeature` |
+| `BlogPostAdminAppService` | `IBlogPostAdminAppService` | `CmsKitAdminPermissions.BlogPosts.*` | `BlogEnable` + `BlogsFeature` |
+| `BlogFeatureAdminAppService` | `IBlogFeatureAdminAppService` | `CmsKitAdminPermissions.Blogs.Update` | `BlogEnable` + `BlogsFeature` |
+| `CommentAdminAppService` | `ICommentAdminAppService` | `CmsKitAdminPermissions.Comments.*` | `CommentEnable` + `CommentsFeature` |
+| `TagAdminAppService` | `ITagAdminAppService` | `CmsKitAdminPermissions.Tags.*` | `TagEnable` + `TagsFeature` |
+| `EntityTagAdminAppService` | `IEntityTagAdminAppService` | `CmsKitAdminPermissions.Tags.Update` | `TagEnable` + `TagsFeature` |
+| `MenuItemAdminAppService` | `IMenuItemAdminAppService` | `CmsKitAdminPermissions.Menus.*` | `MenuEnable` + `MenuFeature` |
+| `MediaDescriptorAdminAppService` | `IMediaDescriptorAdminAppService` | `CmsKitAdminPermissions.Media.*` | `MediaEnable` + `MediaFeature` |
+| `GlobalResourceAdminAppService` | `IGlobalResourceAdminAppService` | `CmsKitAdminPermissions.GlobalResources.*` | `GlobalResourcesFeature` |
+
+### PageAdminAppService
+
+`PageAdminAppService` is the prototype that all other admin services follow — it injects the repository, the domain `PageManager`, an `IDistributedCache<PageCacheItem>` (so changes invalidate the public-side page cache), and `ICommentRepository` (so deletes can cascade to comments):
+
+```csharp
+[RequiresFeature(CmsKitFeatures.PageEnable)]
+[RequiresGlobalFeature(typeof(PagesFeature))]
+[Authorize(CmsKitAdminPermissions.Pages.Default)]
+public class PageAdminAppService : CmsKitAdminAppServiceBase, IPageAdminAppService
+{
+    protected IPageRepository PageRepository { get; }
+    protected ICommentRepository CommentRepository { get; }
+    protected PageManager PageManager { get; }
+    protected IDistributedCache<PageCacheItem> PageCache { get; }
+
+    public virtual async Task<PageDto> GetAsync(Guid id)
+    {
+        var page = await PageRepository.GetAsync(id);
+        return ObjectMapper.Map<Page, PageDto>(page);
+    }
+
+    public virtual async Task<PagedResultDto<PageDto>> GetListAsync(GetPagesInputDto input)
+    {
+        var count = await PageRepository.GetCountAsync(input.Filter, input.Status);
+        var pages = await PageRepository.GetListAsync(input.Filter, input.Status,
+            input.MaxResultCount, input.SkipCount, input.Sorting);
+
+        return new PagedResultDto<PageDto>(count,
+            ObjectMapper.Map<List<Page>, List<PageDto>>(pages));
+    }
+
+    [Authorize(CmsKitAdminPermissions.Pages.Create)]
+    public virtual async Task<PageDto> CreateAsync(CreatePageInputDto input)
+    {
+        var page = await PageManager.CreateAsync(input.Title, input.Slug, input.Content,
+            input.Script, input.Style, input.LayoutName, input.Status);
+        input.MapExtraPropertiesTo(page);
+        await PageRepository.InsertAsync(page);
+
+        await PageCache.RemoveAsync(PageCacheItem.GetKey(page.Slug));
+        return ObjectMapper.Map<Page, PageDto>(page);
+    }
+}
+```
+
+Note three patterns that recur across every admin service:
+
+1. **Domain manager first, repository second** — `PageManager.CreateAsync` builds the aggregate and the service then calls `PageRepository.InsertAsync`. The manager owns invariants (slug uniqueness); the service owns the unit-of-work boundary.
+2. **`input.MapExtraPropertiesTo(entity)`** — propagates `ExtraProperties` set through the [Object Extension System](../../framework/infrastructure/object-extension-system.mdx).
+3. **Cache invalidation** — every write removes the matching `PageCacheItem` key so the next public-side request rebuilds it.
+
+### BlogPostAdminAppService
+
+```csharp
+[Authorize(CmsKitAdminPermissions.BlogPosts.Create)]
+public virtual async Task<BlogPostDto> CreateAsync(CreateBlogPostDto input)
+{
+    var author = await UserLookupService.GetByIdAsync(CurrentUser.GetId());
+    var blog   = await BlogRepository.GetAsync(input.BlogId);
+
+    var blogPost = await BlogPostManager.CreateAsync(
+        author, blog,
+        input.Title, input.Slug, BlogPostStatus.Draft,
+        input.ShortDescription, input.Content,
+        input.CoverImageMediaId);
+
+    input.MapExtraPropertiesTo(blogPost);
+    await BlogPostRepository.InsertAsync(blogPost);
+    return ObjectMapper.Map<BlogPost, BlogPostDto>(blogPost);
+}
+```
+
+Updates may rewire the cover image — when the caller clears `CoverImageMediaId` the service also deletes the orphaned `MediaDescriptor` via `IMediaDescriptorAdminAppService.DeleteAsync(...)`. Re-sluggings go through `BlogPostManager.SetSlugUrlAsync` so collisions raise `BlogPostSlugAlreadyExistException`.
+
+### CommentAdminAppService
+
+Admins query, approve, reject and delete comments. The list endpoint forwards every filter to `ICommentRepository.GetListAsync` and joins author data through the `CommentWithAuthorQueryResultItem` result type:
+
+```csharp
+public virtual async Task<PagedResultDto<CommentWithAuthorDto>> GetListAsync(CommentGetListInput input)
+{
+    var totalCount = await CommentRepository.GetCountAsync(
+        input.Text, input.EntityType, input.RepliedCommentId, input.Author,
+        input.CreationStartDate, input.CreationEndDate, input.CommentApproveState);
+
+    var comments = await CommentRepository.GetListAsync(
+        input.Text, input.EntityType, input.RepliedCommentId, input.Author,
+        input.CreationStartDate, input.CreationEndDate,
+        input.Sorting, input.MaxResultCount, input.SkipCount, input.CommentApproveState);
+
+    /* map to CommentWithAuthorDto */
+}
+```
+
+Approval flips the `IsApproved` flag through the aggregate methods:
+
+```csharp
+[Authorize(CmsKitAdminPermissions.Comments.Update)]
+public virtual async Task ApproveAsync(Guid id)
+{
+    var comment = await CommentRepository.GetAsync(id);
+    comment.Approve();
+    await CommentRepository.UpdateAsync(comment);
+}
+```
+
+The settings endpoints (`GetSettingsAsync` / `UpdateSettingsAsync`) read and write the `CmsKitSettings.Comments.RequireApprovement` setting via `ISettingManager`; the public-side `CommentPublicAppService` then consults that setting to decide whether new comments need approval before they appear.
+
+### TagAdminAppService
+
+```csharp
+[Authorize(CmsKitAdminPermissions.Tags.Create)]
+public virtual async Task<TagDto> CreateAsync(TagCreateDto input)
+{
+    var tag = await TagManager.CreateAsync(GuidGenerator.Create(),
+        input.EntityType, input.Name);
+    input.MapExtraPropertiesTo(tag);
+    await Repository.InsertAsync(tag);
+    return ObjectMapper.Map<Tag, TagDto>(tag);
+}
+```
+
+`GetTagEntityTypesAsync` returns every entity type registered in `ITagDefinitionStore` (populated from `CmsKitTagOptions`). The admin UI uses it to drive the *Entity Type* dropdown so admins can only create tags for entities that the host has opted in.
+
+### MenuItemAdminAppService
+
+Tree management is a fan-out over `IMenuItemRepository.GetOrderedListAsync()`. Create / update / move operations call `MenuItemManager` so parent-child references stay consistent and `PageChangedHandler` can still listen for downstream page updates:
+
+```csharp
+public virtual async Task<ListResultDto<MenuItemDto>> GetListAsync()
+{
+    var menuItems = await MenuItemRepository.GetOrderedListAsync();
+    return new ListResultDto<MenuItemDto>(
+        ObjectMapper.Map<List<MenuItem>, List<MenuItemDto>>(menuItems));
+}
+```
+
+`GetPermissionsLookupAsync` calls `IPermissionDefinitionManager` so the menu-item editor can offer the host's full permission list as the `RequiredPermissionName` dropdown.
+
+### MediaDescriptorAdminAppService
+
+Wraps both metadata (`MediaDescriptor` row) and bytes (`IBlobContainer<MediaContainer>`) in a single transaction:
+
+* `CreateAsync(CreateMediaInputWithStream input)` — generates a name, writes the stream through `IBlobContainer.SaveAsync` and inserts the descriptor.
+* `DownloadAsync(Guid id)` / `GetAsync(Guid id)` — reads metadata + stream by id.
+* `DeleteAsync(Guid id)` — removes the descriptor *and* the BLOB.
+
+Because `MediaContainer` is just a [`BlobContainer`](../../framework/infrastructure/blob-storing/index.mdx) tag, the host can swap storage providers (filesystem, database, S3, Azure Blobs) without touching CMS Kit code.
+
+### GlobalResourceAdminAppService
+
+Two CRUD endpoints (`GetAsync(Guid id)`, `GetListAsync`, `CreateAsync`, `UpdateAsync`, `DeleteAsync`) plus a `GetByNameAsync(string name)` shortcut used by the layout view components in [`Volo.CmsKit.Public.Web`](./cms-kit-public-web.mdx).
+
+### BlogFeatureAdminAppService
+
+Per-blog feature toggles (e.g. "comments enabled on this blog?"). It defers to `BlogFeatureManager` which falls back to `IDefaultBlogFeatureProvider` when a blog has not been customized.
+
+## DTOs
+
+All DTOs derive from `EntityDto<Guid>` or `ExtensibleEntityDto<Guid>` so [object extensions](../../framework/infrastructure/object-extension-system.mdx) flow through unchanged. The most important shapes:
+
+| DTO | Used by |
+| --- | --- |
+| `PageDto`, `CreatePageInputDto`, `UpdatePageInputDto`, `GetPagesInputDto` | `IPageAdminAppService` |
+| `BlogDto`, `BlogPostDto`, `BlogPostListDto`, `CreateBlogDto`, `CreateBlogPostDto`, `UpdateBlogDto`, `UpdateBlogPostDto`, `BlogGetListInput`, `BlogPostGetListInput` | Blog services |
+| `CommentDto`, `CommentWithAuthorDto`, `CommentApprovalDto`, `CommentGetListInput`, `CommentSettingsDto` | `ICommentAdminAppService` |
+| `TagDto`, `TagCreateDto`, `TagUpdateDto`, `EntityTagCreateDto`, `EntityTagDeleteDto` | Tag services |
+| `MenuItemDto`, `MenuItemCreateInput`, `MenuItemUpdateInput`, `MenuItemMoveInput` | `IMenuItemAdminAppService` |
+| `MediaDescriptorDto`, `CreateMediaInputWithStream` (uses `IRemoteStreamContent`) | `IMediaDescriptorAdminAppService` |
+| `GlobalResourcesDto`, `GlobalResourcesUpdateDto` | `IGlobalResourceAdminAppService` |
+| `CmsUserDto` | author projection re-used across comment / blog post list endpoints |
+
+`CreateMediaInputWithStream` uses `IRemoteStreamContent` so the same DTO works for the dynamic HTTP API proxy, the Blazor file-upload component and direct in-process callers.
+
+## Permissions
+
+The admin permission tree is declared by `CmsKitAdminPermissionDefinitionProvider`:
+
+```text
+CmsKit.Admin
+├── Pages         (Default | Create | Update | Delete | SetAsHomePage)
+├── Blogs         (Default | Create | Update | Delete | Features)
+├── BlogPosts     (Default | Create | Update | Delete | Publish)
+├── Comments      (Default | Update | Delete | DeleteAll | Setting.Update)
+├── Tags          (Default | Create | Update | Delete)
+├── Menus         (Default | Create | Update | Delete)
+├── Media         (Default | Create | Delete)
+└── GlobalResources (Default | Create | Update | Delete)
+```
+
+Each `Default` permission gates *reads* and every mutation method is additionally guarded by its specific create/update/delete child permission.
+
+## Caching
+
+Two distributed caches sit between the admin layer and the database:
+
+* `IDistributedCache<PageCacheItem>` — by slug; invalidated on every create/update/delete and on `SetAsHomePageAsync`. Shared with `PagePublicAppService` so the public site sees changes immediately.
+* `IDistributedCache<BlogPostCacheItem>` / `IDistributedCache<BlogCacheItem>` — analogous for blogs.
+
+The cache items live in `Volo.CmsKit.Contents` so both admin and public layers can share key generators (e.g. `PageCacheItem.GetKey(slug)`).
+
+## See also
+
+* [CMS Kit Domain](./cms-kit-domain.mdx) — aggregates and managers these services orchestrate.
+* [CMS Kit Public Application](./cms-kit-public-application.mdx) — the storefront-facing counterpart.
+* [CMS Kit Admin Web (Razor Pages)](./cms-kit-web.mdx) — Razor Pages that call these services.

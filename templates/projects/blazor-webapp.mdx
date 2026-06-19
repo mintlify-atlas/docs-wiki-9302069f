@@ -1,0 +1,391 @@
+---
+title: "Blazor.WebApp (mixed render modes)"
+description: "Reference for the Blazor.WebApp project — ABP's Blazor Web App host that supports both Interactive Server and Interactive WebAssembly render modes (the non-tiered variant)."
+icon: "atom"
+keywords: ["abp", "Blazor Web App", "InteractiveAuto", "render mode", "InteractiveServer", "InteractiveWebAssembly"]
+---
+
+The `Blazor.WebApp` project is ABP's non-tiered **Blazor Web App** host (introduced with .NET 8 and refined through .NET 10). It is the single host that:
+
+- Serves the unified Razor Components pipeline,
+- Enables **both** `InteractiveServer` and `InteractiveWebAssembly` render modes — including `InteractiveAuto`, which lets the runtime start on the server and switch to WebAssembly once the client download finishes,
+- Hosts the application's API, OpenIddict authorization server, and EF Core in the same process.
+
+If you want the same shape but with API and AuthServer split into their own hosts, see [Blazor.WebApp.Tiered](./blazor-tiered) (covered in the tiered page).
+
+<Info>
+Source: `templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Blazor.WebApp/`. The WASM-side client lives in the sibling project `MyCompanyName.MyProjectName.Blazor.WebApp.Client`.
+</Info>
+
+## When you get this project
+
+`abp new -t app -u blazor-webapp` (without `--tiered`).
+
+## Project file
+
+```xml MyCompanyName.MyProjectName.Blazor.WebApp.csproj
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UserSecretsId>MyCompanyName.MyProjectName-4681b4fd-151f-4221-84a4-929d86723e4c</UserSecretsId>
+    <RootNamespace>MyCompanyName.MyProjectName.Blazor.WebApp</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly.Server" Version="10.0.2" />
+    <PackageReference Include="Blazorise.Bootstrap5" Version="1.8.8" />
+    <PackageReference Include="Blazorise.Icons.FontAwesome" Version="1.8.8" />
+    <PackageReference Include="Serilog.AspNetCore" Version="9.0.0" />
+    <PackageReference Include="Serilog.Sinks.Async" Version="2.1.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Volo.Abp.AspNetCore.Components.Server.LeptonXLiteTheme" Version="5.0.0" />
+    <PackageReference Include="Volo.Abp.AspNetCore.Mvc.UI.Theme.LeptonXLite" Version="5.0.0" />
+    <PackageReference Include="Volo.Abp.AspNetCore.Components.WebAssembly.LeptonXLiteTheme.Bundling" Version="5.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Application\MyCompanyName.MyProjectName.Application.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Blazor.WebApp.Client\MyCompanyName.MyProjectName.Blazor.WebApp.Client.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.HttpApi\MyCompanyName.MyProjectName.HttpApi.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.EntityFrameworkCore\MyCompanyName.MyProjectName.EntityFrameworkCore.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Autofac\Volo.Abp.Autofac.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Swashbuckle\Volo.Abp.Swashbuckle.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.AspNetCore.Serilog\Volo.Abp.AspNetCore.Serilog.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\account\src\Volo.Abp.Account.Web.OpenIddict\Volo.Abp.Account.Web.OpenIddict.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\identity\src\Volo.Abp.Identity.Blazor.Server\Volo.Abp.Identity.Blazor.Server.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\tenant-management\src\Volo.Abp.TenantManagement.Blazor.Server\Volo.Abp.TenantManagement.Blazor.Server.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\setting-management\src\Volo.Abp.SettingManagement.Blazor.Server\Volo.Abp.SettingManagement.Blazor.Server.csproj" />
+  </ItemGroup>
+
+</Project>
+```
+
+| Reference | Why it's here |
+| --- | --- |
+| `MyCompanyName.MyProjectName.Blazor.WebApp.Client` | The WASM-side assembly that components can fall through to via `InteractiveWebAssembly`. |
+| `Volo.Abp.AspNetCore.Components.WebAssembly.LeptonXLiteTheme.Bundling` | Bundles the WASM-side theme alongside the server bundle. |
+| `Volo.Abp.Identity.Blazor.Server` etc. | Admin pages render server-side. |
+
+## Program.cs
+
+```csharp Program.cs
+public class Program
+{
+    public async static Task<int> Main(string[] args)
+    {
+        Log.Logger = new LoggerConfiguration()
+#if DEBUG
+            .MinimumLevel.Debug()
+#else
+            .MinimumLevel.Information()
+#endif
+            .MinimumLevel.Override("Microsoft", LogEventLevel.Information)
+            .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
+            .Enrich.FromLogContext()
+            .WriteTo.Async(c => c.File("Logs/logs.txt"))
+            .WriteTo.Async(c => c.Console())
+            .CreateLogger();
+        try
+        {
+            Log.Information("Starting web host.");
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Host.AddAppSettingsSecretsJson()
+                .UseAutofac()
+                .UseSerilog();
+            await builder.AddApplicationAsync<MyProjectNameBlazorModule>();
+            var app = builder.Build();
+            await app.InitializeApplicationAsync();
+            await app.RunAsync();
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            if (ex is HostAbortedException) { throw; }
+            Log.Fatal(ex, "Host terminated unexpectedly!");
+            return 1;
+        }
+        finally { Log.CloseAndFlush(); }
+    }
+}
+```
+
+## The module class
+
+```csharp
+[DependsOn(
+    typeof(MyProjectNameApplicationModule),
+    typeof(MyProjectNameEntityFrameworkCoreModule),
+    typeof(MyProjectNameHttpApiModule),
+    typeof(AbpAutofacModule),
+    typeof(AbpSwashbuckleModule),
+    typeof(AbpAspNetCoreSerilogModule),
+    typeof(AbpAccountWebOpenIddictModule),
+    typeof(AbpAspNetCoreComponentsServerLeptonXLiteThemeModule),
+    typeof(AbpAspNetCoreComponentsWebAssemblyLeptonXLiteThemeBundlingModule),
+    typeof(AbpAspNetCoreMvcUiLeptonXLiteThemeModule),
+    typeof(AbpIdentityBlazorServerModule),
+    typeof(AbpTenantManagementBlazorServerModule),
+    typeof(AbpSettingManagementBlazorServerModule)
+)]
+public class MyProjectNameBlazorModule : AbpModule { /* ... */ }
+```
+
+### PreConfigureServices
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    var hostingEnvironment = context.Services.GetHostingEnvironment();
+
+    context.Services.PreConfigure<AbpMvcDataAnnotationsLocalizationOptions>(options =>
+    {
+        options.AddAssemblyResource(
+            typeof(MyProjectNameResource),
+            typeof(MyProjectNameDomainModule).Assembly,
+            typeof(MyProjectNameDomainSharedModule).Assembly,
+            typeof(MyProjectNameApplicationModule).Assembly,
+            typeof(MyProjectNameApplicationContractsModule).Assembly,
+            typeof(MyProjectNameBlazorModule).Assembly);
+    });
+
+    PreConfigure<OpenIddictBuilder>(builder =>
+    {
+        builder.AddValidation(options =>
+        {
+            options.AddAudiences("MyProjectName");
+            options.UseLocalServer();
+            options.UseAspNetCore();
+        });
+    });
+
+    if (!hostingEnvironment.IsDevelopment())
+    {
+        PreConfigure<AbpOpenIddictAspNetCoreOptions>(o => o.AddDevelopmentEncryptionAndSigningCertificate = false);
+        PreConfigure<OpenIddictServerBuilder>(serverBuilder =>
+        {
+            serverBuilder.AddProductionEncryptionAndSigningCertificate(
+                "openiddict.pfx", "00000000-0000-0000-0000-000000000000");
+        });
+    }
+
+    PreConfigure<AbpAspNetCoreComponentsWebOptions>(options =>
+    {
+        options.IsBlazorWebApp = true;
+    });
+}
+```
+
+### ConfigureServices
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    var hostingEnvironment = context.Services.GetHostingEnvironment();
+    var configuration = context.Services.GetConfiguration();
+
+    context.Services.AddRazorComponents()
+        .AddInteractiveServerComponents();
+
+    ConfigureAuthentication(context);
+    ConfigureUrls(configuration);
+    ConfigureBundles();
+    ConfigureVirtualFileSystem(hostingEnvironment);
+    ConfigureSwaggerServices(context.Services);
+    ConfigureAutoApiControllers();
+    ConfigureBlazorise(context);
+    ConfigureRouter(context);
+    ConfigureMenu(context);
+
+    context.Services.AddMapperlyObjectMapper<MyProjectNameBlazorModule>();
+}
+```
+
+Note that **only** `AddInteractiveServerComponents()` is called on the service collection. The WebAssembly render mode is enabled on the endpoint side (`AddInteractiveWebAssemblyRenderMode`) and the WASM client assembly's services are registered through its own client-side `Program.cs`.
+
+### Bundles — interactive-auto flag
+
+```csharp
+private void ConfigureBundles()
+{
+    Configure<AbpBundlingOptions>(options =>
+    {
+        // Blazor Web App
+        options.Parameters.InteractiveAuto = true;
+
+        // MVC UI
+        options.StyleBundles.Configure(LeptonXLiteThemeBundles.Styles.Global,
+            bundle => bundle.AddFiles("/global-styles.css"));
+
+        // BLAZOR UI
+        options.StyleBundles.Configure(BlazorLeptonXLiteThemeBundles.Styles.Global, bundle =>
+        {
+            bundle.AddFiles("/blazor-global-styles.css");
+            bundle.AddFiles(new BundleFile("/MyCompanyName.MyProjectName.Blazor.WebApp.Client.styles.css", true));
+        });
+    });
+}
+```
+
+`options.Parameters.InteractiveAuto = true` is what lets ABP's bundling/menu pipeline correctly emit assets and links for the `InteractiveAuto` render mode.
+
+### Router
+
+```csharp
+private void ConfigureRouter(ServiceConfigurationContext context)
+{
+    Configure<AbpRouterOptions>(options =>
+    {
+        options.AppAssembly = typeof(MyProjectNameBlazorModule).Assembly;
+        options.AdditionalAssemblies.Add(typeof(MyProjectNameBlazorClientModule).Assembly);
+    });
+}
+```
+
+Both the server module's assembly **and** the WASM client's module assembly are added so component routes from either side can be discovered.
+
+### OnApplicationInitialization — both render modes
+
+```csharp
+public override void OnApplicationInitialization(ApplicationInitializationContext context)
+{
+    var env = context.GetEnvironment();
+    var app = context.GetApplicationBuilder();
+
+    app.UseAbpRequestLocalization();
+
+    if (env.IsDevelopment()) app.UseDeveloperExceptionPage();
+    else
+    {
+        app.UseExceptionHandler("/Error");
+        app.UseHsts();
+    }
+
+    app.UseHttpsRedirection();
+    app.UseCorrelationId();
+    app.MapAbpStaticAssets();
+    app.UseRouting();
+    app.UseAuthentication();
+    app.UseAbpOpenIddictValidation();
+
+    if (MultiTenancyConsts.IsEnabled) app.UseMultiTenancy();
+    app.UseUnitOfWork();
+    app.UseDynamicClaims();
+    app.UseAntiforgery();
+    app.UseAuthorization();
+
+    app.UseSwagger();
+    app.UseAbpSwaggerUI(options =>
+    {
+        options.SwaggerEndpoint("/swagger/v1/swagger.json", "MyProjectName API");
+    });
+
+    app.UseConfiguredEndpoints(builder =>
+    {
+        builder.MapRazorComponents<App>()
+            .AddInteractiveServerRenderMode()
+            .AddInteractiveWebAssemblyRenderMode()  // ← this is the difference from Blazor.Server
+            .AddAdditionalAssemblies(
+                builder.ServiceProvider.GetRequiredService<IOptions<AbpRouterOptions>>()
+                    .Value.AdditionalAssemblies.ToArray());
+    });
+}
+```
+
+| Endpoint configuration | Blazor.Server | Blazor.WebApp |
+| --- | --- | --- |
+| `AddInteractiveServerRenderMode()` | ✅ | ✅ |
+| `AddInteractiveWebAssemblyRenderMode()` | – | ✅ |
+| `AddAdditionalAssemblies(client assembly)` | – | ✅ |
+
+## Render-mode strategy
+
+Each Razor component picks the mode that fits its workload:
+
+| Mode | When to use |
+| --- | --- |
+| `@rendermode InteractiveServer` | Heavy data access via `IRepository<,>`, no need for offline behavior. |
+| `@rendermode InteractiveWebAssembly` | Highly interactive components that should keep working when the SignalR circuit drops. |
+| `@rendermode InteractiveAuto` | Best of both: server-first for fast first paint, switches to WASM once download completes. |
+| (none) | Static server rendering — good for marketing pages, sitemap, robots, etc. |
+
+Because both server and WASM modes share the same `App.razor`, you have to be careful to use *DI services that exist in both*. ABP provides client-friendly alternatives (e.g. dynamic HTTP proxies registered in both server and WASM modules).
+
+## appsettings.json
+
+```json appsettings.json
+{
+  "App": {
+    "SelfUrl": "https://localhost:44308",
+    "RedirectAllowedUrls": "https://localhost:44308"
+  },
+  "ConnectionStrings": {
+    "Default": "Server=(LocalDb)\\MSSQLLocalDB;Database=MyProjectName;Trusted_Connection=True;TrustServerCertificate=True"
+  },
+  "AuthServer": {
+    "Authority": "https://localhost:44308",
+    "RequireHttpsMetadata": false
+  },
+  "StringEncryption": {
+    "DefaultPassPhrase": "gsKnGZ041HLL4IM8"
+  }
+}
+```
+
+`AuthServer:Authority` matches `App:SelfUrl` — non-tiered.
+
+## File layout
+
+```
+MyCompanyName.MyProjectName.Blazor.WebApp/
+├── Components/
+│   ├── App.razor              # Root document
+│   ├── Routes.razor
+│   └── Pages/
+├── Properties/launchSettings.json
+├── wwwroot/
+│   ├── blazor-global-styles.css
+│   ├── global-styles.css
+│   └── images/
+├── appsettings.json
+├── appsettings.Development.json
+├── abp.resourcemapping.js
+├── package.json
+├── web.config
+├── _Imports.razor
+├── MyProjectNameBrandingProvider.cs
+├── MyProjectNameComponentBase.cs
+├── MyProjectNameBlazorModule.cs
+└── Program.cs
+```
+
+The big difference vs. `Blazor.Server` is that `Menus/` may not exist here — the menu contributor moves into the **`Blazor.WebApp.Client`** project so it is visible on both server and WASM execution contexts. Always check the sibling client project when looking for navigation contributors.
+
+## Endpoints exposed
+
+<CardGroup cols={2}>
+  <Card title="Razor Components" icon="atom">
+    `/`, `/Identity/*`, `/TenantManagement/Tenants`, `/SettingManagement` — rendered server, WASM, or auto depending on each component.
+  </Card>
+  <Card title="MVC / Razor Pages" icon="window-restore">
+    `/Account/Login`, `/Account/Register`, `/connect/authorize`, `/Error`.
+  </Card>
+  <Card title="HTTP API" icon="plug">
+    `/api/app/*` plus admin module APIs.
+  </Card>
+  <Card title="OpenIddict + Swagger" icon="key">
+    `/connect/*`, `/.well-known/openid-configuration`, `/swagger/index.html`.
+  </Card>
+</CardGroup>
+
+## Related templates
+
+- [Blazor.Server](./blazor-server) — server-only render mode, same one-process shape.
+- [Blazor.Server.Tiered](./blazor-tiered) — tiered topology (also covers Blazor.WebApp.Tiered).
+- [Blazor](./blazor) — WebAssembly-only host.
+- [DbMigrator](./db-migrator) — seeds OpenIddict applications.

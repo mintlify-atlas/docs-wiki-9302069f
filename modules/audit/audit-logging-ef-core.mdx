@@ -1,0 +1,586 @@
+---
+title: "Volo.Abp.AuditLogging.EntityFrameworkCore"
+sidebarTitle: "Audit Logging EF Core"
+description: "AbpAuditLoggingDbContext, EfCoreAuditLogRepository implementation, the ConfigureAuditLogging model builder extension and how the audit-logging tables and indexes are laid out."
+keywords: ["AbpAuditLoggingDbContext", "EfCoreAuditLogRepository", "ConfigureAuditLogging", "ABP audit log EF Core", "AbpAuditLogs table", "AuditLog EF mapping"]
+---
+
+## What this package provides
+
+`Volo.Abp.AuditLogging.EntityFrameworkCore` is the EF Core provider for the
+[Audit Logging domain](/modules/audit/audit-logging-domain). It contributes:
+
+- **`AbpAuditLoggingDbContext`** — the standalone context that owns the five audit-logging
+  tables (`AbpAuditLogs`, `AbpAuditLogActions`, `AbpEntityChanges`, `AbpEntityPropertyChanges`,
+  `AbpAuditLogExcelFiles`).
+- **`IAuditLoggingDbContext`** — the interface the repository binds against, so a host can
+  consolidate audit logs into the integrated host context.
+- **`AbpAuditLoggingDbContextModelBuilderExtensions.ConfigureAuditLogging`** — the
+  `ModelBuilder` extension that any host context calls from `OnModelCreating`.
+- **`EfCoreAuditLogRepository`** — the EF Core implementation of `IAuditLogRepository`.
+- **`AbpAuditLoggingEfCoreQueryableExtensions.IncludeDetails`** — the eager-load shape shared
+  by every read path.
+- **`AbpAuditLoggingEntityFrameworkCoreModule`** — the bootstrap module that registers the
+  context with ABP's UoW infrastructure and binds the two custom repositories.
+
+```csharp Volo/Abp/AuditLogging/EntityFrameworkCore/AbpAuditLoggingEntityFrameworkCoreModule.cs
+[DependsOn(typeof(AbpAuditLoggingDomainModule))]
+[DependsOn(typeof(AbpEntityFrameworkCoreModule))]
+public class AbpAuditLoggingEntityFrameworkCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<AbpAuditLoggingDbContext>(options =>
+        {
+            options.AddRepository<AuditLog, EfCoreAuditLogRepository>();
+            options.AddRepository<AuditLogExcelFile, EfCoreAuditLogExcelFileRepository>();
+        });
+    }
+}
+```
+
+`AddRepository<TEntity, TRepository>()` explicitly replaces the auto-generated repository for
+`AuditLog` because the contract is much bigger than `IBasicRepository<TEntity, TKey>` — the
+default generated repository would not provide the faceted-search methods that the admin UI
+requires.
+
+<Tip>
+For the entity model and `IAuditLogRepository` contract, start at the
+[Audit Logging Domain](/modules/audit/audit-logging-domain) page. This page is about *how* the
+tables are laid out and *how* the repository implements those reads.
+</Tip>
+
+## `AbpAuditLoggingDbContext`
+
+The shipped context is tagged with `[ConnectionStringName]` so the connection-string
+resolver picks up an explicit `AbpAuditLogging` connection string when configured —
+otherwise it falls back to the host default.
+
+```csharp Volo/Abp/AuditLogging/EntityFrameworkCore/AbpAuditLoggingDbContext.cs
+[ConnectionStringName(AbpAuditLoggingDbProperties.ConnectionStringName)]
+public class AbpAuditLoggingDbContext : AbpDbContext<AbpAuditLoggingDbContext>, IAuditLoggingDbContext
+{
+    public DbSet<AuditLog> AuditLogs { get; set; }
+
+    public DbSet<AuditLogExcelFile> AuditLogExcelFiles { get; set; }
+
+    public AbpAuditLoggingDbContext(DbContextOptions<AbpAuditLoggingDbContext> options)
+        : base(options)
+    {
+    }
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+
+        builder.ConfigureAuditLogging();
+    }
+}
+```
+
+Unlike the tenant-management context, `AbpAuditLoggingDbContext` is **not** marked
+`[IgnoreMultiTenancy]` — `AuditLog` implements `IMultiTenant`, and the framework's global
+query filter is what isolates each tenant's audit logs from every other tenant.
+
+The mirror interface keeps repositories portable:
+
+```csharp Volo/Abp/AuditLogging/EntityFrameworkCore/IAuditLoggingDbContext.cs
+[ConnectionStringName(AbpAuditLoggingDbProperties.ConnectionStringName)]
+public interface IAuditLoggingDbContext : IEfCoreDbContext
+{
+    DbSet<AuditLog> AuditLogs { get; }
+
+    DbSet<AuditLogExcelFile> AuditLogExcelFiles { get; }
+}
+```
+
+`AuditLogAction`, `EntityChange` and `EntityPropertyChange` are *not* exposed as `DbSet` on the
+interface — they are only ever accessed transitively through `AuditLog.Actions` /
+`AuditLog.EntityChanges` (or through `dbContext.Set<EntityChange>()` for the entity-change
+list queries).
+
+## `AbpAuditLoggingDbProperties`
+
+```csharp Volo/Abp/AuditLogging/AbpAuditLoggingDbProperties.cs
+public static class AbpAuditLoggingDbProperties
+{
+    public static string DbTablePrefix { get; set; } = AbpCommonDbProperties.DbTablePrefix;
+    public static string DbSchema { get; set; } = AbpCommonDbProperties.DbSchema;
+    public const string ConnectionStringName = "AbpAuditLogging";
+}
+```
+
+Override `DbTablePrefix` or `DbSchema` in your host module *before* EF builds the model to
+move the tables into a dedicated schema such as `audit`.
+
+## Model creating — tables and indexes
+
+`ConfigureAuditLogging` configures all five entities. The configuration is dense but every
+line tells the same story: cap a column at a `*Consts.Max...Length`, set a column name that
+matches the property name and lay down the indexes the repository needs for fast filtering.
+
+### `AuditLog`
+
+```csharp Volo/Abp/AuditLogging/EntityFrameworkCore/AbpAuditLoggingDbContextModelBuilderExtensions.cs
+builder.Entity<AuditLog>(b =>
+{
+    b.ToTable(AbpAuditLoggingDbProperties.DbTablePrefix + "AuditLogs", AbpAuditLoggingDbProperties.DbSchema);
+
+    b.ConfigureByConvention();
+
+    b.Property(x => x.ApplicationName).HasMaxLength(AuditLogConsts.MaxApplicationNameLength).HasColumnName(nameof(AuditLog.ApplicationName));
+    b.Property(x => x.ClientIpAddress).HasMaxLength(AuditLogConsts.MaxClientIpAddressLength).HasColumnName(nameof(AuditLog.ClientIpAddress));
+    b.Property(x => x.ClientName).HasMaxLength(AuditLogConsts.MaxClientNameLength).HasColumnName(nameof(AuditLog.ClientName));
+    b.Property(x => x.ClientId).HasMaxLength(AuditLogConsts.MaxClientIdLength).HasColumnName(nameof(AuditLog.ClientId));
+    b.Property(x => x.CorrelationId).HasMaxLength(AuditLogConsts.MaxCorrelationIdLength).HasColumnName(nameof(AuditLog.CorrelationId));
+    b.Property(x => x.BrowserInfo).HasMaxLength(AuditLogConsts.MaxBrowserInfoLength).HasColumnName(nameof(AuditLog.BrowserInfo));
+    b.Property(x => x.HttpMethod).HasMaxLength(AuditLogConsts.MaxHttpMethodLength).HasColumnName(nameof(AuditLog.HttpMethod));
+    b.Property(x => x.Url).HasMaxLength(AuditLogConsts.MaxUrlLength).HasColumnName(nameof(AuditLog.Url));
+    b.Property(x => x.HttpStatusCode).HasColumnName(nameof(AuditLog.HttpStatusCode));
+
+    b.Property(x => x.Comments).HasMaxLength(AuditLogConsts.MaxCommentsLength).HasColumnName(nameof(AuditLog.Comments));
+    b.Property(x => x.ExecutionDuration).HasColumnName(nameof(AuditLog.ExecutionDuration));
+    b.Property(x => x.ImpersonatorTenantId).HasColumnName(nameof(AuditLog.ImpersonatorTenantId));
+    b.Property(x => x.ImpersonatorUserId).HasColumnName(nameof(AuditLog.ImpersonatorUserId));
+    b.Property(x => x.ImpersonatorTenantName).HasMaxLength(AuditLogConsts.MaxTenantNameLength).HasColumnName(nameof(AuditLog.ImpersonatorTenantName));
+    b.Property(x => x.ImpersonatorUserName).HasMaxLength(AuditLogConsts.MaxUserNameLength).HasColumnName(nameof(AuditLog.ImpersonatorUserName));
+    b.Property(x => x.UserId).HasColumnName(nameof(AuditLog.UserId));
+    b.Property(x => x.UserName).HasMaxLength(AuditLogConsts.MaxUserNameLength).HasColumnName(nameof(AuditLog.UserName));
+    b.Property(x => x.TenantId).HasColumnName(nameof(AuditLog.TenantId));
+    b.Property(x => x.TenantName).HasMaxLength(AuditLogConsts.MaxTenantNameLength).HasColumnName(nameof(AuditLog.TenantName));
+
+    b.HasMany(a => a.Actions).WithOne().HasForeignKey(x => x.AuditLogId).IsRequired();
+    b.HasMany(a => a.EntityChanges).WithOne().HasForeignKey(x => x.AuditLogId).IsRequired();
+
+    b.HasIndex(x => new { x.TenantId, x.ExecutionTime });
+    b.HasIndex(x => new { x.TenantId, x.UserId, x.ExecutionTime });
+
+    b.ApplyObjectExtensionMappings();
+});
+```
+
+The two indexes are not accidents:
+
+| Index | Reads it accelerates |
+| --- | --- |
+| `IX_AbpAuditLogs_TenantId_ExecutionTime` | `EfCoreAuditLogRepository.GetListAsync` — the default sort is `ExecutionTime DESC` filtered by the ambient tenant. |
+| `IX_AbpAuditLogs_TenantId_UserId_ExecutionTime` | The "logs for one user" view — same default sort, plus a `userId == X` predicate. |
+
+### `AuditLogAction`
+
+```csharp Volo/Abp/AuditLogging/EntityFrameworkCore/AbpAuditLoggingDbContextModelBuilderExtensions.cs
+builder.Entity<AuditLogAction>(b =>
+{
+    b.ToTable(AbpAuditLoggingDbProperties.DbTablePrefix + "AuditLogActions", AbpAuditLoggingDbProperties.DbSchema);
+
+    b.ConfigureByConvention();
+
+    b.Property(x => x.AuditLogId).HasColumnName(nameof(AuditLogAction.AuditLogId));
+    b.Property(x => x.ServiceName).HasMaxLength(AuditLogActionConsts.MaxServiceNameLength).HasColumnName(nameof(AuditLogAction.ServiceName));
+    b.Property(x => x.MethodName).HasMaxLength(AuditLogActionConsts.MaxMethodNameLength).HasColumnName(nameof(AuditLogAction.MethodName));
+    b.Property(x => x.Parameters).HasMaxLength(AuditLogActionConsts.MaxParametersLength).HasColumnName(nameof(AuditLogAction.Parameters));
+    b.Property(x => x.ExecutionTime).HasColumnName(nameof(AuditLogAction.ExecutionTime));
+    b.Property(x => x.ExecutionDuration).HasColumnName(nameof(AuditLogAction.ExecutionDuration));
+
+    b.HasIndex(x => new { x.AuditLogId });
+    b.HasIndex(x => new { x.TenantId, x.ServiceName, x.MethodName, x.ExecutionTime });
+
+    b.ApplyObjectExtensionMappings();
+});
+```
+
+### `EntityChange`
+
+```csharp Volo/Abp/AuditLogging/EntityFrameworkCore/AbpAuditLoggingDbContextModelBuilderExtensions.cs
+builder.Entity<EntityChange>(b =>
+{
+    b.ToTable(AbpAuditLoggingDbProperties.DbTablePrefix + "EntityChanges", AbpAuditLoggingDbProperties.DbSchema);
+
+    b.ConfigureByConvention();
+
+    b.Property(x => x.EntityTypeFullName).HasMaxLength(EntityChangeConsts.MaxEntityTypeFullNameLength).IsRequired().HasColumnName(nameof(EntityChange.EntityTypeFullName));
+    b.Property(x => x.EntityId).HasMaxLength(EntityChangeConsts.MaxEntityIdLength).HasColumnName(nameof(EntityChange.EntityId));
+    b.Property(x => x.AuditLogId).IsRequired().HasColumnName(nameof(EntityChange.AuditLogId));
+    b.Property(x => x.ChangeTime).IsRequired().HasColumnName(nameof(EntityChange.ChangeTime));
+    b.Property(x => x.ChangeType).IsRequired().HasColumnName(nameof(EntityChange.ChangeType));
+    b.Property(x => x.TenantId).HasColumnName(nameof(EntityChange.TenantId));
+
+    b.HasMany(a => a.PropertyChanges).WithOne().HasForeignKey(x => x.EntityChangeId);
+
+    b.HasIndex(x => new { x.AuditLogId });
+    b.HasIndex(x => new { x.TenantId, x.EntityTypeFullName, x.EntityId });
+
+    b.ApplyObjectExtensionMappings();
+});
+```
+
+The `(TenantId, EntityTypeFullName, EntityId)` covering index is what makes the per-entity
+history query (`GetEntityChangesWithUsernameAsync`) cheap.
+
+### `EntityPropertyChange`
+
+```csharp Volo/Abp/AuditLogging/EntityFrameworkCore/AbpAuditLoggingDbContextModelBuilderExtensions.cs
+builder.Entity<EntityPropertyChange>(b =>
+{
+    b.ToTable(AbpAuditLoggingDbProperties.DbTablePrefix + "EntityPropertyChanges", AbpAuditLoggingDbProperties.DbSchema);
+
+    b.ConfigureByConvention();
+
+    b.Property(x => x.NewValue).HasMaxLength(EntityPropertyChangeConsts.MaxNewValueLength).HasColumnName(nameof(EntityPropertyChange.NewValue));
+    b.Property(x => x.PropertyName).HasMaxLength(EntityPropertyChangeConsts.MaxPropertyNameLength).IsRequired().HasColumnName(nameof(EntityPropertyChange.PropertyName));
+    b.Property(x => x.PropertyTypeFullName).HasMaxLength(EntityPropertyChangeConsts.MaxPropertyTypeFullNameLength).IsRequired().HasColumnName(nameof(EntityPropertyChange.PropertyTypeFullName));
+    b.Property(x => x.OriginalValue).HasMaxLength(EntityPropertyChangeConsts.MaxOriginalValueLength).HasColumnName(nameof(EntityPropertyChange.OriginalValue));
+
+    b.HasIndex(x => new { x.EntityChangeId });
+
+    b.ApplyObjectExtensionMappings();
+});
+```
+
+### `AuditLogExcelFile`
+
+```csharp Volo/Abp/AuditLogging/EntityFrameworkCore/AbpAuditLoggingDbContextModelBuilderExtensions.cs
+builder.Entity<AuditLogExcelFile>(b =>
+{
+    b.ToTable(AbpAuditLoggingDbProperties.DbTablePrefix + "AuditLogExcelFiles", AbpAuditLoggingDbProperties.DbSchema);
+    b.ConfigureByConvention();
+    b.Property(x => x.FileName).HasMaxLength(AuditLogExcelFileConsts.MaxFileNameLength).HasColumnName(nameof(AuditLogExcelFile.FileName));
+});
+
+builder.TryConfigureObjectExtensions<AbpAuditLoggingDbContext>();
+```
+
+This table backs the asynchronous "export to Excel" feature in the admin module — the
+background job builds the workbook into this row, and the UI polls for the row to appear
+before exposing the download link.
+
+## Tables at a glance
+
+| Table | Purpose | Notable indexes |
+| --- | --- | --- |
+| `AbpAuditLogs` | Top-level audit envelope per request/scope. | `(TenantId, ExecutionTime)`, `(TenantId, UserId, ExecutionTime)` |
+| `AbpAuditLogActions` | One row per application-service method call inside the scope. | `(AuditLogId)`, `(TenantId, ServiceName, MethodName, ExecutionTime)` |
+| `AbpEntityChanges` | One row per persisted entity change captured by the auditing pipeline. | `(AuditLogId)`, `(TenantId, EntityTypeFullName, EntityId)` |
+| `AbpEntityPropertyChanges` | Per-property before/after for each `EntityChange`. | `(EntityChangeId)` |
+| `AbpAuditLogExcelFiles` | Async Excel export blobs. | — |
+
+## `IncludeDetails` extension
+
+The same eager-load shape is reused by every read path so the queries stay coherent:
+
+```csharp Volo/Abp/AuditLogging/AbpAuditLoggingEfCoreQueryableExtensions.cs
+public static class AbpAuditLoggingEfCoreQueryableExtensions
+{
+    public static IQueryable<AuditLog> IncludeDetails(this IQueryable<AuditLog> queryable, bool include = true)
+    {
+        if (!include)
+        {
+            return queryable;
+        }
+
+        return queryable
+            .Include(x => x.Actions)
+            .Include(x => x.EntityChanges).ThenInclude(ec => ec.PropertyChanges);
+    }
+
+    public static IQueryable<EntityChange> IncludeDetails(this IQueryable<EntityChange> queryable, bool include = true)
+    {
+        if (!include)
+        {
+            return queryable;
+        }
+
+        return queryable.Include(x => x.PropertyChanges);
+    }
+}
+```
+
+When `include = false` the grid query stays cheap; when the user opens a detail panel the
+single-row read uses `IncludeDetails(true)` to fetch every action and property change in one
+round trip.
+
+## `EfCoreAuditLogRepository`
+
+The repository binds against the interface and overrides only the queries that ship custom
+behaviour. The faceted list / count pair shares one `IQueryable` builder:
+
+```csharp Volo/Abp/AuditLogging/EntityFrameworkCore/EfCoreAuditLogRepository.cs
+public class EfCoreAuditLogRepository
+    : EfCoreRepository<IAuditLoggingDbContext, AuditLog, Guid>, IAuditLogRepository
+{
+    public EfCoreAuditLogRepository(IDbContextProvider<IAuditLoggingDbContext> dbContextProvider)
+        : base(dbContextProvider)
+    {
+    }
+
+    public virtual async Task<List<AuditLog>> GetListAsync(
+        string sorting = null,
+        int maxResultCount = 50,
+        int skipCount = 0,
+        DateTime? startTime = null,
+        DateTime? endTime = null,
+        string httpMethod = null,
+        string url = null,
+        string clientId = null,
+        Guid? userId = null,
+        string userName = null,
+        string applicationName = null,
+        string clientIpAddress = null,
+        string correlationId = null,
+        int? maxExecutionDuration = null,
+        int? minExecutionDuration = null,
+        bool? hasException = null,
+        HttpStatusCode? httpStatusCode = null,
+        bool includeDetails = false,
+        CancellationToken cancellationToken = default)
+    {
+        var query = await GetListQueryAsync(
+            startTime, endTime, httpMethod, url, clientId, userId, userName,
+            applicationName, clientIpAddress, correlationId,
+            maxExecutionDuration, minExecutionDuration, hasException,
+            httpStatusCode, includeDetails);
+
+        var auditLogs = await query
+            .OrderBy(sorting.IsNullOrWhiteSpace() ? (nameof(AuditLog.ExecutionTime) + " DESC") : sorting)
+            .PageBy(skipCount, maxResultCount)
+            .ToListAsync(GetCancellationToken(cancellationToken));
+
+        return auditLogs;
+    }
+}
+```
+
+The internal query builder is the heart of the repository — every `WhereIf` aligns with one
+filter column on the request DTO:
+
+```csharp Volo/Abp/AuditLogging/EntityFrameworkCore/EfCoreAuditLogRepository.cs
+protected virtual async Task<IQueryable<AuditLog>> GetListQueryAsync(
+    DateTime? startTime = null,
+    DateTime? endTime = null,
+    string httpMethod = null,
+    string url = null,
+    string clientId = null,
+    Guid? userId = null,
+    string userName = null,
+    string applicationName = null,
+    string clientIpAddress = null,
+    string correlationId = null,
+    int? maxExecutionDuration = null,
+    int? minExecutionDuration = null,
+    bool? hasException = null,
+    HttpStatusCode? httpStatusCode = null,
+    bool includeDetails = false)
+{
+    var nHttpStatusCode = (int?)httpStatusCode;
+    return (await GetDbSetAsync()).AsNoTracking()
+        .IncludeDetails(includeDetails)
+        .WhereIf(startTime.HasValue, auditLog => auditLog.ExecutionTime >= startTime)
+        .WhereIf(endTime.HasValue, auditLog => auditLog.ExecutionTime <= endTime)
+        .WhereIf(hasException.HasValue && hasException.Value, auditLog => auditLog.Exceptions != null && auditLog.Exceptions != "")
+        .WhereIf(hasException.HasValue && !hasException.Value, auditLog => auditLog.Exceptions == null || auditLog.Exceptions == "")
+        .WhereIf(!httpMethod.IsNullOrEmpty(), auditLog => auditLog.HttpMethod == httpMethod)
+        .WhereIf(!url.IsNullOrEmpty(), auditLog => auditLog.Url != null && auditLog.Url.Contains(url))
+        .WhereIf(!clientId.IsNullOrEmpty(), auditLog => auditLog.ClientId == clientId)
+        .WhereIf(userId != null, auditLog => auditLog.UserId == userId)
+        .WhereIf(!userName.IsNullOrEmpty(), auditLog => auditLog.UserName == userName)
+        .WhereIf(!applicationName.IsNullOrEmpty(), auditLog => auditLog.ApplicationName == applicationName)
+        .WhereIf(!clientIpAddress.IsNullOrEmpty(), auditLog => auditLog.ClientIpAddress != null && auditLog.ClientIpAddress == clientIpAddress)
+        .WhereIf(!correlationId.IsNullOrEmpty(), auditLog => auditLog.CorrelationId == correlationId)
+        .WhereIf(httpStatusCode != null && httpStatusCode > 0, auditLog => auditLog.HttpStatusCode == nHttpStatusCode)
+        .WhereIf(maxExecutionDuration != null && maxExecutionDuration.Value > 0, auditLog => auditLog.ExecutionDuration <= maxExecutionDuration)
+        .WhereIf(minExecutionDuration != null && minExecutionDuration.Value > 0, auditLog => auditLog.ExecutionDuration >= minExecutionDuration);
+}
+```
+
+A few subtleties:
+
+- **`AsNoTracking`** — every read path on this repository is a UI read. Disabling change
+  tracking saves an EF state-snapshot for every loaded row.
+- **`hasException`** matches the empty string as well as `null`, because the converter writes
+  `""` when there are no exceptions but the column is non-nullable.
+- **`url`** uses `Contains` so a partial URL filter still matches; the rest of the string
+  fields use exact equality to leverage the indexes above.
+
+### Daily average duration
+
+The dashboard chart calls this aggregate, which clears the time component to bucket by date:
+
+```csharp Volo/Abp/AuditLogging/EntityFrameworkCore/EfCoreAuditLogRepository.cs
+public virtual async Task<Dictionary<DateTime, double>> GetAverageExecutionDurationPerDayAsync(
+    DateTime startDate,
+    DateTime endDate,
+    CancellationToken cancellationToken = default)
+{
+    var result = await (await GetDbSetAsync()).AsNoTracking()
+        .Where(a => a.ExecutionTime < endDate.AddDays(1) && a.ExecutionTime > startDate)
+        .OrderBy(t => t.ExecutionTime)
+        .GroupBy(t => new { t.ExecutionTime.Date })
+        .Select(g => new { Day = g.Min(t => t.ExecutionTime), avgExecutionTime = g.Average(t => t.ExecutionDuration) })
+        .ToListAsync(GetCancellationToken(cancellationToken));
+
+    return result.ToDictionary(element => element.Day.ClearTime(), element => element.avgExecutionTime);
+}
+```
+
+### `EntityChange` lookups
+
+`GetEntityChange` returns a single entity-change with its properties loaded, and raises
+`EntityNotFoundException` to keep the contract aligned with the regular `GetAsync`:
+
+```csharp Volo/Abp/AuditLogging/EntityFrameworkCore/EfCoreAuditLogRepository.cs
+public virtual async Task<EntityChange> GetEntityChange(
+    Guid entityChangeId,
+    CancellationToken cancellationToken = default)
+{
+    var entityChange = await (await GetDbContextAsync()).Set<EntityChange>()
+        .AsNoTracking()
+        .IncludeDetails()
+        .Where(x => x.Id == entityChangeId)
+        .OrderBy(x => x.Id)
+        .FirstOrDefaultAsync(GetCancellationToken(cancellationToken));
+
+    if (entityChange == null)
+    {
+        throw new EntityNotFoundException(typeof(EntityChange));
+    }
+
+    return entityChange;
+}
+```
+
+The faceted entity-change list uses the same `WhereIf` pattern as `GetListQueryAsync`:
+
+```csharp Volo/Abp/AuditLogging/EntityFrameworkCore/EfCoreAuditLogRepository.cs
+protected virtual async Task<IQueryable<EntityChange>> GetEntityChangeListQueryAsync(
+    Guid? auditLogId = null,
+    DateTime? startTime = null,
+    DateTime? endTime = null,
+    EntityChangeType? changeType = null,
+    string entityId = null,
+    string entityTypeFullName = null,
+    bool includeDetails = false)
+{
+    return (await GetDbContextAsync())
+        .Set<EntityChange>()
+        .AsNoTracking()
+        .IncludeDetails(includeDetails)
+        .WhereIf(auditLogId.HasValue, e => e.AuditLogId == auditLogId)
+        .WhereIf(startTime.HasValue, e => e.ChangeTime >= startTime)
+        .WhereIf(endTime.HasValue, e => e.ChangeTime <= endTime)
+        .WhereIf(changeType.HasValue, e => e.ChangeType == changeType)
+        .WhereIf(!string.IsNullOrWhiteSpace(entityId), e => e.EntityId == entityId)
+        .WhereIf(!string.IsNullOrWhiteSpace(entityTypeFullName), e => e.EntityTypeFullName.Contains(entityTypeFullName));
+}
+```
+
+### "With username" projections
+
+Two methods join the parent `AuditLog.UserName` onto an `EntityChange` so the per-entity
+history view can render who made each change without a second query per row:
+
+```csharp Volo/Abp/AuditLogging/EntityFrameworkCore/EfCoreAuditLogRepository.cs
+public virtual async Task<EntityChangeWithUsername> GetEntityChangeWithUsernameAsync(
+    Guid entityChangeId,
+    CancellationToken cancellationToken = default)
+{
+    var auditLog = await (await GetDbSetAsync()).AsNoTracking().IncludeDetails()
+        .Where(x => x.EntityChanges.Any(y => y.Id == entityChangeId))
+        .FirstAsync(GetCancellationToken(cancellationToken));
+
+    return new EntityChangeWithUsername
+    {
+        EntityChange = auditLog.EntityChanges.First(x => x.Id == entityChangeId),
+        UserName = auditLog.UserName
+    };
+}
+
+public virtual async Task<List<EntityChangeWithUsername>> GetEntityChangesWithUsernameAsync(
+    string entityId,
+    string entityTypeFullName,
+    CancellationToken cancellationToken = default)
+{
+    var dbContext = await GetDbContextAsync();
+
+    var query = dbContext.Set<EntityChange>()
+        .AsNoTracking()
+        .IncludeDetails()
+        .Where(x => x.EntityId == entityId && x.EntityTypeFullName == entityTypeFullName);
+
+    return await (from e in query
+                  join auditLog in dbContext.AuditLogs on e.AuditLogId equals auditLog.Id
+                  select new EntityChangeWithUsername { EntityChange = e, UserName = auditLog.UserName })
+        .OrderByDescending(x => x.EntityChange.ChangeTime)
+        .ToListAsync(GetCancellationToken(cancellationToken));
+}
+```
+
+The second method's LINQ `join` clause translates to a single SQL `INNER JOIN` between
+`AbpEntityChanges` and `AbpAuditLogs`, exactly hitting the
+`IX_AbpEntityChanges_TenantId_EntityTypeFullName_EntityId` index defined above.
+
+## Method summary
+
+| Method | What it does | Backing index |
+| --- | --- | --- |
+| `GetListAsync` | Faceted audit-log list with default `ExecutionTime DESC`. | `(TenantId, ExecutionTime)` |
+| `GetCountAsync` | Same predicate as `GetListAsync`. | Same. |
+| `GetAverageExecutionDurationPerDayAsync` | Aggregates duration into a per-day dictionary. | Range scan on `ExecutionTime`. |
+| `GetEntityChange` | Single entity change + property children. | PK lookup. |
+| `GetEntityChangeListAsync` | Paged entity-change grid. | `(AuditLogId)`, `(TenantId, EntityTypeFullName, EntityId)` |
+| `GetEntityChangeCountAsync` | Counts the same predicate. | Same. |
+| `GetEntityChangeWithUsernameAsync` | Single change + audit-log username. | `(AuditLogId)` reverse lookup. |
+| `GetEntityChangesWithUsernameAsync` | Per-entity history with usernames. | `(TenantId, EntityTypeFullName, EntityId)` |
+
+## Migrations and table retention
+
+A fresh ABP solution gets one combined migration for the audit-logging tables. Because the
+tables grow indefinitely, most production deployments add either:
+
+1. A **scheduled background job** that calls `IRepository<AuditLog>.HardDeleteAsync(...)` for
+   rows older than N days. Use `IDataFilter<ISoftDelete>.Disable()` to actually purge the
+   rows.
+2. Or a **partitioned table** strategy on the database itself, switching out old partitions.
+
+<Warning>
+The repository's `WhereIf` filters depend on the indexes shown above. If you add custom
+filters (for example, by `BrowserInfo`) make sure to add a matching index — without it, a
+faceted search will scan the entire `AbpAuditLogs` table.
+</Warning>
+
+## Host-side integration patterns
+
+<Tabs>
+  <Tab title="Integrated host DB">
+    The host's context implements `IAuditLoggingDbContext` and calls `ConfigureAuditLogging`
+    inside `OnModelCreating`. All five audit-logging tables live alongside identity / tenant
+    / setting tables in the same database.
+  </Tab>
+  <Tab title="Separate audit DB">
+    Point `ConnectionStrings:AbpAuditLogging` at a different database (often a write-optimised
+    instance). The shipped `AbpAuditLoggingDbContext` is used as-is. Useful when audit logs
+    dominate I/O — splitting them off keeps the OLTP host snappy.
+  </Tab>
+  <Tab title="Read-replica reporting">
+    Keep writes on the OLTP database via the shipped `AuditingStore`, but configure a
+    read-only EF context for the admin module that points at a replica. The
+    `IAuditLogRepository` calls all start with `await GetDbSetAsync()` so the dbContext
+    provider can route reads to the replica.
+  </Tab>
+</Tabs>
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Domain" icon="cube" href="/modules/audit/audit-logging-domain">
+    `AuditLog`, `AuditLogAction`, `EntityChange`, `AuditingStore` and the converter.
+  </Card>
+  <Card title="Auditing framework" icon="bolt" href="/framework/core/auditing">
+    Interceptors, `AbpAuditingOptions` and how `AuditLogInfo` is built up.
+  </Card>
+  <Card title="ABP EF Core integration" icon="database" href="/framework/data/abp-entity-framework-core">
+    `AbpDbContext`, `IDbContextProvider`, repositories and conventions.
+  </Card>
+  <Card title="Unit of Work" icon="boxes-stacked" href="/flows/unit-of-work-and-transactions">
+    The transactional model the repository plugs into.
+  </Card>
+</CardGroup>

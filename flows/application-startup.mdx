@@ -1,0 +1,502 @@
+---
+title: "Application Startup Flow in ABP Framework"
+sidebarTitle: "App Startup"
+description: "Walk through ABP bootstrapping: AbpApplicationFactory, ModuleLoader, ConfigureServicesAsync waterfall, Autofac swap, and InitializeAsync hooks."
+---
+
+When a host calls `builder.AddApplicationAsync<TStartupModule>()` the framework hands control to `AbpApplicationFactory` ([`framework/src/Volo.Abp.Core/Volo/Abp/AbpApplicationFactory.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Core/Volo/Abp/AbpApplicationFactory.cs)), which instantiates an `AbpApplicationWithExternalServiceProvider` (or `AbpApplicationWithInternalServiceProvider`) whose constructor — defined in `AbpApplicationBase` — walks the dependency graph rooted at the startup module, registers core singletons, and runs the three-phase service-configuration waterfall before the Autofac container is built. The remainder of this page traces every method that fires between `Main` and the first HTTP request.
+
+<Note>
+All file paths in this document are relative to the [`abpframework/abp`](https://github.com/abpframework/abp) repository root. Code excerpts are verbatim from the `dev` branch.
+</Note>
+
+## High-level flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Program as Program.Main
+    participant Host as WebApplicationBuilder
+    participant Factory as AbpApplicationFactory
+    participant App as AbpApplicationBase
+    participant Loader as ModuleLoader
+    participant Autofac as AbpAutofacServiceProviderFactory
+    participant Manager as ModuleManager
+    participant Module as IAbpModule
+
+    Program->>Host: WebApplication.CreateBuilder(args)
+    Program->>Host: builder.Host.UseAutofac()
+    Program->>Factory: builder.AddApplicationAsync<TStartupModule>()
+    Factory->>App: new AbpApplicationWithExternalServiceProvider(...)
+    App->>App: services.AddCoreServices()
+    App->>Loader: LoadModules(services, startupModule, plugInSources)
+    Loader-->>App: IAbpModuleDescriptor[] (sorted)
+    Factory->>App: await ConfigureServicesAsync()
+    loop For every module
+        App->>Module: PreConfigureServicesAsync(context)
+        App->>Module: ConfigureServicesAsync(context)
+        App->>Module: PostConfigureServicesAsync(context)
+    end
+    Program->>Host: var app = builder.Build()
+    Host->>Autofac: CreateBuilder + Populate(services)
+    Autofac-->>Host: AutofacServiceProvider
+    Program->>App: app.InitializeApplicationAsync()
+    App->>Manager: InitializeModulesAsync(context)
+    loop Pre / Init / Post lifecycle contributors
+        Manager->>Module: OnPreApplicationInitializationAsync
+        Manager->>Module: OnApplicationInitializationAsync
+        Manager->>Module: OnPostApplicationInitializationAsync
+    end
+    Program->>Host: await app.RunAsync()
+    Note over Program,App: ...request lifecycle...
+    Program->>App: ShutdownAsync()
+    App->>Manager: ShutdownModulesAsync(context)
+```
+
+## The entry point template
+
+Generated templates produce a near-identical `Program.cs`. The Web project template at [`templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Web/Program.cs`](https://github.com/abpframework/abp/blob/dev/templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Web/Program.cs) shows the canonical handshake:
+
+```csharp
+var builder = WebApplication.CreateBuilder(args);
+builder.Host.AddAppSettingsSecretsJson()
+    .UseAutofac()
+    .UseSerilog();
+await builder.AddApplicationAsync<MyProjectNameWebModule>();
+var app = builder.Build();
+await app.InitializeApplicationAsync();
+await app.RunAsync();
+```
+
+Four ABP-specific extensions are invoked:
+
+| Call                                  | Purpose                                                                                          |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `UseAutofac()`                        | Registers `AbpAutofacServiceProviderFactory` so MS.DI delegates container construction.          |
+| `AddAppSettingsSecretsJson()`         | Layers `appsettings.secrets.json` over the standard configuration sources.                       |
+| `AddApplicationAsync<TStartupModule>` | Calls `AbpApplicationFactory.CreateAsync` on the `IServiceCollection` exposed by the host.       |
+| `InitializeApplicationAsync()`        | Invokes `IAbpApplicationWithExternalServiceProvider.InitializeAsync(serviceProvider)` post-build. |
+
+## Stage 1 — `AbpApplicationFactory.CreateAsync`
+
+The factory is a static façade with eight overloads ([`AbpApplicationFactory.cs:10`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Core/Volo/Abp/AbpApplicationFactory.cs#L10)). The async variant used by the ASP.NET Core templates is the four-argument overload that accepts an external `IServiceCollection`:
+
+```csharp
+public async static Task<IAbpApplicationWithExternalServiceProvider> CreateAsync(
+    [NotNull] Type startupModuleType,
+    [NotNull] IServiceCollection services,
+    Action<AbpApplicationCreationOptions>? optionsAction = null)
+{
+    var app = new AbpApplicationWithExternalServiceProvider(startupModuleType, services, options =>
+    {
+        options.SkipConfigureServices = true;
+        optionsAction?.Invoke(options);
+    });
+    await app.ConfigureServicesAsync();
+    return app;
+}
+```
+
+<Tip>
+`SkipConfigureServices = true` is forced so the synchronous `ConfigureServices()` path inside the constructor is bypassed; the factory then awaits the async `ConfigureServicesAsync()` explicitly. The synchronous `Create` siblings call `ConfigureServices()` from inside the constructor.
+</Tip>
+
+## Stage 2 — `AbpApplicationBase` constructor
+
+`AbpApplicationBase` ([`AbpApplicationBase.cs:22`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Core/Volo/Abp/AbpApplicationBase.cs#L22)) is the shared base of both internal and external service-provider variants. Its constructor performs five things, in this order:
+
+<Steps>
+  <Step title="Register self into IServiceCollection">
+    ```csharp
+    services.AddSingleton<IAbpApplication>(this);
+    services.AddSingleton<IApplicationInfoAccessor>(this);
+    services.AddSingleton<IModuleContainer>(this);
+    services.AddSingleton<IAbpHostEnvironment>(new AbpHostEnvironment() { EnvironmentName = options.Environment });
+    ```
+    The application instance therefore resolves as `IModuleContainer`, exposing `Modules` for everything that follows.
+  </Step>
+  <Step title="Bootstrap core services">
+    Two extension methods seed the framework primitives:
+    ```csharp
+    services.AddCoreServices();
+    services.AddCoreAbpServices(this, options);
+    ```
+    `AddCoreAbpServices` (see `Internal/InternalServiceCollectionExtensions.cs`) registers the `ModuleLoader`, `IInitLoggerFactory`, the conventional registrar list, and the auto-service-registration scaffolding.
+  </Step>
+  <Step title="Load modules">
+    ```csharp
+    Modules = LoadModules(services, options);
+    ```
+    Delegates to `LoadModules` (overridable) which resolves the `IModuleLoader` singleton just added.
+  </Step>
+  <Step title="Run synchronous ConfigureServices (unless skipped)">
+    ```csharp
+    if (!options.SkipConfigureServices)
+    {
+        ConfigureServices();
+    }
+    ```
+    For ASP.NET Core hosts this branch is skipped because the factory awaits the async path.
+  </Step>
+  <Step title="Object-accessor for the eventual IServiceProvider">
+    The line `services.TryAddObjectAccessor<IServiceProvider>();` sets up the indirection that `SetServiceProvider` later fills in, so root services can hold a reference to a provider that doesn't exist yet.
+  </Step>
+</Steps>
+
+## Stage 3 — Module discovery (`ModuleLoader`)
+
+`ModuleLoader.LoadModules` ([`Modularity/ModuleLoader.cs:11`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Core/Volo/Abp/Modularity/ModuleLoader.cs#L11)) does three things:
+
+```csharp
+public IAbpModuleDescriptor[] LoadModules(
+    IServiceCollection services,
+    Type startupModuleType,
+    PlugInSourceList plugInSources)
+{
+    var modules = GetDescriptors(services, startupModuleType, plugInSources);
+    modules = SortByDependency(modules, startupModuleType);
+    return modules.ToArray();
+}
+```
+
+| Stage                       | File                                                              | Function                                  | Purpose                                                                                            |
+| --------------------------- | ----------------------------------------------------------------- | ----------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| Reflection walk             | `Modularity/AbpModuleHelper.cs`                                   | `FindAllModuleTypes`                      | Recursively follows `[DependsOn]` from the startup module.                                         |
+| Plugin discovery            | `Modularity/PlugIns/PlugInSourceList.cs`                          | `GetAllModules`                           | Adds dynamically loaded plugin modules.                                                            |
+| Instantiation               | `Modularity/ModuleLoader.cs`                                      | `CreateAndRegisterModule`                 | `Activator.CreateInstance` then `services.AddSingleton(moduleType, module)`.                       |
+| Descriptor wiring           | `Modularity/AbpModuleDescriptor.cs`                               | `AddDependency`                           | Links each descriptor to the descriptors it depends on.                                            |
+| Topological sort            | `Modularity/ModuleLoader.cs`                                      | `SortByDependency`                        | Uses `SortByDependencies` extension; ensures dependencies precede dependents; startup goes last.   |
+
+The result is an immutable `IAbpModuleDescriptor[]` exposed on `AbpApplicationBase.Modules`.
+
+## Stage 4 — `ConfigureServicesAsync` waterfall
+
+After modules are sorted, `AbpApplicationFactory.CreateAsync` awaits `ConfigureServicesAsync`. The method is intentionally long because it executes three sequential passes over every module ([`AbpApplicationBase.cs:202`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Core/Volo/Abp/AbpApplicationBase.cs#L202)):
+
+```csharp
+public virtual async Task ConfigureServicesAsync()
+{
+    CheckMultipleConfigureServices();
+
+    var context = new ServiceConfigurationContext(Services);
+    Services.AddSingleton(context);
+
+    foreach (var module in Modules)
+    {
+        if (module.Instance is AbpModule abpModule)
+        {
+            abpModule.ServiceConfigurationContext = context;
+        }
+    }
+
+    //PreConfigureServices
+    foreach (var module in Modules.Where(m => m.Instance is IPreConfigureServices))
+    {
+        await ((IPreConfigureServices)module.Instance).PreConfigureServicesAsync(context);
+    }
+
+    var assemblies = new HashSet<Assembly>();
+
+    //ConfigureServices
+    foreach (var module in Modules)
+    {
+        if (module.Instance is AbpModule abpModule)
+        {
+            if (!abpModule.SkipAutoServiceRegistration)
+            {
+                foreach (var assembly in module.AllAssemblies)
+                {
+                    if (!assemblies.Contains(assembly))
+                    {
+                        Services.AddAssembly(assembly);
+                        assemblies.Add(assembly);
+                    }
+                }
+            }
+
+            await module.Instance.ConfigureServicesAsync(context);
+        }
+    }
+
+    //PostConfigureServices
+    foreach (var module in Modules.Where(m => m.Instance is IPostConfigureServices))
+    {
+        await ((IPostConfigureServices)module.Instance).PostConfigureServicesAsync(context);
+    }
+
+    _configuredServices = true;
+    TryToSetEnvironment(Services);
+}
+```
+
+### The three sub-phases
+
+<CardGroup cols={3}>
+  <Card title="PreConfigureServices" icon="bolt">
+    Runs on modules that implement `IPreConfigureServices`. Used to call `PreConfigure<TOptions>(...)` so later modules can read those options during their own `ConfigureServices`.
+  </Card>
+  <Card title="ConfigureServices" icon="screwdriver-wrench">
+    The main pass. Before invoking each module's `ConfigureServicesAsync`, ABP calls `Services.AddAssembly(assembly)` for every assembly the module exposes, triggering convention-based service registration (`ConventionalRegistrar`).
+  </Card>
+  <Card title="PostConfigureServices" icon="flag-checkered">
+    Last chance to mutate the `IServiceCollection`. `AbpAspNetCoreMvcModule` uses this slot to sort `ApplicationParts` ([`AbpAspNetCoreMvcModule.cs:198`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/AbpAspNetCoreMvcModule.cs#L198)).
+  </Card>
+</CardGroup>
+
+<Note>
+Errors in any phase are wrapped in `AbpInitializationException` with the offending module's `AssemblyQualifiedName` and the inner exception, making boot failures easy to diagnose.
+</Note>
+
+### Auto service registration
+
+`Services.AddAssembly(assembly)` (in `Volo.Abp.Core/Microsoft/Extensions/DependencyInjection/ServiceCollectionConventionalRegistrationExtensions.cs`) walks every conventional registrar — most importantly `DefaultConventionalRegistrar` — and registers classes that implement `ITransientDependency`, `IScopedDependency`, or `ISingletonDependency`. Module authors opt out by setting `SkipAutoServiceRegistration = true` inside their module constructor.
+
+## Stage 5 — Autofac container build
+
+Once `builder.Build()` is called, the generic host invokes the registered `IServiceProviderFactory<ContainerBuilder>`. ABP's implementation is `AbpAutofacServiceProviderFactory` ([`Volo.Abp.Autofac/Volo/Abp/Autofac/AbpAutofacServiceProviderFactory.cs:11`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Autofac/Volo/Abp/Autofac/AbpAutofacServiceProviderFactory.cs#L11)):
+
+```csharp
+public class AbpAutofacServiceProviderFactory : IServiceProviderFactory<ContainerBuilder>
+{
+    private readonly ContainerBuilder _builder;
+    private IServiceCollection _services = default!;
+
+    public AbpAutofacServiceProviderFactory(ContainerBuilder builder)
+    {
+        _builder = builder;
+    }
+
+    public ContainerBuilder CreateBuilder(IServiceCollection services)
+    {
+        _services = services;
+        _builder.Populate(services);
+        return _builder;
+    }
+
+    public IServiceProvider CreateServiceProvider(ContainerBuilder containerBuilder)
+    {
+        Check.NotNull(containerBuilder, nameof(containerBuilder));
+        return new AutofacServiceProvider(containerBuilder.Build());
+    }
+}
+```
+
+The factory is installed by `UseAutofac()` in `Volo.Abp.Autofac/Microsoft/Extensions/Hosting/AbpAutofacHostBuilderExtensions.cs`, which calls `hostBuilder.UseServiceProviderFactory(new AbpAutofacServiceProviderFactory(new ContainerBuilder()))`.
+
+<Tip>
+The `ContainerBuilder` is held as a private field so that, between `CreateBuilder` and `CreateServiceProvider`, Autofac modules (registered via `AbpAutofacModule`) can attach dynamic interception support — this is how `UnitOfWorkInterceptor`, `AuthorizationInterceptor`, and `AuditingInterceptor` get woven into application services without explicit per-service registration.
+</Tip>
+
+## Stage 6 — `InitializeApplicationAsync`
+
+`InitializeApplicationAsync` is an extension method that ultimately calls `IAbpApplicationWithExternalServiceProvider.InitializeAsync(serviceProvider)`:
+
+```csharp
+public async Task InitializeAsync(IServiceProvider serviceProvider)
+{
+    Check.NotNull(serviceProvider, nameof(serviceProvider));
+
+    SetServiceProvider(serviceProvider);
+
+    await InitializeModulesAsync();
+
+    await SetupTelemetryTrackingAsync();
+}
+```
+
+`SetServiceProvider` not only stashes the provider on `ServiceProvider` but also fills the earlier `ObjectAccessor<IServiceProvider>` so any service that captured the accessor at registration time now sees a real provider:
+
+```csharp
+protected virtual void SetServiceProvider(IServiceProvider serviceProvider)
+{
+    ServiceProvider = serviceProvider;
+    ServiceProvider.GetRequiredService<ObjectAccessor<IServiceProvider>>().Value = ServiceProvider;
+}
+```
+
+### Module lifecycle contributors
+
+`InitializeModulesAsync` creates a fresh service scope and invokes `IModuleManager.InitializeModulesAsync` ([`ModuleManager.cs:31`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Core/Volo/Abp/Modularity/ModuleManager.cs#L31)):
+
+```csharp
+public virtual async Task InitializeModulesAsync(ApplicationInitializationContext context)
+{
+    foreach (var contributor in _lifecycleContributors)
+    {
+        foreach (var module in _moduleContainer.Modules)
+        {
+            try
+            {
+                await contributor.InitializeAsync(context, module.Instance);
+            }
+            catch (Exception ex)
+            {
+                throw new AbpInitializationException($"An error occurred during the initialize {contributor.GetType().FullName} phase of the module {module.Type.AssemblyQualifiedName}: {ex.Message}. See the inner exception for details.", ex);
+            }
+        }
+    }
+
+    _logger.LogInformation("Initialized all ABP modules.");
+}
+```
+
+The contributor list is configured via `AbpModuleLifecycleOptions` ([`AbpModuleLifecycleOptions.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Core/Volo/Abp/Modularity/AbpModuleLifecycleOptions.cs)) and seeded by `Volo.Abp.AbpApplicationBase` with the three `Default` contributors defined in [`DefaultModuleLifecycleContributor.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Core/Volo/Abp/Modularity/DefaultModuleLifecycleContributor.cs):
+
+| Contributor                                                | Interface checked                       | When it runs               |
+| ---------------------------------------------------------- | --------------------------------------- | -------------------------- |
+| `OnPreApplicationInitializationModuleLifecycleContributor` | `IOnPreApplicationInitialization`       | Pre-init pass              |
+| `OnApplicationInitializationModuleLifecycleContributor`    | `IOnApplicationInitialization`          | Init pass (main pipeline)  |
+| `OnPostApplicationInitializationModuleLifecycleContributor`| `IOnPostApplicationInitialization`      | Post-init pass             |
+
+Each contributor's `InitializeAsync` is the place that finally invokes a module hook:
+
+```csharp
+public async override Task InitializeAsync(ApplicationInitializationContext context, IAbpModule module)
+{
+    if (module is IOnApplicationInitialization onApplicationInitialization)
+    {
+        await onApplicationInitialization.OnApplicationInitializationAsync(context);
+    }
+}
+```
+
+Because the outer loop iterates contributors first and modules second, **all** pre-init hooks fire across **every** module before any main `OnApplicationInitialization` runs. This is what lets `AbpAspNetCoreMvcModule.OnApplicationInitialization` rely on `ApplicationParts` being present (set by other modules during pre-init).
+
+### Building the ASP.NET Core middleware pipeline
+
+The most visible side effect happens inside the startup module's `OnApplicationInitialization`. Generated templates expose the canonical Web pipeline ([`MyProjectNameWebModule.cs:204`](https://github.com/abpframework/abp/blob/dev/templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Web/MyProjectNameWebModule.cs#L204)):
+
+```csharp
+public override void OnApplicationInitialization(ApplicationInitializationContext context)
+{
+    var app = context.GetApplicationBuilder();
+    var env = context.GetEnvironment();
+
+    if (env.IsDevelopment())
+    {
+        app.UseDeveloperExceptionPage();
+    }
+
+    app.UseAbpRequestLocalization();
+    app.UseCorrelationId();
+    app.MapAbpStaticAssets();
+    app.UseRouting();
+    app.UseAuthentication();
+    app.UseAbpOpenIddictValidation();
+
+    if (MultiTenancyConsts.IsEnabled)
+    {
+        app.UseMultiTenancy();
+    }
+
+    app.UseUnitOfWork();
+    app.UseDynamicClaims();
+    app.UseAuthorization();
+    app.UseSwagger();
+    app.UseAbpSwaggerUI(/*...*/);
+    app.UseAuditing();
+    app.UseAbpSerilogEnrichers();
+    app.UseConfiguredEndpoints();
+}
+```
+
+The runtime sequencing of these middleware components is detailed in [HTTP Request Lifecycle](/flows/http-request-lifecycle).
+
+## Stage 7 — Telemetry hand-off
+
+After modules initialise, `SetupTelemetryTrackingAsync` ([`AbpApplicationBase.cs:155`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Core/Volo/Abp/AbpApplicationBase.cs#L155)) optionally pings the ABP telemetry endpoint:
+
+```csharp
+private async Task InitializeTelemetryTracking()
+{
+    using var scope = ServiceProvider.CreateScope();
+    var telemetryService = scope.ServiceProvider.GetRequiredService<ITelemetryService>();
+    await telemetryService.AddActivityAsync(ActivityNameConsts.ApplicationRun);
+}
+```
+
+`ShouldSendTelemetryData` only returns `true` in `Development` environments where the user has not explicitly set `Abp:Telemetry:IsEnabled` to `false`, so production builds are silent.
+
+## Stage 8 — Shutdown
+
+A graceful shutdown reuses the same machinery in reverse. `AbpApplicationBase.ShutdownAsync` ([line 73](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Core/Volo/Abp/AbpApplicationBase.cs#L73)):
+
+```csharp
+public virtual async Task ShutdownAsync()
+{
+    using (var scope = ServiceProvider.CreateScope())
+    {
+        await scope.ServiceProvider
+            .GetRequiredService<IModuleManager>()
+            .ShutdownModulesAsync(new ApplicationShutdownContext(scope.ServiceProvider));
+    }
+}
+```
+
+`ModuleManager.ShutdownModulesAsync` reverses the module list before iterating contributors:
+
+```csharp
+public virtual async Task ShutdownModulesAsync(ApplicationShutdownContext context)
+{
+    var modules = _moduleContainer.Modules.Reverse().ToList();
+
+    foreach (var contributor in _lifecycleContributors)
+    {
+        foreach (var module in modules)
+        {
+            await contributor.ShutdownAsync(context, module.Instance);
+        }
+    }
+}
+```
+
+`OnApplicationShutdownModuleLifecycleContributor.ShutdownAsync` calls `IOnApplicationShutdown.OnApplicationShutdownAsync`, giving every module the chance to drain workers, stop background jobs, or flush in-flight outbox messages.
+
+## Reference: stage-to-file map
+
+| Stage | File                                                                                                  | Function                                | Purpose                                                                       |
+| ----- | ----------------------------------------------------------------------------------------------------- | --------------------------------------- | ----------------------------------------------------------------------------- |
+| 1     | `Volo.Abp.Core/Volo/Abp/AbpApplicationFactory.cs`                                                     | `CreateAsync`                           | Creates the application, calls `ConfigureServicesAsync`.                      |
+| 2     | `Volo.Abp.Core/Volo/Abp/AbpApplicationBase.cs`                                                        | `.ctor`                                 | Wires core services and triggers module loading.                              |
+| 3     | `Volo.Abp.Core/Volo/Abp/Modularity/ModuleLoader.cs`                                                   | `LoadModules`                           | Discovers, instantiates, dependency-sorts modules.                            |
+| 4     | `Volo.Abp.Core/Volo/Abp/AbpApplicationBase.cs`                                                        | `ConfigureServicesAsync`                | Runs Pre/Configure/Post service hooks.                                        |
+| 5     | `Volo.Abp.Autofac/Volo/Abp/Autofac/AbpAutofacServiceProviderFactory.cs`                               | `CreateBuilder` / `CreateServiceProvider` | Builds Autofac container, returns `IServiceProvider`.                       |
+| 6     | `Volo.Abp.Core/Volo/Abp/AbpApplicationWithExternalServiceProvider.cs`                                 | `InitializeAsync`                       | Sets provider, runs `InitializeModulesAsync`.                                 |
+| 6a    | `Volo.Abp.Core/Volo/Abp/Modularity/ModuleManager.cs`                                                  | `InitializeModulesAsync`                | Drives the lifecycle contributors.                                            |
+| 6b    | `Volo.Abp.Core/Volo/Abp/Modularity/DefaultModuleLifecycleContributor.cs`                              | `InitializeAsync`                       | Invokes `IOnPreApplicationInitialization` / `IOnApplicationInitialization` / `IOnPostApplicationInitialization`. |
+| 7     | `Volo.Abp.Core/Volo/Abp/AbpApplicationBase.cs`                                                        | `SetupTelemetryTrackingAsync`           | Optional opt-out telemetry.                                                   |
+| 8     | `Volo.Abp.Core/Volo/Abp/AbpApplicationBase.cs`                                                        | `ShutdownAsync`                         | Reverse-order shutdown via `ModuleManager`.                                   |
+
+## What can go wrong
+
+<CardGroup cols={2}>
+  <Card title="Missing [DependsOn]" icon="link-slash">
+    `ModuleLoader.SetDependencies` throws `AbpException("Could not find a depended module ...")` if a module type is referenced via `[DependsOn]` but its assembly is not loadable. Confirm the assembly is referenced by the host project.
+  </Card>
+  <Card title="Configuration races" icon="hourglass-half">
+    Setting `SkipConfigureServices = true` without later calling `ConfigureServicesAsync` will leave the container without modules' contributions. The factory does this for you; manual `Create` callers must not.
+  </Card>
+  <Card title="Service provider already set" icon="triangle-exclamation">
+    `AbpApplicationWithExternalServiceProvider.SetServiceProvider` throws `AbpException("Service provider was already set before...")` if `InitializeAsync` is called twice with different providers — a frequent symptom of mixing manual host bootstrapping with `InitializeApplicationAsync`.
+  </Card>
+  <Card title="Multiple ConfigureServices" icon="ban">
+    `CheckMultipleConfigureServices` raises `AbpInitializationException("Services have already been configured!")` when both sync and async paths run; only happens if you forget to set `SkipConfigureServices = true` when calling `ConfigureServicesAsync` manually.
+  </Card>
+</CardGroup>
+
+## Related flows
+
+<CardGroup cols={2}>
+  <Card title="Request lifecycle" icon="arrow-right-arrow-left" href="/flows/http-request-lifecycle">
+    Once `app.RunAsync()` returns control to Kestrel, requests flow through the middleware stack assembled in stage 6.
+  </Card>
+  <Card title="Unit of work" icon="database" href="/flows/unit-of-work-and-transactions">
+    `AbpUnitOfWorkModule` registers `IUnitOfWorkManager` during stage 4; the reservation pattern it implements is what `AbpUowActionFilter` later activates per request.
+  </Card>
+  <Card title="Authentication & authorization" icon="user-shield" href="/flows/authentication-and-authorization">
+    The `app.UseAuthentication() → app.UseAuthorization()` pair is configured in stage 6 — see this flow for how the resulting `ClaimsPrincipal` is consumed.
+  </Card>
+  <Card title="Data seeding" icon="seedling" href="/flows/data-seeding-and-migration">
+    Tools like `MyProjectNameDbMigrationService` host an entire ABP application using the same `CreateAsync → InitializeAsync` sequence — see this flow for the migration-time variant.
+  </Card>
+</CardGroup>

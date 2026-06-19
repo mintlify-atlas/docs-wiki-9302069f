@@ -1,0 +1,258 @@
+---
+title: "CMS Kit Public Storefront UI Reference"
+sidebarTitle: "CMS Public UI"
+description: "Reference for Volo.CmsKit.Public.Web — public Razor pages, dynamic page routing, MVC view components for comments, ratings, reactions, tags, and marked items."
+---
+
+The **`Volo.CmsKit.Public.Web`** package is the **storefront** (anonymous / end-user) MVC UI. It exposes the Razor pages that render blogs and CMS pages to visitors, the **view components** that drop into any host page (comments, ratings, reactions, popular tags, marked items, global resources) and the **dynamic page routing** that resolves arbitrary URLs to CMS `Page` slugs.
+
+It depends on `CmsKitPublicApplicationContractsModule` and `CmsKitCommonWebModule`.
+
+<Info>
+The admin equivalent is [`CMS Web`](./cms-kit-web.mdx). The HTTP API surface this UI calls is [`Volo.CmsKit.Public.HttpApi`](./cms-kit-public-application.mdx).
+</Info>
+
+## Module wiring
+
+```csharp
+[DependsOn(
+    typeof(CmsKitPublicApplicationContractsModule),
+    typeof(CmsKitCommonWebModule))]
+public class CmsKitPublicWebModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<CmsKitUiOptions>(options =>
+        {
+            options.MarkedItemIcons[StandardMarkedItems.Favorite] =
+                new LocalizableIconDictionary("fa fa-heart text-danger");
+            options.MarkedItemIcons[StandardMarkedItems.Flagged]  =
+                new LocalizableIconDictionary("fa fa-flag text-info");
+            options.MarkedItemIcons[StandardMarkedItems.Bookmark] =
+                new LocalizableIconDictionary("fa fa-bookmark text-primary");
+            options.MarkedItemIcons[StandardMarkedItems.Starred]  =
+                new LocalizableIconDictionary("fa fa-star text-warning");
+        });
+
+        Configure<AbpNavigationOptions>(options =>
+        {
+            options.MenuContributors.Add(new CmsKitPublicMenuContributor());
+            options.MainMenuNames.Add(CmsKitMenus.Public);
+        });
+
+        Configure<AbpVirtualFileSystemOptions>(options =>
+            options.FileSets.AddEmbedded<CmsKitPublicWebModule>("Volo.CmsKit.Public.Web"));
+
+        context.Services.AddMapperlyObjectMapper<CmsKitPublicWebModule>();
+
+        Configure<DynamicJavaScriptProxyOptions>(options =>
+            options.DisableModule(CmsKitPublicRemoteServiceConsts.ModuleName));
+
+        if (GlobalFeatureManager.Instance.IsEnabled<PagesFeature>())
+        {
+            Configure<AbpEndpointRouterOptions>(options =>
+            {
+                options.EndpointConfigureActions.Add(context =>
+                    context.Endpoints.MapCmsPageRoute());
+            });
+        }
+    }
+
+    public override void PostConfigureServices(ServiceConfigurationContext context)
+    {
+        if (GlobalFeatureManager.Instance.IsEnabled<PagesFeature>())
+        {
+            Configure<RazorPagesOptions>(options =>
+            {
+                options.Conventions.AddPageRoute("/Public/CmsKit/Blogs/Index",
+                    CmsBlogsWebConsts.BlogsRoutePrefix.EnsureStartsWith('/')
+                        + @"/{blogSlug:minlength(1)}");
+
+                options.Conventions.AddPageRoute("/Public/CmsKit/Blogs/BlogPost",
+                    CmsBlogsWebConsts.BlogsRoutePrefix.EnsureStartsWith('/')
+                        + @"/{blogSlug}/{blogPostSlug:minlength(1)}");
+            });
+        }
+
+        if (GlobalFeatureManager.Instance.IsEnabled<GlobalResourcesFeature>())
+        {
+            Configure<AbpLayoutHookOptions>(options =>
+            {
+                options.Add(LayoutHooks.Head.Last, typeof(GlobalStyleViewComponent));
+                options.Add(LayoutHooks.Body.Last, typeof(GlobalScriptViewComponent));
+            });
+        }
+    }
+}
+```
+
+The two `AbpLayoutHookOptions.Add(...)` lines automatically inject the `<style>` block returned by `IGlobalResourcePublicAppService.GetGlobalStyleAsync()` into the `<head>` and the `<script>` block into the bottom of `<body>` — for **every** page rendered by the host, without the host knowing CMS Kit is involved.
+
+## Dynamic page routing
+
+`CmsKitPagesConfigurationExtensions.MapCmsPageRoute` registers two dynamic page routes that turn raw URLs into a CMS `Page` lookup:
+
+```csharp
+public static IEndpointRouteBuilder MapCmsPageRoute(this IEndpointRouteBuilder builder, int? order = null)
+{
+    if (!GlobalFeatureManager.Instance.IsEnabled<PagesFeature>())
+        return builder;
+
+    // "/" → the default home page configured via IsHomePage = true
+    builder.MapDynamicPageRoute<CmsKitHomePageRouteValueTransformer>(
+        "/", state: null, order: int.MinValue);
+
+    // any other path → look up Page by slug
+    if (order is null)
+        builder.MapDynamicPageRoute<CmsKitPageRouteValueTransformer>("{**slug}");
+    else
+        builder.MapDynamicPageRoute<CmsKitPageRouteValueTransformer>(
+            "{**slug}", state: default, order: order.Value);
+
+    return builder;
+}
+```
+
+The two transformers call `IPagePublicAppService.FindDefaultHomePageAsync()` and `FindBySlugAsync(slug)` respectively. If the lookup returns `null` the transformer hands the request back to the routing pipeline, so 404 responses are produced by the host's normal not-found handler.
+
+## Razor pages
+
+| URL pattern | Page | Source |
+| --- | --- | --- |
+| `/{**slug}` | Dynamic — `Pages/Public/CmsKit/Pages/Index.cshtml` | Resolves a `Page` by slug and renders its `Content` + `Script` + `Style` |
+| `/` | Dynamic — same `Pages/Index.cshtml` | Resolves the home page via `PageManager.GetHomePageAsync()` |
+| `/blogs/{blogSlug}` | `Pages/Public/CmsKit/Blogs/Index.cshtml` | Lists `BlogPost`s in a blog |
+| `/blogs/{blogSlug}/{blogPostSlug}` | `Pages/Public/CmsKit/Blogs/BlogPost.cshtml` | Renders a single blog post |
+
+The `CmsBlogsWebConsts.BlogsRoutePrefix` defaults to `"blogs"`, so the URL surface is fully configurable from the host.
+
+## View components
+
+All public widgets are MVC view components exported under the standard ABP `[Widget]` attribute so they can refresh themselves over the wire when the user interacts:
+
+| View component | Tag | Purpose |
+| --- | --- | --- |
+| `CommentingViewComponent` | `CmsCommenting` | Threaded comments with optional CAPTCHA, anti-spam URL filtering, and reCAPTCHA support. |
+| `BlogPostCommentViewComponent` | `CmsBlogPostComment` | Blog-post-flavored wrapper around `CmsCommenting`. |
+| `RatingViewComponent` | `CmsRating` | Star rating widget. |
+| `ReactionSelectionViewComponent` | `CmsReactionSelection` | Emoji-style reactions with selection state. |
+| `MarkedItemToggleViewComponent` | `CmsMarkedItemToggle` | Favorite / bookmark / flag toggle button. |
+| `PopularTagsViewComponent` | `CmsPopularTags` | Tag cloud sized by usage count. |
+| `TagsViewComponent` | `CmsTags` | Lists tags attached to a specific entity. |
+| `GlobalScriptViewComponent` | `CmsGlobalScript` | Injects the `Global Script` resource. |
+| `GlobalStyleViewComponent` | `CmsGlobalStyle` | Injects the `Global Style` resource. |
+
+### CommentingViewComponent
+
+The richest view component — wraps `ICommentPublicAppService`, renders Markdown to HTML server-side and optionally guards posting with a CAPTCHA:
+
+```csharp
+[ViewComponent(Name = "CmsCommenting")]
+[Widget(
+    ScriptTypes = new[] { typeof(CommentingScriptBundleContributor) },
+    StyleTypes  = new[] { typeof(CommentingStyleBundleContributor) },
+    RefreshUrl  = "/CmsKitPublicWidgets/Commenting",
+    AutoInitialize = true)]
+public class CommentingViewComponent : AbpViewComponent
+{
+    public ICommentPublicAppService CommentPublicAppService { get; }
+    public IMarkdownToHtmlRenderer MarkdownToHtmlRenderer { get; }
+    public CmsKitCommentOptions CmsKitCommentOptions { get; }
+    public SimpleMathsCaptchaGenerator SimpleMathsCaptchaGenerator { get; }
+
+    public virtual async Task<IViewComponentResult> InvokeAsync(
+        string entityType, string entityId, bool isReadOnly,
+        IEnumerable<string> referralLinks = null)
+    {
+        referralLinks ??= Enumerable.Empty<string>();
+        var comments = (await CommentPublicAppService
+            .GetListAsync(entityType, entityId)).Items;
+
+        var loginUrl = $"{AbpMvcUiOptions.LoginUrl}?returnUrl={HttpContext.Request.Path}"
+            + $"&returnUrlHash=#cms-comment_{entityType}_{entityId}";
+
+        var viewModel = new CommentingViewModel
+        {
+            EntityId = entityId,
+            EntityType = entityType,
+            ReferralLinks = referralLinks,
+            LoginUrl = loginUrl,
+            IsReadOnly = isReadOnly,
+            Comments = comments.OrderByDescending(i => i.CreationTime).ToList(),
+        };
+
+        await ConvertMarkdownTextsToHtml(viewModel);
+
+        if (CmsKitCommentOptions.IsRecaptchaEnabled)
+        {
+            CaptchaOutput = await GenerateCaptchaAsync();
+            viewModel.CaptchaImageBase64 = GetCaptchaImageBase64(CaptchaOutput.ImageBytes);
+        }
+
+        this.Input = viewModel;
+        return View("~/Pages/CmsKit/Shared/Components/Commenting/Default.cshtml", this);
+    }
+}
+```
+
+Pages and blog posts call it as:
+
+```cshtml
+@await Component.InvokeAsync("CmsCommenting", new {
+    entityType = BlogPostConsts.EntityType,
+    entityId   = Model.BlogPost.Id.ToString(),
+    isReadOnly = false
+})
+```
+
+### RatingViewComponent / ReactionSelectionViewComponent
+
+Both follow the same pattern — call the matching public app service to load summaries + the current user's selection, render a stateful widget, and let the `Widget` framework refresh the markup over AJAX when the user clicks.
+
+### MarkedItemToggleViewComponent
+
+Reads `CmsKitUiOptions.MarkedItemIcons` (configured in `ConfigureServices` above) to pick the icon class for `StandardMarkedItems.Favorite | Flagged | Bookmark | Starred`, queries `IMarkedItemPublicAppService.GetForUserAsync` and renders a clickable button that posts to the toggle endpoint.
+
+## Controllers (widget endpoints)
+
+The `[Widget(RefreshUrl = …)]` attribute on each view component requires a small MVC controller to receive the AJAX refresh requests. They live in `Controllers/`:
+
+| Controller | Routes |
+| --- | --- |
+| `CmsKitPublicCommentsController` | Returns the `CmsCommenting` view component after a server-side post. |
+| `CmsKitPublicWidgetsController` | Generic widget refresh endpoint that takes `componentName`, `arguments`. |
+| `CmsKitPublicGlobalResourcesController` | Streams the global script / style content for the layout hooks. |
+
+All three derive from `CmsKitPublicControllerBase : AbpControllerBase`.
+
+## Bundling
+
+Each interactive widget ships a paired script and style contributor:
+
+* `CommentingScriptBundleContributor` / `CommentingStyleBundleContributor`
+* `RatingScriptBundleContributor` / `RatingStyleBundleContributor`
+* `ReactionSelectionScriptBundleContributor` / `ReactionSelectionStyleBundleContributor`
+* `MarkedItemToggleScriptBundleContributor` / `MarkedItemToggleStyleBundleContributor`
+
+Because they are referenced from the widget's `[Widget]` attribute, the bundles are included automatically whenever the host renders the component — there is no need to add them to the global bundle.
+
+## Layout hooks
+
+When `GlobalResourcesFeature` is enabled, the module attaches two `AbpLayoutHookOptions`:
+
+| Hook | View component |
+| --- | --- |
+| `LayoutHooks.Head.Last` | `GlobalStyleViewComponent` — injects `<style>{GlobalResource:GlobalStyle}</style>` |
+| `LayoutHooks.Body.Last` | `GlobalScriptViewComponent` — injects `<script>{GlobalResource:GlobalScript}</script>` |
+
+This lets an editor add cluster-wide tracking pixels, CSS overrides or analytics snippets without touching the host project.
+
+## Menu contributor
+
+`CmsKitPublicMenuContributor` adds an entry to `CmsKitMenus.Public` (a custom main menu name registered via `Configure<AbpNavigationOptions>(options => options.MainMenuNames.Add(CmsKitMenus.Public))`) populated from `IMenuItemPublicAppService.GetListAsync()`. The result is cached because the underlying service caches in turn — see [`CMS Public App`](./cms-kit-public-application.mdx#menuitempublicappservice).
+
+## See also
+
+* [CMS Kit Public Application](./cms-kit-public-application.mdx) — services these pages and view components call.
+* [CMS Kit Web (admin)](./cms-kit-web.mdx) — admin counterpart.
+* [CMS Kit Domain](./cms-kit-domain.mdx) — aggregates surfaced through these widgets.

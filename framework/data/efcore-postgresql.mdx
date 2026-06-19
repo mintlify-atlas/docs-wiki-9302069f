@@ -1,0 +1,219 @@
+---
+title: "EF Core PostgreSQL provider"
+sidebarTitle: "EF Core – PostgreSQL"
+description: "Volo.Abp.EntityFrameworkCore.PostgreSql wires Npgsql.EntityFrameworkCore.PostgreSQL into AbpDbContext with UseNpgsql, query splitting, sequential GUIDs and an Npgsql-aware connection-string probe."
+---
+
+`Volo.Abp.EntityFrameworkCore.PostgreSql` is the PostgreSQL companion package. It plugs `Npgsql.EntityFrameworkCore.PostgreSQL` into the ABP module pipeline, exposes `UseNpgsql` (and obsolete `UsePostgreSql`) extensions on both the per-context configuration and `AbpDbContextOptions`, and registers a `Npgsql`-backed `IConnectionStringChecker`.
+
+## Package contents
+
+| File | Purpose |
+| --- | --- |
+| `Volo/Abp/EntityFrameworkCore/PostgreSql/AbpEntityFrameworkCorePostgreSqlModule.cs` | Module registration; sets sequential-GUID strategy and turns on DB-function filters. |
+| `Volo/Abp/EntityFrameworkCore/AbpDbContextConfigurationContextPostgreSqlExtensions.cs` | `context.UseNpgsql(...)` (+ obsolete `context.UsePostgreSql(...)`). |
+| `Volo/Abp/EntityFrameworkCore/AbpDbContextOptionsPostgreSqlExtensions.cs` | `options.UseNpgsql(...)` / `options.UseNpgsql<TDbContext>(...)` (+ obsolete `UsePostgreSql` variants). |
+| `Microsoft/EntityFrameworkCore/AbpPostgreSqlModelBuilderExtensions.cs` | `modelBuilder.UsePostgreSql()` — marks the model with `EfCoreDatabaseProvider.PostgreSql`. |
+| `Volo/Abp/EntityFrameworkCore/ConnectionStrings/NpgsqlConnectionStringChecker.cs` | Npgsql-based `IConnectionStringChecker`. |
+
+## .NET dependencies
+
+| Package | Why |
+| --- | --- |
+| `Npgsql.EntityFrameworkCore.PostgreSQL` | The EF Core provider. |
+| `Npgsql` | Used directly by `NpgsqlConnectionStringChecker`. |
+| `Volo.Abp.EntityFrameworkCore` | Provides `AbpDbContext<>`, options, modeling extensions. |
+
+## `AbpEntityFrameworkCorePostgreSqlModule`
+
+```csharp Volo/Abp/EntityFrameworkCore/PostgreSql/AbpEntityFrameworkCorePostgreSqlModule.cs
+[DependsOn(typeof(AbpEntityFrameworkCoreModule))]
+public class AbpEntityFrameworkCorePostgreSqlModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpSequentialGuidGeneratorOptions>(options =>
+        {
+            if (options.DefaultSequentialGuidType == null)
+                options.DefaultSequentialGuidType = SequentialGuidType.SequentialAsString;
+        });
+
+        Configure<AbpEfCoreGlobalFilterOptions>(options =>
+        {
+            options.UseDbFunction = true;
+        });
+    }
+}
+```
+
+- **`SequentialAsString`** — PostgreSQL stores `uuid` in big-endian network byte order. ABP uses the string-sequential strategy so freshly-inserted ids land at the end of a `gist`/`btree` index without rebalancing.
+- **`UseDbFunction = true`** — PostgreSQL supports user-defined functions in `HasQueryFilter`, so the soft-delete / multi-tenant filters become parameterised and the compiled-plan cache works as designed.
+
+## `context.UseNpgsql(...)`
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpDbContextConfigurationContextPostgreSqlExtensions.cs
+public static class AbpDbContextConfigurationContextPostgreSqlExtensions
+{
+    [Obsolete("Use 'UseNpgsql(...)' method instead. This will be removed in future versions.")]
+    public static DbContextOptionsBuilder UsePostgreSql(
+        this AbpDbContextConfigurationContext context,
+        Action<NpgsqlDbContextOptionsBuilder>? postgreSqlOptionsAction = null)
+        => context.UseNpgsql(postgreSqlOptionsAction);
+
+    public static DbContextOptionsBuilder UseNpgsql(
+        this AbpDbContextConfigurationContext context,
+        Action<NpgsqlDbContextOptionsBuilder>? postgreSqlOptionsAction = null)
+    {
+        if (context.ExistingConnection != null)
+        {
+            return context.DbContextOptions.UseNpgsql(context.ExistingConnection, optionsBuilder =>
+            {
+                optionsBuilder.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+                postgreSqlOptionsAction?.Invoke(optionsBuilder);
+            });
+        }
+        else
+        {
+            return context.DbContextOptions.UseNpgsql(context.ConnectionString, optionsBuilder =>
+            {
+                optionsBuilder.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+                postgreSqlOptionsAction?.Invoke(optionsBuilder);
+            });
+        }
+    }
+}
+```
+
+Note that `UsePostgreSql` is now an alias for `UseNpgsql`. The two-name story exists for historical reasons — earlier ABP versions used `UsePostgreSql`. New code should prefer `UseNpgsql` to match the Npgsql ecosystem.
+
+## `options.UseNpgsql(...)` — global / typed
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpDbContextOptionsPostgreSqlExtensions.cs
+public static class AbpDbContextOptionsPostgreSqlExtensions
+{
+    public static void UseNpgsql(
+        this AbpDbContextOptions options,
+        Action<NpgsqlDbContextOptionsBuilder>? postgreSqlOptionsAction = null)
+        => options.Configure(context => context.UseNpgsql(postgreSqlOptionsAction));
+
+    public static void UseNpgsql<TDbContext>(
+        this AbpDbContextOptions options,
+        Action<NpgsqlDbContextOptionsBuilder>? postgreSqlOptionsAction = null)
+        where TDbContext : AbpDbContext<TDbContext>
+        => options.Configure<TDbContext>(context => context.UseNpgsql(postgreSqlOptionsAction));
+
+    [Obsolete("Use 'UseNpgsql(...)' method instead. This will be removed in future versions.")]
+    public static void UsePostgreSql(
+        this AbpDbContextOptions options,
+        Action<NpgsqlDbContextOptionsBuilder>? postgreSqlOptionsAction = null)
+        => options.Configure(context => context.UseNpgsql(postgreSqlOptionsAction));
+
+    [Obsolete("Use 'UseNpgsql(...)' method instead. This will be removed in future versions.")]
+    public static void UsePostgreSql<TDbContext>(
+        this AbpDbContextOptions options,
+        Action<NpgsqlDbContextOptionsBuilder>? postgreSqlOptionsAction = null)
+        where TDbContext : AbpDbContext<TDbContext>
+        => options.Configure<TDbContext>(context => context.UseNpgsql(postgreSqlOptionsAction));
+}
+```
+
+Typical configuration:
+
+```csharp
+Configure<AbpDbContextOptions>(options =>
+{
+    options.UseNpgsql(b =>
+    {
+        b.MigrationsAssembly("MyApp.Migrations");
+        b.EnableRetryOnFailure(maxRetryCount: 5);
+        b.MapEnum<UserStatus>("user_status");      // Npgsql enum mapping
+    });
+});
+```
+
+## `modelBuilder.UsePostgreSql()`
+
+```csharp Microsoft/EntityFrameworkCore/AbpPostgreSqlModelBuilderExtensions.cs
+public static class AbpPostgreSqlModelBuilderExtensions
+{
+    public static void UsePostgreSql(this ModelBuilder modelBuilder)
+    {
+        modelBuilder.SetDatabaseProvider(EfCoreDatabaseProvider.PostgreSql);
+    }
+}
+```
+
+## Connection-string probe
+
+```csharp Volo/Abp/EntityFrameworkCore/ConnectionStrings/NpgsqlConnectionStringChecker.cs
+[Dependency(ReplaceServices = true)]
+public class NpgsqlConnectionStringChecker : IConnectionStringChecker, ITransientDependency
+{
+    public virtual async Task<AbpConnectionStringCheckResult> CheckAsync(string connectionString)
+    {
+        var result = new AbpConnectionStringCheckResult();
+        try
+        {
+            var connString = new NpgsqlConnectionStringBuilder(connectionString)
+            {
+                Timeout = 1
+            };
+
+            var oldDatabaseName = connString.Database;
+            connString.Database = "postgres";
+
+            await using var conn = new NpgsqlConnection(connString.ConnectionString);
+            await conn.OpenAsync();
+            result.Connected = true;
+            await conn.ChangeDatabaseAsync(oldDatabaseName!);
+            result.DatabaseExists = true;
+
+            await conn.CloseAsync();
+
+            return result;
+        }
+        catch (Exception)
+        {
+            return result;
+        }
+    }
+}
+```
+
+The probe connects to the system `postgres` database first (it always exists) and then tries `ChangeDatabaseAsync` to the requested one. If the connect succeeds but the change fails, `Connected = true` and `DatabaseExists = false`.
+
+## Provider quirks
+
+- **`jsonb` columns** — combine `AbpJsonValueConverter<T>` with `HasColumnType("jsonb")` to store typed POCOs. ABP's `ExtraPropertiesValueConverter` already targets a `text` column; reconfigure it to `jsonb` if you need server-side `?` / `@>` operators on extra properties.
+- **Enum mapping** — pair `MapEnum<TEnum>(name)` (inside the `UseNpgsql` delegate) with a model-level call to `modelBuilder.HasPostgresEnum<TEnum>()`. ABP's modeling extensions do not auto-map enums.
+- **Case folding** — PostgreSQL identifiers are case-folded to lowercase unless quoted. Npgsql's snake-case naming policy is a common companion (`UseSnakeCaseNamingConvention()`); when you enable it, double-check the ABP module table names you accept.
+- **Timestamps** — Npgsql 6.0+ requires explicit `DateTime.Kind`. ABP's `AbpDateTimeValueConverter` already normalises through `IClock`, but tenant-aware queries that mix `Utc` and `Unspecified` will still throw — use `Configure<AbpClockOptions>(o => o.Kind = DateTimeKind.Utc)` for a single source of truth.
+- **`UseDbFunction = true`** — the soft-delete and multi-tenant filters are translated to `boolean` functions. If you map a custom `AbpEfCoreDataFilterDbFunctionMethods.*` override, register a corresponding `CREATE FUNCTION` script in your migrations.
+- **GUID generation** — the module sets `SequentialAsString`. If you store `uuid` in compact format and need clustered-index locality, override with `SequentialAtEnd` after the module registers.
+
+## Typical wiring
+
+```csharp
+[DependsOn(typeof(AbpEntityFrameworkCorePostgreSqlModule))]
+public class MyAppEntityFrameworkCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<MyAppDbContext>(options =>
+        {
+            options.AddDefaultRepositories(includeAllEntities: true);
+        });
+
+        Configure<AbpDbContextOptions>(options =>
+        {
+            options.UseNpgsql();
+        });
+    }
+}
+```
+
+## Related pages
+
+- [EF Core](/framework/data/entity-framework-core) — base `AbpDbContext` behaviour.
+- [Data Module](/framework/data/data-module) — connection string lookup feeding `context.ConnectionString`.
+- [SQL Server](/framework/data/efcore-sqlserver), [MySQL.Pomelo](/framework/data/efcore-mysql-pomelo) — sister provider packages.

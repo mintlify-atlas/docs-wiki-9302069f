@@ -1,0 +1,344 @@
+---
+title: "Volo.Abp.MultiLingualObjects — Per-Entity Translations"
+sidebarTitle: "Multilingual"
+description: "Entity-level translations with IMultiLingualObject, IObjectTranslation, and a 5-step culture fallback that ends at the DefaultLanguage setting."
+---
+
+## Purpose
+
+`Volo.Abp.MultiLingualObjects` is the framework's lightweight pattern for storing
+**translatable entity content** — product names, blog titles, category descriptions, anything
+where the text belongs in the database (per row, per culture) rather than in a resx/JSON
+localization resource. The module provides:
+
+- Two trivial marker interfaces — `IMultiLingualObject<TTranslation>` for the parent entity
+  and `IObjectTranslation` for the translation row.
+- One service — `IMultiLingualObjectManager` — that performs culture lookup with a deterministic
+  fallback chain, including a final lookup against the `Abp.Localization.DefaultLanguage` setting.
+
+The module deliberately does *not* try to persist or query translations for you. Storage is
+your concern (EF Core navigation collection, separate aggregate, etc.); the manager simply
+picks the right translation out of an `IEnumerable<TTranslation>`.
+
+## Domain interfaces
+
+```csharp framework/src/Volo.Abp.MultiLingualObjects/Volo/Abp/MultiLingualObjects/IMultiLingualObject.cs
+public interface IMultiLingualObject<TTranslation>
+    where TTranslation : class, IObjectTranslation
+{
+    ICollection<TTranslation> Translations { get; set; }
+}
+```
+
+```csharp framework/src/Volo.Abp.MultiLingualObjects/Volo/Abp/MultiLingualObjects/IObjectTranslation.cs
+public interface IObjectTranslation
+{
+    string Language { get; set; }
+}
+```
+
+The contracts are purposefully minimal:
+
+- The **parent** exposes a `Translations` collection.
+- Each **translation** carries a `Language` (an ISO culture name such as `"en"` or `"tr-TR"`)
+  plus whatever payload fields you want (`Name`, `Description`, …).
+
+A canonical pair:
+
+```csharp
+public class Product : AggregateRoot<Guid>, IMultiLingualObject<ProductTranslation>
+{
+    public ICollection<ProductTranslation> Translations { get; set; }
+    // ... non-translated fields: SKU, Price, ...
+}
+
+public class ProductTranslation : Entity, IObjectTranslation
+{
+    public string Language { get; set; }
+    public string Name { get; set; }
+    public string Description { get; set; }
+}
+```
+
+## The manager — `IMultiLingualObjectManager`
+
+```csharp framework/src/Volo.Abp.MultiLingualObjects/Volo/Abp/MultiLingualObjects/IMultiLingualObjectManager.cs
+public interface IMultiLingualObjectManager
+{
+    Task<TTranslation?> GetTranslationAsync<TMultiLingual, TTranslation>(
+        TMultiLingual multiLingual, string? culture = null, bool fallbackToParentCultures = true)
+        where TMultiLingual : IMultiLingualObject<TTranslation>
+        where TTranslation : class, IObjectTranslation;
+
+    Task<TTranslation?> GetTranslationAsync<TTranslation>(
+       IEnumerable<TTranslation> translations, string? culture = null, bool fallbackToParentCultures = true)
+       where TTranslation : class, IObjectTranslation;
+
+    Task<List<TTranslation?>> GetBulkTranslationsAsync<TTranslation>(
+       IEnumerable<IEnumerable<TTranslation>> translationsCombined,
+       string? culture = null, bool fallbackToParentCultures = true)
+       where TTranslation : class, IObjectTranslation;
+
+    Task<List<(TMultiLingual entity, TTranslation? translation)>>
+        GetBulkTranslationsAsync<TMultiLingual, TTranslation>(
+            IEnumerable<TMultiLingual> multiLinguals,
+            string? culture = null, bool fallbackToParentCultures = true)
+        where TMultiLingual : IMultiLingualObject<TTranslation>
+        where TTranslation : class, IObjectTranslation;
+}
+```
+
+| Method | Use case |
+| --- | --- |
+| `GetTranslationAsync<TMultiLingual, TTranslation>(entity, ...)` | Resolve the translation for a single entity. Use this in detail/show pages. |
+| `GetTranslationAsync<TTranslation>(translations, ...)` | Same lookup, but starting from a raw `IEnumerable<TTranslation>`. Useful when the entity is partially loaded. |
+| `GetBulkTranslationsAsync<TTranslation>(translationsCombined, ...)` | Bulk lookup over a list of translation collections; processes a single fallback against the `DefaultLanguage` setting for every row that has no match. |
+| `GetBulkTranslationsAsync<TMultiLingual, TTranslation>(multiLinguals, ...)` | Convenience wrapper that returns the original entity alongside the resolved translation. Use this for list pages where you need both. |
+
+The implementation lives in `MultiLingualObjectManager`, registered as
+`ITransientDependency`:
+
+```csharp framework/src/Volo.Abp.MultiLingualObjects/Volo/Abp/MultiLingualObjects/MultiLingualObjectManager.cs
+public class MultiLingualObjectManager : IMultiLingualObjectManager, ITransientDependency
+{
+    protected ISettingProvider SettingProvider { get; }
+    protected const int MaxCultureFallbackDepth = 5;
+
+    public MultiLingualObjectManager(ISettingProvider settingProvider)
+    {
+        SettingProvider = settingProvider;
+    }
+    // ...
+}
+```
+
+The only injected dependency is `ISettingProvider` — the manager calls it once per lookup (and
+only if nothing else matched) to read `LocalizationSettingNames.DefaultLanguage`.
+
+## The fallback chain
+
+`GetTranslationAsync(translations, culture, fallbackToParentCultures)` walks five
+deterministic steps. The first non-null result wins.
+
+```mermaid
+flowchart TD
+  S0[culture defaults to CurrentUICulture.Name] --> S1{Exact match for culture}
+  S1 -- yes --> Z[Return translation]
+  S1 -- no --> S2{fallbackToParentCultures}
+  S2 -- no --> S4
+  S2 -- yes --> S3[Walk CurrentUICulture.Parent up to depth 5]
+  S3 -- match --> Z
+  S3 -- none --> S4[Read setting Abp Localization DefaultLanguage]
+  S4 --> S5{Translation Language equals DefaultLanguage}
+  S5 -- yes --> Z
+  S5 -- no --> S6[Return translations.FirstOrDefault]
+  S6 --> Z
+```
+
+The implementation:
+
+```csharp framework/src/Volo.Abp.MultiLingualObjects/Volo/Abp/MultiLingualObjects/MultiLingualObjectManager.cs
+public virtual async Task<TTranslation?> GetTranslationAsync<TTranslation>(
+    IEnumerable<TTranslation>? translations,
+    string? culture,
+    bool fallbackToParentCultures)
+    where TTranslation : class, IObjectTranslation
+{
+    culture ??= CultureInfo.CurrentUICulture.Name;
+
+    if (translations == null || !translations.Any())
+        return null;
+
+    var translation = translations.FirstOrDefault(pt => pt.Language == culture);
+    if (translation != null) return translation;
+
+    if (fallbackToParentCultures)
+    {
+        translation = GetTranslationBasedOnCulturalRecursive(
+            CultureInfo.CurrentUICulture.Parent, translations, 0);
+        if (translation != null) return translation;
+    }
+
+    var defaultLanguage = await SettingProvider.GetOrNullAsync(LocalizationSettingNames.DefaultLanguage);
+
+    translation = translations.FirstOrDefault(pt => pt.Language == defaultLanguage);
+    if (translation != null) return translation;
+
+    return translations.FirstOrDefault();
+}
+```
+
+### Parent-culture recursion
+
+`GetTranslationBasedOnCulturalRecursive` walks the `.NET` culture parent chain up to
+`MaxCultureFallbackDepth = 5` levels and case-insensitively matches the translation list:
+
+```csharp framework/src/Volo.Abp.MultiLingualObjects/Volo/Abp/MultiLingualObjects/MultiLingualObjectManager.cs
+protected virtual TTranslation? GetTranslationBasedOnCulturalRecursive<TTranslation>(
+    CultureInfo? culture, IEnumerable<TTranslation>? translations, int currentDepth)
+    where TTranslation : class, IObjectTranslation
+{
+    if (culture == null ||
+        culture.Name.IsNullOrWhiteSpace() ||
+        translations == null || !translations.Any() ||
+        currentDepth > MaxCultureFallbackDepth)
+    {
+        return null;
+    }
+
+    var translation = translations.FirstOrDefault(
+        pt => pt.Language.Equals(culture.Name, StringComparison.OrdinalIgnoreCase));
+    return translation ?? GetTranslationBasedOnCulturalRecursive(culture.Parent, translations, currentDepth + 1);
+}
+```
+
+For `CurrentUICulture = "tr-TR"`, the manager will look at `"tr-TR"` first (step 1), then walk
+parents (`"tr"`, `""`/InvariantCulture) — anything that yields a match wins. The 5-level cap
+prevents pathological culture chains from looping.
+
+<Note>
+Note the asymmetry: the **exact** culture is matched against `CurrentUICulture.Name`
+(*not* the `culture` argument). When the caller passes a culture explicitly, the parent
+walk still uses the *thread's* culture chain. In most server requests `culture` and
+`CurrentUICulture.Name` are the same because ABP's request culture middleware aligns them.
+</Note>
+
+## Bulk translation lookup
+
+The bulk method optimises for list pages: it walks all rows once, records which ones need the
+default-language fallback, and resolves the setting **once** at the end.
+
+```csharp framework/src/Volo.Abp.MultiLingualObjects/Volo/Abp/MultiLingualObjects/MultiLingualObjectManager.cs
+public virtual async Task<List<TTranslation?>> GetBulkTranslationsAsync<TTranslation>(
+    IEnumerable<IEnumerable<TTranslation>>? translationsCombined,
+    string? culture,
+    bool fallbackToParentCultures)
+    where TTranslation : class, IObjectTranslation
+{
+    culture ??= CultureInfo.CurrentUICulture.Name;
+    if (translationsCombined == null || !translationsCombined.Any())
+        return new();
+
+    var someHaveNoTranslations = false;
+    var res = new List<TTranslation?>();
+    foreach (var translations in translationsCombined)
+    {
+        // exact match...
+        // parent-culture fallback if enabled...
+        // otherwise add null and flag someHaveNoTranslations = true
+    }
+
+    if (someHaveNoTranslations)
+    {
+        var defaultLanguage = await SettingProvider.GetOrNullAsync(LocalizationSettingNames.DefaultLanguage);
+        // for each null row: try DefaultLanguage, then FirstOrDefault
+    }
+
+    return res;
+}
+```
+
+The two-overload pattern returns either `List<TTranslation?>` (you already have the order) or
+`List<(TMultiLingual entity, TTranslation? translation)>` (zipped with the parents, which is
+what most application services need).
+
+## Module composition
+
+```csharp framework/src/Volo.Abp.MultiLingualObjects/Volo/Abp/MultiLingualObjects/AbpMultiLingualObjectsModule.cs
+[DependsOn(
+    typeof(AbpSettingsModule),
+    typeof(AbpLocalizationAbstractionsModule)
+)]
+public class AbpMultiLingualObjectsModule : AbpModule
+{
+}
+```
+
+The dependencies match the manager's runtime needs: `AbpSettingsModule` for the setting
+provider that hosts `Abp.Localization.DefaultLanguage`, and `AbpLocalizationAbstractionsModule`
+because translations frequently sit next to `ILocalizableString` properties.
+
+## Putting it together
+
+<Steps>
+<Step title="Implement IMultiLingualObject on the aggregate">
+```csharp
+public class BlogPost : AggregateRoot<Guid>, IMultiLingualObject<BlogPostTranslation>
+{
+    public ICollection<BlogPostTranslation> Translations { get; set; } = new List<BlogPostTranslation>();
+    // ...
+}
+```
+</Step>
+<Step title="Implement IObjectTranslation on the child">
+```csharp
+public class BlogPostTranslation : Entity, IObjectTranslation
+{
+    public string Language { get; set; }
+    public string Title { get; set; }
+    public string Body { get; set; }
+}
+```
+</Step>
+<Step title="Inject and use the manager">
+```csharp
+public class BlogPostAppService
+{
+    private readonly IMultiLingualObjectManager _ml;
+    private readonly IRepository<BlogPost, Guid> _repo;
+
+    public async Task<BlogPostDto> GetAsync(Guid id)
+    {
+        var post = await _repo.GetAsync(id);
+        var tr = await _ml.GetTranslationAsync<BlogPost, BlogPostTranslation>(post);
+        return new BlogPostDto
+        {
+            Title = tr?.Title ?? "",
+            Body  = tr?.Body  ?? ""
+        };
+    }
+}
+```
+</Step>
+<Step title="Bulk lookup for list pages">
+```csharp
+var posts = await _repo.GetListAsync();
+var pairs = await _ml.GetBulkTranslationsAsync<BlogPost, BlogPostTranslation>(posts);
+return pairs.Select(p => new BlogPostDto
+{
+    Id = p.entity.Id,
+    Title = p.translation?.Title ?? ""
+}).ToList();
+```
+</Step>
+</Steps>
+
+<Tip>
+For EF Core, mark `Translations` as an owned/sub-entity with an index on `(EntityId, Language)`
+and `Include(x => x.Translations)` when loading rows. The manager itself has no opinion on
+how the collection is populated.
+</Tip>
+
+## When to use multilingual objects vs. localization resources
+
+<CardGroup cols={2}>
+<Card title="Use Localization (resx/JSON)" icon="file-code">
+For **UI strings**, **error messages**, **email subjects**, and anything that is part of the
+app's compiled distribution. Editable at build time; cached in memory.
+</Card>
+<Card title="Use Multilingual Objects" icon="database">
+For **entity data**: product names, article titles, taxonomy labels — content authored by end
+users or admins per row, varying at runtime.
+</Card>
+</CardGroup>
+
+## Related reading
+
+<CardGroup cols={2}>
+<Card title="Localization" href="/framework/localization/localization" icon="globe">
+Where the `DefaultLanguage` setting and the culture chain come from.
+</Card>
+<Card title="Settings" href="/framework/localization/settings-module" icon="sliders">
+`ISettingProvider` resolves the default-language fallback.
+</Card>
+</CardGroup>

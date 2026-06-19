@@ -1,0 +1,284 @@
+---
+title: "Volo.Abp.SettingManagement.EntityFrameworkCore"
+sidebarTitle: "EF Core"
+description: "EF Core DbContext, model conventions, and repository implementations that persist settings and dynamic setting definitions to a relational database."
+---
+
+## What this package provides
+
+`Volo.Abp.SettingManagement.EntityFrameworkCore` is the EF Core persistence backend for the
+[domain layer](/modules/settings/setting-management-domain). It contributes:
+
+- `SettingManagementDbContext` (+ the `ISettingManagementDbContext` slice interface)
+- `ModelBuilder.ConfigureSettingManagement()` — opt-in conventions any host `DbContext` can call
+- EF Core repository implementations of `ISettingRepository` and `ISettingDefinitionRecordRepository`
+- A `DependsOn(AbpEntityFrameworkCoreModule)` module that wires the lot
+
+It does **not** ship migrations of its own — those live in the host's startup project. The
+table prefix and schema come from `AbpSettingManagementDbProperties` (default `Abp` prefix, no
+schema).
+
+## Module class
+
+```csharp Volo/Abp/SettingManagement/EntityFrameworkCore/AbpSettingManagementEntityFrameworkCoreModule.cs
+[DependsOn(
+    typeof(AbpSettingManagementDomainModule),
+    typeof(AbpEntityFrameworkCoreModule)
+)]
+public class AbpSettingManagementEntityFrameworkCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<SettingManagementDbContext>(options =>
+        {
+            options.AddDefaultRepositories<ISettingManagementDbContext>();
+
+            options.AddRepository<Setting, EfCoreSettingRepository>();
+            options.AddRepository<SettingDefinitionRecord, EfCoreSettingDefinitionRecordRepository>();
+        });
+    }
+}
+```
+
+`AddDefaultRepositories<ISettingManagementDbContext>()` registers a generic `IRepository<TEntity>`
+for both aggregates, and the explicit `AddRepository<…>` calls override `ISettingRepository` /
+`ISettingDefinitionRecordRepository` so the domain-specific lookups resolve to the EF Core
+implementations below.
+
+## `SettingManagementDbContext`
+
+```csharp Volo/Abp/SettingManagement/EntityFrameworkCore/SettingManagementDbContext.cs
+[IgnoreMultiTenancy]
+[ConnectionStringName(AbpSettingManagementDbProperties.ConnectionStringName)]
+public class SettingManagementDbContext
+    : AbpDbContext<SettingManagementDbContext>, ISettingManagementDbContext
+{
+    public DbSet<Setting> Settings { get; set; }
+    public DbSet<SettingDefinitionRecord> SettingDefinitionRecords { get; set; }
+
+    public SettingManagementDbContext(DbContextOptions<SettingManagementDbContext> options)
+        : base(options) { }
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+        builder.ConfigureSettingManagement();
+    }
+}
+```
+
+<Note>
+`[IgnoreMultiTenancy]` is intentional. `Setting` is **not** an `IMultiTenant` entity — the
+"tenant" dimension is captured by `(ProviderName = "T", ProviderKey = tenantId)` rows instead.
+Marking the context tenancy-ignored stops EF Core's tenant filter from adding a redundant WHERE
+clause and keeps cross-scope reads possible.
+</Note>
+
+`[ConnectionStringName]` lets the host route this module to its own connection string via
+`AbpDbConnectionOptions` — the default value is `"AbpSettingManagement"`.
+
+### Embedding tables in your existing DbContext
+
+Most production hosts replace this DbContext with an app-wide one and call
+`ConfigureSettingManagement()` from inside `OnModelCreating`:
+
+```csharp
+[ReplaceDbContext(typeof(ISettingManagementDbContext))]
+public class MyAppDbContext : AbpDbContext<MyAppDbContext>, ISettingManagementDbContext
+{
+    public DbSet<Setting> Settings { get; set; }
+    public DbSet<SettingDefinitionRecord> SettingDefinitionRecords { get; set; }
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+        builder.ConfigureSettingManagement();
+    }
+}
+```
+
+## Model conventions
+
+`ConfigureSettingManagement()` applies the table mappings, length constraints, and indices:
+
+```csharp Volo/Abp/SettingManagement/EntityFrameworkCore/SettingManagementDbContextModelBuilderExtensions.cs
+public static void ConfigureSettingManagement(this ModelBuilder builder)
+{
+    if (builder.IsTenantOnlyDatabase())
+    {
+        return;
+    }
+
+    builder.Entity<Setting>(b =>
+    {
+        b.ToTable(AbpSettingManagementDbProperties.DbTablePrefix + "Settings",
+            AbpSettingManagementDbProperties.DbSchema);
+
+        b.ConfigureByConvention();
+
+        b.Property(x => x.Name).HasMaxLength(SettingConsts.MaxNameLength).IsRequired();
+
+        if (builder.IsUsingOracle()) { SettingConsts.MaxValueLengthValue = 2000; }
+        b.Property(x => x.Value).HasMaxLength(SettingConsts.MaxValueLengthValue).IsRequired();
+
+        b.Property(x => x.ProviderName).HasMaxLength(SettingConsts.MaxProviderNameLength);
+        b.Property(x => x.ProviderKey).HasMaxLength(SettingConsts.MaxProviderKeyLength);
+
+        b.HasIndex(x => new { x.Name, x.ProviderName, x.ProviderKey }).IsUnique(true);
+
+        b.ApplyObjectExtensionMappings();
+    });
+
+    builder.Entity<SettingDefinitionRecord>(b =>
+    {
+        b.ToTable(AbpSettingManagementDbProperties.DbTablePrefix + "SettingDefinitions",
+            AbpSettingManagementDbProperties.DbSchema);
+
+        b.ConfigureByConvention();
+        b.Property(x => x.Name).HasMaxLength(SettingDefinitionRecordConsts.MaxNameLength).IsRequired();
+        b.Property(x => x.DisplayName).HasMaxLength(SettingDefinitionRecordConsts.MaxDisplayNameLength).IsRequired();
+        b.Property(x => x.Description).HasMaxLength(SettingDefinitionRecordConsts.MaxDescriptionLength);
+        b.Property(x => x.DefaultValue).HasMaxLength(SettingDefinitionRecordConsts.MaxDefaultValueLength);
+        b.Property(x => x.Providers).HasMaxLength(SettingDefinitionRecordConsts.MaxProvidersLength);
+
+        b.HasIndex(x => new { x.Name }).IsUnique();
+
+        b.ApplyObjectExtensionMappings();
+    });
+
+    builder.TryConfigureObjectExtensions<SettingManagementDbContext>();
+}
+```
+
+### Tables
+
+| Table | Aggregate | Unique index |
+| --- | --- | --- |
+| `AbpSettings` | `Setting` | `(Name, ProviderName, ProviderKey)` |
+| `AbpSettingDefinitions` | `SettingDefinitionRecord` | `(Name)` |
+
+A couple of subtleties:
+
+- **Tenant-only databases skip the configuration entirely.** `IsTenantOnlyDatabase()` is a marker
+  ABP applies in separated-schema setups where tenant DBs hold only tenant data. Setting tables
+  belong on the host DB in that topology.
+- **Oracle gets a shorter value column.** Oracle's index-key length limits force
+  `MaxValueLengthValue` down to 2000 chars so the unique index keeps working.
+- **Object extensions are mapped** so the host can append columns through `ObjectExtensionManager`
+  without subclassing `Setting`.
+
+## Repositories
+
+| Interface | Implementation |
+| --- | --- |
+| `ISettingRepository` | `EfCoreSettingRepository` |
+| `ISettingDefinitionRecordRepository` | `EfCoreSettingDefinitionRecordRepository` |
+
+### `EfCoreSettingRepository`
+
+```csharp Volo/Abp/SettingManagement/EntityFrameworkCore/EfCoreSettingRepository.cs
+public class EfCoreSettingRepository
+    : EfCoreRepository<ISettingManagementDbContext, Setting, Guid>, ISettingRepository
+{
+    public virtual async Task<Setting> FindAsync(
+        string name, string providerName, string providerKey,
+        CancellationToken cancellationToken = default)
+    {
+        return await (await GetDbSetAsync())
+            .OrderBy(x => x.Id)
+            .FirstOrDefaultAsync(
+                s => s.Name == name && s.ProviderName == providerName && s.ProviderKey == providerKey,
+                GetCancellationToken(cancellationToken));
+    }
+
+    public virtual async Task<List<Setting>> GetListAsync(
+        string providerName, string providerKey,
+        CancellationToken cancellationToken = default)
+    {
+        return await (await GetDbSetAsync())
+            .Where(s => s.ProviderName == providerName && s.ProviderKey == providerKey)
+            .ToListAsync(GetCancellationToken(cancellationToken));
+    }
+
+    public virtual async Task<List<Setting>> GetListAsync(
+        string[] names, string providerName, string providerKey,
+        CancellationToken cancellationToken = default)
+    {
+        return await (await GetDbSetAsync())
+            .Where(s =>
+                names.Contains(s.Name) &&
+                s.ProviderName == providerName &&
+                s.ProviderKey == providerKey)
+            .ToListAsync(GetCancellationToken(cancellationToken));
+    }
+}
+```
+
+The `(names, providerName, providerKey)` overload exists so `SettingManagementStore` can warm up a
+whole tenant's settings in a single round-trip when the cache is cold.
+
+### `EfCoreSettingDefinitionRecordRepository`
+
+Implements `ISettingDefinitionRecordRepository` and is what the
+`SettingDynamicInitializer` writes through when synchronising static `SettingDefinition`s into
+`AbpSettingDefinitions`.
+
+## Migration story
+
+Hosts that follow the ABP startup templates already include `SettingManagementDbContext` as part
+of their consolidated `*MigrationsDbContext`:
+
+```csharp
+public class MyAppMigrationsDbContext : AbpDbContext<MyAppMigrationsDbContext>
+{
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+        builder.ConfigureSettingManagement();
+        // …other modules
+    }
+}
+```
+
+Running `dotnet ef migrations add InitialSettingManagement` then produces the two CREATE TABLEs
+shown above.
+
+## Encryption
+
+Setting values flagged with `IsEncrypted` are encrypted by `ISettingEncryptionService` **before**
+they're handed to the repository — so the EF Core layer sees only ciphertext. The repository
+doesn't need to know anything about encryption.
+
+## Connection-string isolation
+
+If a host wants to keep settings on a different database than its business tables, the
+`[ConnectionStringName("AbpSettingManagement")]` attribute on the DbContext lets it:
+
+```csharp
+Configure<AbpDbConnectionOptions>(options =>
+{
+    options.ConnectionStrings["AbpSettingManagement"] =
+        "Server=settings-db;Database=AbpSettings;User=…";
+});
+```
+
+ABP's connection-string resolver will pick the named entry and fall back to `Default` when
+unspecified.
+
+## Why a slice interface
+
+`ISettingManagementDbContext` is the slice interface — repositories take
+`IDbContextProvider<ISettingManagementDbContext>` rather than the concrete class. That gives hosts
+two extra knobs:
+
+1. **`[ReplaceDbContext]`** can swap in a consolidated app DbContext at startup without rewriting
+   the repositories.
+2. **Database isolation per tenant** still works, because resolving the slice interface goes
+   through ABP's standard `IDbContextProvider`, which respects `IConnectionStringResolver`.
+
+## Where to go next
+
+- MongoDB equivalent: [`Volo.Abp.SettingManagement.MongoDB`](/modules/settings/setting-management-mongodb)
+- Domain contracts: [`Volo.Abp.SettingManagement.Domain`](/modules/settings/setting-management-domain)
+- App / HTTP layers: [`Application`](/modules/settings/setting-management-application) ·
+  [`HTTP API`](/modules/settings/setting-management-http-api)

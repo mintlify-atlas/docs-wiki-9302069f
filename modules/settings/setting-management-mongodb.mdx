@@ -1,0 +1,300 @@
+---
+title: "Volo.Abp.SettingManagement.MongoDB"
+sidebarTitle: "MongoDB"
+description: "MongoDB collections, model builder, and repository implementations that persist settings and dynamic setting definitions to MongoDB."
+---
+
+## What this package provides
+
+`Volo.Abp.SettingManagement.MongoDB` is the MongoDB persistence backend for the
+[domain layer](/modules/settings/setting-management-domain). It contains:
+
+- `SettingManagementMongoDbContext` (+ the slice interface `ISettingManagementMongoDbContext`)
+- An opt-in `IMongoModelBuilder.ConfigureSettingManagement()` extension
+- MongoDB implementations of `ISettingRepository` and `ISettingDefinitionRecordRepository`
+- A `DependsOn(AbpMongoDbModule)` module that wires the lot
+
+The collection names use the same `Abp` prefix as the EF Core tables, so a host can switch between
+SQL and Mongo without renaming any of its existing resources.
+
+## Module class
+
+```csharp Volo/Abp/SettingManagement/MongoDB/AbpSettingManagementMongoDbModule.cs
+[DependsOn(
+    typeof(AbpSettingManagementDomainModule),
+    typeof(AbpMongoDbModule)
+)]
+public class AbpSettingManagementMongoDbModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMongoDbContext<SettingManagementMongoDbContext>(options =>
+        {
+            options.AddDefaultRepositories<ISettingManagementMongoDbContext>();
+
+            options.AddRepository<Setting, MongoSettingRepository>();
+            options.AddRepository<SettingDefinitionRecord, MongoSettingDefinitionRecordRepository>();
+        });
+    }
+}
+```
+
+`AddDefaultRepositories<ISettingManagementMongoDbContext>()` registers a generic
+`IRepository<TEntity>` for each aggregate, and the two explicit `AddRepository<…>` calls override
+`ISettingRepository` / `ISettingDefinitionRecordRepository` so the specific lookups resolve to
+these MongoDB implementations.
+
+## The MongoDB DbContext
+
+```csharp Volo/Abp/SettingManagement/MongoDB/SettingManagementMongoDbContext.cs
+[IgnoreMultiTenancy]
+[ConnectionStringName(AbpSettingManagementDbProperties.ConnectionStringName)]
+public class SettingManagementMongoDbContext
+    : AbpMongoDbContext, ISettingManagementMongoDbContext
+{
+    public IMongoCollection<Setting> Settings
+        => Collection<Setting>();
+    public IMongoCollection<SettingDefinitionRecord> SettingDefinitionRecords
+        => Collection<SettingDefinitionRecord>();
+
+    protected override void CreateModel(IMongoModelBuilder modelBuilder)
+    {
+        base.CreateModel(modelBuilder);
+        modelBuilder.ConfigureSettingManagement();
+    }
+}
+```
+
+<Note>
+`[IgnoreMultiTenancy]` is intentional: `Setting` is **not** an `IMultiTenant` document — the tenant
+dimension is captured via `(ProviderName = "T", ProviderKey = tenantId)` instead. The attribute
+prevents ABP's MongoDB tenant filter from adding a redundant restriction.
+</Note>
+
+`[ConnectionStringName]` is `"AbpSettingManagement"` — the same logical connection string name as
+the EF Core flavour, so a host can wire either implementation through `AbpDbConnectionOptions`
+without touching application code.
+
+### Embedding collections in an existing DbContext
+
+In production hosts you usually replace this DbContext with a consolidated app-wide one and call
+`ConfigureSettingManagement()` yourself:
+
+```csharp
+[ReplaceDbContext(typeof(ISettingManagementMongoDbContext))]
+public class MyAppMongoDbContext : AbpMongoDbContext, ISettingManagementMongoDbContext
+{
+    public IMongoCollection<Setting> Settings
+        => Collection<Setting>();
+    public IMongoCollection<SettingDefinitionRecord> SettingDefinitionRecords
+        => Collection<SettingDefinitionRecord>();
+
+    protected override void CreateModel(IMongoModelBuilder modelBuilder)
+    {
+        base.CreateModel(modelBuilder);
+        modelBuilder.ConfigureSettingManagement();
+    }
+}
+```
+
+`[ReplaceDbContext]` ensures repositories resolving `ISettingManagementMongoDbContext` get the
+consolidated DbContext.
+
+## Model conventions
+
+`ConfigureSettingManagement()` only declares **collection names** — MongoDB doesn't need explicit
+length constraints or column types:
+
+```csharp Volo/Abp/SettingManagement/MongoDB/SettingManagementMongoDbContextExtensions.cs
+public static void ConfigureSettingManagement(this IMongoModelBuilder builder)
+{
+    builder.Entity<Setting>(b =>
+    {
+        b.CollectionName = AbpSettingManagementDbProperties.DbTablePrefix + "Settings";
+    });
+
+    builder.Entity<SettingDefinitionRecord>(b =>
+    {
+        b.CollectionName = AbpSettingManagementDbProperties.DbTablePrefix + "SettingDefinitions";
+    });
+}
+```
+
+### Collections
+
+| Collection | Aggregate |
+| --- | --- |
+| `AbpSettings` | `Setting` |
+| `AbpSettingDefinitions` | `SettingDefinitionRecord` |
+
+For production deployments you should create the supporting indices manually — the EF Core
+conventions impose a unique composite index on `(Name, ProviderName, ProviderKey)` and a unique
+index on `(Name)` for the definitions. The equivalent Mongo declarations should match those keys:
+
+```csharp
+await db.GetCollection<Setting>("AbpSettings")
+    .Indexes.CreateOneAsync(new CreateIndexModel<Setting>(
+        Builders<Setting>.IndexKeys
+            .Ascending(x => x.Name)
+            .Ascending(x => x.ProviderName)
+            .Ascending(x => x.ProviderKey),
+        new CreateIndexOptions { Unique = true }));
+```
+
+## Repositories
+
+| Interface | Implementation |
+| --- | --- |
+| `ISettingRepository` | `MongoSettingRepository` |
+| `ISettingDefinitionRecordRepository` | `MongoSettingDefinitionRecordRepository` |
+
+### `MongoSettingRepository`
+
+```csharp Volo/Abp/SettingManagement/MongoDB/MongoSettingRepository.cs
+public class MongoSettingRepository
+    : MongoDbRepository<ISettingManagementMongoDbContext, Setting, Guid>, ISettingRepository
+{
+    public virtual async Task<Setting> FindAsync(
+        string name, string providerName, string providerKey,
+        CancellationToken cancellationToken = default)
+    {
+        return await (await GetQueryableAsync(cancellationToken))
+            .OrderBy(x => x.Id)
+            .FirstOrDefaultAsync(
+                s => s.Name == name && s.ProviderName == providerName && s.ProviderKey == providerKey,
+                GetCancellationToken(cancellationToken));
+    }
+
+    public virtual async Task<List<Setting>> GetListAsync(
+        string providerName, string providerKey,
+        CancellationToken cancellationToken = default)
+    {
+        return await (await GetQueryableAsync(cancellationToken))
+            .Where(s => s.ProviderName == providerName && s.ProviderKey == providerKey)
+            .ToListAsync(GetCancellationToken(cancellationToken));
+    }
+
+    public virtual async Task<List<Setting>> GetListAsync(
+        string[] names, string providerName, string providerKey,
+        CancellationToken cancellationToken = default)
+    {
+        return await (await GetQueryableAsync(cancellationToken))
+            .Where(s =>
+                names.AsEnumerable().Contains(s.Name) &&
+                s.ProviderName == providerName &&
+                s.ProviderKey == providerKey)
+            .ToListAsync(GetCancellationToken(cancellationToken));
+    }
+}
+```
+
+The interface contract is identical to the EF Core implementation, including the bulk-name overload
+that `SettingManagementStore` uses to warm up an entire tenant or user's settings in one query.
+
+### `MongoSettingDefinitionRecordRepository`
+
+Implements `ISettingDefinitionRecordRepository`. It's the storage layer the
+`SettingDynamicInitializer` writes through when mirroring static `SettingDefinition`s into the
+`AbpSettingDefinitions` collection, and what `DynamicSettingDefinitionStore` reads on cache-miss.
+
+## Multi-tenancy
+
+`Setting` is not `IMultiTenant`. Tenant-scoped values are stored as rows with
+`ProviderName = "T"` (the `TenantSettingValueProvider.ProviderName` constant) and
+`ProviderKey = tenantId.ToString()`. That's why both the EF Core and Mongo DbContexts apply
+`[IgnoreMultiTenancy]`: the tenant filter shouldn't interfere with reads that intentionally span
+the host + every tenant row to walk the fallback chain.
+
+For separated-database multi-tenancy ABP keeps `AbpSettings` on the **host** database — the
+`Setting` rows belonging to each tenant live there too, scoped by `(ProviderName, ProviderKey)`.
+
+## Encryption
+
+Values flagged `IsEncrypted = true` in their `SettingDefinition` are encrypted by
+`ISettingEncryptionService` *before* `SettingManagementStore` calls the repository — the Mongo
+collection only ever sees ciphertext.
+
+## Wiring it into a host
+
+Add the MongoDB module to your host:
+
+```csharp
+[DependsOn(
+    typeof(AbpSettingManagementMongoDbModule),
+    typeof(AbpSettingManagementApplicationModule),
+    typeof(AbpSettingManagementHttpApiModule)
+)]
+public class MyHostModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpDbConnectionOptions>(options =>
+        {
+            options.ConnectionStrings.Default =
+                "mongodb://localhost:27017/MyApp";
+        });
+    }
+}
+```
+
+The `[ConnectionStringName("AbpSettingManagement")]` attribute lets you isolate setting storage on
+its own database by setting `options.ConnectionStrings["AbpSettingManagement"] = "..."`.
+
+## Differences from the EF Core flavour
+
+| Concern | EF Core | MongoDB |
+| --- | --- | --- |
+| Length constraints | Enforced via `HasMaxLength` | None — Mongo strings are unbounded |
+| Indices | Declared in the model builder | Must be created manually |
+| Oracle special-case | `MaxValueLengthValue = 2000` | N/A |
+| Multi-tenancy filter | Ignored via `[IgnoreMultiTenancy]` | Ignored via `[IgnoreMultiTenancy]` |
+| Object extensions | `ApplyObjectExtensionMappings()` | Stored inline on the document |
+
+The Mongo flavour doesn't have the `IsTenantOnlyDatabase()` guard EF Core does — both collections
+always exist on whichever database the slice interface points to.
+
+## Why a slice interface
+
+`ISettingManagementMongoDbContext` is the slice interface — repositories take
+`IMongoDbContextProvider<ISettingManagementMongoDbContext>` rather than the concrete type. That
+gives the host two extra knobs:
+
+1. **`[ReplaceDbContext]`** can swap in a consolidated app DbContext at startup without rewriting
+   the repository implementations.
+2. **Database isolation per tenant** still works — resolving the slice goes through the standard
+   `IMongoDbContextProvider`, which respects `IConnectionStringResolver` and therefore the
+   per-tenant connection-string overrides ABP's tenant management module ships.
+
+## Index management script
+
+A safe one-shot script for production environments — drop it into a startup hosted service so
+it runs whenever the host starts:
+
+```csharp
+public class SettingMongoIndexService : IHostedService
+{
+    private readonly IMongoDatabase _db;
+    public SettingMongoIndexService(IMongoDatabase db) => _db = db;
+
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        var settings = _db.GetCollection<Setting>("AbpSettings");
+        return settings.Indexes.CreateOneAsync(new CreateIndexModel<Setting>(
+            Builders<Setting>.IndexKeys
+                .Ascending(x => x.Name)
+                .Ascending(x => x.ProviderName)
+                .Ascending(x => x.ProviderKey),
+            new CreateIndexOptions { Unique = true, Name = "ix_setting_unique" }),
+            cancellationToken: cancellationToken);
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+```
+
+## Where to go next
+
+- EF Core equivalent: [`Volo.Abp.SettingManagement.EntityFrameworkCore`](/modules/settings/setting-management-ef-core)
+- Domain contracts: [`Volo.Abp.SettingManagement.Domain`](/modules/settings/setting-management-domain)
+- App / HTTP layers: [`Application`](/modules/settings/setting-management-application) ·
+  [`HTTP API`](/modules/settings/setting-management-http-api)

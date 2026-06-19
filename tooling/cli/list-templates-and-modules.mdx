@@ -1,0 +1,279 @@
+---
+title: "abp list-templates / list-modules — catalog discovery"
+sidebarTitle: "list-*"
+description: "How ListTemplatesCommand fetches the templates catalog from www.abp.io and ListModulesCommand prints the open-source (and optionally commercial) module list via ModuleInfoProvider."
+---
+
+## Two read-only catalog commands
+
+Both `abp list-templates` and `abp list-modules` are pure-print commands — no project files
+are touched. They are the discovery surface for new users figuring out what to pass to
+`abp new -t <template>` or `abp add-module <module>`.
+
+| Command | Source | Output |
+| --- | --- | --- |
+| `abp list-templates` | `https://abp.io/api/download/templates/` | Name, display-name, doc URL |
+| `abp list-modules`   | `ModuleInfoProvider` (bundled JSON) | Free modules; `--include-pro-modules` adds commercial |
+
+## `abp list-templates`
+
+```csharp Volo/Abp/Cli/Commands/ListTemplatesCommand.cs
+public class ListTemplatesCommand : IConsoleCommand, ITransientDependency
+{
+    public const string Name = "list-templates";
+
+    private readonly CliHttpClientFactory _cliHttpClientFactory;
+    private readonly IJsonSerializer _jsonSerializer;
+    private readonly ICancellationTokenProvider _cancellationTokenProvider;
+    private readonly IRemoteServiceExceptionHandler _remoteServiceExceptionHandler;
+
+    public ListTemplatesCommand(
+        CliHttpClientFactory cliHttpClientFactory,
+        IJsonSerializer jsonSerializer,
+        ICancellationTokenProvider cancellationTokenProvider,
+        IRemoteServiceExceptionHandler remoteServiceExceptionHandler)
+    {
+        _cliHttpClientFactory = cliHttpClientFactory;
+        _jsonSerializer = jsonSerializer;
+        _cancellationTokenProvider = cancellationTokenProvider;
+        _remoteServiceExceptionHandler = remoteServiceExceptionHandler;
+        Logger = NullLogger<ListTemplatesCommand>.Instance;
+    }
+}
+```
+
+### Network call
+
+```csharp
+private async Task<List<TemplateInfo>> GetTemplatesAsync()
+{
+    var client = _cliHttpClientFactory.CreateClient();
+
+    using (var responseMessage = await client.GetAsync(
+               $"{CliUrls.WwwAbpIo}api/download/templates/",
+               _cancellationTokenProvider.Token
+           ))
+    {
+        await _remoteServiceExceptionHandler.EnsureSuccessfulHttpResponseAsync(responseMessage);
+        var result = await responseMessage.Content.ReadAsStringAsync();
+        return _jsonSerializer.Deserialize<List<TemplateInfo>>(result);
+    }
+}
+```
+
+- `CliHttpClientFactory.CreateClient()` produces a `HttpClient` configured with the CLI's
+  user-agent and the cookie / bearer token stored by `abp login` — important for fetching
+  commercial templates.
+- `CliUrls.WwwAbpIo` resolves to `https://abp.io/` (or the staging host when overridden).
+- `EnsureSuccessfulHttpResponseAsync` translates `4xx/5xx` into a `CliUsageException`
+  whose body is the server-rendered error string, so problems show up as a friendly CLI
+  message rather than a raw HTTP stack trace.
+
+### Tabular print
+
+```csharp
+public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+{
+    var templateNameSpaceLength = 26;
+    var templateDisplayNameSpaceLength = 32;
+
+    var templates = await GetTemplatesAsync();
+
+    var output = new StringBuilder(Environment.NewLine + Environment.NewLine);
+
+    output.AppendLine(
+        $"{"Template".PadRight(templateNameSpaceLength)}" +
+        $"{"Template Name".PadRight(templateDisplayNameSpaceLength)}" +
+        "Document Url");
+
+    output.AppendLine(
+        $"{"--------".PadRight(templateNameSpaceLength)}" +
+        $"{"-------------".PadRight(templateDisplayNameSpaceLength)}" +
+        "------------");
+
+    output.AppendLine();
+
+    foreach (var template in templates)
+    {
+        output.AppendLine(
+            $"{template.Name?.PadRight(templateNameSpaceLength)}" +
+            $"{template.DisplayName?.PadRight(templateDisplayNameSpaceLength)}" +
+            $"{template.DocumentUrl}");
+    }
+
+    Logger.LogInformation(output.ToString());
+}
+```
+
+Three columns padded to fixed widths — no fancy table renderer, just `StringBuilder` + `PadRight`.
+
+### Example output
+
+```text
+Template                  Template Name                   Document Url
+--------                  -------------                   ------------
+
+app                       Application                     https://abp.io/docs/latest/solution-templates/...
+app-nolayers              Application (No Layers)         https://abp.io/docs/latest/solution-templates/...
+app-pro                   Application (Pro)               https://abp.io/docs/latest/solution-templates/...
+module                    Module                          https://abp.io/docs/latest/solution-templates/...
+module-pro                Module (Pro)                    https://abp.io/docs/latest/solution-templates/...
+microservice-pro          Microservice (Pro)              https://abp.io/docs/latest/solution-templates/...
+console                   Console                         https://abp.io/docs/latest/solution-templates/...
+wpf                       WPF                             https://abp.io/docs/latest/solution-templates/...
+```
+
+(Server-side list — your exact output depends on what is currently published.)
+
+## `abp list-modules`
+
+```csharp Volo/Abp/Cli/Commands/ListModulesCommand.cs
+public class ListModulesCommand : IConsoleCommand, ITransientDependency
+{
+    public const string Name = "list-modules";
+
+    public ModuleInfoProvider ModuleInfoProvider { get; }
+    public ILogger<ListModulesCommand> Logger { get; set; }
+
+    private readonly ITelemetryService _telemetryService;
+
+    public ListModulesCommand(ModuleInfoProvider moduleInfoProvider, ITelemetryService telemetryService)
+    {
+        ModuleInfoProvider = moduleInfoProvider;
+        _telemetryService = telemetryService;
+        Logger = NullLogger<ListModulesCommand>.Instance;
+    }
+}
+```
+
+`ModuleInfoProvider` is the source of truth for "what application modules exist" — Account,
+Identity, Tenant Management, Audit Logging, Background Workers, CMS Kit, OpenIddict,
+Permissions, etc. It hydrates from an embedded JSON manifest, so this command works
+offline.
+
+### Free / pro partition
+
+```csharp
+public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+{
+    await using var _ = _telemetryService.TrackActivityAsync(ActivityNameConsts.AbpCliCommandsListModules);
+
+    var modules = await ModuleInfoProvider.GetModuleListAsync();
+    var freeModules = modules.Where(m => !m.IsPro).ToList();
+    var proModules  = modules.Where(m =>  m.IsPro).ToList();
+
+    var output = new StringBuilder(Environment.NewLine);
+    output.AppendLine("Open Source Application Modules");
+    output.AppendLine();
+
+    foreach (var module in freeModules)
+    {
+        output.AppendLine($"> {module.DisplayName.PadRight(50)} ({module.Name})");
+    }
+
+    if (commandLineArgs.Options.ContainsKey("include-pro-modules"))
+    {
+        output.AppendLine();
+        output.AppendLine("Commercial (Pro) Application Modules");
+        output.AppendLine();
+        foreach (var module in proModules)
+        {
+            output.AppendLine($"> {module.DisplayName.PadRight(50)} ({module.Name})");
+        }
+    }
+
+    Logger.LogInformation(output.ToString());
+}
+```
+
+The partition is driven by `ModuleInfo.IsPro`. The commercial list is **hidden by default**
+to avoid surprising open-source users — pass `--include-pro-modules` to see them.
+
+### Example output
+
+```text
+Open Source Application Modules
+
+> Account                                           (Volo.Account)
+> Audit Logging                                     (Volo.AuditLogging)
+> Background Tasks                                  (Volo.BackgroundTasks)
+> Blob Storing Database                             (Volo.Abp.BlobStoring.Database)
+> CMS Kit                                           (Volo.CmsKit)
+> Docs                                              (Volo.Docs)
+> Identity                                          (Volo.Identity)
+> OpenIddict                                        (Volo.Abp.OpenIddict)
+> Permission Management                             (Volo.Abp.PermissionManagement)
+> Setting Management                                (Volo.Abp.SettingManagement)
+> Tenant Management                                 (Volo.Saas)
+```
+
+With `--include-pro-modules` a second block is appended:
+
+```text
+Commercial (Pro) Application Modules
+
+> Chat                                              (Volo.Chat)
+> File Management                                   (Volo.FileManagement)
+> Forms                                             (Volo.Forms)
+> Identity Server                                   (Volo.Abp.IdentityServer)
+> Language Management                               (Volo.LanguageManagement)
+> Payment                                           (Volo.Payment)
+> SaaS                                              (Volo.Saas)
+> Text Template Management                          (Volo.TextTemplateManagement)
+...
+```
+
+The exact list depends on the bundled `ModuleInfoProvider` JSON in your CLI version.
+
+### Telemetry
+
+```csharp
+await using var _ = _telemetryService.TrackActivityAsync(ActivityNameConsts.AbpCliCommandsListModules);
+```
+
+`ListTemplatesCommand` does **not** track telemetry — only `list-modules` does. Both still
+respect the global opt-out flag.
+
+## Usage
+
+<CodeGroup>
+```bash Templates
+abp list-templates
+```
+
+```bash Free modules only
+abp list-modules
+```
+
+```bash Include commercial
+abp list-modules --include-pro-modules
+```
+</CodeGroup>
+
+## Where the names come from
+
+```mermaid
+flowchart LR
+    A["abp list-templates"] -->|HTTPS GET| B["https://abp.io/api/download/templates/"]
+    B --> C["List&lt;TemplateInfo&gt; JSON"]
+    C --> D["StringBuilder table"]
+
+    E["abp list-modules"] --> F["ModuleInfoProvider"]
+    F --> G["Embedded modules.json"]
+    G --> H["IsPro split"]
+    H --> I["StringBuilder list"]
+```
+
+`ModuleInfoProvider` lives under
+`framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/ProjectBuilding/`. Its `GetModuleListAsync()`
+caches the parsed list for the lifetime of the command process, so subsequent calls are
+free.
+
+## Related
+
+- [`abp new`](/framework/cli) — accepts the `Template` value from `list-templates` as
+  `-t <template>`.
+- [`abp add-module`](/framework/cli) — accepts the `Name` column from `list-modules` as the
+  module id.
+- [`abp get-source`](/tooling/cli/source-and-cache) — downloads the source for any module
+  shown by `list-modules`.

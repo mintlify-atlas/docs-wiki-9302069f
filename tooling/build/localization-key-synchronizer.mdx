@@ -1,0 +1,486 @@
+---
+title: "Localization Key Synchronizer — JSON Key Alignment CLI"
+sidebarTitle: "Loc Sync"
+description: "Spectre.Console tool that compares ABP JSON localization files against the default language and finds missing keys or mismatched placeholder counts."
+---
+
+## Purpose
+
+[`tools/localization-key-synchronizer/`](https://github.com/abpframework/abp/tree/dev/tools/localization-key-synchronizer)
+is a small **Spectre.Console** CLI that maintainers (and module authors) run against a
+folder of ABP JSON localization files to keep them in sync with the default culture. It
+solves three concrete day-to-day chores:
+
+| Chore                                              | Sub-command                                |
+| -------------------------------------------------- | ------------------------------------------ |
+| Find keys missing from a non-default culture       | **Find → Missing keys**                    |
+| Find keys whose `{0}/{1}/…` placeholder count diverges from the reference | **Find → Not matching arguments count** |
+| Re-key entries across every culture file           | **Replace keys**                           |
+| Re-import an externally edited delta JSON          | **Apply changes in the exported file**     |
+
+```
+tools/localization-key-synchronizer/
+├── LocalizationKeySynchronizer.exe   # Pre-built Windows binary
+├── LocalizationKeySynchronizer.slnx
+├── README.md
+└── src/
+    ├── LocalizationKeySynchronizer.csproj   # net10.0, Newtonsoft.Json + Spectre.Console
+    ├── Program.cs                            # Top-level entry point (prompt chain)
+    ├── Questions.cs                          # All console prompts (constants)
+    ├── LocalizationHelper.cs                 # Reads/writes JSON, computes diffs
+    ├── JsonHelper.cs                         # Newtonsoft serialize/try-deserialize
+    ├── AbpLocalization.cs                    # FilePath + parsed info
+    ├── AbpLocalizationInfo.cs                # { Culture, Texts: Dictionary<string,string> }
+    ├── AbpAsyncLocalization.cs               # Localization + Reference + AsyncKeys list
+    ├── AbpAsyncLocalizationViewModel.cs      # Export shape: culture/path/AsyncKeys[]
+    ├── AbpAsyncKey.cs                        # Base { Key, Reference, NewValue, Type }
+    ├── MissingKey.cs                         # : AbpAsyncKey
+    └── ArgumentCountMismatch.cs              # : AbpAsyncKey  (+ counts + culture value)
+```
+
+<Note>
+The project targets **.NET 10** and depends on just two NuGet packages: `Newtonsoft.Json`
+for the JSON I/O and `Spectre.Console` for the interactive selection prompts. There is no
+ABP runtime dependency — you can run it against any folder of `<culture>.json` files
+shaped like ABP's localization resources.
+</Note>
+
+## ABP localization file shape
+
+The tool assumes the same JSON layout used by every ABP localization resource:
+
+```json
+{
+  "culture": "tr",
+  "texts": {
+    "Welcome":                    "Hoş geldiniz",
+    "UserCount:":                 "Toplam {0} kullanıcı",
+    "InvalidValueFor":            "{0} için geçersiz değer"
+  }
+}
+```
+
+Two top-level keys: `culture` and `texts`. `texts` is a flat `key → value` dictionary
+where `{0}, {1}, …` are positional placeholders.
+
+## Data model
+
+### `AbpLocalizationInfo`
+
+Deserialised straight from each JSON file:
+
+```csharp
+public class AbpLocalizationInfo
+{
+    public AbpLocalizationInfo(string culture, Dictionary<string, string> texts)
+    {
+        Culture = culture;
+        Texts   = texts;
+    }
+
+    public string                       Culture { get; set; }
+    public Dictionary<string, string>   Texts   { get; set; }
+
+    public static bool TryDeserialize(string json, out AbpLocalizationInfo? localizationInfo)
+        => JsonHelper.TryDeserialize(json, out localizationInfo);
+}
+```
+
+### `AbpLocalization`
+
+Pairs the parsed JSON with its on-disk path:
+
+```csharp
+public class AbpLocalization
+{
+    public string              FilePath         { get; set; }
+    public AbpLocalizationInfo LocalizationInfo { get; set; }
+}
+```
+
+### `AbpAsyncKey` hierarchy
+
+`AbpAsyncKey` is the polymorphic discriminated record of "things that need attention":
+
+```csharp
+public class AbpAsyncKey
+{
+    public string NewValue = string.Empty;
+    public virtual string Type => GetType().Name;
+    public string Key       { get; set; }
+    public string Reference { get; set; }
+}
+
+public class MissingKey : AbpAsyncKey { /* key present in default, absent here */ }
+
+public class ArgumentCountMismatch : AbpAsyncKey
+{
+    public int    ReferenceArgumentCount { get; }
+    public int    ArgumentCount          { get; }
+    public string Value                  { get; }
+}
+```
+
+| Subclass               | Trigger                                                                 |
+| ---------------------- | ----------------------------------------------------------------------- |
+| `MissingKey`           | Key exists in the default culture but not in the current file           |
+| `ArgumentCountMismatch`| Same key exists but `Regex.Matches(value, "{(\d+)}").Count` differs     |
+
+`NewValue` is the field the operator fills in when editing the exported delta JSON —
+`ApplyChanges` writes it back into the file's `texts` dictionary on import.
+
+### `AbpAsyncLocalizationViewModel`
+
+The serialization shape used for export / re-import:
+
+```csharp
+public class AbpAsyncLocalizationViewModel
+{
+    public string              ReferenceCulture { get; set; }
+    public string              Culture          { get; set; }
+    public string              Path             { get; set; }
+    public List<AbpAsyncKey>   AsyncKeys        { get; set; }
+}
+```
+
+## Detection algorithm
+
+`LocalizationHelper.GetAsynchronousLocalizations(...)` computes diffs by counting
+placeholder occurrences:
+
+```csharp
+private static Dictionary<string, int> GetKeysAndArgCount(this AbpLocalizationInfo localizationInfo)
+{
+    return localizationInfo.Texts.ToDictionary(k => k.Key, v => GetArgCount(v.Value));
+}
+
+private static int GetArgCount(string value)
+{
+    var matches = MyRegex().Matches(value);
+    return matches.Count;
+}
+
+[GeneratedRegex("{(\\d+)}")]
+private static partial Regex MyRegex();
+```
+
+Then per non-default culture:
+
+```csharp
+public static List<AbpAsyncLocalization> GetAsynchronousLocalizations(
+    this AbpLocalization defaultLocalization,
+    IEnumerable<AbpLocalization> otherLocalizations)
+{
+    var results = new List<AbpAsyncLocalization>();
+    var defaultCultureKeysAndArgCount = defaultLocalization.LocalizationInfo.GetKeysAndArgCount();
+
+    foreach (var localization in otherLocalizations)
+    {
+        var keysAndArgCount = localization.LocalizationInfo.GetKeysAndArgCount();
+        var asynchronousResource = new AbpAsyncLocalization(
+            localization, defaultLocalization, new List<AbpAsyncKey>());
+
+        foreach (var (key, defaultCultureArgCount) in defaultCultureKeysAndArgCount)
+        {
+            if (keysAndArgCount.TryGetValue(key, out var value))
+            {
+                if (value != defaultCultureArgCount)
+                {
+                    asynchronousResource.AsyncKeys.Add(new ArgumentCountMismatch(
+                        key,
+                        defaultLocalization.LocalizationInfo.Texts[key],
+                        defaultCultureArgCount,
+                        value,
+                        localization.LocalizationInfo.Texts[key]));
+                }
+            }
+            else
+            {
+                asynchronousResource.AsyncKeys.Add(new MissingKey(
+                    key,
+                    defaultLocalization.LocalizationInfo.Texts[key]));
+            }
+        }
+
+        if (asynchronousResource.AsyncKeys.Any())
+            results.Add(asynchronousResource);
+    }
+
+    return results;
+}
+```
+
+<Note>
+Note the asymmetry: the tool only walks **the default culture's keys**. Keys present in
+non-default cultures but missing from the default are ignored — that's the desired
+behaviour for ABP, where the default culture (`en.json`) is the source of truth.
+</Note>
+
+## `Program.cs` walkthrough
+
+```csharp
+using static LocalizationKeySynchronizer.Questions;
+
+try
+{
+    var option = AnsiConsole.Prompt(
+        new SelectionPrompt<string>()
+            .Title(_1.Question)
+            .AddChoices(_1.Options.Find, _1.Options.Apply, _1.Options.Replace));
+
+    switch (option)
+    {
+        case _1.Options.Apply: /* … */ break;
+        case _1.Options.Find:  /* … */ break;
+        case _1.Options.Replace: /* … */ break;
+    }
+}
+catch (Exception e)
+{
+    Console.WriteLine(e);
+    AnsiConsole.MarkupLine($"[red]{e.Message}[/]");
+    Exit();
+}
+
+void Exit()
+{
+    AnsiConsole.MarkupLine("[red]Press any key to exit...[/]");
+    Console.ReadKey();
+    Environment.Exit(0);
+}
+```
+
+The whole flow is **prompt-driven** — no command-line flags. Each branch follows the same
+pattern: ask for a path, validate, mutate / export, exit.
+
+### Branch 1 — Find asynchronous keys
+
+<Steps>
+<Step title="Select the default-language file">
+`AnsiConsole.Ask<string>("Enter the default language path:")` — typically the absolute
+path to `en.json`. The tool then enumerates **all** other `*.json` files in the same
+directory and presents a multi-select to choose which cultures to compare.
+</Step>
+
+<Step title="Pick what to detect">
+Multi-select between `Not matching arguments count` and `Missing keys` (or both via the
+`All` choice group).
+</Step>
+
+<Step title="Argument-count mismatches">
+If selected, ask whether to `Delete`, `Export`, or both:
+
+```csharp
+if (options2.Contains(_5.Options.Delete))
+{
+    LocalizationHelper.DeleteKeysThatDoNotMatchTheNumberOfArguments(asyncLocalizations);
+}
+
+if (options2.Contains(_5.Options.Export))
+{
+    if (options.Contains(_4.Options.MissingKeys))
+    {
+        exportPath = AnsiConsole.Ask<string>(_8);
+        LocalizationHelper.Export<AbpAsyncKey>(asyncLocalizations, exportPath);
+    }
+    else
+    {
+        exportPath = AnsiConsole.Ask<string>(_6);
+        LocalizationHelper.ExportKeysThatDoNotMatchTheNumberOfArguments(asyncLocalizations, exportPath);
+    }
+}
+```
+
+`Delete` removes the offending key/value from the target culture's `texts` dictionary and
+re-writes the JSON file. `Export` serialises the
+`List<AbpAsyncLocalizationViewModel>` (one entry per culture) so you can hand-edit
+`NewValue` and re-import.
+</Step>
+
+<Step title="Missing-key export">
+If `MissingKeys` was selected and the user didn't already export above:
+
+```csharp
+exportPath = AnsiConsole.Ask<string>(_7); // "Enter the absolute path to export the missing keys:"
+LocalizationHelper.ExportMissingKeys(asyncLocalizations, exportPath);
+```
+
+The same export shape — one file containing every culture's missing keys.
+</Step>
+</Steps>
+
+### Branch 2 — Apply changes in the exported file
+
+```csharp
+var path = AnsiConsole.Ask<string>(_2);  // "Enter the absolute path to the exported file:"
+
+if (!File.Exists(path)) { /* red error + Exit() */ }
+
+if (LocalizationHelper.ApplyChanges(path))
+    AnsiConsole.MarkupLine("[green]The changes have been applied successfully![/]");
+else
+    AnsiConsole.MarkupLine("[red]An error occurred while applying changes![/]");
+```
+
+`ApplyChanges` deserialises the edited list, opens each target culture file, and writes
+`asyncKey.NewValue` into `Texts[asyncKey.Key]` for every entry where `NewValue` is
+non-empty:
+
+```csharp
+foreach (var asyncKey in asyncLocalizationViewModel.AsyncKeys
+            .Where(asyncKey => !string.IsNullOrWhiteSpace(asyncKey.NewValue)))
+{
+    localizationInfo!.Texts[asyncKey.Key] = asyncKey.NewValue;
+}
+
+File.WriteAllTextAsync(asyncLocalizationViewModel.Path, JsonHelper.Serialize(localizationInfo))
+    .GetAwaiter().GetResult();
+```
+
+Entries left blank are skipped — letting you partially update.
+
+### Branch 3 — Replace keys
+
+```csharp
+var path     = AnsiConsole.Ask<string>(_9);   // localization folder path
+var oldKey   = AnsiConsole.Ask<string>(_10);
+var newKey   = AnsiConsole.Ask<string>(_11);
+
+var paths = Directory.GetFiles(path, "*.json", SearchOption.TopDirectoryOnly);
+// MultiSelectionPrompt → which culture files to touch
+var cultures = LocalizationHelper.GetLocalizations(paths);
+LocalizationHelper.ReplaceKey(oldKey, newKey, cultures);
+```
+
+`ReplaceKey` removes the old entry and re-adds it under the new key in every selected
+file — preserving the value:
+
+```csharp
+public static void ReplaceKey(string oldKey, string newKey, List<AbpLocalization> localizations)
+{
+    foreach (var localization in localizations)
+    {
+        if (!localization.LocalizationInfo.Texts.TryGetValue(oldKey, out var value))
+            continue;
+
+        localization.LocalizationInfo.Texts.Remove(oldKey);
+        localization.LocalizationInfo.Texts.Add(newKey, value);
+        File.WriteAllTextAsync(localization.FilePath,
+            JsonHelper.Serialize(localization.LocalizationInfo)).GetAwaiter().GetResult();
+    }
+}
+```
+
+## `JsonHelper`
+
+```csharp
+public static class JsonHelper
+{
+    public static bool TryDeserialize<T>(string json, out T? result)
+    {
+        try
+        {
+            result = JsonConvert.DeserializeObject<T>(json);
+            return true;
+        }
+        catch (Exception)
+        {
+            result = default;
+            return false;
+        }
+    }
+
+    public static string Serialize<T>(T value)
+    {
+        return JsonConvert.SerializeObject(value, Formatting.Indented);
+    }
+}
+```
+
+Plain Newtonsoft. `Formatting.Indented` matches the formatting checked into the ABP repo,
+so the tool's output stays diff-friendly.
+
+## `Questions` constants
+
+All prompts live in `Questions.cs` so localising / re-wording the CLI is a single-file
+change. Highlights:
+
+| Constant                  | Prompt text                                                                      |
+| ------------------------- | -------------------------------------------------------------------------------- |
+| `_1.Question`             | Do you want to find asynchronous keys, apply changes in the exported file or replace the keys? |
+| `_2`                      | Enter the absolute path to the exported file:                                     |
+| `_3`                      | Enter the default language path:                                                  |
+| `_4.Question`             | Find keys that do not match the number of arguments, find missing keys, or both?  |
+| `_5.Question`             | Should the keys that do not match the number of arguments be deleted, exported or both? |
+| `_6` / `_7` / `_8`        | Various "export path" variants                                                    |
+| `_9` / `_10` / `_11`      | Replace-key flow: folder path / old key / new key                                  |
+
+## End-to-end walkthrough
+
+<Steps>
+<Step title="Build & run">
+```bash
+cd tools/localization-key-synchronizer/src
+dotnet run
+```
+…or, on Windows, just double-click the prebuilt `LocalizationKeySynchronizer.exe`.
+</Step>
+
+<Step title="Pick Find → Missing keys">
+Answer `Find asynchronous keys`, then enter the absolute path to your default culture
+file, e.g. `C:\src\my-module\Localization\Resources\en.json`. Multi-select **All** other
+cultures discovered in that folder.
+</Step>
+
+<Step title="Export the delta">
+Choose `Missing keys` and supply an export path —
+`C:\temp\missing-keys.json`. The tool writes a JSON array with one entry per culture:
+
+```json
+[
+  {
+    "referenceCulture": "en",
+    "culture":          "tr",
+    "path":             "C:\\src\\my-module\\Localization\\Resources\\tr.json",
+    "asyncKeys": [
+      { "newValue": "", "key": "Welcome", "reference": "Welcome",   "type": "MissingKey" },
+      { "newValue": "", "key": "Goodbye", "reference": "Goodbye",   "type": "MissingKey" }
+    ]
+  }
+]
+```
+</Step>
+
+<Step title="Translate offline">
+Send the file to your translators. They fill in `newValue` and email it back.
+</Step>
+
+<Step title="Apply changes">
+Re-run the tool, pick `Apply changes in the exported file`, point at the edited file.
+Every non-empty `newValue` is merged into the corresponding culture file.
+</Step>
+</Steps>
+
+<Tip>
+The same workflow works for argument-count mismatches — pick `Not matching arguments count`
+then `Export` to produce a delta with the original culture value side-by-side with the
+reference. Translators can re-balance the `{0}/{1}/…` placeholders and re-import.
+</Tip>
+
+## Limitations
+
+- No command-line flags / scripting — the tool is interactive only.
+- Detection only walks **the default culture's** keys (extra keys in other cultures are
+  not surfaced).
+- No support for nested JSON (ABP uses a flat `texts` dictionary by convention).
+- Single-folder operation: it scans one directory at a time, not entire module trees.
+
+## Related pages
+
+<Card title="Localization (core)" href="/localization/core/localization">
+  How ABP loads and merges these JSON files at runtime.
+</Card>
+
+<Card title="GitHub Changelog Generator" href="/tooling/build/changelog-generator">
+  Sibling Spectre.Console / Cobra CLI for release-note generation.
+</Card>

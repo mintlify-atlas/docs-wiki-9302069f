@@ -1,0 +1,272 @@
+---
+title: "Serilog Integration — Per-Request Enrichers for Tenant, User, Client, CorrelationId"
+sidebarTitle: "Serilog"
+description: "How Volo.Abp.AspNetCore.Serilog middleware pushes ABP-aware properties (TenantId, UserId, ClientId, CorrelationId) into Serilog's LogContext via AbpSerilogMiddleware and configurable property names."
+---
+
+## Overview
+
+`Volo.Abp.AspNetCore.Serilog` adds a single ASP.NET Core middleware that
+enriches every log event written during a request with **four ABP-aware
+properties**:
+
+| Property | Comes from |
+| --- | --- |
+| `TenantId` | `ICurrentTenant.Id` |
+| `UserId` | `ICurrentUser.Id` |
+| `ClientId` | `ICurrentClient.Id` |
+| `CorrelationId` | `ICorrelationIdProvider.Get()` |
+
+Property names are configurable per application — see
+[`AbpAspNetCoreSerilogOptions`](#abpaspnetcoreserilogoptions) below. The
+package does **not** configure Serilog itself — that is the host's job (the
+typical `Program.cs` calls `Log.Logger = new LoggerConfiguration().WriteTo.Console()...`).
+What this package adds is the per-request enrichment that ties log lines to
+their tenant / user / correlation chain.
+
+| File | Role |
+| --- | --- |
+| `AbpAspNetCoreSerilogModule.cs` | `AbpModule` depending on multi-tenancy and ASP.NET Core. |
+| `AbpAspNetCoreSerilogOptions.cs` | Property-name overrides for the four enrichers. |
+| `AbpSerilogMiddleware.cs` | The actual middleware — pushes enrichers onto `LogContext`. |
+| `Microsoft/AspNetCore/Builder/AbpAspNetCoreSerilogApplicationBuilderExtensions.cs` | `IApplicationBuilder.UseAbpSerilogEnrichers()`. |
+
+> The package does not contain `AbpSerilogEnrichersModule` or
+> `AbpSerilogTracingEnricherOptions`. The module class is named
+> [`AbpAspNetCoreSerilogModule`](#abpaspnetcoreserilogmodule) and the only
+> options type is [`AbpAspNetCoreSerilogOptions`](#abpaspnetcoreserilogoptions).
+> Tracing enrichment is delegated to Serilog's built-in `LogContext`.
+
+## `AbpAspNetCoreSerilogModule`
+
+```csharp
+[DependsOn(
+    typeof(AbpMultiTenancyModule),
+    typeof(AbpAspNetCoreModule))]
+public class AbpAspNetCoreSerilogModule : AbpModule
+{
+}
+```
+
+No `ConfigureServices` overload — `AbpSerilogMiddleware` is registered as
+`ITransientDependency` and `AbpAspNetCoreSerilogOptions` is bound implicitly
+when you call `Configure<AbpAspNetCoreSerilogOptions>(...)`.
+
+The two `DependsOn` entries are precisely what the middleware needs:
+
+* `AbpMultiTenancyModule` provides `ICurrentTenant`.
+* `AbpAspNetCoreModule` provides `ICurrentUser`, `ICurrentClient`,
+  `ICorrelationIdProvider`, plus the ASP.NET Core integration surfaces.
+
+## `AbpAspNetCoreSerilogOptions`
+
+```csharp
+public class AbpAspNetCoreSerilogOptions
+{
+    public AllEnricherPropertyNames EnricherPropertyNames { get; }
+        = new AllEnricherPropertyNames();
+
+    public class AllEnricherPropertyNames
+    {
+        public string TenantId      { get; set; } = "TenantId";
+        public string UserId        { get; set; } = "UserId";
+        public string ClientId      { get; set; } = "ClientId";
+        public string CorrelationId { get; set; } = "CorrelationId";
+    }
+}
+```
+
+| Property | Default | Override for |
+| --- | --- | --- |
+| `TenantId` | `"TenantId"` | Custom property names if you're shipping logs to a sink whose schema mandates particular keys (e.g. `tenant_id`). |
+| `UserId` | `"UserId"` | Same — e.g. `user_id`, `sub`, etc. |
+| `ClientId` | `"ClientId"` | OAuth client identifier; rename to `client_id` for OpenIddict-style log schemas. |
+| `CorrelationId` | `"CorrelationId"` | Common renames: `x-correlation-id`, `trace_id`. |
+
+Customise in your web module:
+
+```csharp
+Configure<AbpAspNetCoreSerilogOptions>(options =>
+{
+    options.EnricherPropertyNames.TenantId      = "tenant_id";
+    options.EnricherPropertyNames.UserId        = "user_id";
+    options.EnricherPropertyNames.ClientId      = "client_id";
+    options.EnricherPropertyNames.CorrelationId = "trace_id";
+});
+```
+
+## `AbpSerilogMiddleware`
+
+```csharp
+public class AbpSerilogMiddleware : AbpMiddlewareBase, ITransientDependency
+{
+    private readonly ICurrentClient        _currentClient;
+    private readonly ICurrentTenant        _currentTenant;
+    private readonly ICurrentUser          _currentUser;
+    private readonly ICorrelationIdProvider _correlationIdProvider;
+    private readonly AbpAspNetCoreSerilogOptions _options;
+
+    public AbpSerilogMiddleware(
+        ICurrentTenant currentTenant,
+        ICurrentUser currentUser,
+        ICurrentClient currentClient,
+        ICorrelationIdProvider correlationIdProvider,
+        IOptions<AbpAspNetCoreSerilogOptions> options)
+    {
+        _currentTenant         = currentTenant;
+        _currentUser           = currentUser;
+        _currentClient         = currentClient;
+        _correlationIdProvider = correlationIdProvider;
+        _options               = options.Value;
+    }
+
+    public async override Task InvokeAsync(HttpContext context, RequestDelegate next)
+    {
+        var enrichers = new List<ILogEventEnricher>();
+
+        if (_currentTenant?.Id != null)
+        {
+            enrichers.Add(new PropertyEnricher(
+                _options.EnricherPropertyNames.TenantId, _currentTenant.Id));
+        }
+
+        if (_currentUser?.Id != null)
+        {
+            enrichers.Add(new PropertyEnricher(
+                _options.EnricherPropertyNames.UserId, _currentUser.Id));
+        }
+
+        if (_currentClient?.Id != null)
+        {
+            enrichers.Add(new PropertyEnricher(
+                _options.EnricherPropertyNames.ClientId, _currentClient.Id));
+        }
+
+        var correlationId = _correlationIdProvider.Get();
+        if (!string.IsNullOrEmpty(correlationId))
+        {
+            enrichers.Add(new PropertyEnricher(
+                _options.EnricherPropertyNames.CorrelationId, correlationId));
+        }
+
+        using (LogContext.Push(enrichers.ToArray()))
+        {
+            await next(context);
+        }
+    }
+}
+```
+
+Four behaviours worth flagging:
+
+* **Skips null values.** Anonymous endpoints (no `UserId`) and the host tenant
+  (`TenantId == null`) simply do not get the property — they don't show as
+  `null` in the log line.
+* **`PropertyEnricher`** rather than `ScalarValue` — Serilog will render the
+  property correctly for both string and `Guid` payloads, since `Id`
+  properties on `ICurrentTenant`/`ICurrentUser` are `Guid?` and `ClientId`
+  is `string?`.
+* **`LogContext.Push(...)` with `using`** — the enrichers are pushed for the
+  duration of the request and popped automatically when the middleware
+  unwinds. Logs written from background tasks **started inside** the request
+  do not inherit the context unless they capture `LogContext.Clone()` first.
+* **Inherits `AbpMiddlewareBase`** — uses ABP's middleware pattern so it is
+  resolved per request from the request `IServiceProvider`.
+
+## `UseAbpSerilogEnrichers`
+
+```csharp
+public static class AbpAspNetCoreSerilogApplicationBuilderExtensions
+{
+    public static IApplicationBuilder UseAbpSerilogEnrichers(this IApplicationBuilder app)
+    {
+        return app.UseMiddleware<AbpSerilogMiddleware>();
+    }
+}
+```
+
+Call it in `OnApplicationInitialization`:
+
+```csharp
+public override void OnApplicationInitialization(ApplicationInitializationContext context)
+{
+    var app = context.GetApplicationBuilder();
+
+    app.UseAbpRequestLocalization();
+    app.UseCorrelationId();             // sets the correlation id first
+    app.UseAuthentication();            // sets ICurrentUser / ICurrentClient
+    app.UseMultiTenancy();              // sets ICurrentTenant
+    app.UseAuthorization();
+
+    app.UseAbpSerilogEnrichers();       // <-- after the providers are populated
+
+    app.UseConfiguredEndpoints();
+}
+```
+
+The order matters. The middleware reads `ICurrentTenant`, `ICurrentUser`,
+`ICurrentClient` and the correlation id at **invocation time**, so it must
+run after the middlewares that populate those values.
+
+## End-to-end host configuration
+
+The package only handles enrichment. The Serilog bootstrap stays in
+`Program.cs`:
+
+```csharp
+Log.Logger = new LoggerConfiguration()
+    .Enrich.FromLogContext()                  // required for the enrichers to surface
+    .WriteTo.Console(outputTemplate:
+        "[{Timestamp:HH:mm:ss} {Level:u3}] " +
+        "{Message:lj} " +
+        "{Properties:j}{NewLine}{Exception}")
+    .CreateLogger();
+```
+
+`Enrich.FromLogContext()` is mandatory — without it the properties that
+`LogContext.Push` adds never reach the sinks.
+
+## What a log line looks like
+
+With the defaults and a console sink configured as above, a request from user
+`9c3...` in tenant `8a1...` correlating with `XYZ` writes:
+
+```
+[14:22:01 INF] User 9c3... created an order
+{ "TenantId": "8a1c8b40-...", "UserId": "9c3...", "ClientId": "MyApp",
+  "CorrelationId": "XYZ", "SourceContext": "MyApp.OrderService" }
+```
+
+The renames you configure flow through unchanged:
+
+```
+[14:22:01 INF] User 9c3... created an order
+{ "tenant_id": "8a1c8b40-...", "user_id": "9c3...", "client_id": "MyApp",
+  "trace_id": "XYZ", "SourceContext": "MyApp.OrderService" }
+```
+
+## What this package does *not* do
+
+* **Configure sinks.** Console, file, Seq, Elasticsearch — all of that lives in
+  `Program.cs` via the Serilog `LoggerConfiguration` API.
+* **Capture exceptions.** Use Serilog's standard `WriteTo` + `Enrich.WithExceptionDetails`
+  or the `Serilog.Exceptions` package.
+* **Trace OpenTelemetry spans.** There is no `AbpSerilogTracingEnricherOptions`
+  in the source. For OTel integration use the official Serilog OpenTelemetry
+  enricher and align the property names to your OTel exporter's schema via
+  `AbpAspNetCoreSerilogOptions`.
+
+## Why it's under the VFS section
+
+The package depends on `AbpAspNetCoreModule` and `AbpMultiTenancyModule`, both
+of which depend on `AbpVirtualFileSystemModule` (for embedded localisation
+files). It does not itself register a file set, but it is a sibling of
+[`Volo.Abp.Ldap`](/framework/vfs/ldap-integration) in the cross-cutting
+infrastructure that sits on top of the VFS layer.
+
+## Related modules
+
+* `Volo.Abp.Tracing` — `ICorrelationIdProvider` lives here.
+* `Volo.Abp.MultiTenancy` — `ICurrentTenant`.
+* `Volo.Abp.AspNetCore` — `ICurrentUser`, `ICurrentClient`, the middleware
+  base class.

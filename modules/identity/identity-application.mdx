@@ -1,0 +1,254 @@
+---
+title: "Identity Application Layer"
+sidebarTitle: "Application"
+description: "Reference for Volo.Abp.Identity.Application — IdentityUserAppService, IdentityRoleAppService, IdentityUserLookupAppService, IdentityUserIntegrationService, IdentityDataSeedContributor and Mapperly profiles."
+---
+
+The **`Volo.Abp.Identity.Application`** package contains the *concrete* application services that implement the contracts defined in [`Volo.Abp.Identity.Application.Contracts`](./identity-application-contracts.mdx). Every app service is authorised against [`IdentityPermissions`](./identity-application-contracts.mdx#identitypermissions) and uses the domain managers introduced in the [Domain](./identity-domain.mdx) page to do the real work.
+
+```csharp
+[DependsOn(
+    typeof(AbpIdentityDomainModule),
+    typeof(AbpIdentityApplicationContractsModule),
+    typeof(AbpPermissionManagementApplicationModule),
+    typeof(AbpFeatureManagementApplicationModule),
+    typeof(AbpMapperlyModule)
+)]
+public class AbpIdentityApplicationModule : AbpModule { /* ... */ }
+```
+
+## Service map
+
+| App service | Implements | Base permission | Notes |
+| --- | --- | --- | --- |
+| `IdentityUserAppService` | `IIdentityUserAppService` | `AbpIdentity.Users` | Full CRUD + role assignment + lookups. |
+| `IdentityRoleAppService` | `IIdentityRoleAppService` | `AbpIdentity.Roles` | Full CRUD over `IdentityRole`. |
+| `IdentityUserLookupAppService` | `IIdentityUserLookupAppService` | `AbpIdentity.UserLookup` | **Obsolete.** Forwards to `IIdentityUserIntegrationService`. Kept for backwards compatibility. |
+| `IdentityUserIntegrationService` | `IIdentityUserIntegrationService` | — | Module-to-module helper exposing `FindByIdAsync`, `FindByUserNameAsync`, `SearchAsync`, `GetCountAsync`, `GetRoleNamesAsync`. |
+
+All app services derive from `IdentityAppServiceBase` which sets the localisation resource to `IdentityResource` so `L["MyKey"]` resolves against the same JSON files that the Web/Blazor UIs use.
+
+## `IdentityUserAppService`
+
+`IdentityUserAppService` implements `IIdentityUserAppService` which extends `ICrudAppService<IdentityUserDto, Guid, GetIdentityUsersInput, IdentityUserCreateDto, IdentityUserUpdateDto>`. The Authorize attribute on the class enforces `AbpIdentity.Users` for every call; individual methods upgrade to `Create`, `Update` or `Delete` as needed.
+
+```csharp
+public class IdentityUserAppService : IdentityAppServiceBase, IIdentityUserAppService
+{
+    protected IdentityUserManager UserManager { get; }
+    protected IIdentityUserRepository UserRepository { get; }
+    protected IIdentityRoleRepository RoleRepository { get; }
+    protected IOptions<IdentityOptions> IdentityOptions { get; }
+    protected IPermissionChecker PermissionChecker { get; }
+
+    public IdentityUserAppService(
+        IdentityUserManager userManager,
+        IIdentityUserRepository userRepository,
+        IIdentityRoleRepository roleRepository,
+        IOptions<IdentityOptions> identityOptions,
+        IPermissionChecker permissionChecker)
+    { /* ... */ }
+
+    [Authorize(IdentityPermissions.Users.Default)]
+    public virtual async Task<IdentityUserDto> GetAsync(Guid id) { ... }
+
+    [Authorize(IdentityPermissions.Users.Default)]
+    public virtual async Task<PagedResultDto<IdentityUserDto>> GetListAsync(GetIdentityUsersInput input)
+    {
+        var count = await UserRepository.GetCountAsync(input.Filter);
+        var list  = await UserRepository.GetListAsync(input.Sorting, input.MaxResultCount, input.SkipCount, input.Filter);
+        return new PagedResultDto<IdentityUserDto>(
+            count,
+            ObjectMapper.Map<List<IdentityUser>, List<IdentityUserDto>>(list)
+        );
+    }
+
+    [Authorize(IdentityPermissions.Users.Default)]
+    public virtual async Task<ListResultDto<IdentityRoleDto>> GetRolesAsync(Guid id) { ... }
+
+    [Authorize(IdentityPermissions.Users.Default)]
+    public virtual async Task<ListResultDto<IdentityRoleDto>> GetAssignableRolesAsync() { ... }
+
+    [Authorize(IdentityPermissions.Users.Create)]
+    public virtual async Task<IdentityUserDto> CreateAsync(IdentityUserCreateDto input) { ... }
+
+    [Authorize(IdentityPermissions.Users.Update)]
+    public virtual async Task<IdentityUserDto> UpdateAsync(Guid id, IdentityUserUpdateDto input) { ... }
+
+    [Authorize(IdentityPermissions.Users.Delete)]
+    public virtual async Task DeleteAsync(Guid id) { ... }
+
+    [Authorize(IdentityPermissions.Users.Update)]
+    public virtual async Task UpdateRolesAsync(Guid id, IdentityUserUpdateRolesDto input) { ... }
+
+    [Authorize(IdentityPermissions.Users.Default)]
+    public virtual async Task<IdentityUserDto> FindByUsernameAsync(string userName) { ... }
+
+    [Authorize(IdentityPermissions.Users.Default)]
+    public virtual async Task<IdentityUserDto> FindByEmailAsync(string email) { ... }
+}
+```
+
+### Method matrix
+
+| Method | Permission | Behaviour |
+| --- | --- | --- |
+| `GetAsync(Guid id)` | `Users` | Loads the user via `UserManager.GetByIdAsync` (throws `EntityNotFoundException` if missing). |
+| `GetListAsync(GetIdentityUsersInput)` | `Users` | Paged + sorted + filter (`UserName`, `Email`, `Name`, `Surname`, `PhoneNumber`) search. |
+| `GetRolesAsync(Guid id)` | `Users` | Returns the direct roles of a user (does **not** include OU-inherited roles — that is a TODO in the source). |
+| `GetAssignableRolesAsync()` | `Users` | All roles ordered by name — used to populate the role-picker on the edit modal. |
+| `CreateAsync(IdentityUserCreateDto)` | `Users.Create` | Applies dynamic `IdentityOptions` via `IdentityOptions.SetAsync()`, calls `UserManager.CreateAsync(user, password)`, assigns roles. |
+| `UpdateAsync(Guid id, IdentityUserUpdateDto)` | `Users.Update` | Concurrency-stamp checked update; rotates security stamp when needed. |
+| `DeleteAsync(Guid id)` | `Users.Delete` | Refuses to delete the current user (returned as `BusinessException` with `IdentityErrorCodes.UserSelfDeletion`). |
+| `UpdateRolesAsync(Guid id, IdentityUserUpdateRolesDto)` | `Users.Update` | Replaces the user's role set. The HTTP API exposes `Users.ManageRoles` here as a child permission. |
+| `FindByUsernameAsync(string)` / `FindByEmailAsync(string)` | `Users` | Returns `null` if not found (no exception). |
+
+### `IdentityRoleAppService`
+
+```csharp
+public class IdentityRoleAppService : IdentityAppServiceBase, IIdentityRoleAppService
+{
+    public IdentityRoleAppService(IdentityRoleManager roleManager,
+                                  IIdentityRoleRepository roleRepository) { ... }
+
+    public virtual Task<IdentityRoleDto> GetAsync(Guid id);
+    public virtual Task<ListResultDto<IdentityRoleDto>> GetAllListAsync();           // no paging — used by pickers
+    public virtual Task<PagedResultDto<IdentityRoleDto>> GetListAsync(GetIdentityRolesInput input);
+    public virtual Task<IdentityRoleDto> CreateAsync(IdentityRoleCreateDto input);
+    public virtual Task<IdentityRoleDto> UpdateAsync(Guid id, IdentityRoleUpdateDto input);
+    public virtual Task DeleteAsync(Guid id);
+}
+```
+
+| Method | Permission |
+| --- | --- |
+| `GetAsync` / `GetAllListAsync` / `GetListAsync` | `AbpIdentity.Roles` |
+| `CreateAsync` | `AbpIdentity.Roles.Create` |
+| `UpdateAsync` | `AbpIdentity.Roles.Update` |
+| `DeleteAsync` | `AbpIdentity.Roles.Delete` |
+
+`UpdateAsync` uses `IdentityRoleManager.SetRoleNameAsync` so the **static-role guard** (`IdentityErrorCodes.StaticRoleRenaming`) is enforced. `DeleteAsync` calls `UserManager.UpdateRoleAsync(roleId, null)` first to detach the role from every user, then `RoleManager.DeleteAsync`.
+
+## Profile (current-user) operations
+
+> The **profile-related app service** (`IProfileAppService`) is actually defined in the [Account module](https://docs.abp.io/en/abp/latest/Modules/Account) (`Volo.Abp.Account.Application`) because it conceptually belongs to *account* workflows (change my password, edit my profile). The Identity module surfaces only the *administrative* operations — managing **other** users — through `IdentityUserAppService`.
+
+The data exchanged by the profile endpoint (`ProfileDto`, `UpdateProfileDto`, `ChangePasswordInput`) is mapped to/from `IdentityUser` using the same `AbpIdentityApplicationMappers` Mapperly profile registered by this module.
+
+## `IdentityUserLookupAppService`
+
+```csharp
+[Obsolete("Use IdentityUserIntegrationService for module-to-module (or service-to-service) communication.")]
+[Authorize(IdentityPermissions.UserLookup.Default)]
+public class IdentityUserLookupAppService : IdentityAppServiceBase, IIdentityUserLookupAppService
+{
+    protected IIdentityUserIntegrationService IdentityUserIntegrationService { get; }
+
+    public Task<UserData> FindByIdAsync(Guid id)
+        => IdentityUserIntegrationService.FindByIdAsync(id);
+
+    public Task<UserData> FindByUserNameAsync(string userName)
+        => IdentityUserIntegrationService.FindByUserNameAsync(userName);
+
+    public Task<ListResultDto<UserData>> SearchAsync(UserLookupSearchInputDto input)
+        => IdentityUserIntegrationService.SearchAsync(input);
+
+    public Task<long> GetCountAsync(UserLookupCountInputDto input)
+        => IdentityUserIntegrationService.GetCountAsync(input);
+}
+```
+
+The interface is preserved for callers that still rely on the `/api/identity/users/lookup/...` routes; new code should resolve `IIdentityUserIntegrationService` directly.
+
+## `IdentityUserIntegrationService`
+
+The integration service is the **non-deprecated** way for another microservice or the host app to ask Identity for user information without going through the full `IIdentityUserAppService` (which requires `AbpIdentity.Users` and returns the heavy `IdentityUserDto`).
+
+```csharp
+public class IdentityUserIntegrationService : IdentityAppServiceBase, IIdentityUserIntegrationService
+{
+    public IdentityUserIntegrationService(
+        IUserRoleFinder userRoleFinder,
+        IdentityUserRepositoryExternalUserLookupServiceProvider userLookupServiceProvider,
+        IIdentityUserRepository userRepository,
+        IIdentityRoleRepository roleRepository) { ... }
+
+    public virtual Task<string[]> GetRoleNamesAsync(Guid id);
+    public virtual Task<UserData> FindByIdAsync(Guid id);
+    public virtual Task<UserData> FindByUserNameAsync(string userName);
+    public virtual Task<ListResultDto<UserData>> SearchAsync(UserLookupSearchInputDto input);
+    public virtual Task<long> GetCountAsync(UserLookupCountInputDto input);
+}
+```
+
+It uses the lightweight `Volo.Abp.Users.UserData` DTO (declared in `Volo.Abp.Users.Abstractions`) which is intentionally **decoupled from `IdentityUser`** so other modules can consume it without depending on `Volo.Abp.Identity.Domain.Shared`.
+
+### `IdentityUserRepositoryExternalUserLookupServiceProvider`
+
+This service is the fallback for `IExternalUserLookupServiceProvider` when no other implementation is registered. It simply wraps `IIdentityUserRepository` and projects `IdentityUser` to `IUserData`. In a microservice setup, the `Volo.Abp.Identity.HttpApi.Client` package replaces it with `HttpClientExternalUserLookupServiceProvider` which forwards the call to the identity microservice over HTTP.
+
+## Data seeding — `IdentityDataSeedContributor`
+
+`IdentityDataSeedContributor` is registered automatically and runs on every `dotnet run --migrate-database` (or via the `IDataSeeder`). It delegates the actual work to `IIdentityDataSeeder` (default: `IdentityDataSeeder`) and supplies values pulled from configuration:
+
+```csharp
+public class IdentityDataSeedContributor : IDataSeedContributor, ITransientDependency
+{
+    protected IIdentityDataSeeder IdentityDataSeeder { get; }
+    protected IConfiguration Configuration { get; }
+    protected IAdminEmailDefiner AdminEmailDefiner { get; }
+    protected IAdminPasswordDefiner AdminPasswordDefiner { get; }
+
+    public async Task SeedAsync(DataSeedContext context)
+    {
+        await IdentityDataSeeder.SeedAsync(
+            await AdminEmailDefiner.DefineAsync(context),
+            await AdminPasswordDefiner.DefineAsync(context),
+            context.TenantId,
+            context["AdminUserId"] as Guid?
+        );
+    }
+}
+```
+
+The two `Definer` services let the templates supply different admin emails/passwords per environment — for example the AbpStudio tenant-creation flow injects a per-tenant admin email through `DataSeedContext`.
+
+The default `IdentityDataSeeder` ensures an `admin` static role exists and creates an `admin` user wired to it. The result is reported through `IdentityDataSeedResult` so the caller can react when a *new* admin was actually created (e.g. show the auto-generated password in the AbpStudio UI).
+
+## Object mapping — `AbpIdentityApplicationMappers`
+
+The application layer registers a Mapperly profile that maps the entities to their DTOs and back:
+
+| From | To |
+| --- | --- |
+| `IdentityUser` | `IdentityUserDto` |
+| `IdentityRole` | `IdentityRoleDto` |
+| `IdentityClaimType` | (Claim type DTOs in the Account module) |
+| `OrganizationUnit` | (OU DTOs in the Account module) |
+
+Mapperly is registered through `context.Services.AddMapperlyObjectMapper<AbpIdentityApplicationModule>()` which is preferable to AutoMapper for the perf-sensitive list endpoints. Object-extension properties added via `ObjectExtensionManager` are mapped automatically thanks to `ExtensibleEntityDto.MapExtraPropertiesTo`.
+
+## Putting it together
+
+```csharp
+// Get a paged list of users matching a filter
+[Authorize(IdentityPermissions.Users.Default)]
+public class ImpersonationAppService : ApplicationService
+{
+    private readonly IIdentityUserAppService _userAppService;
+    public ImpersonationAppService(IIdentityUserAppService userAppService)
+        => _userAppService = userAppService;
+
+    public Task<PagedResultDto<IdentityUserDto>> SearchAsync(string filter)
+        => _userAppService.GetListAsync(new GetIdentityUsersInput
+        {
+            Filter = filter,
+            MaxResultCount = 20,
+            Sorting = "userName"
+        });
+}
+```
+
+In a microservice deployment, the client-side `IIdentityUserAppService` resolution returns `IdentityUserClientProxy` (from [`Volo.Abp.Identity.HttpApi.Client`](./identity-http-api-client.mdx)) — the call goes over HTTP to the identity microservice while the consumer code remains identical.
+
+Continue to [Application Contracts](./identity-application-contracts.mdx) for the DTO and interface definitions, or jump to [HTTP API](./identity-http-api.mdx) to see the REST surface.

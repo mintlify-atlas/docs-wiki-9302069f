@@ -1,0 +1,609 @@
+---
+title: "Volo.Abp.Ddd.Application.Contracts"
+sidebarTitle: "App Contracts"
+description: "DTO base classes (EntityDto, PagedResultDto, ExtensibleEntityDto) and application service contracts (IApplicationService, ICrudAppService, IReadOnlyAppService) that define the wire shape between client and server."
+---
+
+## Purpose
+
+`Volo.Abp.Ddd.Application.Contracts` is the **wire format package** of the DDD stack. It contains
+two complementary groups of types:
+
+- **DTOs** — base classes (`EntityDto`, `AuditedEntityDto`, `FullAuditedEntityDto`,
+  `ExtensibleEntityDto`, `PagedResultDto<T>`, `ListResultDto<T>`, `PagedAndSortedResultRequestDto`,
+  …) and interfaces (`IListResult<T>`, `IPagedResult<T>`, `IPagedResultRequest`,
+  `IPagedAndSortedResultRequest`, `IHasTotalCount`).
+- **Application service contracts** — `IApplicationService`, `ICreateAppService`,
+  `IUpdateAppService`, `IDeleteAppService`, `IReadOnlyAppService`, `ICrudAppService` and their
+  output/input-typed overloads.
+
+Because clients (Blazor WebAssembly, MAUI, JavaScript proxies generated from
+`AbpServiceConvention`) only reference *contracts*, this package is intentionally lightweight:
+it has no EF Core / repository dependencies and depends on `AbpAuditingContractsModule`,
+`AbpDataModule`, and `AbpLocalizationModule` only.
+
+```csharp Volo/Abp/Application/AbpDddApplicationContractsModule.cs
+[DependsOn(
+    typeof(AbpLocalizationModule),
+    typeof(AbpAuditingContractsModule),
+    typeof(AbpDataModule)
+    )]
+public class AbpDddApplicationContractsModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.AddEmbedded<AbpDddApplicationContractsModule>();
+        });
+
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Resources
+                .Add<AbpDddApplicationContractsResource>("en")
+                .AddVirtualJson("/Volo/Abp/Application/Localization/Resources/AbpDdd");
+        });
+    }
+}
+```
+
+The embedded virtual files ship the **AbpDddApplicationContracts** localization resource, which
+holds validation messages used by `LimitedResultRequestDto.Validate` (see below).
+
+## DTO building blocks
+
+### `IEntityDto<TKey>` / `EntityDto<TKey>`
+
+```csharp Volo/Abp/Application/Dtos/IEntityDto.cs
+public interface IEntityDto
+{
+}
+
+public interface IEntityDto<TKey> : IEntityDto, IKeyedObject
+{
+    TKey Id { get; set; }
+}
+```
+
+```csharp Volo/Abp/Application/Dtos/EntityDto.cs
+[Serializable]
+public abstract class EntityDto : IEntityDto
+{
+    public override string ToString() => $"[DTO: {GetType().Name}]";
+}
+
+[Serializable]
+public abstract class EntityDto<TKey> : EntityDto, IEntityDto<TKey>
+{
+    public TKey Id { get; set; } = default!;
+
+    public override string ToString() => $"[DTO: {GetType().Name}] Id = {Id}";
+
+    public virtual string? GetObjectKey() => Id?.ToString();
+}
+```
+
+`EntityDto` is the simplest base for response DTOs that mirror an `Entity` / `AggregateRoot`. It
+keeps the wire shape minimal — only the primary key — and provides a useful `ToString` for logs.
+
+<Info>
+The source carries a `//TODO: Consider to delete this class` comment on the keyless
+`EntityDto`. The typed `EntityDto<TKey>` is the form you should derive from in new code.
+</Info>
+
+### Audit-aware DTOs
+
+The audit-DTO hierarchy mirrors the
+[entity audit hierarchy](/framework/ddd/domain-layer#auditing-hierarchy) one-for-one so that
+`IObjectMapper` can map between them with no extra configuration.
+
+```mermaid
+flowchart BT
+    Entity[EntityDto&lt;TPrimaryKey&gt;]
+    Creation[CreationAuditedEntityDto&lt;TPrimaryKey&gt;<br/>CreationTime, CreatorId]
+    Audited[AuditedEntityDto&lt;TPrimaryKey&gt;<br/>+ LastModificationTime, LastModifierId]
+    Full[FullAuditedEntityDto&lt;TPrimaryKey&gt;<br/>+ IsDeleted, DeleterId, DeletionTime]
+
+    Entity --> Creation
+    Creation --> Audited
+    Audited --> Full
+```
+
+```csharp Volo/Abp/Application/Dtos/CreationAuditedEntityDto.cs
+public abstract class CreationAuditedEntityDto<TPrimaryKey> : EntityDto<TPrimaryKey>, ICreationAuditedObject
+{
+    public DateTime CreationTime { get; set; }
+    public Guid?    CreatorId    { get; set; }
+}
+```
+
+```csharp Volo/Abp/Application/Dtos/AuditedEntityDto.cs
+public abstract class AuditedEntityDto<TPrimaryKey> : CreationAuditedEntityDto<TPrimaryKey>, IAuditedObject
+{
+    public DateTime? LastModificationTime { get; set; }
+    public Guid?     LastModifierId       { get; set; }
+}
+```
+
+```csharp Volo/Abp/Application/Dtos/FullAuditedEntityDto.cs
+public abstract class FullAuditedEntityDto<TPrimaryKey> : AuditedEntityDto<TPrimaryKey>, IFullAuditedObject
+{
+    public bool      IsDeleted    { get; set; }
+    public Guid?     DeleterId    { get; set; }
+    public DateTime? DeletionTime { get; set; }
+}
+```
+
+`*WithUserDto<TUserDto>` variants add navigation-DTO properties (`Creator`, `LastModifier`,
+`Deleter`) — handy when the response should embed user details rather than a bare
+`CreatorId`/`LastModifierId` GUID:
+
+```csharp Volo/Abp/Application/Dtos/AuditedEntityWithUserDto.cs
+public abstract class AuditedEntityWithUserDto<TPrimaryKey, TUserDto>
+    : AuditedEntityDto<TPrimaryKey>, IAuditedObject<TUserDto>
+{
+    public TUserDto? Creator      { get; set; }
+    public TUserDto? LastModifier { get; set; }
+}
+```
+
+### Extensible DTOs
+
+When the corresponding entity carries extra properties (because it inherits from `AggregateRoot`
+and exposes `IHasExtraProperties`), the DTO should derive from the **`Extensible*`** family so
+the same dictionary travels over the wire.
+
+```csharp Volo/Abp/Application/Dtos/ExtensibleEntityDto.cs
+[Serializable]
+public abstract class ExtensibleEntityDto<TKey> : ExtensibleObject, IEntityDto<TKey>
+{
+    public TKey Id { get; set; } = default!;
+
+    protected ExtensibleEntityDto() : this(true) { }
+    protected ExtensibleEntityDto(bool setDefaultsForExtraProperties)
+        : base(setDefaultsForExtraProperties) { }
+
+    public override string ToString() => $"[DTO: {GetType().Name}] Id = {Id}";
+    public virtual string? GetObjectKey() => Id?.ToString();
+}
+```
+
+The same audit ladder is reproduced for extensible DTOs:
+
+```csharp Volo/Abp/Application/Dtos/ExtensibleFullAuditedEntityDto.cs
+public abstract class ExtensibleFullAuditedEntityDto<TPrimaryKey>
+    : ExtensibleAuditedEntityDto<TPrimaryKey>, IFullAuditedObject
+{
+    public bool      IsDeleted    { get; set; }
+    public Guid?     DeleterId    { get; set; }
+    public DateTime? DeletionTime { get; set; }
+
+    protected ExtensibleFullAuditedEntityDto() : this(true) { }
+    protected ExtensibleFullAuditedEntityDto(bool setDefaultsForExtraProperties)
+        : base(setDefaultsForExtraProperties) { }
+}
+```
+
+Every constructor exposes `setDefaultsForExtraProperties` as a knob — when `true`, the
+`ObjectExtensionManager`'s registered defaults are copied into `ExtraProperties` at construction
+time (described in detail on [Object Extending](/framework/ddd/object-extending)).
+
+### Pick-list table
+
+| DTO base | Use when |
+| --- | --- |
+| `EntityDto<TKey>` | Lightweight response/list DTO with only the primary key surfaced. |
+| `CreationAuditedEntityDto<TKey>` | The entity is `CreationAuditedEntity<TKey>` and the client needs `CreationTime`/`CreatorId`. |
+| `AuditedEntityDto<TKey>` | Mirrors `AuditedEntity<TKey>`. |
+| `FullAuditedEntityDto<TKey>` | Mirrors `FullAuditedEntity<TKey>` (includes soft-delete flags). |
+| `ExtensibleEntityDto<TKey>` | The entity uses `ObjectExtensionManager` to add extra properties dynamically. |
+| `ExtensibleFullAuditedEntityDto<TKey>` | Full audit + extra properties — the default for most "edit screen" DTOs in modular ABP apps. |
+| `*WithUserDto<TUserDto>` | The response should embed user objects rather than user IDs. |
+
+## Lists, paging, and sorting
+
+### Result-side interfaces
+
+```csharp Volo/Abp/Application/Dtos/IListResult.cs
+public interface IListResult<T>
+{
+    IReadOnlyList<T> Items { get; set; }
+}
+```
+
+```csharp Volo/Abp/Application/Dtos/IHasTotalCount.cs
+public interface IHasTotalCount
+{
+    long TotalCount { get; set; }
+}
+```
+
+```csharp Volo/Abp/Application/Dtos/IPagedResult.cs
+public interface IPagedResult<T> : IListResult<T>, IHasTotalCount
+{
+}
+```
+
+### `ListResultDto<T>` and `PagedResultDto<T>`
+
+```csharp Volo/Abp/Application/Dtos/ListResultDto.cs
+[Serializable]
+public class ListResultDto<T> : IListResult<T>
+{
+    public IReadOnlyList<T> Items
+    {
+        get { return _items ?? (_items = new List<T>()); }
+        set { _items = value; }
+    }
+    private IReadOnlyList<T>? _items;
+
+    public ListResultDto() { }
+    public ListResultDto(IReadOnlyList<T> items) { Items = items; }
+}
+```
+
+```csharp Volo/Abp/Application/Dtos/PagedResultDto.cs
+[Serializable]
+public class PagedResultDto<T> : ListResultDto<T>, IPagedResult<T>
+{
+    public long TotalCount { get; set; }
+
+    public PagedResultDto() { }
+    public PagedResultDto(long totalCount, IReadOnlyList<T> items) : base(items)
+        => TotalCount = totalCount;
+}
+```
+
+`ExtensibleListResultDto<T>` and `ExtensiblePagedResultDto<T>` are identical except they extend
+`ExtensibleObject`, so the *envelope* itself can carry extra properties (e.g. paging metadata
+added by a customization module).
+
+### Request-side interfaces
+
+```csharp Volo/Abp/Application/Dtos/ILimitedResultRequest.cs
+public interface ILimitedResultRequest
+{
+    int MaxResultCount { get; set; }
+}
+
+// Volo/Abp/Application/Dtos/IPagedResultRequest.cs
+public interface IPagedResultRequest : ILimitedResultRequest
+{
+    int SkipCount { get; set; }
+}
+
+// Volo/Abp/Application/Dtos/ISortedResultRequest.cs
+public interface ISortedResultRequest
+{
+    string? Sorting { get; set; }
+}
+
+// Volo/Abp/Application/Dtos/IPagedAndSortedResultRequest.cs
+public interface IPagedAndSortedResultRequest : IPagedResultRequest, ISortedResultRequest
+{
+}
+```
+
+The `Sorting` string uses Dynamic LINQ syntax — `"Name"`, `"Name DESC"`,
+`"Name ASC, Age DESC"`.
+
+### `LimitedResultRequestDto` and validation
+
+```csharp Volo/Abp/Application/Dtos/LimitedResultRequestDto.cs
+[Serializable]
+public class LimitedResultRequestDto : ILimitedResultRequest, IValidatableObject
+{
+    public static int DefaultMaxResultCount { get; set; } = 10;
+    public static int MaxMaxResultCount     { get; set; } = 1000;
+
+    [Range(1, int.MaxValue)]
+    public virtual int MaxResultCount { get; set; } = DefaultMaxResultCount;
+
+    public virtual IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+    {
+        if (MaxResultCount > MaxMaxResultCount)
+        {
+            var localizer = validationContext
+                .GetRequiredService<IStringLocalizer<AbpDddApplicationContractsResource>>();
+
+            yield return new ValidationResult(
+                localizer[
+                    "MaxResultCountExceededExceptionMessage",
+                    nameof(MaxResultCount),
+                    MaxMaxResultCount,
+                    typeof(LimitedResultRequestDto).FullName!,
+                    nameof(MaxMaxResultCount)
+                ],
+                new[] { nameof(MaxResultCount) });
+        }
+    }
+}
+```
+
+Two static knobs control the policy globally:
+
+| Static property | Default | Effect |
+| --- | --- | --- |
+| `LimitedResultRequestDto.DefaultMaxResultCount` | `10` | Page size when the client omits `MaxResultCount`. |
+| `LimitedResultRequestDto.MaxMaxResultCount` | `1000` | Hard upper bound — requests above it fail validation with the localized `MaxResultCountExceededExceptionMessage`. |
+
+You can override them in your `Module.ConfigureServicesAsync` to widen or narrow the bounds for
+the whole application.
+
+### `PagedResultRequestDto` and `PagedAndSortedResultRequestDto`
+
+```csharp Volo/Abp/Application/Dtos/PagedResultRequestDto.cs
+[Serializable]
+public class PagedResultRequestDto : LimitedResultRequestDto, IPagedResultRequest
+{
+    [Range(0, int.MaxValue)]
+    public virtual int SkipCount { get; set; }
+}
+```
+
+```csharp Volo/Abp/Application/Dtos/PagedAndSortedResultRequestDto.cs
+[Serializable]
+public class PagedAndSortedResultRequestDto : PagedResultRequestDto, IPagedAndSortedResultRequest
+{
+    public virtual string? Sorting { get; set; }
+}
+```
+
+`PagedAndSortedResultRequestDto` is the **default** request DTO for `ICrudAppService<TEntityDto, TKey>`
+when you don't specify a custom one — see [Application Services](/framework/ddd/application-services).
+
+### Putting it together
+
+```mermaid
+classDiagram
+    direction LR
+    class ILimitedResultRequest {
+        +int MaxResultCount
+    }
+    class IPagedResultRequest {
+        +int SkipCount
+    }
+    class ISortedResultRequest {
+        +string? Sorting
+    }
+    class IPagedAndSortedResultRequest
+    ILimitedResultRequest <|-- IPagedResultRequest
+    IPagedResultRequest <|-- IPagedAndSortedResultRequest
+    ISortedResultRequest <|-- IPagedAndSortedResultRequest
+
+    class LimitedResultRequestDto
+    class PagedResultRequestDto
+    class PagedAndSortedResultRequestDto
+    ILimitedResultRequest <|.. LimitedResultRequestDto
+    LimitedResultRequestDto <|-- PagedResultRequestDto
+    PagedResultRequestDto <|-- PagedAndSortedResultRequestDto
+    IPagedAndSortedResultRequest <|.. PagedAndSortedResultRequestDto
+```
+
+## Application service contracts
+
+### `IApplicationService`
+
+```csharp Volo/Abp/Application/Services/IApplicationService.cs
+public interface IApplicationService : IRemoteService
+{
+}
+```
+
+A marker, but a load-bearing one: the conventional registrar uses it to register implementations
+as transient services, and the dynamic HTTP-API and JavaScript proxy generators discover
+endpoints by scanning the assembly for types implementing this interface.
+
+### Single-operation contracts
+
+```csharp Volo/Abp/Application/Services/ICreateAppService.cs
+public interface ICreateAppService<TEntityDto>
+    : ICreateAppService<TEntityDto, TEntityDto>
+{
+}
+
+public interface ICreateAppService<TGetOutputDto, in TCreateInput>
+    : IApplicationService
+{
+    Task<TGetOutputDto> CreateAsync(TCreateInput input);
+}
+```
+
+```csharp Volo/Abp/Application/Services/IUpdateAppService.cs
+public interface IUpdateAppService<TEntityDto, in TKey>
+    : IUpdateAppService<TEntityDto, TKey, TEntityDto>
+{
+}
+
+public interface IUpdateAppService<TGetOutputDto, in TKey, in TUpdateInput>
+    : IApplicationService
+{
+    Task<TGetOutputDto> UpdateAsync(TKey id, TUpdateInput input);
+}
+```
+
+```csharp Volo/Abp/Application/Services/IDeleteAppService.cs
+public interface IDeleteAppService<in TKey> : IApplicationService
+{
+    Task DeleteAsync(TKey id);
+}
+```
+
+```csharp Volo/Abp/Application/Services/ICreateUpdateAppService.cs
+public interface ICreateUpdateAppService<TGetOutputDto, in TKey, in TCreateUpdateInput, in TUpdateInput>
+    : ICreateAppService<TGetOutputDto, TCreateUpdateInput>,
+      IUpdateAppService<TGetOutputDto, TKey, TUpdateInput>
+{
+}
+```
+
+The pattern is: a leaf interface for each operation (`ICreateAppService`, `IUpdateAppService`,
+`IDeleteAppService`), each with a "same DTO for input + output" convenience overload, plus a
+combined `ICreateUpdateAppService` that lets you share a single DTO between create and update
+inputs.
+
+### `IReadOnlyAppService`
+
+```csharp Volo/Abp/Application/Services/IReadOnlyAppService.cs
+public interface IReadOnlyAppService<TEntityDto, in TKey>
+    : IReadOnlyAppService<TEntityDto, TEntityDto, TKey, PagedAndSortedResultRequestDto>
+{
+}
+
+public interface IReadOnlyAppService<TEntityDto, in TKey, in TGetListInput>
+    : IReadOnlyAppService<TEntityDto, TEntityDto, TKey, TGetListInput>
+{
+}
+
+public interface IReadOnlyAppService<TGetOutputDto, TGetListOutputDto, in TKey, in TGetListInput>
+    : IApplicationService
+{
+    Task<TGetOutputDto> GetAsync(TKey id);
+    Task<PagedResultDto<TGetListOutputDto>> GetListAsync(TGetListInput input);
+}
+```
+
+| Type parameter | Role |
+| --- | --- |
+| `TGetOutputDto` | The DTO returned by `GetAsync(TKey id)`. |
+| `TGetListOutputDto` | The DTO type for each *item* in `GetListAsync`. |
+| `TKey` | Primary key type of the entity. |
+| `TGetListInput` | The request DTO; default is `PagedAndSortedResultRequestDto`. |
+
+The "same DTO for the get-by-id and list endpoints" convenience overload short-circuits the
+common case where the list and detail screen consume identical DTOs.
+
+### `ICrudAppService`
+
+```csharp Volo/Abp/Application/Services/ICrudAppService.cs
+public interface ICrudAppService<TEntityDto, in TKey>
+    : ICrudAppService<TEntityDto, TKey, PagedAndSortedResultRequestDto>
+{
+}
+
+public interface ICrudAppService<TEntityDto, in TKey, in TGetListInput>
+    : ICrudAppService<TEntityDto, TKey, TGetListInput, TEntityDto>
+{
+}
+
+public interface ICrudAppService<TEntityDto, in TKey, in TGetListInput, in TCreateInput>
+    : ICrudAppService<TEntityDto, TKey, TGetListInput, TCreateInput, TCreateInput>
+{
+}
+
+public interface ICrudAppService<TEntityDto, in TKey, in TGetListInput, in TCreateInput, in TUpdateInput>
+    : ICrudAppService<TEntityDto, TEntityDto, TKey, TGetListInput, TCreateInput, TUpdateInput>
+{
+}
+
+public interface ICrudAppService<TGetOutputDto, TGetListOutputDto, in TKey, in TGetListInput, in TCreateInput, in TUpdateInput>
+    : IReadOnlyAppService<TGetOutputDto, TGetListOutputDto, TKey, TGetListInput>,
+      ICreateUpdateAppService<TGetOutputDto, TKey, TCreateInput, TUpdateInput>,
+      IDeleteAppService<TKey>
+{
+}
+```
+
+This is the **most flexible contract in the framework** — every parameter can be specialized, but
+sensible defaults collapse upward through the cascading overloads.
+
+```mermaid
+classDiagram
+    class IApplicationService
+    class IReadOnlyAppService~TGet, TList, TKey, TInput~ {
+        +GetAsync(id)
+        +GetListAsync(input)
+    }
+    class ICreateAppService~TOut, TCreate~ {
+        +CreateAsync(input)
+    }
+    class IUpdateAppService~TOut, TKey, TUpdate~ {
+        +UpdateAsync(id, input)
+    }
+    class IDeleteAppService~TKey~ {
+        +DeleteAsync(id)
+    }
+    class ICreateUpdateAppService~TOut, TKey, TCreate, TUpdate~
+    class ICrudAppService~TOut, TList, TKey, TInput, TCreate, TUpdate~
+
+    IApplicationService <|-- IReadOnlyAppService~TGet, TList, TKey, TInput~
+    IApplicationService <|-- ICreateAppService~TOut, TCreate~
+    IApplicationService <|-- IUpdateAppService~TOut, TKey, TUpdate~
+    IApplicationService <|-- IDeleteAppService~TKey~
+    ICreateAppService~TOut, TCreate~ <|-- ICreateUpdateAppService~TOut, TKey, TCreate, TUpdate~
+    IUpdateAppService~TOut, TKey, TUpdate~ <|-- ICreateUpdateAppService~TOut, TKey, TCreate, TUpdate~
+    IReadOnlyAppService~TGet, TList, TKey, TInput~ <|-- ICrudAppService~TOut, TList, TKey, TInput, TCreate, TUpdate~
+    ICreateUpdateAppService~TOut, TKey, TCreate, TUpdate~ <|-- ICrudAppService~TOut, TList, TKey, TInput, TCreate, TUpdate~
+    IDeleteAppService~TKey~ <|-- ICrudAppService~TOut, TList, TKey, TInput, TCreate, TUpdate~
+```
+
+### Typical contract declarations
+
+The cascading overloads collapse to a short interface in real code:
+
+```csharp
+// Same DTO for Get / List / Create / Update, default paging request.
+public interface IProductAppService : ICrudAppService<ProductDto, Guid>
+{
+}
+
+// Distinct list/detail DTOs, custom input.
+public interface IOrderAppService :
+    ICrudAppService<OrderDto, OrderListDto, Guid, GetOrderListInput, CreateOrderDto, UpdateOrderDto>
+{
+}
+
+// Pure query service.
+public interface ICatalogReportAppService :
+    IReadOnlyAppService<CatalogReportDto, Guid, GetReportInput>
+{
+}
+```
+
+## Localization
+
+`AbpDddApplicationContractsResource` is the localization resource consumed by the
+`LimitedResultRequestDto.Validate` method. Translations live under
+`Volo/Abp/Application/Localization/Resources/AbpDdd/` (en.json, ar.json, cs.json, de.json, …) and
+are mounted into the virtual file system by the module.
+
+```csharp Volo/Abp/Application/Localization/Resources/AbpDdd/AbpDddApplicationContractsResource.cs
+[LocalizationResourceName("AbpDddApplicationContracts")]
+public class AbpDddApplicationContractsResource
+{
+}
+```
+
+## Where contracts live in your solution
+
+In an ABP solution template, the `MyProject.Application.Contracts` project depends on this
+framework package and **only** contains:
+
+- DTO types your endpoints accept and return
+- `I*AppService` interfaces
+- Permission constants and the permission definition provider
+- Localization resource pointers
+
+The implementation (`MyProject.Application`) is a separate project that consumes these contracts
+and implements them on top of [`ApplicationService`](/framework/ddd/application-services). The
+strict separation is what allows Blazor WebAssembly / MAUI clients to share types with the server
+without dragging EF Core into the browser.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="App Services" icon="layer-group" href="/framework/ddd/application-services">
+    The concrete `ApplicationService`, `CrudAppService`, `ReadOnlyAppService` base classes that
+    implement the contracts described here.
+  </Card>
+  <Card title="Domain Layer" icon="cube" href="/framework/ddd/domain-layer">
+    Auditing interfaces (`ICreationAuditedObject`, `IAuditedObject`, `IFullAuditedObject`) used
+    on both DTOs and entities.
+  </Card>
+  <Card title="Object Extending" icon="puzzle-piece" href="/framework/ddd/object-extending">
+    How `ExtensibleEntityDto` participates in dynamic property registration.
+  </Card>
+  <Card title="Dynamic HTTP API" icon="bolt" href="/flows/dynamic-http-api-and-client-proxies">
+    How `IApplicationService` implementations are turned into HTTP endpoints automatically.
+  </Card>
+</CardGroup>

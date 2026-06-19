@@ -1,0 +1,286 @@
+---
+title: "abp update — UpdateCommand"
+sidebarTitle: "update"
+description: "How `abp update` walks .sln / .slnx / .csproj files and upgrades Volo.* NuGet and ABP-related NPM packages, using VoloNugetPackagesVersionUpdater and NpmPackagesUpdater."
+---
+
+## What it does
+
+`abp update` is the entry point for the bulk-version-bump scenario: open a solution that
+already references ABP and pull every Volo / ABP package — both NuGet and NPM — up to the
+latest release (or any specific version you pass via `--version`). It is the third-most-used
+CLI verb after `new` and `suite` and is the canonical way to roll a generated solution forward
+between minor releases.
+
+The command is implemented by
+[`Volo.Abp.Cli.Commands.UpdateCommand`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/Commands/UpdateCommand.cs)
+in `framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/Commands/UpdateCommand.cs`. It is registered
+as `ITransientDependency` and resolved by `CommandSelector` whenever the first argument is
+`update`.
+
+| Aspect | Value |
+| --- | --- |
+| Command name | `update` |
+| Class | `Volo.Abp.Cli.Commands.UpdateCommand` |
+| Lifetime | Transient |
+| Telemetry activity | `ActivityNameConsts.AbpCliCommandsUpdate` |
+| Key collaborators | `VoloNugetPackagesVersionUpdater`, `NpmPackagesUpdater` |
+
+## Constructor and dependencies
+
+```csharp Volo/Abp/Cli/Commands/UpdateCommand.cs
+public class UpdateCommand : IConsoleCommand, ITransientDependency
+{
+    public const string Name = "update";
+
+    public ILogger<UpdateCommand> Logger { get; set; }
+
+    private readonly VoloNugetPackagesVersionUpdater _nugetPackagesVersionUpdater;
+    private readonly NpmPackagesUpdater _npmPackagesUpdater;
+    private readonly ITelemetryService _telemetryService;
+
+    public UpdateCommand(VoloNugetPackagesVersionUpdater nugetPackagesVersionUpdater,
+        NpmPackagesUpdater npmPackagesUpdater, ITelemetryService telemetryService)
+    {
+        _nugetPackagesVersionUpdater = nugetPackagesVersionUpdater;
+        _npmPackagesUpdater = npmPackagesUpdater;
+        _telemetryService = telemetryService;
+        Logger = NullLogger<UpdateCommand>.Instance;
+    }
+}
+```
+
+Three pieces:
+
+- **`VoloNugetPackagesVersionUpdater`** — walks `.sln` / `.slnx` / `.csproj` files, parses
+  `PackageReference` items, calls `NugetService` to resolve the latest matching version, and
+  rewrites the project XML.
+- **`NpmPackagesUpdater`** — runs `npm/yarn` updates against every `package.json` and
+  `yarn.lock` under the working directory, with optional pinned `--leptonx-version`.
+- **`ITelemetryService`** — emits an anonymous "command executed" beacon when telemetry is
+  enabled, keyed off `ActivityNameConsts.AbpCliCommandsUpdate`.
+
+## Execution pipeline
+
+```csharp
+public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+{
+    await using var _ = _telemetryService.TrackActivityAsync(ActivityNameConsts.AbpCliCommandsUpdate);
+    var updateNpm = commandLineArgs.Options.ContainsKey(Options.Packages.Npm);
+    var updateNuget = commandLineArgs.Options.ContainsKey(Options.Packages.NuGet);
+
+    var directory = commandLineArgs.Options.GetOrNull(Options.SolutionPath.Short, Options.SolutionPath.Long)
+                    ?? Directory.GetCurrentDirectory();
+    var version = commandLineArgs.Options.GetOrNull(Options.Version.Short, Options.Version.Long);
+    var leptonXVersion = commandLineArgs.Options.GetOrNull(Options.LeptonXVersion.Short, Options.LeptonXVersion.Long);
+
+    if (updateNuget || !updateNpm)
+    {
+        await UpdateNugetPackages(commandLineArgs, directory, version, leptonXVersion);
+    }
+
+    if (updateNpm || !updateNuget)
+    {
+        await UpdateNpmPackages(directory, version, leptonXVersion);
+    }
+}
+```
+
+The two `if` branches form a small truth-table:
+
+| `--nuget` | `--npm` | Updates NuGet | Updates NPM |
+| --- | --- | --- | --- |
+| absent | absent | ✅ | ✅ |
+| `--nuget` only | absent | ✅ | ❌ |
+| absent | `--npm` only | ❌ | ✅ |
+| `--nuget` | `--npm` | ✅ | ✅ |
+
+If neither switch is passed, both branches fire — the common case for "just update everything".
+
+## NuGet branch: solution discovery
+
+```csharp
+private async Task UpdateNugetPackages(CommandLineArgs commandLineArgs, string directory,
+    string version, string leptonXVersion)
+{
+    var solutions = new List<string>();
+    var givenSolution = commandLineArgs.Options.GetOrNull(Options.SolutionName.Short, Options.SolutionName.Long);
+
+    if (givenSolution.IsNullOrWhiteSpace())
+    {
+        solutions.AddRange(Directory.GetFiles(directory, "*.sln", SearchOption.AllDirectories));
+        solutions.AddRange(Directory.GetFiles(directory, "*.slnx", SearchOption.AllDirectories));
+    }
+    else
+    {
+        solutions.Add(givenSolution);
+    }
+
+    var checkAll = commandLineArgs.Options.ContainsKey(Options.CheckAll.Long);
+
+    if (solutions.Any())
+    {
+        foreach (var solution in solutions)
+        {
+            var solutionName = Path.GetFileName(solution).RemovePostFix(".slnx", ".sln");
+
+            await _nugetPackagesVersionUpdater.UpdateSolutionAsync(
+                solution, checkAll: checkAll, version: version, leptonXVersion: leptonXVersion);
+
+            Logger.LogInformation("Volo packages are updated in {SolutionName} solution", solutionName);
+        }
+        return;
+    }
+
+    var project = Directory.GetFiles(directory, "*.csproj").FirstOrDefault();
+
+    if (project != null)
+    {
+        var projectName = Path.GetFileName(project).RemovePostFix(".csproj");
+        await _nugetPackagesVersionUpdater.UpdateProjectAsync(
+            project, checkAll: checkAll, version: version, leptonXVersion: leptonXVersion);
+        Logger.LogInformation("Volo packages are updated in {ProjectName} project", projectName);
+        return;
+    }
+
+    throw new CliUsageException(
+        "No solution or project found in this directory." +
+        Environment.NewLine + Environment.NewLine + GetUsageInfo()
+    );
+}
+```
+
+Discovery rules, in priority order:
+
+1. `--solution-name <path>` — operate on exactly that solution file.
+2. Recursive `Directory.GetFiles(directory, "*.sln" / "*.slnx", AllDirectories)` — update
+   every solution under the working directory in one shot. This is what makes `abp update`
+   one-shot for monorepos.
+3. Fall back to the single `*.csproj` in the working directory.
+4. Otherwise throw `CliUsageException` with the usage text.
+
+`--check-all` flips `VoloNugetPackagesVersionUpdater` into per-package resolution mode: rather
+than computing a single "latest stable" and applying it to every Volo.* reference, it queries
+`NugetService` for each package id and uses whatever version it actually has. This is slower
+but is what you want when you have a hand-rolled cocktail of package versions.
+
+## NPM branch
+
+```csharp
+private async Task UpdateNpmPackages(string directory, string version, string leptonXVersion)
+{
+    await _npmPackagesUpdater.Update(directory, version: version, leptonXVersion: leptonXVersion);
+}
+```
+
+`NpmPackagesUpdater` (in `Volo.Abp.Cli.Core/Volo/Abp/Cli/ProjectModification`) walks every
+`package.json` under `directory`, finds `@abp/*` and `@volo/*` packages, calls
+`npm view <pkg> versions --json` to resolve the right tag, and rewrites the lockfile via
+`npm install`. The `--leptonx-version` switch lets you pin LeptonX UI separately so you can
+upgrade the framework without bumping the theme (or vice-versa).
+
+## Command-line options
+
+```csharp Volo/Abp/Cli/Commands/UpdateCommand.cs
+public static class Options
+{
+    public static class SolutionPath  { public const string Short = "sp"; public const string Long = "solution-path"; }
+    public static class SolutionName  { public const string Short = "sn"; public const string Long = "solution-name"; }
+    public static class Packages      { public const string Npm = "npm"; public const string NuGet = "nuget"; }
+    public static class CheckAll      { public const string Long = "check-all"; }
+    public static class Version       { public const string Short = "v"; public const string Long = "version"; }
+    public static class LeptonXVersion{ public const string Short = "lv"; public const string Long = "leptonx-version"; }
+}
+```
+
+## Usage examples (from `GetUsageInfo`)
+
+<CodeGroup>
+```bash Update everything
+abp update
+```
+
+```bash Include preview tag
+abp update -p
+```
+
+```bash Target a specific solution
+abp update -sp "D:\projects\" -sn Acme.BookStore
+```
+
+```bash Pin to a version
+abp update -v 8.3.0
+```
+
+```bash Only NuGet (skip NPM)
+abp update --nuget
+```
+
+```bash Only NPM (skip NuGet)
+abp update --npm
+```
+
+```bash Check each package independently
+abp update --check-all
+```
+</CodeGroup>
+
+## How `VoloNugetPackagesVersionUpdater` walks projects
+
+The helper class lives in `framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/ProjectModification/`.
+Its job, summarized:
+
+```mermaid
+flowchart TB
+    A["UpdateSolutionAsync(slnPath)"] --> B["Parse .sln / .slnx → csproj list"]
+    B --> C["foreach csproj"]
+    C --> D["Load XML, find every PackageReference"]
+    D --> E{"Include starts with<br/>Volo. / @abp."}
+    E -- No --> C
+    E -- Yes --> F["NugetService.GetLatestVersionOrNullAsync"]
+    F --> G["Rewrite Version attribute"]
+    G --> C
+    C --> H["Save csproj"]
+```
+
+`NugetService` reads the configured ABP NuGet feed URL from `nuget.config` /
+`AbpNuGetIndexUrlService` so that commercial packages on `nuget.abp.io` resolve correctly
+when the user is logged in via `abp login`.
+
+## Telemetry
+
+Every invocation is wrapped in:
+
+```csharp
+await using var _ = _telemetryService.TrackActivityAsync(ActivityNameConsts.AbpCliCommandsUpdate);
+```
+
+`TrackActivityAsync` returns an `IAsyncDisposable` that records start time, captures the
+exit code on dispose, and POSTs an anonymous event to the ABP telemetry endpoint **only if
+the user has not opted out** via `abp cli set-telemetry off`.
+
+## Failure modes
+
+<AccordionGroup>
+<Accordion title="No solution or project found">
+Thrown when neither `.sln`/`.slnx` files exist recursively nor a `.csproj` exists in the working
+directory. Re-run inside the solution root or pass `-sp <path>`.
+</Accordion>
+
+<Accordion title="Authentication failure on nuget.abp.io">
+`VoloNugetPackagesVersionUpdater` will surface a 401/403 from NuGet. Run `abp login <user>`
+first — see the [login command](/tooling/cli/login-suite-studio).
+</Accordion>
+
+<Accordion title="LeptonX version mismatch">
+LeptonX is shipped on its own cadence. Use `-lv <version>` to pin it explicitly. The two
+version axes do not interact.
+</Accordion>
+</AccordionGroup>
+
+## Related commands
+
+- [`abp switch-to-stable` / `switch-to-preview` / `switch-to-nightly`](/tooling/cli/switch-channel) — switch the
+  release channel without rewriting package versions individually.
+- [`abp install-libs`](/framework/cli) — restore client-side libs after an update.
+- [`abp clear-download-cache`](/tooling/cli/source-and-cache) — invalidate the local template cache.

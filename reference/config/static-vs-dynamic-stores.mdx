@@ -1,0 +1,325 @@
+---
+title: "Static vs dynamic definition stores"
+sidebarTitle: "Static vs Dyn"
+description: "How ABP layers IStaticXxxDefinitionStore (compile-time) and IDynamicXxxDefinitionStore (DB-backed) for permissions, settings, and features — and how the static-saver synchroniser keeps them in sync."
+---
+
+ABP recognises three things that must be **defined once, queried by many**: permissions, settings, and features. For each one there are two stores:
+
+| Concern | `IStaticXxxDefinitionStore` | `IDynamicXxxDefinitionStore` |
+| --- | --- | --- |
+| Permissions | `Volo.Abp.Authorization.Permissions.IStaticPermissionDefinitionStore` | `Volo.Abp.Authorization.Permissions.IDynamicPermissionDefinitionStore` |
+| Settings | `Volo.Abp.Settings.IStaticSettingDefinitionStore` | `Volo.Abp.Settings.IDynamicSettingDefinitionStore` |
+| Features | `Volo.Abp.Features.IStaticFeatureDefinitionStore` | `Volo.Abp.Features.IDynamicFeatureDefinitionStore` |
+
+The pair coexist by design: the static store is **the source of truth**, and the dynamic store is a queryable mirror that admins can reach from the host UI without recompiling.
+
+## The pattern
+
+```mermaid
+flowchart LR
+  A["Code: XxxDefinitionProvider"] --> B["IStaticXxxDefinitionStore"]
+  B --> C["StaticXxxSaver<br/>(periodic / startup)"]
+  C --> D["Xxx Records table (DB)"]
+  D --> E["IDynamicXxxDefinitionStore"]
+  B --> F["XxxDefinitionManager"]
+  E --> F
+  F --> G["Authz / Feature / Setting<br/>runtime queries"]
+```
+
+- `Static…Store` reads from `IXxxDefinitionProvider` classes that are part of the application's modules. Loaded once per process and cached.
+- `Static…Saver` (transient, runs at app start under a distributed lock) **writes** the static definitions into a DB table managed by the corresponding management module (`Volo.Abp.PermissionManagement`, `Volo.Abp.SettingManagement`, `Volo.Abp.FeatureManagement`).
+- `Dynamic…Store` reads from that DB table.
+- `XxxDefinitionManager` (the public-facing component) merges both: it asks the static store first, then the dynamic store, with the dynamic side acting as the "live" override surface for admins.
+
+## Permission definition stores
+
+### Static side
+
+```csharp framework/src/Volo.Abp.Authorization/Volo/Abp/Authorization/Permissions/IStaticPermissionDefinitionStore.cs
+public interface IStaticPermissionDefinitionStore
+{
+    Task<PermissionDefinition?> GetOrNullAsync(string name);
+
+    Task<IReadOnlyList<PermissionDefinition>> GetPermissionsAsync();
+
+    Task<PermissionDefinition?> GetResourcePermissionOrNullAsync(string resourceName, string name);
+
+    Task<IReadOnlyList<PermissionDefinition>> GetResourcePermissionsAsync();
+
+    Task<IReadOnlyList<PermissionGroupDefinition>> GetGroupsAsync();
+}
+```
+
+The default implementation registers `PermissionDefinitionProvider` types via `AbpPermissionOptions.DefinitionProviders`:
+
+```csharp framework/src/Volo.Abp.Authorization/.../StaticPermissionDefinitionStore.cs (excerpt)
+public class StaticPermissionDefinitionStore : IStaticPermissionDefinitionStore, ISingletonDependency
+{
+    protected AbpPermissionOptions Options { get; }
+
+    protected virtual async Task<(Dictionary<string, PermissionGroupDefinition>, List<PermissionDefinition>)>
+        CreatePermissionGroupDefinitionsAsync()
+    {
+        using var scope = ServiceProvider.CreateScope();
+        var context   = new PermissionDefinitionContext(scope.ServiceProvider);
+
+        var providers = Options.DefinitionProviders
+            .Select(p => (scope.ServiceProvider.GetRequiredService(p) as IPermissionDefinitionProvider)!)
+            .ToList();
+
+        foreach (var provider in providers)
+        {
+            provider.PreDefine(context);
+        }
+        foreach (var provider in providers)
+        {
+            provider.Define(context);
+        }
+        // …
+    }
+}
+```
+
+A typical provider:
+
+```csharp
+public class MyPermissionDefinitionProvider : PermissionDefinitionProvider
+{
+    public override void Define(IPermissionDefinitionContext context)
+    {
+        var group = context.AddGroup(MyPermissions.GroupName, L("Permission:Acme"));
+        var orders = group.AddPermission(MyPermissions.Orders.Default, L("Permission:Orders"));
+        orders.AddChild(MyPermissions.Orders.Create, L("Permission:Orders.Create"));
+        orders.AddChild(MyPermissions.Orders.Edit,   L("Permission:Orders.Edit"));
+    }
+}
+```
+
+### Dynamic side
+
+```csharp framework/src/Volo.Abp.Authorization/.../IDynamicPermissionDefinitionStore.cs
+public interface IDynamicPermissionDefinitionStore
+{
+    Task<PermissionDefinition?> GetOrNullAsync(string name);
+    Task<IReadOnlyList<PermissionDefinition>> GetPermissionsAsync();
+    Task<PermissionDefinition?> GetResourcePermissionOrNullAsync(string resourceName, string name);
+    Task<IReadOnlyList<PermissionDefinition>> GetResourcePermissionsAsync();
+    Task<IReadOnlyList<PermissionGroupDefinition>> GetGroupsAsync();
+}
+```
+
+When the **Permission Management module** is installed, it provides `DynamicPermissionDefinitionStore` (reads `PermissionDefinitionRecord` + `PermissionGroupDefinitionRecord` rows). When it isn't, the framework defaults to `NullDynamicPermissionDefinitionStore` (returns empty / null).
+
+```csharp framework/src/Volo.Abp.Authorization/.../NullDynamicPermissionDefinitionStore.cs (shape)
+public class NullDynamicPermissionDefinitionStore : IDynamicPermissionDefinitionStore, ISingletonDependency
+{
+    public Task<PermissionDefinition?> GetOrNullAsync(string name) => Task.FromResult<PermissionDefinition?>(null);
+    public Task<IReadOnlyList<PermissionDefinition>> GetPermissionsAsync() =>
+        Task.FromResult<IReadOnlyList<PermissionDefinition>>(new List<PermissionDefinition>());
+    // …
+}
+```
+
+### The saver
+
+`StaticPermissionSaver` lives in `Volo.Abp.PermissionManagement` and is invoked by `PermissionDynamicInitializer` at module start:
+
+```csharp modules/permission-management/.../PermissionDynamicInitializer.cs (excerpt)
+public virtual Task InitializeAsync(bool runInBackground, CancellationToken cancellationToken = default)
+{
+    var options = ServiceProvider
+        .GetRequiredService<IOptions<PermissionManagementOptions>>().Value;
+
+    if (!options.SaveStaticPermissionsToDatabase && !options.IsDynamicPermissionStoreEnabled)
+        return Task.CompletedTask;
+
+    if (runInBackground) { Task.Run(async () => { /* … */ }, cancellationToken); }
+    // …
+}
+```
+
+`StaticPermissionSaver.SaveAsync()`:
+
+1. Acquires a **distributed lock** (`IAbpDistributedLock`) on `ApplicationInfoAccessor.ApplicationName + "_AbpPermissionUpdateLock"` so only one app instance saves.
+2. Reads all definitions from `IStaticPermissionDefinitionStore`.
+3. Computes a SHA-256 of the serialised definitions.
+4. Compares with the previous hash cached in `IDistributedCache`.
+5. If different, diffs against `IPermissionDefinitionRecordRepository` / `IPermissionGroupDefinitionRecordRepository` and applies inserts, updates, deletes.
+6. Publishes a `PermissionDefinitionRecordEvent` (distributed event) so other instances refresh their in-memory cache.
+
+```csharp modules/permission-management/.../StaticPermissionSaver.cs (excerpt)
+public async Task SaveAsync()
+{
+    await using var applicationLockHandle = await DistributedLock.TryAcquireAsync(
+        GetApplicationDistributedLockKey());
+
+    if (applicationLockHandle == null) { /* another instance is saving */ return; }
+
+    /* NOTE: This can be further optimized by using 4 cache values for:
+     * Groups, permissions, deleted groups and deleted permissions.
+     * But the code would be more complex. This is enough for now.
+     */
+    // diff + persist + cache update + distributed event
+}
+```
+
+The behaviour is controlled by `PermissionManagementOptions`:
+
+```csharp modules/permission-management/.../PermissionManagementOptions.cs
+public class PermissionManagementOptions
+{
+    public ITypeList<IPermissionManagementProvider> ManagementProviders { get; }
+    public Dictionary<string, string> ProviderPolicies { get; }
+    public ITypeList<IResourcePermissionManagementProvider> ResourceManagementProviders { get; }
+
+    /// <summary>Default: true.</summary>
+    public bool SaveStaticPermissionsToDatabase { get; set; } = true;
+
+    /// <summary>Default: false.</summary>
+    public bool IsDynamicPermissionStoreEnabled { get; set; }
+}
+```
+
+| Flag | Effect |
+| --- | --- |
+| `SaveStaticPermissionsToDatabase = true` (default) | Static permissions are persisted to the DB on startup. Existing rows that don't have a code-side counterpart are marked deleted. |
+| `IsDynamicPermissionStoreEnabled = false` (default) | The `DynamicPermissionDefinitionStore` returns the saved-static permissions only (no admin-added permissions exist by default). |
+| `IsDynamicPermissionStoreEnabled = true` | An admin UI can add permission rows directly — the dynamic store will surface them. |
+
+## Setting definition stores
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/IStaticSettingDefinitionStore.cs
+public interface IStaticSettingDefinitionStore
+{
+    Task<SettingDefinition> GetAsync([NotNull] string name);
+    Task<IReadOnlyList<SettingDefinition>> GetAllAsync();
+    Task<SettingDefinition?> GetOrNullAsync([NotNull] string name);
+}
+```
+
+```csharp framework/src/Volo.Abp.Settings/Volo/Abp/Settings/IDynamicSettingDefinitionStore.cs
+public interface IDynamicSettingDefinitionStore
+{
+    Task<SettingDefinition> GetAsync([NotNull] string name);
+    Task<IReadOnlyList<SettingDefinition>> GetAllAsync();
+    Task<SettingDefinition?> GetOrNullAsync([NotNull] string name);
+}
+```
+
+The Setting Management module supplies `StaticSettingSaver` (`modules/setting-management/.../StaticSettingSaver.cs`) which mirrors the permission saver flow: distributed lock → hash check → diff → persist → distributed event. Definitions are read from `AbpSettingOptions.DefinitionProviders`.
+
+Setting **values** are a different (orthogonal) story — they live in:
+
+- `ISettingValueProvider`s in `AbpSettingOptions.ValueProviders` (default order: `DefaultValueSettingValueProvider`, `ConfigurationSettingValueProvider`, `GlobalSettingValueProvider`, `TenantSettingValueProvider`, `UserSettingValueProvider`).
+- The `Settings:<Name>` JSON section is what `ConfigurationSettingValueProvider` reads, so anything in `appsettings.json` like:
+
+  ```json
+  "Settings": {
+    "Abp.Mailing.Smtp.Host": "smtp.mailgun.org",
+    "Abp.Mailing.Smtp.Port": "587"
+  }
+  ```
+
+  overrides DB-stored defaults at process scope.
+
+## Feature definition stores
+
+```csharp framework/src/Volo.Abp.Features/Volo/Abp/Features/IStaticFeatureDefinitionStore.cs
+public interface IStaticFeatureDefinitionStore
+{
+    Task<FeatureDefinition?> GetOrNullAsync(string name);
+    Task<IReadOnlyList<FeatureDefinition>> GetFeaturesAsync();
+    Task<IReadOnlyList<FeatureGroupDefinition>> GetGroupsAsync();
+}
+```
+
+```csharp framework/src/Volo.Abp.Features/Volo/Abp/Features/IDynamicFeatureDefinitionStore.cs
+public interface IDynamicFeatureDefinitionStore
+{
+    Task<FeatureDefinition?> GetOrNullAsync(string name);
+    Task<IReadOnlyList<FeatureDefinition>> GetFeaturesAsync();
+    Task<IReadOnlyList<FeatureGroupDefinition>> GetGroupsAsync();
+}
+```
+
+Pattern is identical: definition providers populate the static store; `StaticFeatureSaver` (in `Volo.Abp.FeatureManagement`) synchronises to a DB table; `DynamicFeatureDefinitionStore` reads it.
+
+## When the saver runs
+
+The savers run **on every application start** (and on module-load for plugin scenarios). All three savers follow the same algorithm:
+
+```mermaid
+sequenceDiagram
+  participant App as App start
+  participant Init as XxxDynamicInitializer
+  participant Lock as IAbpDistributedLock
+  participant SS as IStaticXxxDefinitionStore
+  participant Cache as IDistributedCache (hash)
+  participant Repo as IXxxDefinitionRecordRepository
+  participant Bus as IDistributedEventBus
+
+  App->>Init: InitializeAsync(runInBackground)
+  Init->>Lock: TryAcquireAsync(appName + "_AbpXxxUpdateLock")
+  alt got lock
+    Init->>SS: GetAllAsync()
+    Init->>Cache: read previous hash
+    Init->>Init: compute current hash
+    alt hash unchanged
+      Init-->>Init: noop
+    else hash changed
+      Init->>Repo: diff & apply inserts/updates/deletes
+      Init->>Cache: write new hash
+      Init->>Bus: publish definition-change event
+    end
+  else lock taken by peer
+    Init-->>Init: noop
+  end
+```
+
+Key properties:
+
+- The distributed lock makes the saver **safe under multi-instance scale-out**.
+- The cached hash makes the saver **cheap on subsequent restarts** — only a hash compare runs.
+- The distributed event makes the **dynamic store cache invalidation** automatic across instances. Each instance's in-memory dynamic cache subscribes to `*DefinitionRecordEvent`.
+
+## How the manager merges the two
+
+`PermissionDefinitionManager`, `SettingDefinitionManager`, and `FeatureDefinitionManager` all follow the same merge rule:
+
+```csharp Pseudo
+public async Task<XxxDefinition?> GetOrNullAsync(string name)
+{
+    return await staticStore.GetOrNullAsync(name)
+        ?? await dynamicStore.GetOrNullAsync(name);
+}
+
+public async Task<IReadOnlyList<XxxDefinition>> GetAllAsync()
+{
+    var staticDefs  = await staticStore.GetAllAsync();
+    var dynamicDefs = await dynamicStore.GetAllAsync();
+    var staticNames = staticDefs.Select(d => d.Name).ToHashSet();
+    return staticDefs
+        .Concat(dynamicDefs.Where(d => !staticNames.Contains(d.Name)))
+        .ToImmutableList();
+}
+```
+
+Practical consequence: a permission/feature/setting defined **both** in code and in the DB is reported with the **static** version's metadata. Only admin-added entries that don't exist in code surface from the dynamic store.
+
+## Choosing what to enable
+
+| You want | Configure |
+| --- | --- |
+| Pure code-defined permissions, no DB row (e.g. single-tenant on-prem) | `PermissionManagementOptions.SaveStaticPermissionsToDatabase = false` and `IsDynamicPermissionStoreEnabled = false`. |
+| Code-defined permissions persisted to DB so the admin UI can grant them (the default) | Leave defaults — `SaveStaticPermissionsToDatabase = true`, `IsDynamicPermissionStoreEnabled = false`. |
+| Admin-editable permissions (SaaS scenario) | Set `IsDynamicPermissionStoreEnabled = true` and use the DynamicPermissionDefinitionManager API to add/remove permissions at runtime. |
+
+For settings and features, replace "PermissionManagementOptions" with `SettingManagementOptions` and `FeatureManagementOptions` respectively — the booleans have the same names.
+
+## Related references
+
+- [Module Options](/reference/config/abp-module-options) — `AbpPermissionOptions`, `AbpSettingOptions`, `AbpFeatureOptions`.
+- [appsettings conventions](/reference/config/appsettings-conventions) — the `Settings:*` configuration value provider.
+- [Conn Strings](/reference/config/connection-strings) — savers resolve `AbpPermissionManagement` / `AbpSettingManagement` / `AbpFeatureManagement` connection strings.
+- [Brokers](/reference/integrations/message-brokers) — distributed events that propagate save notifications.

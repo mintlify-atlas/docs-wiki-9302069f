@@ -1,0 +1,320 @@
+---
+title: "Standard Layered Solution: Every Project Explained"
+sidebarTitle: "Solution Layout"
+description: "Per-project responsibilities, references and roles for the 22 projects under templates/app/aspnet-core/src — grounded in real csproj files."
+---
+
+The "app" template at `templates/app/aspnet-core/src/` is the canonical layered solution `abp new` produces. It contains 22 projects organised in the classic DDD layer split, plus persistence adapters, HTTP edges, four UI hosts (MVC, Blazor Server, Blazor WebAssembly, Blazor WebApp), an `AuthServer` host and a `DbMigrator` console. Every reference edge below is reproduced from the actual `*.csproj` file.
+
+<Info>
+  All paths are relative to `/home/daytona/repos/abpframework/abp/templates/app/aspnet-core/src/`. The template placeholder `MyCompanyName.MyProjectName` is what `abp new` later substitutes with your name. Files referenced as `..\..\common.props` resolve to `templates/app/aspnet-core/common.props` (separate from the framework root `common.props`).
+</Info>
+
+## Layer overview
+
+```mermaid
+flowchart TB
+    subgraph Hosts ["Hosts"]
+        WH[Web.Host]
+        WhBlazorServer["Blazor.Server / Blazor.WebApp"]
+        BlazorWasm[Blazor]
+        ApiHost[HttpApi.Host / HttpApi.HostWithIds]
+        AuthSrv[AuthServer]
+        Migrator[DbMigrator]
+    end
+
+    subgraph Presentation ["Presentation"]
+        Web[Web]
+        BlazorClient[Blazor.Client / Blazor.WebApp.Client]
+    end
+
+    subgraph HTTP ["HTTP edge"]
+        HttpApi[HttpApi]
+        HttpClient[HttpApi.Client]
+    end
+
+    subgraph Persistence ["Persistence"]
+        EF[EntityFrameworkCore]
+        Mongo[MongoDB]
+    end
+
+    subgraph Application ["Application layer"]
+        App[Application]
+        AppContracts[Application.Contracts]
+    end
+
+    subgraph Domain ["Domain layer"]
+        DomainP[Domain]
+        DomainShared[Domain.Shared]
+    end
+
+    Hosts --> Presentation
+    Hosts --> HTTP
+    Hosts --> Application
+    Hosts --> Persistence
+    Web --> HttpApi
+    HttpApi --> AppContracts
+    HttpClient --> AppContracts
+    App --> DomainP
+    App --> AppContracts
+    AppContracts --> DomainShared
+    DomainP --> DomainShared
+    EF --> DomainP
+    Mongo --> DomainP
+    Migrator --> EF
+    Migrator --> AppContracts
+```
+
+## DDD core
+
+### `Domain.Shared`
+
+**csproj**: `MyCompanyName.MyProjectName.Domain.Shared/MyCompanyName.MyProjectName.Domain.Shared.csproj`. Target: `net10.0`, embeds JSON localization resources (`<EmbeddedResource Include="Localization\MyProjectName\*.json" />`).
+
+References (every used module's `Domain.Shared`):
+
+| Reference                                                                       | Source                                                                                                              |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `Volo.Abp.Identity.Domain.Shared`                                               | `modules/identity/src/Volo.Abp.Identity.Domain.Shared/`                                                             |
+| `Volo.Abp.BackgroundJobs.Domain.Shared`                                         | `modules/background-jobs/src/...`                                                                                   |
+| `Volo.Abp.AuditLogging.Domain.Shared`                                           | `modules/audit-logging/src/...`                                                                                     |
+| `Volo.Abp.TenantManagement.Domain.Shared`                                       | `modules/tenant-management/src/...`                                                                                 |
+| `Volo.Abp.FeatureManagement.Domain.Shared`                                      | `modules/feature-management/src/...`                                                                                |
+| `Volo.Abp.PermissionManagement.Domain.Shared`                                   | `modules/permission-management/src/...`                                                                             |
+| `Volo.Abp.SettingManagement.Domain.Shared`                                      | `modules/setting-management/src/...`                                                                                |
+| `Volo.Abp.OpenIddict.Domain.Shared`                                             | `modules/openiddict/src/...`                                                                                        |
+| `Microsoft.Extensions.FileProviders.Embedded` (10.0.2)                          | NuGet — for embedded JSON localization.                                                                              |
+
+**Role**: enums, constants, localization keys; no infrastructure.
+
+### `Domain`
+
+**csproj**: `.../MyCompanyName.MyProjectName.Domain.csproj`. References `..\MyCompanyName.MyProjectName.Domain.Shared` and:
+
+| Reference                                                                                | Source                                                              |
+| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `Volo.Abp.Emailing`                                                                      | `framework/src/Volo.Abp.Emailing/`                                  |
+| `Volo.Abp.Identity.Domain`                                                               | `modules/identity/src/Volo.Abp.Identity.Domain/`                   |
+| `Volo.Abp.PermissionManagement.Domain.Identity`                                          | `modules/identity/src/...`                                          |
+| `Volo.Abp.BackgroundJobs.Domain`                                                         | `modules/background-jobs/src/...`                                   |
+| `Volo.Abp.AuditLogging.Domain`                                                           | `modules/audit-logging/src/...`                                     |
+| `Volo.Abp.TenantManagement.Domain`                                                       | `modules/tenant-management/src/...`                                 |
+| `Volo.Abp.FeatureManagement.Domain`                                                      | `modules/feature-management/src/...`                                |
+| `Volo.Abp.SettingManagement.Domain`                                                      | `modules/setting-management/src/...`                                |
+| `Volo.Abp.OpenIddict.Domain`                                                             | `modules/openiddict/src/...`                                        |
+| `Volo.Abp.PermissionManagement.Domain.OpenIddict`                                        | `modules/openiddict/src/...`                                        |
+
+**Role**: aggregates, domain services, repository interfaces. Houses `MyProjectNameDomainModule` (`[DependsOn]` to all the modules above plus `MyProjectNameDomainSharedModule`, `AbpEmailingModule`).
+
+### `Application.Contracts`
+
+**csproj**: `.../MyCompanyName.MyProjectName.Application.Contracts.csproj`. References its own `Domain.Shared` and `Volo.Abp.ObjectExtending`, plus the `Application.Contracts` packages of every module that ships DTOs the client can see (Account, Identity, PermissionManagement, TenantManagement, FeatureManagement, SettingManagement).
+
+**Role**: DTOs, application service interfaces, permission definitions, sharable contracts for the C# HTTP client.
+
+### `Application`
+
+**csproj**: `.../MyCompanyName.MyProjectName.Application.csproj`. References its own `Domain`, its own `Application.Contracts`, and the `Application` packages of Account, Identity, PermissionManagement, TenantManagement, FeatureManagement, SettingManagement.
+
+**Role**: concrete `ApplicationService` / `CrudAppService` implementations, `AutoMapperProfile`s.
+
+## Persistence
+
+### `EntityFrameworkCore`
+
+**csproj**: `.../MyCompanyName.MyProjectName.EntityFrameworkCore.csproj`. References `Domain` and:
+
+| Reference                                                                       | Source                                                              |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `Volo.Abp.EntityFrameworkCore.SqlServer`                                        | `framework/src/Volo.Abp.EntityFrameworkCore.SqlServer/`             |
+| `Volo.Abp.PermissionManagement.EntityFrameworkCore`                             | `modules/permission-management/src/...`                             |
+| `Volo.Abp.SettingManagement.EntityFrameworkCore`                                | `modules/setting-management/src/...`                                |
+| `Volo.Abp.Identity.EntityFrameworkCore`                                         | `modules/identity/src/...`                                          |
+| `Volo.Abp.BackgroundJobs.EntityFrameworkCore`                                   | `modules/background-jobs/src/...`                                   |
+| `Volo.Abp.AuditLogging.EntityFrameworkCore`                                     | `modules/audit-logging/src/...`                                     |
+| `Volo.Abp.TenantManagement.EntityFrameworkCore`                                 | `modules/tenant-management/src/...`                                 |
+| `Volo.Abp.FeatureManagement.EntityFrameworkCore`                                | `modules/feature-management/src/...`                                |
+| `Volo.Abp.OpenIddict.EntityFrameworkCore`                                       | `modules/openiddict/src/...`                                        |
+| `Microsoft.EntityFrameworkCore.Tools` 10.0.2                                    | NuGet (PrivateAssets=all)                                           |
+
+**Role**: `MyProjectNameDbContext : AbpDbContext<MyProjectNameDbContext>`, repository implementations, entity configurations, design-time migrations.
+
+### `MongoDB`
+
+**csproj**: `.../MyCompanyName.MyProjectName.MongoDB.csproj`. References `Domain` and the `.MongoDB` packages of PermissionManagement, SettingManagement, Identity, BackgroundJobs, AuditLogging, TenantManagement, FeatureManagement, OpenIddict.
+
+**Role**: `MyProjectNameMongoDbContext : AbpMongoDbContext`, Mongo-specific repository registrations. Used in place of (or alongside) the EF Core project depending on the chosen template path.
+
+## HTTP edge
+
+### `HttpApi`
+
+**csproj**: `.../MyCompanyName.MyProjectName.HttpApi.csproj`. References `Application.Contracts` and the `HttpApi` packages of Account, Identity, PermissionManagement, TenantManagement, FeatureManagement, SettingManagement.
+
+**Role**: ASP.NET Core MVC controllers (`AbpController`) deriving from your application service contracts — typically auto-generated by the conventional API explorer. Imports the embedded controllers from each module's `HttpApi` package.
+
+### `HttpApi.Client`
+
+**csproj**: `.../MyCompanyName.MyProjectName.HttpApi.Client.csproj`. References `Application.Contracts` and the `HttpApi.Client` packages of Account, Identity, PermissionManagement, TenantManagement, FeatureManagement, SettingManagement. Marks `**\*generate-proxy.json` as `EmbeddedResource`.
+
+**Role**: the strongly-typed C# proxy for remote use of the application services. The embedded `generate-proxy.json` is produced by `abp generate-proxy`.
+
+## Hosts
+
+### `HttpApi.Host`
+
+**csproj**: `.../MyCompanyName.MyProjectName.HttpApi.Host/MyCompanyName.MyProjectName.HttpApi.Host.csproj`. Web SDK (`Microsoft.NET.Sdk.Web`), references:
+
+| Reference                                                            | Purpose                                                                 |
+| -------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `Serilog.AspNetCore` 9.0.0                                           | Structured logging.                                                     |
+| `Serilog.Sinks.Async` 2.1.0                                          | Async sink.                                                             |
+| `Microsoft.AspNetCore.Authentication.JwtBearer` 10.0.2               | JWT validation.                                                         |
+| `Microsoft.AspNetCore.DataProtection.StackExchangeRedis` 10.0.2      | Distributed data protection keys.                                       |
+| `DistributedLock.Redis` 1.1.0                                        | Redis locking.                                                          |
+| `Volo.Abp.AspNetCore.Authentication.JwtBearer`                       | ABP JWT wiring (token validation, claims-mapping).                     |
+| `Volo.Abp.AspNetCore.Mvc.UI.MultiTenancy`                            | Tenant switching UI in Swagger.                                         |
+| `Volo.Abp.Autofac`                                                   | Replaces the default container with Autofac.                            |
+| `Volo.Abp.Caching.StackExchangeRedis`                                | Redis distributed cache.                                                |
+| `Volo.Abp.DistributedLocking`                                        | Distributed lock abstraction.                                           |
+| `Volo.Abp.AspNetCore.Serilog`                                        | Enriches log scope with `TenantId`/`UserId`.                            |
+| `Volo.Abp.Swashbuckle`                                               | Swagger filters for ABP MVC.                                            |
+| `.\MyCompanyName.MyProjectName.{Application,EntityFrameworkCore,HttpApi}` | The Application, EF Core and HttpApi project references.            |
+
+**Role**: separate ASP.NET Core process exposing the HTTP API. Used in tiered architectures where MVC/Blazor UI lives in a different process.
+
+### `HttpApi.HostWithIds`
+
+**csproj**: `.../MyCompanyName.MyProjectName.HttpApi.HostWithIds/MyCompanyName.MyProjectName.HttpApi.HostWithIds.csproj`. Same shape as `HttpApi.Host`, but also references `Volo.Abp.AspNetCore.MultiTenancy`, `Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared`, `Volo.Abp.Mapperly`, `Volo.Abp.Account.Web.OpenIddict` and the LeptonXLite theme package.
+
+**Role**: a single process that *both* exposes the HTTP API *and* hosts the OpenIddict auth server endpoints. Used by the non-tiered template path.
+
+### `AuthServer`
+
+**csproj**: `.../MyCompanyName.MyProjectName.AuthServer/MyCompanyName.MyProjectName.AuthServer.csproj`. Web SDK, embeds `openiddict.pfx` if present, configures Razor Pages content (`Pages\**\*.js`, `Pages\**\*.css` are copied to output as `Always`).
+
+**Role**: standalone OpenIddict identity server hosting the login/logout/consent flows (`Pages/Account/*`) for the tiered template path.
+
+### `Web` and `Web.Host`
+
+`Web` (`Microsoft.NET.Sdk.Web`) is the MVC UI host targeted to net10.0 with `RootNamespace=MyCompanyName.MyProjectName.Web`. It serves the Bootstrap-themed pages and bundles JS/CSS via `Volo.Abp.AspNetCore.Mvc.UI.Theme.LeptonXLite` 5.0.0.
+
+`Web.Host` is its tiered sibling: it references `Volo.Abp.AspNetCore.Mvc.Client`, `Volo.Abp.AspNetCore.Authentication.OpenIdConnect` and `Volo.Abp.Http.Client.Web` so the MVC UI talks to a separately deployed `HttpApi.Host` over HTTP using OIDC for sign-in.
+
+| Feature                             | `Web`                                           | `Web.Host`                                                                    |
+| ----------------------------------- | ----------------------------------------------- | ----------------------------------------------------------------------------- |
+| Hosts MVC pages                     | ✅                                              | ✅                                                                            |
+| Talks to DB directly                | ✅ (via own EF Core)                            | ❌ — proxies remote API                                                       |
+| Authenticates                       | Cookie / OpenIddict (in-proc)                   | OpenID Connect to `AuthServer`                                                |
+| Distributed cache (Redis)           | optional                                        | ✅ (`Volo.Abp.Caching.StackExchangeRedis`, `DistributedLock.Redis`)            |
+
+### Blazor variants
+
+The standard template ships six Blazor projects so the user can pick a hosting model at scaffold time:
+
+| Project                                                   | Hosting model                                                                       |
+| --------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `MyCompanyName.MyProjectName.Blazor`                      | Blazor WebAssembly client (standalone WASM).                                       |
+| `MyCompanyName.MyProjectName.Blazor.Client`               | WASM client used by either `Server` or `WebApp` variants.                          |
+| `MyCompanyName.MyProjectName.Blazor.Server`               | Blazor Server host (no WebApp; legacy split).                                       |
+| `MyCompanyName.MyProjectName.Blazor.Server.Tiered`        | Blazor Server host that talks to a separate `HttpApi.Host` over HTTP.              |
+| `MyCompanyName.MyProjectName.Blazor.WebApp`               | Blazor WebApp host (unified server-side rendering + interactive).                  |
+| `MyCompanyName.MyProjectName.Blazor.WebApp.Client`        | WebApp's interactive client component.                                              |
+| `MyCompanyName.MyProjectName.Blazor.WebApp.Tiered`        | Blazor WebApp with remote API.                                                      |
+| `MyCompanyName.MyProjectName.Blazor.WebApp.Tiered.Client` | WebApp Tiered's interactive client.                                                 |
+
+`Blazor.Server`/`Blazor.WebApp` reference the same shared infrastructure: `Microsoft.AspNetCore.Components.WebAssembly.Server` 10.0.2, `Blazorise.Bootstrap5` 1.8.8, `Blazorise.Icons.FontAwesome` 1.8.8, plus Serilog. Each carries its own `MyProjectNameBlazorModule.cs`, `MyProjectNameBrandingProvider.cs`, `MyProjectNameComponentBase.cs`, `Components/`, `Program.cs`, `_Imports.razor`, and `wwwroot/`.
+
+### `DbMigrator`
+
+**csproj**: `.../MyCompanyName.MyProjectName.DbMigrator/MyCompanyName.MyProjectName.DbMigrator.csproj` with `<OutputType>Exe</OutputType>`. References `Volo.Abp.Autofac`, `Volo.Abp.Caching.StackExchangeRedis`, `Application.Contracts`, `EntityFrameworkCore`, plus Serilog hosting sinks (`Serilog.Extensions.Logging` 9.0.2, `Serilog.Sinks.Async` 2.1.0, `Serilog.Sinks.File` 7.0.0, `Serilog.Sinks.Console` 6.0.0) and `Microsoft.Extensions.Hosting` 10.0.2.
+
+**Role**: console host that applies EF Core migrations and runs all `IDataSeedContributor` implementations. Used in CI/CD or as the first step of `docker compose up`.
+
+## Project-by-project responsibility table
+
+| Project                                                              | SDK                                  | Role                                                                                             | Notable references                                                                                                                              |
+| -------------------------------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `MyCompanyName.MyProjectName.Domain.Shared`                          | `Microsoft.NET.Sdk`                  | Enums, constants, localization keys, exception codes.                                            | Module `*.Domain.Shared` references; embedded JSON localization.                                                                                |
+| `MyCompanyName.MyProjectName.Domain`                                  | `Microsoft.NET.Sdk`                  | Aggregates, repository interfaces, domain services, `MyProjectNameDomainModule`.                | `Volo.Abp.Emailing` + module `*.Domain` references; `[DependsOn(...)]` to 11 module domain modules.                                            |
+| `MyCompanyName.MyProjectName.Application.Contracts`                  | `Microsoft.NET.Sdk`                  | DTOs + interfaces + permission definitions.                                                       | `Volo.Abp.ObjectExtending` + module `*.Application.Contracts`.                                                                                  |
+| `MyCompanyName.MyProjectName.Application`                            | `Microsoft.NET.Sdk`                  | Application services and AutoMapper profiles.                                                    | `Domain`, `Application.Contracts`, module `*.Application`.                                                                                       |
+| `MyCompanyName.MyProjectName.EntityFrameworkCore`                    | `Microsoft.NET.Sdk`                  | `AbpDbContext` subclass, entity configurations, EF Core migrations.                              | `Volo.Abp.EntityFrameworkCore.SqlServer`, module `*.EntityFrameworkCore`, `Microsoft.EntityFrameworkCore.Tools`.                                |
+| `MyCompanyName.MyProjectName.MongoDB`                                 | `Microsoft.NET.Sdk`                  | `AbpMongoDbContext` subclass, repository registrations for Mongo.                                | Module `*.MongoDB`.                                                                                                                              |
+| `MyCompanyName.MyProjectName.HttpApi`                                 | `Microsoft.NET.Sdk`                  | ASP.NET Core MVC controllers exposing app services.                                              | `Application.Contracts`, module `*.HttpApi`.                                                                                                     |
+| `MyCompanyName.MyProjectName.HttpApi.Client`                         | `Microsoft.NET.Sdk`                  | Strongly-typed C# HTTP proxies + `generate-proxy.json`.                                          | `Application.Contracts`, module `*.HttpApi.Client`.                                                                                              |
+| `MyCompanyName.MyProjectName.HttpApi.Host`                           | `Microsoft.NET.Sdk.Web`              | Standalone HTTP API host (tiered).                                                               | JWT bearer, Autofac, Serilog, Redis cache/lock, Swashbuckle.                                                                                     |
+| `MyCompanyName.MyProjectName.HttpApi.HostWithIds`                    | `Microsoft.NET.Sdk.Web`              | Combined API + OpenIddict identity host (non-tiered).                                            | Same as `HttpApi.Host` + `AspNetCore.MultiTenancy`, `Mvc.UI.Theme.Shared`, `Mapperly`, `Account.Web.OpenIddict`, `LeptonXLite` 5.0.0.            |
+| `MyCompanyName.MyProjectName.AuthServer`                             | `Microsoft.NET.Sdk.Web`              | OpenIddict identity server with Razor Pages.                                                     | Embeds `openiddict.pfx`; Razor Pages JS/CSS copied to output `Always`.                                                                          |
+| `MyCompanyName.MyProjectName.Web`                                    | `Microsoft.NET.Sdk.Web`              | MVC UI host (non-tiered).                                                                        | `LeptonXLite` 5.0.0, `Volo.Abp.Account.Web.OpenIddict`.                                                                                          |
+| `MyCompanyName.MyProjectName.Web.Host`                               | `Microsoft.NET.Sdk.Web`              | MVC UI host (tiered) talking to `HttpApi.Host`.                                                  | `Volo.Abp.AspNetCore.Mvc.Client`, `Authentication.OpenIdConnect`, `Http.Client.Web`, Redis cache/lock.                                          |
+| `MyCompanyName.MyProjectName.Blazor`                                 | `Microsoft.NET.Sdk.BlazorWebAssembly`| Standalone WASM client.                                                                          | `Blazorise.Bootstrap5`, `Blazorise.Icons.FontAwesome`.                                                                                            |
+| `MyCompanyName.MyProjectName.Blazor.Client`                          | `Microsoft.NET.Sdk.BlazorWebAssembly`| Interactive WASM client shared by Server / WebApp variants.                                      | Same Blazorise libs.                                                                                                                              |
+| `MyCompanyName.MyProjectName.Blazor.Server`                          | `Microsoft.NET.Sdk.Web`              | Blazor Server (interactive server rendering) host.                                               | `Microsoft.AspNetCore.Components.WebAssembly.Server` 10.0.2, Blazorise, Serilog.                                                                |
+| `MyCompanyName.MyProjectName.Blazor.Server.Tiered`                   | `Microsoft.NET.Sdk.Web`              | Blazor Server host that talks to a remote API.                                                   | Adds `Volo.Abp.AspNetCore.Authentication.OpenIdConnect`, `Volo.Abp.Http.Client.Web`.                                                            |
+| `MyCompanyName.MyProjectName.Blazor.WebApp`                          | `Microsoft.NET.Sdk.Web`              | .NET 8/10 Blazor WebApp unified host.                                                            | `RootNamespace=MyCompanyName.MyProjectName.Blazor.WebApp`, plus client integration.                                                              |
+| `MyCompanyName.MyProjectName.Blazor.WebApp.Client`                   | `Microsoft.NET.Sdk.BlazorWebAssembly`| WebApp's interactive client component (WASM render mode).                                        | Shared `MyProjectNameComponentBase`.                                                                                                            |
+| `MyCompanyName.MyProjectName.Blazor.WebApp.Tiered`                   | `Microsoft.NET.Sdk.Web`              | Blazor WebApp host with remote API.                                                              | OIDC, remote HTTP client.                                                                                                                       |
+| `MyCompanyName.MyProjectName.Blazor.WebApp.Tiered.Client`            | `Microsoft.NET.Sdk.BlazorWebAssembly`| Tiered WebApp's interactive client.                                                              | Same shared component base.                                                                                                                     |
+| `MyCompanyName.MyProjectName.DbMigrator`                             | `Microsoft.NET.Sdk` + `OutputType=Exe`| Console: applies EF Core migrations and runs data seeders.                                       | `Application.Contracts`, `EntityFrameworkCore`, `Autofac`, `Caching.StackExchangeRedis`, `Microsoft.Extensions.Hosting` 10.0.2.                |
+
+<Note>
+  In tiered deployments you typically run `HttpApi.Host` + `AuthServer` + `Web.Host` as three processes. In non-tiered ("single") deployments you run `HttpApi.HostWithIds` (which combines API and OpenIddict) plus optionally `Web` for MVC UI. Blazor WebApp deployments often add one of the Blazor host variants.
+</Note>
+
+## Where the framework wiring lives
+
+| File                                                                                                    | Role                                                                                |
+| ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `MyCompanyName.MyProjectName.Domain.Shared/MyProjectNameDomainSharedModule.cs`                          | Localization resource registration.                                                  |
+| `MyCompanyName.MyProjectName.Domain/MyProjectNameDomainModule.cs`                                       | `[DependsOn]` to 11 module domains + `Configure<AbpLocalizationOptions>` and `Configure<AbpMultiTenancyOptions>`. |
+| `MyCompanyName.MyProjectName.Application.Contracts/MyProjectNameApplicationContractsModule.cs`          | Permission definitions module wiring.                                                |
+| `MyCompanyName.MyProjectName.Application/MyProjectNameApplicationModule.cs`                             | Registers AutoMapper profiles, application service wiring.                           |
+| `MyCompanyName.MyProjectName.EntityFrameworkCore/MyProjectNameEntityFrameworkCoreModule.cs`             | `Configure<AbpDbContextOptions>` + replaces module DbContexts as needed.              |
+| `MyCompanyName.MyProjectName.MongoDB/MyProjectNameMongoDbModule.cs`                                     | Mongo DbContext registration.                                                        |
+| `MyCompanyName.MyProjectName.HttpApi/MyProjectNameHttpApiModule.cs`                                     | Conventional controller exposure for app services.                                   |
+| `MyCompanyName.MyProjectName.HttpApi.Client/MyProjectNameHttpApiClientModule.cs`                        | Dynamic HTTP client proxy generation.                                                |
+| `MyCompanyName.MyProjectName.HttpApi.Host/MyProjectNameHttpApiHostModule.cs`                            | Full host module: JWT, Swagger, CORS, distributed cache, multi-tenancy middleware.   |
+| `MyCompanyName.MyProjectName.AuthServer/MyProjectNameAuthServerModule.cs`                               | OpenIddict server endpoints, Razor Pages.                                            |
+| `MyCompanyName.MyProjectName.Web/MyProjectNameWebModule.cs`                                             | MVC UI wiring with theming.                                                          |
+| `MyCompanyName.MyProjectName.Web.Host/MyProjectNameWebHostModule.cs`                                    | Same, plus remote HTTP client config.                                                |
+| `MyCompanyName.MyProjectName.Blazor.WebApp/MyProjectNameBlazorWebAppModule.cs` and siblings             | Blazor host setup, interactive rendering, branding.                                  |
+| `MyCompanyName.MyProjectName.DbMigrator/MyProjectNameDbMigratorModule.cs`                                | Bootstraps `IDataSeedContributor` execution and EF Core migration runner.            |
+| `templates/app/aspnet-core/common.props`                                                                | Solution-level MSBuild includes (.NET version, package metadata).                    |
+
+## Deploying tiered vs. non-tiered
+
+<Tabs>
+  <Tab title="Non-tiered (single process)">
+    1. Run `MyProjectName.HttpApi.HostWithIds` — exposes API, identity, and (optionally) MVC pages.
+    2. Run `MyProjectName.Web` for the MVC UI.
+    3. Run `MyProjectName.DbMigrator` once on first deploy.
+  </Tab>
+  <Tab title="Tiered (separate processes)">
+    1. Run `MyProjectName.AuthServer` (OpenIddict).
+    2. Run `MyProjectName.HttpApi.Host` (API).
+    3. Run `MyProjectName.Web.Host` *or* `MyProjectName.Blazor.WebApp.Tiered` (UI).
+    4. Run `MyProjectName.DbMigrator` once on first deploy.
+  </Tab>
+</Tabs>
+
+## Build properties shared by every project
+
+`templates/app/aspnet-core/common.props` is imported by every csproj via `<Import Project="..\..\common.props" />`. It carries the .NET target, central package version inheritance from `templates/Directory.Packages.props`, and SourceLink wiring. The root-level `Directory.Build.props` cascades coverlet into `*.Tests` projects.
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Architecture" icon="layer-group" href="/overview/architecture">
+    The same layering as a kernel → DDD → data → ASP.NET stack.
+  </Card>
+  <Card title="DDD building blocks" icon="cube" href="/overview/domain-driven-design">
+    Base classes consumed inside `Domain` and `Application`.
+  </Card>
+  <Card title="Modularity" icon="puzzle-piece" href="/overview/modularity-model">
+    `MyProjectName*Module` classes and `[DependsOn]` plumbing.
+  </Card>
+  <Card title="Multi-tenancy" icon="building" href="/overview/multi-tenancy">
+    Hosts wire `MultiTenancyMiddleware` and the five resolve contributors.
+  </Card>
+</CardGroup>

@@ -1,0 +1,227 @@
+---
+title: "CMS Kit HTTP endpoints"
+sidebarTitle: "CMS Kit endpoints"
+description: "Reference for the three CMS Kit HTTP surfaces — Public (cms-kit-public), Admin (cms-kit-admin) and Common (cms-kit) — covering blog posts, comments, pages, ratings, reactions, tags, menu items, media descriptors and global resources."
+icon: "newspaper"
+keywords:
+  - "CMS Kit"
+  - "/api/cms-kit-public/blog-posts"
+  - "/api/cms-kit-admin/pages"
+  - "/api/cms-kit-admin/blogs"
+  - "PageAdminController"
+  - "CommentPublicController"
+  - "ReactionPublicController"
+  - "RatingPublicController"
+  - "TagPublicController"
+---
+
+CMS Kit ships **three** HTTP API packages, each with its own URL prefix and authorisation policy.
+
+| Package | Prefix | Target |
+| --- | --- | --- |
+| `Volo.CmsKit.Public.HttpApi` | `/api/cms-kit-public/...` | End-user (anonymous + authenticated) read + opinionated write (post comment, rate, react). |
+| `Volo.CmsKit.Admin.HttpApi` | `/api/cms-kit-admin/...` | Content editors. Requires `CmsKit*.Admin.*` permissions. |
+| `Volo.CmsKit.Common.HttpApi` | `/api/cms-kit/...` | Cross-cutting endpoints that both Public and Admin use (download media, query blog features). |
+
+Each set of controllers is gated by both **module permissions** and **CMS Kit global features** so that disabled subsystems (e.g. ratings) do not register routes at all.
+
+All controllers share area + remote service names per their package:
+
+| Package | `RemoteService.Name` | `Area` |
+| --- | --- | --- |
+| Public | `CmsKitPublic` | `cms-kit-public` |
+| Admin | `CmsKitAdmin` | `cms-kit-admin` |
+| Common | `CmsKit` | `cms-kit` |
+
+Sources under [`modules/cms-kit/src/`](https://github.com/abpframework/abp/tree/dev/modules/cms-kit/src).
+
+## Public API (`/api/cms-kit-public/...`)
+
+### Blog posts
+
+[`BlogPostPublicController.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Public.HttpApi/Volo/CmsKit/Public/Blogs/BlogPostPublicController.cs)
+
+```csharp
+[RequiresFeature(CmsKitFeatures.BlogEnable)]
+[RequiresGlobalFeature(typeof(BlogsFeature))]
+[Route("api/cms-kit-public/blog-posts")]
+```
+
+| Verb | Path | Method |
+| --- | --- | --- |
+| `GET` | `/api/cms-kit-public/blog-posts/{blogSlug}/{blogPostSlug}` | `GetAsync(string blogSlug, string blogPostSlug)` → `BlogPostCommonDto` |
+| `GET` | `/api/cms-kit-public/blog-posts/{blogSlug}` | `GetListAsync(string blogSlug, BlogPostGetListInput input)` → `PagedResultDto<BlogPostCommonDto>` |
+| `GET` | `/api/cms-kit-public/blog-posts/authors` | `GetAuthorsHasBlogPostsAsync(BlogPostFilteredPagedAndSortedResultRequestDto input)` → `PagedResultDto<CmsUserDto>` |
+| `GET` | `/api/cms-kit-public/blog-posts/authors/{id}` | `GetAuthorHasBlogPostAsync(Guid id)` → `CmsUserDto` |
+| `DELETE` | `/api/cms-kit-public/blog-posts/{id}` | `DeleteAsync(Guid id)` |
+| `GET` | `/api/cms-kit-public/blog-posts/tags/{id}` | `GetTagNameAsync(Guid tagId)` → `string` |
+
+### Pages
+
+[`PagesPublicController.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Public.HttpApi/Volo/CmsKit/Public/Pages/PagesPublicController.cs):
+
+| Verb | Path | Method |
+| --- | --- | --- |
+| `GET` | `/api/cms-kit-public/pages/by-slug?slug=` | `FindBySlugAsync(string slug)` → `PagePublicDto` |
+| `GET` | `/api/cms-kit-public/pages/home` | `FindHomePageAsync()` → `PagePublicDto?` |
+| `GET` | `/api/cms-kit-public/pages/exist?slug=` | `IsExistAsync(string slug)` → `bool` |
+
+### Comments
+
+[`CommentPublicController.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Public.HttpApi/Volo/CmsKit/Public/Comments/CommentPublicController.cs):
+
+| Verb | Path | Method |
+| --- | --- | --- |
+| `GET` | `/api/cms-kit-public/comments/{entityType}/{entityId}` | `GetListAsync(string entityType, string entityId)` → `ListResultDto<CommentWithDetailsDto>` |
+| `POST` | `/api/cms-kit-public/comments/{entityType}/{entityId}` | `CreateAsync(string entityType, string entityId, CreateCommentInput input)` |
+| `PUT` | `/api/cms-kit-public/comments/{id}` | `UpdateAsync(Guid id, UpdateCommentInput input)` |
+| `DELETE` | `/api/cms-kit-public/comments/{id}` | `DeleteAsync(Guid id)` |
+
+### Ratings
+
+[`RatingPublicController.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Public.HttpApi/Volo/CmsKit/Public/Ratings/RatingPublicController.cs):
+
+| Verb | Path | Method |
+| --- | --- | --- |
+| `PUT` | `/api/cms-kit-public/ratings/{entityType}/{entityId}` | `CreateAsync(string entityType, string entityId, CreateUpdateRatingInput input)` |
+| `DELETE` | `/api/cms-kit-public/ratings/{entityType}/{entityId}` | `DeleteAsync(string entityType, string entityId)` |
+| `GET` | `/api/cms-kit-public/ratings/{entityType}/{entityId}` | `GetAsync(string entityType, string entityId)` → `RatingSummaryDto` |
+
+### Reactions
+
+[`ReactionPublicController.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Public.HttpApi/Volo/CmsKit/Public/Reactions/ReactionPublicController.cs):
+
+| Verb | Path | Method |
+| --- | --- | --- |
+| `GET` | `/api/cms-kit-public/reactions/{entityType}/{entityId}` | `GetAsync(string entityType, string entityId)` → `ReactionSummaryDto` |
+| `PUT` | `/api/cms-kit-public/reactions/{entityType}/{entityId}/{reaction}` | `CreateAsync(string entityType, string entityId, string reaction)` |
+| `DELETE` | `/api/cms-kit-public/reactions/{entityType}/{entityId}/{reaction}` | `DeleteAsync(string entityType, string entityId, string reaction)` |
+
+### Tags
+
+[`TagPublicController.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Public.HttpApi/Volo/CmsKit/Public/Tags/TagPublicController.cs):
+
+| Verb | Path | Method |
+| --- | --- | --- |
+| `GET` | `/api/cms-kit-public/tags/{entityType}/{entityId}` | `GetTagsOfEntityAsync(string entityType, string entityId)` → `ListResultDto<TagDto>` |
+| `GET` | `/api/cms-kit-public/tags/popular/{entityType}/{maxCount:int}` | `GetPopularTagsAsync(string entityType, int maxCount)` → `ListResultDto<PopularTagDto>` |
+
+### Menu items, marked items, global resources
+
+| Controller | Path | Method | Returns |
+| --- | --- | --- | --- |
+| [`MenuItemPublicController`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Public.HttpApi/Volo/CmsKit/Public/Menus/MenuItemPublicController.cs) | `GET /api/cms-kit-public/menu-items` | `GetListAsync` | `ListResultDto<MenuItemDto>` |
+| [`MarkedItemPublicController`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Public.HttpApi/Volo/CmsKit/Public/MarkedItems/MarkedItemPublicController.cs) | `GET /api/cms-kit-public/marked-items/{entityType}/{entityId}/is-marked` etc. | mark / unmark / count | per route |
+| [`GlobalResourcePublicController`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Public.HttpApi/Volo/CmsKit/Public/GlobalResources/GlobalResourcePublicController.cs) | `GET /api/cms-kit-public/global-resources` | `GetAsync` | `GlobalResourceDto` |
+
+## Admin API (`/api/cms-kit-admin/...`)
+
+### Pages
+
+[`PageAdminController.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Admin.HttpApi/Volo/CmsKit/Admin/Pages/PageAdminController.cs):
+
+```csharp
+[Route("api/cms-kit-admin/pages")]
+```
+
+| Verb | Path | Method | Returns |
+| --- | --- | --- | --- |
+| `GET` | `/api/cms-kit-admin/pages/{id}` | `GetAsync(Guid id)` | `PageDto` |
+| `GET` | `/api/cms-kit-admin/pages` | `GetListAsync(GetPagesInputDto input)` | `PagedResultDto<PageDto>` |
+| `POST` | `/api/cms-kit-admin/pages` | `CreateAsync(CreatePageInputDto input)` | `PageDto` |
+| `PUT` | `/api/cms-kit-admin/pages/{id}` | `UpdateAsync(Guid id, UpdatePageInputDto input)` | `PageDto` |
+| `DELETE` | `/api/cms-kit-admin/pages/{id}` | `DeleteAsync(Guid id)` | `204` |
+| `PUT` | `/api/cms-kit-admin/pages/setashomepage/{id}` | `SetAsHomePageAsync(Guid id)` | `204` |
+
+### Blogs
+
+[`BlogAdminController.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Admin.HttpApi/Volo/CmsKit/Admin/Blogs/BlogAdminController.cs):
+
+| Verb | Path | Method |
+| --- | --- | --- |
+| `GET` | `/api/cms-kit-admin/blogs/{id}` | `GetAsync(Guid id)` |
+| `GET` | `/api/cms-kit-admin/blogs` | `GetListAsync(BlogsGetListInput input)` |
+| `POST` | `/api/cms-kit-admin/blogs` | `CreateAsync(CreateBlogDto input)` |
+| `PUT` | `/api/cms-kit-admin/blogs/{id}` | `UpdateAsync(Guid id, UpdateBlogDto input)` |
+| `DELETE` | `/api/cms-kit-admin/blogs/{id}` | `DeleteAsync(Guid id)` |
+| `GET` | `/api/cms-kit-admin/blogs/all` | `GetAllListAsync()` |
+| `PUT` | `/api/cms-kit-admin/blogs/{id}/move-all-blog-posts` | `MoveAllBlogPostsAsync(Guid id, MoveBlogPostsInput input)` |
+
+### Blog posts
+
+`/api/cms-kit-admin/blog-posts` — same shape as pages: `Get`, `GetList`, `Create`, `Update`, `Delete`. See [`BlogPostAdminController`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Admin.HttpApi/Volo/CmsKit/Admin/Blogs/BlogPostAdminController.cs).
+
+### Blog features
+
+[`BlogFeatureAdminController`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Admin.HttpApi/Volo/CmsKit/Admin/Blogs/BlogFeatureAdminController.cs) exposes `/api/cms-kit-admin/blog-features/{blogId}` GET/PUT to toggle the per-blog CMS Kit feature flags described in [`BlogFeature`](../models/blogging-entities.mdx#blogfeature).
+
+### Comments
+
+[`CommentAdminController.cs`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Admin.HttpApi/Volo/CmsKit/Admin/Comments/CommentAdminController.cs):
+
+| Verb | Path | Method |
+| --- | --- | --- |
+| `GET` | `/api/cms-kit-admin/comments` | `GetListAsync` → `PagedResultDto<CommentWithAuthorDto>` |
+| `GET` | `/api/cms-kit-admin/comments/{id}` | `GetAsync` → `CommentWithAuthorDto` |
+| `DELETE` | `/api/cms-kit-admin/comments/{id}` | `DeleteAsync` |
+| `PUT` | `/api/cms-kit-admin/comments/{id}/approval-status` | `UpdateApprovalStatusAsync(Guid id, UpdateApprovalStatusDto input)` |
+| `POST` | `/api/cms-kit-admin/comments/settings` | `SetSettingsAsync(CommentSettingsInputDto input)` |
+| `GET` | `/api/cms-kit-admin/comments/waiting-count` | `GetWaitingCountAsync` → `int` |
+
+### Tags, menu items, media
+
+| Controller | Highlights |
+| --- | --- |
+| [`TagAdminController`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Admin.HttpApi/Volo/CmsKit/Admin/Tags/TagAdminController.cs) | `POST/PUT/DELETE/GET /api/cms-kit-admin/tags` + `GET /api/cms-kit-admin/tags/tag-definitions` |
+| [`EntityTagAdminController`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Admin.HttpApi/Volo/CmsKit/Admin/Tags/EntityTagAdminController.cs) | `POST/DELETE/PUT /api/cms-kit-admin/entity-tags` for binding tags to entities. |
+| [`MenuItemAdminController`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Admin.HttpApi/Volo/CmsKit/Admin/Menus/MenuItemAdminController.cs) | Full CRUD + `move`, `lookup/pages`, `lookup/permissions`, `available-order`. |
+| [`MediaDescriptorAdminController`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Admin.HttpApi/Volo/CmsKit/Admin/MediaDescriptors/MediaDescriptorAdminController.cs) | `POST /api/cms-kit-admin/media/{entityType}` uploads (multipart), `DELETE /api/cms-kit-admin/media/{id}`. |
+| [`GlobalResourceAdminController`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Admin.HttpApi/Volo/CmsKit/Admin/GlobalResources/GlobalResourceAdminController.cs) | `GET /api/cms-kit-admin/global-resources`, `POST /api/cms-kit-admin/global-resources` to update CSS/JS body. |
+
+## Common API (`/api/cms-kit/...`)
+
+| Controller | Path | Purpose |
+| --- | --- | --- |
+| [`MediaDescriptorController`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Common.HttpApi/Volo/CmsKit/MediaDescriptors/MediaDescriptorController.cs) | `GET /api/cms-kit/media/{id}` | Streams blob bytes (`RemoteStreamContent`) — shared by public + admin pages. |
+| [`BlogFeatureController`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Common.HttpApi/Volo/CmsKit/Blogs/BlogFeatureController.cs) | `GET /api/cms-kit/blogs/{blogId}/features/{featureName}` | Read effective `BlogFeatureDto` (default-or-tenant). |
+
+## Feature gating
+
+Every controller is decorated with `[RequiresGlobalFeature(typeof(XFeature))]` so the endpoint is *not even registered* unless the corresponding global feature has been enabled by the host:
+
+| Global feature | Controllers it gates |
+| --- | --- |
+| `BlogsFeature` | Blog + BlogPost (Public + Admin). |
+| `CommentsFeature` | `CommentPublicController`, `CommentAdminController`. |
+| `RatingsFeature` | `RatingPublicController`. |
+| `ReactionsFeature` | `ReactionPublicController`. |
+| `TagsFeature` | Tag controllers. |
+| `MediaFeature` | Media controllers. |
+| `MenuFeature` | Menu controllers. |
+| `PagesFeature` | Page controllers. |
+| `GlobalResourcesFeature` | Global resource controllers. |
+| `MarkedItemsFeature` | MarkedItem controller. |
+
+Global features are toggled at host startup:
+
+```csharp
+GlobalFeatureManager.Instance.Modules.CmsKit(cmsKit =>
+{
+    cmsKit.Blogs.Enable();
+    cmsKit.Comments.Enable();
+    cmsKit.Tags.Enable();
+});
+```
+
+## Permissions
+
+Each subsystem ships its own permission constants under `CmsKitAdminPermissions.*` (Admin API) and `CmsKitPublicPermissions.*` (Public API). The Public API endpoints are mostly anonymous-friendly; write endpoints require authentication and check per-entity-type policies registered through `*EntityTypeDefinition`.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="CMS Kit entities" icon="newspaper" href="../models/cmskit-entities" />
+  <Card title="Blogging entities" icon="signs-post" href="../models/blogging-entities" />
+  <Card title="App service conventions" icon="plug" href="./application-services-conventions" />
+  <Card title="SignalR hubs" icon="bolt" href="./signalr-hubs" />
+</CardGroup>

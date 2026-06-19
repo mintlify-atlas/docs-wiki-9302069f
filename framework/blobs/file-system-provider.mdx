@@ -1,0 +1,137 @@
+---
+title: "File System BLOB provider"
+sidebarTitle: "File System"
+description: "Volo.Abp.BlobStoring.FileSystem stores blobs on the local disk, partitioning files per tenant and per container under a configurable base path."
+---
+
+`Volo.Abp.BlobStoring.FileSystem` is the simplest backend for the ABP BLOB Storing System. It serializes streams straight to disk under a base path that you choose, and partitions files by tenant id and (optionally) container name. There is no external service to provision — making it the default choice for desktop apps, integration tests, and on‑prem deployments that want files on a mounted volume.
+
+## Public surface
+
+| Type | Role |
+| --- | --- |
+| `AbpBlobStoringFileSystemModule` | `[DependsOn(typeof(AbpBlobStoringModule))]` — empty module; the providers it registers come from `ITransientDependency` conventional registration. |
+| `FileSystemBlobProvider` | `BlobProviderBase, ITransientDependency` — the actual `IBlobProvider`. Uses `Polly` to retry `IOException`s twice with linear backoff. |
+| `FileSystemBlobContainerConfigurationExtensions` | Static helpers: `UseFileSystem(...)` and `GetFileSystemConfiguration()`. |
+| `FileSystemBlobProviderConfiguration` | Typed view over the container configuration bag — `BasePath`, `AppendContainerNameToBasePath`. |
+| `FileSystemBlobProviderConfigurationNames` | String constants for the keys above (`"FileSystem.BasePath"`, `"FileSystem.AppendContainerNameToBasePath"`). |
+| `FileSystemBlobNamingNormalizer` | `IBlobNamingNormalizer` registered automatically by `UseFileSystem` — sanitizes names for Windows/Linux file systems. |
+| `IBlobFilePathCalculator` / `DefaultBlobFilePathCalculator` | Builds the absolute file path from a `BlobProviderArgs`. The default applies tenant partitioning. |
+
+## NuGet dependency
+
+| Package | Purpose |
+| --- | --- |
+| `Volo.Abp.BlobStoring` | Core abstractions. |
+| `Polly` (transitive) | Retry policy around file I/O. |
+
+## Configuration
+
+`UseFileSystem` is the entry point. It sets `ProviderType = typeof(FileSystemBlobProvider)`, adds the `FileSystemBlobNamingNormalizer`, and exposes a strongly typed view over the configuration bag:
+
+```csharp
+public static BlobContainerConfiguration UseFileSystem(
+    this BlobContainerConfiguration containerConfiguration,
+    Action<FileSystemBlobProviderConfiguration> fileSystemConfigureAction)
+{
+    containerConfiguration.ProviderType = typeof(FileSystemBlobProvider);
+    containerConfiguration.NamingNormalizers.TryAdd<FileSystemBlobNamingNormalizer>();
+
+    fileSystemConfigureAction(new FileSystemBlobProviderConfiguration(containerConfiguration));
+
+    return containerConfiguration;
+}
+```
+
+| Option | Type | Default | Config key | Notes |
+| --- | --- | --- | --- | --- |
+| `BasePath` | `string` | – (required) | `FileSystem.BasePath` | Absolute root path where blobs are written. Throws if null/whitespace. |
+| `AppendContainerNameToBasePath` | `bool` | `true` | `FileSystem.AppendContainerNameToBasePath` | Adds the container name as a sub‑folder under `BasePath`. Set to `false` when several containers share one tree. |
+
+```csharp
+Configure<AbpBlobStoringOptions>(options =>
+{
+    options.Containers.ConfigureDefault(container =>
+    {
+        container.UseFileSystem(fs =>
+        {
+            fs.BasePath = "C:/abp-blobs";
+            fs.AppendContainerNameToBasePath = true;
+        });
+    });
+});
+```
+
+## Path layout
+
+`DefaultBlobFilePathCalculator` produces:
+
+```csharp
+public virtual string Calculate(BlobProviderArgs args)
+{
+    var fileSystemConfiguration = args.Configuration.GetFileSystemConfiguration();
+    var blobPath = fileSystemConfiguration.BasePath;
+
+    if (CurrentTenant.Id == null)
+        blobPath = Path.Combine(blobPath, "host");
+    else
+        blobPath = Path.Combine(blobPath, "tenants", CurrentTenant.Id.Value.ToString("D"));
+
+    if (fileSystemConfiguration.AppendContainerNameToBasePath)
+        blobPath = Path.Combine(blobPath, args.ContainerName);
+
+    blobPath = Path.Combine(blobPath, args.BlobName);
+
+    return blobPath;
+}
+```
+
+For a multi‑tenant container `profile-pictures`, blob `avatar.png`, tenant `00000000-0000-0000-0000-000000000123`:
+
+```
+{BasePath}/tenants/00000000-0000-0000-0000-000000000123/profile-pictures/avatar.png
+```
+
+For the host (`ICurrentTenant.Id == null`):
+
+```
+{BasePath}/host/profile-pictures/avatar.png
+```
+
+Override `IBlobFilePathCalculator` with your own `ITransientDependency` registration if you want a different layout (for example, sharding the host tree by hash).
+
+## Save / read semantics
+
+```csharp
+public override async Task SaveAsync(BlobProviderSaveArgs args)
+{
+    var filePath = FilePathCalculator.Calculate(args);
+
+    if (!args.OverrideExisting && await ExistsAsync(filePath))
+        throw new BlobAlreadyExistsException($"…");
+
+    DirectoryHelper.CreateIfNotExists(Path.GetDirectoryName(filePath)!);
+
+    var fileMode = args.OverrideExisting ? FileMode.Create : FileMode.CreateNew;
+
+    await Policy.Handle<IOException>()
+        .WaitAndRetryAsync(2, retryCount => TimeSpan.FromSeconds(retryCount))
+        .ExecuteAsync(async () =>
+        {
+            using var fileStream = File.Open(filePath, fileMode, FileAccess.Write);
+            await args.BlobStream.CopyToAsync(fileStream, args.CancellationToken);
+            await fileStream.FlushAsync();
+        });
+}
+```
+
+* `SaveAsync` throws `BlobAlreadyExistsException` (not an `IOException`) when `OverrideExisting == false` and the file exists — same contract as every other ABP provider.
+* `DeleteAsync` calls `FileHelper.DeleteIfExists` and returns `true` when an actual file was removed.
+* `GetOrNullAsync` returns `null` when the file is absent — `IBlobContainer.GetAsync` will then surface a generic "not found" `AbpException` from the core layer.
+* Every read and write is wrapped in a 2‑retry Polly policy that handles transient `IOException`s (file locks, virus scanners holding handles).
+
+## When to use
+
+* **Local development, tests, and tutorials.** No service to provision.
+* **Containerised on‑prem deployments** with a mounted volume — point `BasePath` at the volume.
+* **Single‑host** scenarios. Multi‑instance deployments need a shared filesystem (NFS, SMB) **and** an external lock if they write to the same blob name concurrently — the retry policy hides short‑lived contention but is not a substitute for distributed coordination.

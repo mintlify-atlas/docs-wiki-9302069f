@@ -1,0 +1,571 @@
+---
+title: "Volo.Abp.Authorization"
+sidebarTitle: "Authorization"
+description: "ABP's authorization layer — permission-aware policy provider, the AbpAuthorizationService bridge to ICurrentPrincipalAccessor, method-invocation interception, and the value-provider chain that backs IPermissionChecker."
+---
+
+## Purpose
+
+The `Volo.Abp.Authorization` module extends ASP.NET Core's authorization stack so that:
+
+1. **Permissions become policies automatically** — any registered `PermissionDefinition.Name` is a
+   valid policy string at `[Authorize(...)]`, `IAuthorizationService.AuthorizeAsync(...)`, or
+   `AuthorizationPolicyBuilder.RequireAuthorization(...)`.
+2. **Plain class libraries get authorization through dynamic proxy** — `AuthorizationInterceptor`
+   inspects `[Authorize]` / `[AllowAnonymous]` on intercepted methods so application services
+   are protected without touching ASP.NET Core middleware.
+3. **`HttpContext.User` is not the source of truth** — `AbpAuthorizationService` reads
+   `ICurrentPrincipalAccessor.Principal`, allowing background jobs or impersonation flows to run
+   under a temporary principal.
+
+The companion `Volo.Abp.Authorization.Abstractions` package owns the contracts (
+`PermissionDefinition`, `PermissionGroupDefinition`, `IPermissionChecker`,
+`IPermissionDefinitionProvider`, the `*Requirement` types, …) so domains and contracts assemblies
+can declare permissions without referencing ASP.NET Core.
+
+## Module wiring
+
+```csharp framework/src/Volo.Abp.Authorization/Volo/Abp/Authorization/AbpAuthorizationModule.cs
+[DependsOn(
+    typeof(AbpAuthorizationAbstractionsModule),
+    typeof(AbpSecurityModule),
+    typeof(AbpLocalizationModule),
+    typeof(AbpMultiTenancyModule)
+)]
+public class AbpAuthorizationModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.OnRegistered(AuthorizationInterceptorRegistrar.RegisterIfNeeded);
+        AutoAddDefinitionProviders(context.Services);
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAuthorizationCore();
+        context.Services.AddKeyedObjectResourcePermissionAuthorization();
+        context.Services.AddSingleton<IAuthorizationHandler, PermissionRequirementHandler>();
+        context.Services.AddSingleton<IAuthorizationHandler, PermissionsRequirementHandler>();
+
+        Configure<AbpPermissionOptions>(options =>
+        {
+            options.ValueProviders.Add<UserPermissionValueProvider>();
+            options.ValueProviders.Add<RolePermissionValueProvider>();
+            options.ValueProviders.Add<ClientPermissionValueProvider>();
+
+            options.ResourceValueProviders.Add<UserResourcePermissionValueProvider>();
+            options.ResourceValueProviders.Add<RoleResourcePermissionValueProvider>();
+        });
+        ...
+    }
+}
+```
+
+Three things to notice:
+
+- `OnRegistered(AuthorizationInterceptorRegistrar.RegisterIfNeeded)` — every class ABP registers
+  is inspected for `[Authorize]` so the dynamic-proxy interceptor can attach.
+- `AutoAddDefinitionProviders` walks all registered services and adds every
+  `IPermissionDefinitionProvider` to `AbpPermissionOptions.DefinitionProviders` automatically.
+- `AddAuthorizationCore` (not `AddAuthorization`) — ABP wants only the policy-evaluation pieces;
+  HTTP-specific bits are added by `Volo.Abp.AspNetCore`.
+
+## High-level shape
+
+```mermaid
+flowchart TB
+    Caller["Caller<br/>Application service / Controller"]
+    Caller -->|"[Authorize(\"MyPerm\")]"| Interceptor[AuthorizationInterceptor]
+    Interceptor --> MIA[MethodInvocationAuthorizationService]
+    MIA -->|policy = Permission| Service[AbpAuthorizationService]
+    Service -->|policy = PermissionRequirement| Handler[PermissionRequirementHandler]
+    Handler --> Checker[IPermissionChecker]
+    Checker --> Manager[IPermissionDefinitionManager]
+    Checker --> Providers[(UserPermissionValueProvider<br/>RolePermissionValueProvider<br/>ClientPermissionValueProvider)]
+    Providers --> Store[IPermissionStore]
+```
+
+## Definition side — defining what exists
+
+### `IPermissionDefinitionProvider`
+
+```csharp framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/Permissions/IPermissionDefinitionProvider.cs
+public interface IPermissionDefinitionProvider
+{
+    void PreDefine(IPermissionDefinitionContext context);
+    void Define(IPermissionDefinitionContext context);
+    void PostDefine(IPermissionDefinitionContext context);
+}
+```
+
+The `PermissionDefinitionProvider` abstract base implements the no-op `Pre`/`Post` hooks. The
+auto-registration in `AbpAuthorizationModule` removes any need for manual `Add<>` calls.
+
+```csharp framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/Permissions/PermissionDefinitionProvider.cs
+public abstract class PermissionDefinitionProvider : IPermissionDefinitionProvider, ITransientDependency
+{
+    public virtual void PreDefine(IPermissionDefinitionContext context) { }
+    public abstract void Define(IPermissionDefinitionContext context);
+    public virtual void PostDefine(IPermissionDefinitionContext context) { }
+}
+```
+
+### `IPermissionDefinitionContext`
+
+```csharp framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/Permissions/IPermissionDefinitionContext.cs
+public interface IPermissionDefinitionContext
+{
+    IServiceProvider ServiceProvider { get; }
+    PermissionGroupDefinition GetGroup(string name);
+    PermissionGroupDefinition? GetGroupOrNull(string name);
+    PermissionGroupDefinition AddGroup(string name, ILocalizableString? displayName = null);
+    void RemoveGroup(string name);
+    PermissionDefinition? GetPermissionOrNull(string name);
+    PermissionDefinition AddResourcePermission(string name, string resourceName,
+        string managementPermissionName, ILocalizableString? displayName = null,
+        MultiTenancySides multiTenancySide = MultiTenancySides.Both, bool isEnabled = true);
+    PermissionDefinition? GetResourcePermissionOrNull(string resourceName, string name);
+    void RemoveResourcePermission(string resourceName, string name);
+}
+```
+
+A typical provider:
+
+```csharp
+public class BookStorePermissionDefinitionProvider : PermissionDefinitionProvider
+{
+    public override void Define(IPermissionDefinitionContext context)
+    {
+        var group = context.AddGroup("BookStore", L("Permission:BookStore"));
+
+        var books = group.AddPermission("BookStore.Books", L("Permission:Books"));
+        books.AddChild("BookStore.Books.Create", L("Permission:Books.Create"));
+        books.AddChild("BookStore.Books.Edit",   L("Permission:Books.Edit"));
+        books.AddChild("BookStore.Books.Delete", L("Permission:Books.Delete"));
+    }
+
+    private static LocalizableString L(string name) =>
+        LocalizableString.Create<BookStoreResource>(name);
+}
+```
+
+### `PermissionGroupDefinition`
+
+```csharp framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/Permissions/PermissionGroupDefinition.cs
+public class PermissionGroupDefinition : ICanAddChildPermission
+{
+    public string Name { get; }
+    public Dictionary<string, object?> Properties { get; }
+    public ILocalizableString DisplayName { get; set; }
+    public IReadOnlyList<PermissionDefinition> Permissions { get; }
+
+    public virtual PermissionDefinition AddPermission(
+        string name,
+        ILocalizableString? displayName = null,
+        MultiTenancySides multiTenancySide = MultiTenancySides.Both,
+        bool isEnabled = true) { ... }
+
+    public virtual List<PermissionDefinition> GetPermissionsWithChildren() { ... }
+    public PermissionDefinition? GetPermissionOrNull(string name) { ... }
+}
+```
+
+Groups exist for **UI grouping** — the permission management dialog renders one accordion per
+group. They have no effect on the grant check itself.
+
+### `PermissionDefinition`
+
+```csharp framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/Permissions/PermissionDefinition.cs
+public class PermissionDefinition :
+    IHasSimpleStateCheckers<PermissionDefinition>, ICanAddChildPermission
+{
+    public string Name { get; }
+    public string? ResourceName { get; set; }
+    public string? ManagementPermissionName { get; set; }
+    public PermissionDefinition? Parent { get; private set; }
+    public MultiTenancySides MultiTenancySide { get; set; }
+    public List<string> Providers { get; }
+    public List<ISimpleStateChecker<PermissionDefinition>> StateCheckers { get; }
+    public ILocalizableString DisplayName { get; set; }
+    public IReadOnlyList<PermissionDefinition> Children { get; }
+    public Dictionary<string, object?> Properties { get; }
+    public bool IsEnabled { get; set; }
+
+    public virtual PermissionDefinition AddChild(string name, ILocalizableString? displayName = null,
+        MultiTenancySides multiTenancySide = MultiTenancySides.Both, bool isEnabled = true);
+    public virtual PermissionDefinition WithProperty(string key, object value);
+    public virtual PermissionDefinition WithProviders(params string[] providers);
+}
+```
+
+Key fields:
+
+| Field | Meaning |
+| --- | --- |
+| `Name` | Unique identifier used as the **policy name** in `[Authorize]`. |
+| `Parent` / `Children` | A child can only be granted if its parent is granted (enforced by the UI and grant pipeline). |
+| `MultiTenancySide` | `Host`, `Tenant`, or `Both` — gates the permission by the current tenant's side. |
+| `Providers` | Whitelist of value providers; empty means "all providers may grant or prohibit." |
+| `StateCheckers` | `ISimpleStateChecker<PermissionDefinition>` instances (e.g. feature checks) that can disable the permission at runtime. |
+| `IsEnabled` | When `false`, the permission can still be inspected but never grants. |
+| `Properties` | Free-form metadata used by UIs and extensions. |
+
+`AddChild` throws if the parent is a **resource permission** (`ResourceName != null`) — resource
+permissions are flat by design.
+
+### `IPermissionDefinitionManager`
+
+```csharp framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/Permissions/IPermissionDefinitionManager.cs
+public interface IPermissionDefinitionManager
+{
+    Task<PermissionDefinition> GetAsync(string name);
+    Task<PermissionDefinition?> GetOrNullAsync(string name);
+    Task<PermissionDefinition> GetResourcePermissionAsync(string resourceName, string name);
+    Task<PermissionDefinition?> GetResourcePermissionOrNullAsync(string resourceName, string name);
+    Task<IReadOnlyList<PermissionDefinition>> GetPermissionsAsync();
+    Task<IReadOnlyList<PermissionDefinition>> GetResourcePermissionsAsync();
+    Task<IReadOnlyList<PermissionGroupDefinition>> GetGroupsAsync();
+}
+```
+
+The default `PermissionDefinitionManager` is a thin façade over two stores:
+
+```csharp framework/src/Volo.Abp.Authorization/Volo/Abp/Authorization/Permissions/PermissionDefinitionManager.cs
+public PermissionDefinitionManager(
+    IStaticPermissionDefinitionStore staticStore,
+    IDynamicPermissionDefinitionStore dynamicStore)
+{ ... }
+```
+
+- **Static store** materializes definitions by running every registered
+  `IPermissionDefinitionProvider` once at startup.
+- **Dynamic store** is supplied by `Volo.Abp.PermissionManagement` and reads from the database
+  so microservices can introduce permissions at runtime without recompilation. The default in
+  this module is `NullDynamicPermissionDefinitionStore`.
+
+## Value side — answering "is it granted?"
+
+### `IPermissionChecker`
+
+```csharp framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/Permissions/IPermissionChecker.cs
+public interface IPermissionChecker
+{
+    Task<bool> IsGrantedAsync(string name);
+    Task<bool> IsGrantedAsync(ClaimsPrincipal? claimsPrincipal, string name);
+    Task<MultiplePermissionGrantResult> IsGrantedAsync(string[] names);
+    Task<MultiplePermissionGrantResult> IsGrantedAsync(ClaimsPrincipal? claimsPrincipal, string[] names);
+}
+```
+
+### `PermissionChecker`
+
+```csharp framework/src/Volo.Abp.Authorization/Volo/Abp/Authorization/Permissions/PermissionChecker.cs
+public virtual async Task<bool> IsGrantedAsync(ClaimsPrincipal? claimsPrincipal, string name)
+{
+    var permission = await PermissionDefinitionManager.GetOrNullAsync(name);
+    if (permission == null) return false;
+    if (!permission.IsEnabled) return false;
+    if (!await StateCheckerManager.IsEnabledAsync(permission)) return false;
+
+    var multiTenancySide = claimsPrincipal?.GetMultiTenancySide()
+                           ?? CurrentTenant.GetMultiTenancySide();
+    if (!permission.MultiTenancySide.HasFlag(multiTenancySide)) return false;
+
+    var isGranted = false;
+    var context = new PermissionValueCheckContext(permission, claimsPrincipal);
+    foreach (var provider in PermissionValueProviderManager.ValueProviders)
+    {
+        if (context.Permission.Providers.Any() &&
+            !context.Permission.Providers.Contains(provider.Name)) continue;
+
+        var result = await provider.CheckAsync(context);
+        if (result == PermissionGrantResult.Granted)    isGranted = true;
+        else if (result == PermissionGrantResult.Prohibited) return false;
+    }
+    return isGranted;
+}
+```
+
+The semantics:
+
+1. **Definition lookup** — unknown permission ⇒ deny.
+2. **Definition gates** — `IsEnabled`, simple state checkers, multi-tenancy side.
+3. **Provider chain** — any provider returning `Prohibited` short-circuits to deny; any
+   `Granted` lifts the answer to grant **unless** later prohibited. Providers returning
+   `Undefined` are ignored.
+
+```csharp framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/Permissions/PermissionGrantResult.cs
+public enum PermissionGrantResult
+{
+    Undefined,
+    Granted,
+    Prohibited
+}
+```
+
+### Built-in `PermissionValueProvider`s
+
+```csharp framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/Permissions/PermissionValueProvider.cs
+public abstract class PermissionValueProvider : IPermissionValueProvider, ITransientDependency
+{
+    public abstract string Name { get; }
+    protected IPermissionStore PermissionStore { get; }
+    public abstract Task<PermissionGrantResult> CheckAsync(PermissionValueCheckContext context);
+    public abstract Task<MultiplePermissionGrantResult> CheckAsync(PermissionValuesCheckContext context);
+}
+```
+
+| Provider | `Name` | Source | Logic |
+| --- | --- | --- | --- |
+| `UserPermissionValueProvider` | `"U"` | `AbpClaimTypes.UserId` claim | `PermissionStore.IsGrantedAsync(perm, "U", userId)`; returns `Undefined` if no user. |
+| `RolePermissionValueProvider` | `"R"` | All `AbpClaimTypes.Role` claims | Iterates roles; first `Granted` wins. |
+| `ClientPermissionValueProvider` | `"C"` | `AbpClaimTypes.ClientId` claim (machine-to-machine) | Same shape as user, for daemon clients. |
+
+```csharp framework/src/Volo.Abp.Authorization/Volo/Abp/Authorization/Permissions/UserPermissionValueProvider.cs
+public override async Task<PermissionGrantResult> CheckAsync(PermissionValueCheckContext context)
+{
+    var userId = context.Principal?.FindFirst(AbpClaimTypes.UserId)?.Value;
+    if (userId == null) return PermissionGrantResult.Undefined;
+
+    return await PermissionStore.IsGrantedAsync(context.Permission.Name, Name, userId)
+        ? PermissionGrantResult.Granted
+        : PermissionGrantResult.Undefined;
+}
+```
+
+The actual reads happen inside `IPermissionStore`, supplied by
+`Volo.Abp.PermissionManagement`. The default fallback (`NullPermissionStore`) returns "not
+granted" for everything, which is why a fresh ABP solution needs the permission management
+module to grant permissions to roles and users.
+
+### `PermissionGrantInfo` and `MultiplePermissionGrantResult`
+
+```csharp framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/Permissions/PermissionGrantInfo.cs
+public class PermissionGrantInfo
+{
+    public string Name { get; }
+    public bool IsGranted { get; }
+    public string? ProviderName { get; }
+    public string? ProviderKey { get; }
+}
+```
+
+`PermissionGrantInfo` is returned by `IPermissionStore.GetAsync` and tells *who* granted the
+permission. `MultiplePermissionGrantResult` is the batch equivalent — populated by the
+`CheckAsync(PermissionValuesCheckContext)` overload — useful for screens that need to render
+checkboxes for dozens of permissions in one round-trip.
+
+## ASP.NET Core bridge
+
+### `AbpAuthorizationService`
+
+```csharp framework/src/Volo.Abp.Authorization/Volo/Abp/Authorization/AbpAuthorizationService.cs
+[Dependency(ReplaceServices = true)]
+public class AbpAuthorizationService : DefaultAuthorizationService, IAbpAuthorizationService, ITransientDependency
+{
+    public ClaimsPrincipal CurrentPrincipal => _currentPrincipalAccessor.Principal;
+
+    public AbpAuthorizationService(
+        IAuthorizationPolicyProvider policyProvider,
+        IAuthorizationHandlerProvider handlers,
+        ILogger<DefaultAuthorizationService> logger,
+        IAuthorizationHandlerContextFactory contextFactory,
+        IAuthorizationEvaluator evaluator,
+        IOptions<AuthorizationOptions> options,
+        ICurrentPrincipalAccessor currentPrincipalAccessor,
+        IServiceProvider serviceProvider)
+        : base(policyProvider, handlers, logger, contextFactory, evaluator, options) { ... }
+}
+```
+
+It is registered with `ReplaceServices = true` so it sits where MVC expects to find an
+`IAuthorizationService`. The decisive change is `CurrentPrincipal` — extension methods like
+`CheckAsync(string policyName)` defer to it, which means a background job that runs inside
+`ICurrentPrincipalAccessor.Change(...)` is authorized against the right user even though
+`HttpContext` is null.
+
+### `AbpAuthorizationPolicyProvider`
+
+```csharp framework/src/Volo.Abp.Authorization/Volo/Abp/Authorization/AbpAuthorizationPolicyProvider.cs
+public override async Task<AuthorizationPolicy?> GetPolicyAsync(string policyName)
+{
+    var policy = await base.GetPolicyAsync(policyName);
+    if (policy != null) return policy;
+
+    var permission = await _permissionDefinitionManager.GetOrNullAsync(policyName);
+    if (permission != null)
+    {
+        var policyBuilder = new AuthorizationPolicyBuilder(Array.Empty<string>());
+        policyBuilder.Requirements.Add(new PermissionRequirement(policyName));
+        return policyBuilder.Build();
+    }
+
+    if ((await _permissionDefinitionManager.GetResourcePermissionsAsync())
+        .Any(x => x.Name == policyName))
+    {
+        var policyBuilder = new AuthorizationPolicyBuilder(Array.Empty<string>());
+        policyBuilder.Requirements.Add(new ResourcePermissionRequirement(policyName));
+        return policyBuilder.Build();
+    }
+    return null;
+}
+```
+
+This is the **magic** that lets `[Authorize("BookStore.Books.Create")]` just work — when MVC
+asks for a policy by that name, the provider falls back to the permission definition manager
+and builds a policy that contains a `PermissionRequirement`.
+
+```csharp framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/PermissionRequirement.cs
+public class PermissionRequirement : IAuthorizationRequirement
+{
+    public string PermissionName { get; }
+    public PermissionRequirement(string permissionName) { PermissionName = permissionName; }
+}
+```
+
+```csharp framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/PermissionsRequirement.cs
+public class PermissionsRequirement : IAuthorizationRequirement
+{
+    public string[] PermissionNames { get; }
+    public bool RequiresAll { get; }
+}
+```
+
+The matching handler `PermissionRequirementHandler` succeeds when `IPermissionChecker` confirms
+the permission, integrating the requirement back into MVC's pipeline:
+
+```csharp framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/PermissionRequirementHandler.cs
+protected override async Task HandleRequirementAsync(
+    AuthorizationHandlerContext context, PermissionRequirement requirement)
+{
+    if (await _permissionChecker.IsGrantedAsync(context.User, requirement.PermissionName))
+        context.Succeed(requirement);
+}
+```
+
+## Method invocation — interceptor path
+
+```csharp framework/src/Volo.Abp.Authorization/Volo/Abp/Authorization/AuthorizationInterceptor.cs
+public override async Task InterceptAsync(IAbpMethodInvocation invocation)
+{
+    await AuthorizeAsync(invocation);
+    await invocation.ProceedAsync();
+}
+```
+
+```csharp framework/src/Volo.Abp.Authorization/Volo/Abp/Authorization/MethodInvocationAuthorizationService.cs
+public virtual async Task CheckAsync(MethodInvocationAuthorizationContext context)
+{
+    if (AllowAnonymous(context)) return;
+
+    var authorizationPolicy = await AuthorizationPolicy.CombineAsync(
+        _abpAuthorizationPolicyProvider,
+        GetAuthorizationDataAttributes(context.Method)
+    );
+    if (authorizationPolicy == null) return;
+
+    await _abpAuthorizationService.CheckAsync(authorizationPolicy);
+}
+
+protected virtual bool AllowAnonymous(MethodInvocationAuthorizationContext context)
+{
+    return context.Method.GetCustomAttributes(true).OfType<IAllowAnonymous>().Any();
+}
+
+protected virtual IEnumerable<IAuthorizeData> GetAuthorizationDataAttributes(MethodInfo methodInfo)
+{
+    var attributes = methodInfo.GetCustomAttributes(true).OfType<IAuthorizeData>();
+    if (methodInfo.IsPublic && methodInfo.DeclaringType != null)
+    {
+        attributes = attributes.Union(
+            methodInfo.DeclaringType.GetCustomAttributes(true).OfType<IAuthorizeData>());
+    }
+    return attributes;
+}
+```
+
+| Step | What happens |
+| --- | --- |
+| `AllowAnonymous` | Method-level `[AllowAnonymous]` short-circuits the rest of the check. Note: the *class-level* `[AllowAnonymous]` does **not** apply — attributes are read from the method first, plus the declaring type's `[Authorize]` attributes are merged in. |
+| `GetAuthorizationDataAttributes` | Reads `[Authorize(...)]` (any subclass of `IAuthorizeData`) from the method **and** the declaring type, unioned. |
+| `CombineAsync` | Asks `AbpAuthorizationPolicyProvider` to materialize each policy name — permissions become `PermissionRequirement`-bearing policies. |
+| `CheckAsync` | Throws `AbpAuthorizationException` if not granted. |
+
+This is the path responsible for `[Authorize("BookStore.Books")]` on an application service
+working even when the method is invoked over a service-bus message (no HTTP context, no MVC
+filter pipeline) — as long as the call goes through the interceptor.
+
+## End-to-end example
+
+```csharp
+// 1. Define
+public class BookStorePermissionDefinitionProvider : PermissionDefinitionProvider
+{
+    public override void Define(IPermissionDefinitionContext context)
+    {
+        var group = context.AddGroup("BookStore");
+        var books = group.AddPermission("BookStore.Books");
+        books.AddChild("BookStore.Books.Create");
+        books.AddChild("BookStore.Books.Edit");
+        books.AddChild("BookStore.Books.Delete");
+    }
+}
+
+// 2. Protect
+public class BookAppService : ApplicationService, IBookAppService
+{
+    [Authorize("BookStore.Books.Create")]
+    public Task<BookDto> CreateAsync(CreateBookDto input) { ... }
+
+    [Authorize("BookStore.Books.Edit")]
+    public Task<BookDto> UpdateAsync(Guid id, UpdateBookDto input) { ... }
+
+    [AllowAnonymous]
+    public Task<List<BookDto>> ListPublicAsync() { ... }
+}
+
+// 3. Check imperatively
+public class ReportAppService : ApplicationService
+{
+    public async Task GenerateAsync()
+    {
+        if (await AuthorizationService.IsGrantedAsync("BookStore.Books.Create"))
+        {
+            // user can also create books, render extra UI bits…
+        }
+    }
+}
+```
+
+<Tip>
+When debugging "why is this user being denied?":
+
+1. Did `IPermissionDefinitionManager.GetOrNullAsync` find the definition? If not, the
+   provider never registered (typo, wrong assembly, missing module reference).
+2. Is the definition `IsEnabled`? Are simple state checkers (features, settings) returning
+   `false`?
+3. Does the principal carry the `userid`/`role`/`client_id` claim under the names exposed by
+   `AbpClaimTypes`? Without it, the corresponding value provider returns `Undefined`.
+4. Did the `IPermissionStore` ever record a `Granted` row for this `(name, providerName,
+   providerKey)` tuple? The store is the source of truth; the definition is just metadata.
+</Tip>
+
+## Test helper
+
+For integration tests, swap the checker with `AlwaysAllowPermissionChecker` to skip the entire
+chain:
+
+```csharp framework/src/Volo.Abp.Authorization.Abstractions/Volo/Abp/Authorization/Permissions/AlwaysAllowPermissionChecker.cs
+public class AlwaysAllowPermissionChecker : IPermissionChecker
+{
+    public Task<bool> IsGrantedAsync(string name) => TaskCache.TrueResult;
+    public Task<bool> IsGrantedAsync(ClaimsPrincipal? p, string name) => TaskCache.TrueResult;
+    public Task<MultiplePermissionGrantResult> IsGrantedAsync(string[] names)
+        => IsGrantedAsync(null, names);
+    public Task<MultiplePermissionGrantResult> IsGrantedAsync(ClaimsPrincipal? p, string[] names)
+        => Task.FromResult(new MultiplePermissionGrantResult(names, PermissionGrantResult.Granted));
+}
+```
+
+A matching `AlwaysAllowAuthorizationService` and `AlwaysAllowMethodInvocationAuthorizationService`
+live next to it for the policy and interception paths.

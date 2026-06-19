@@ -1,0 +1,380 @@
+---
+title: "Identity entities"
+sidebarTitle: "Identity entities"
+description: "Reference for the domain entities of Volo.Abp.Identity — IdentityUser, IdentityRole, OrganizationUnit, IdentityClaimType, IdentitySecurityLog, IdentitySession, IdentityLinkUser, IdentityUserDelegation and the join/child entities."
+icon: "user-shield"
+keywords:
+  - "IdentityUser"
+  - "IdentityRole"
+  - "OrganizationUnit"
+  - "IdentityClaimType"
+  - "IdentitySecurityLog"
+  - "IdentitySession"
+  - "IdentityLinkUser"
+  - "IdentityUserDelegation"
+  - "AbpUsers table"
+  - "ASP.NET Core Identity"
+---
+
+The **`Volo.Abp.Identity.Domain`** package ships ABP's drop-in replacement for the ASP.NET Core Identity user/role aggregate. It plugs into Microsoft's `UserManager<TUser>` / `RoleManager<TRole>` infrastructure but is built on top of the [ABP base entity hierarchy](./entities-and-aggregates.mdx), so every record is multi-tenant aware, soft-deletable, audit-stamped and event-bus enabled.
+
+All sources referenced below live under [`modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/`](https://github.com/abpframework/abp/tree/dev/modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity).
+
+## Aggregate map
+
+```mermaid
+flowchart LR
+    User[IdentityUser] -- 1..* --> Role[IdentityRole]
+    User -- 1..* --> Claim[IdentityUserClaim]
+    User -- 1..* --> Login[IdentityUserLogin]
+    User -- 1..* --> Token[IdentityUserToken]
+    User -- 1..* --> Pwd[IdentityUserPasswordHistory]
+    User -- 1..* --> Passkey[IdentityUserPasskey]
+    User -- 1..* --> OuLink[IdentityUserOrganizationUnit]
+    Role -- 1..* --> RoleClaim[IdentityRoleClaim]
+    OU[OrganizationUnit] -- 1..* --> OuLink
+    OU -- 1..* --> OuRole[OrganizationUnitRole]
+    ClaimType[IdentityClaimType]
+    Session[IdentitySession]
+    Log[IdentitySecurityLog]
+    Link[IdentityLinkUser]
+    Deleg[IdentityUserDelegation]
+```
+
+Every aggregate row is keyed by `Guid Id` and (where applicable) carries `Guid? TenantId` from `IMultiTenant`.
+
+## `IdentityUser`
+
+[`IdentityUser.cs`](https://github.com/abpframework/abp/blob/dev/modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/IdentityUser.cs):
+
+```csharp
+public class IdentityUser : FullAuditedAggregateRoot<Guid>, IUser, IHasEntityVersion
+```
+
+Inheritance brings: `IsDeleted`, `DeleterId`, `DeletionTime`, `CreationTime`, `CreatorId`, `LastModificationTime`, `LastModifierId`, `ExtraProperties`, `ConcurrencyStamp` and domain-event support.
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `TenantId` | `Guid?` | Host user when `null`. |
+| `UserName` / `NormalizedUserName` | `string` | `NormalizedUserName` is `[DisableAuditing]`. |
+| `Name` / `Surname` | `string?` | Optional human name. |
+| `Email` / `NormalizedEmail` | `string` | Both indexed; normalised form is `UPPER`. |
+| `EmailConfirmed` | `bool` | Triggers `IIdentityUserConfirmationService`. |
+| `PasswordHash` | `string` | `[DisableAuditing]` — never logged in change diffs. |
+| `SecurityStamp` | `string` | Rolled whenever credentials change. `[DisableAuditing]`. |
+| `IsExternal` | `bool` | Account was created via external login. |
+| `PhoneNumber` / `PhoneNumberConfirmed` | `string` / `bool` | |
+| `IsActive` | `bool` | Inactive users cannot sign in. |
+| `TwoFactorEnabled` | `bool` | |
+| `LockoutEnd` / `LockoutEnabled` / `AccessFailedCount` | `DateTimeOffset?` / `bool` / `int` | Lockout state machine driven by `UserManager`. |
+| `ShouldChangePasswordOnNextLogin` | `bool` | Forces password-change flow at next sign-in. |
+| `EntityVersion` | `int` | Optimistic concurrency for dashboards. |
+| `LastPasswordChangeTime` | `DateTimeOffset?` | |
+| `LastSignInTime` | `DateTimeOffset?` | |
+
+### Navigation collections
+
+```csharp
+public virtual ICollection<IdentityUserRole> Roles { get; protected set; }
+public virtual ICollection<IdentityUserClaim> Claims { get; protected set; }
+public virtual ICollection<IdentityUserLogin> Logins { get; protected set; }
+public virtual ICollection<IdentityUserToken> Tokens { get; protected set; }
+public virtual ICollection<IdentityUserOrganizationUnit> OrganizationUnits { get; protected set; }
+public virtual ICollection<IdentityUserPasswordHistory> PasswordHistories { get; protected set; }
+public virtual ICollection<IdentityUserPasskey> Passkeys { get; protected set; }
+```
+
+### Behavioural methods
+
+```csharp
+public virtual void AddRole(Guid roleId);
+public virtual void RemoveRole(Guid roleId);
+public virtual bool IsInRole(Guid roleId);
+
+public virtual void AddClaim(IGuidGenerator guidGenerator, Claim claim);
+public virtual void AddClaims(IGuidGenerator guidGenerator, IEnumerable<Claim> claims);
+public virtual IdentityUserClaim FindClaim(Claim claim);
+public virtual void ReplaceClaim(Claim claim, Claim newClaim);
+public virtual void RemoveClaims(IEnumerable<Claim> claims);
+public virtual void RemoveClaim(Claim claim);
+
+public virtual void AddLogin(UserLoginInfo login);
+public virtual void RemoveLogin(string loginProvider, string providerKey);
+```
+
+These mirror the equivalent `UserManager<TUser>` API but operate on the aggregate root directly so domain invariants and events are preserved.
+
+## `IdentityRole`
+
+[`IdentityRole.cs`](https://github.com/abpframework/abp/blob/dev/modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/IdentityRole.cs):
+
+```csharp
+public class IdentityRole : AggregateRoot<Guid>, IMultiTenant, IHasEntityVersion, IHasCreationTime
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `TenantId` | `Guid?` | |
+| `Name` / `NormalizedName` | `string` | `NormalizedName` is `[DisableAuditing]`. |
+| `Claims` | `ICollection<IdentityRoleClaim>` | Per-role static claims. |
+| `IsDefault` | `bool` | Automatically assigned to new users by `IdentityUserCreationEventHandler`. |
+| `IsStatic` | `bool` | Cannot be renamed/deleted via the dashboard. |
+| `IsPublic` | `bool` | Visible to other users — shown in user profile pages. |
+| `EntityVersion` | `int` | |
+| `CreationTime` | `DateTime` | |
+
+Role-rename emits `IdentityRoleNameChangedEvent` which downstream microservices subscribe to.
+
+## `OrganizationUnit`
+
+[`OrganizationUnit.cs`](https://github.com/abpframework/abp/blob/dev/modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/OrganizationUnit.cs):
+
+```csharp
+public class OrganizationUnit : FullAuditedAggregateRoot<Guid>, IMultiTenant, IHasEntityVersion
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `TenantId` | `Guid?` | |
+| `ParentId` | `Guid?` | `null` for root OUs. |
+| `Code` | `string` | Hierarchical, e.g. `"00001.00042.00005"`. Recomputed when an OU is moved (`OrganizationUnitManager.MoveAsync`). |
+| `DisplayName` | `string` | Localised label. |
+| `EntityVersion` | `int` | |
+| `Roles` | `ICollection<OrganizationUnitRole>` | Roles granted to *every* user inside the OU. |
+
+`OrganizationUnit.CreateCode(params int[] numbers)` builds the segmented numeric code used in queries (`StartsWith("00001.")` to walk subtrees).
+
+## `IdentityClaimType`
+
+[`IdentityClaimType.cs`](https://github.com/abpframework/abp/blob/dev/modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/IdentityClaimType.cs):
+
+```csharp
+public class IdentityClaimType : AggregateRoot<Guid>, IHasCreationTime
+```
+
+Catalogue of *user-extension* claim definitions. Drives the dynamic UI for editing extra claim values on `IdentityUser`.
+
+| Property | Type |
+| --- | --- |
+| `Name` | `string` |
+| `Required` | `bool` |
+| `IsStatic` | `bool` — cannot be renamed/deleted. |
+| `Regex` / `RegexDescription` | `string` |
+| `Description` | `string` |
+| `ValueType` | `IdentityClaimValueType` (String, Int, Boolean, DateTime) |
+| `CreationTime` | `DateTime` |
+
+## `IdentitySecurityLog`
+
+[`IdentitySecurityLog.cs`](https://github.com/abpframework/abp/blob/dev/modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/IdentitySecurityLog.cs):
+
+```csharp
+public class IdentitySecurityLog : AggregateRoot<Guid>, IMultiTenant
+```
+
+Records login, logout, lockout and password-change events. Written by `IdentitySecurityLogManager.SaveAsync(SecurityLogInfo)`.
+
+| Property | Type |
+| --- | --- |
+| `TenantId` / `TenantName` | `Guid?` / `string` |
+| `ApplicationName` | `string` |
+| `Identity` / `Action` | `string` / `string` — e.g. `"Identity"` / `"Login"`. |
+| `UserId` / `UserName` | `Guid?` / `string` |
+| `ClientId` | `string` — calling OAuth client. |
+| `CorrelationId` | `string` |
+| `ClientIpAddress` | `string` |
+| `BrowserInfo` | `string` |
+| `CreationTime` | `DateTime` |
+
+`ExtraProperties` is populated from `SecurityLogInfo.ExtraProperties` so contributors can attach custom payloads.
+
+## `IdentitySession`
+
+[`IdentitySession.cs`](https://github.com/abpframework/abp/blob/dev/modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/IdentitySession.cs):
+
+```csharp
+public class IdentitySession : BasicAggregateRoot<Guid>, IHasExtraProperties, IMultiTenant
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `SessionId` | `string` | OAuth `sid`. |
+| `Device` / `DeviceInfo` | `string` | |
+| `TenantId` | `Guid?` | |
+| `UserId` | `Guid` | |
+| `ClientId` | `string` | OpenIddict application that issued the session. |
+| `IpAddresses` | `string` | CSV / JSON of IPs observed during the session. |
+| `SignedIn` / `LastAccessed` | `DateTime` / `DateTime?` | |
+| `ExtraProperties` | `ExtraPropertyDictionary` | |
+
+`SessionCleanupBackgroundWorker` periodically removes sessions exceeding `AbpIdentityOptions.MaxUserSessionCount` or older than the configured timeout.
+
+## `IdentityLinkUser`
+
+[`IdentityLinkUser.cs`](https://github.com/abpframework/abp/blob/dev/modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/IdentityLinkUser.cs):
+
+```csharp
+public class IdentityLinkUser : BasicAggregateRoot<Guid>
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `SourceUserId` / `SourceTenantId` | `Guid` / `Guid?` | "From" identity. |
+| `TargetUserId` / `TargetTenantId` | `Guid` / `Guid?` | "To" identity. |
+
+Used by `IdentityLinkUserManager` to glue together multiple tenants (or tenant↔host) accounts. The token-protected "Switch user" flow uses these rows to enumerate impersonatable accounts.
+
+## `IdentityUserDelegation`
+
+[`IdentityUserDelegation.cs`](https://github.com/abpframework/abp/blob/dev/modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/IdentityUserDelegation.cs):
+
+```csharp
+public class IdentityUserDelegation : BasicAggregateRoot<Guid>, IMultiTenant
+```
+
+| Property | Type |
+| --- | --- |
+| `TenantId` | `Guid?` |
+| `SourceUserId` | `Guid` |
+| `TargetUserId` | `Guid` |
+| `StartTime` / `EndTime` | `DateTime` |
+
+A delegation lets one user act on behalf of another between two timestamps. `IdentityUserDelegationManager` validates non-overlap and exposes the active delegations to the sign-in flow.
+
+## Child / join entities
+
+### `IdentityUserRole`
+
+```csharp
+public class IdentityUserRole : Entity, IMultiTenant
+```
+
+| Property | Type |
+| --- | --- |
+| `TenantId` | `Guid?` |
+| `UserId` | `Guid` |
+| `RoleId` | `Guid` |
+
+Composite key `(UserId, RoleId)` returned by `GetKeys()`.
+
+### `IdentityUserClaim` / `IdentityRoleClaim` / `IdentityClaim`
+
+`IdentityClaim` is the abstract base:
+
+```csharp
+public abstract class IdentityClaim : Entity<Guid>, IMultiTenant
+{
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual string ClaimType { get; protected set; }
+    public virtual string ClaimValue { get; protected set; }
+
+    public virtual Claim ToClaim();
+    public virtual void SetClaim(Claim claim);
+}
+```
+
+| Concrete | Extra | Notes |
+| --- | --- | --- |
+| `IdentityUserClaim` | `UserId` | Per-user claim. |
+| `IdentityRoleClaim` | `RoleId` | Per-role claim — merged into the principal during sign-in. |
+
+### `IdentityUserLogin`
+
+| Property | Type |
+| --- | --- |
+| `TenantId` | `Guid?` |
+| `UserId` | `Guid` |
+| `LoginProvider` | `string` |
+| `ProviderKey` | `string` |
+| `ProviderDisplayName` | `string` |
+
+Composite key — `GetKeys()` returns `(UserId, LoginProvider, ProviderKey)`.
+
+### `IdentityUserToken`
+
+```csharp
+public class IdentityUserToken : Entity, IMultiTenant
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `TenantId` | `Guid?` | |
+| `UserId` | `Guid` | |
+| `LoginProvider` | `string` | E.g. `"Authenticator"`. |
+| `Name` | `string` | E.g. `"AuthenticatorKey"`, `"RecoveryCodes"`. |
+| `Value` | `string` | |
+
+### `IdentityUserOrganizationUnit`
+
+```csharp
+public class IdentityUserOrganizationUnit : CreationAuditedEntity, IMultiTenant
+```
+
+| Property | Type |
+| --- | --- |
+| `TenantId` | `Guid?` |
+| `UserId` | `Guid` |
+| `OrganizationUnitId` | `Guid` |
+
+### `OrganizationUnitRole`
+
+Same shape as `IdentityUserOrganizationUnit` but joins `OrganizationUnit` and `IdentityRole`.
+
+### `IdentityUserPasswordHistory`
+
+```csharp
+public class IdentityUserPasswordHistory : Entity, IMultiTenant
+{
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual Guid UserId { get; protected set; }
+    public virtual string Password { get; protected set; }     // hashed
+    public virtual DateTimeOffset CreatedAt { get; protected set; }
+}
+```
+
+Used by `AbpIdentityUserValidator` to enforce "do not reuse last N passwords" policies.
+
+### `IdentityUserPasskey`
+
+```csharp
+public class IdentityUserPasskey : Entity, IMultiTenant
+{
+    public virtual Guid? TenantId { get; protected set; }
+    public virtual Guid UserId { get; protected set; }
+    public virtual byte[] CredentialId { get; set; }
+    public virtual IdentityPasskeyData Data { get; set; }
+}
+```
+
+Stores WebAuthn passkey credentials. The `IdentityPasskeyData` value object holds the public key, attestation format, sign counter, etc.
+
+## EF Core mapping conventions
+
+| Class | SQL table | Indexes |
+| --- | --- | --- |
+| `IdentityUser` | `AbpUsers` | Unique on `(TenantId, NormalizedUserName)`, `(TenantId, NormalizedEmail)`. |
+| `IdentityRole` | `AbpRoles` | Unique on `(TenantId, NormalizedName)`. |
+| `OrganizationUnit` | `AbpOrganizationUnits` | Unique on `(TenantId, Code)`. |
+| `IdentityClaimType` | `AbpClaimTypes` | Unique on `Name`. |
+| `IdentitySecurityLog` | `AbpSecurityLogs` | Indexed by `CreationTime`. |
+| `IdentitySession` | `AbpSessions` | Unique on `SessionId`. |
+| `IdentityLinkUser` | `AbpLinkUsers` | Unique on `(SourceUserId, SourceTenantId, TargetUserId, TargetTenantId)`. |
+| `IdentityUserDelegation` | `AbpUserDelegations` | |
+| `IdentityUserRole` | `AbpUserRoles` | PK `(UserId, RoleId)`. |
+| `IdentityUserClaim` | `AbpUserClaims` | |
+| `IdentityRoleClaim` | `AbpRoleClaims` | |
+| `IdentityUserLogin` | `AbpUserLogins` | PK `(UserId, LoginProvider, ProviderKey)`. |
+| `IdentityUserToken` | `AbpUserTokens` | PK `(UserId, LoginProvider, Name)`. |
+| `IdentityUserPasswordHistory` | `AbpUserPasswordHistories` | |
+| `IdentityUserPasskey` | `AbpUserPasskeys` | Unique on `CredentialId`. |
+
+See [`AbpIdentityDbProperties`](https://github.com/abpframework/abp/blob/dev/modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/AbpIdentityDbProperties.cs) for connection-string and prefix configuration.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Entities & aggregates" icon="cube" href="./entities-and-aggregates" />
+  <Card title="OpenIddict entities" icon="key" href="./openiddict-entities" />
+  <Card title="Identity HTTP endpoints" icon="plug" href="../api/identity-endpoints" />
+  <Card title="Account HTTP endpoints" icon="lock" href="../api/account-endpoints" />
+</CardGroup>

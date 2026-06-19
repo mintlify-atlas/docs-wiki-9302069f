@@ -1,0 +1,335 @@
+---
+title: "Remote Services"
+description: "Volo.Abp.RemoteServices defines the configuration model and tenant-aware URL resolver that every ABP HTTP client proxy uses to find its remote endpoint."
+sidebarTitle: "Remote Services"
+keywords: ["RemoteServices", "AbpRemoteServiceOptions", "RemoteServiceConfiguration", "IRemoteServiceConfigurationProvider", "multi-tenancy"]
+---
+
+## Overview
+
+`Volo.Abp.RemoteServices` is the package that answers a single question: **where do I send this request?** Every other ABP HTTP client component — dynamic proxies, static proxies, Dapr, IdentityModel — looks up its target URL through `IRemoteServiceConfigurationProvider`, which reads from `AbpRemoteServiceOptions`.
+
+The model is intentionally small (one options class + a dictionary of configurations) but it transparently weaves in two cross-cutting concerns:
+
+1. **Multi-tenancy** — `IMultiTenantUrlProvider` rewrites the base URL for the current tenant on every lookup, so `https://{0}.example.com` becomes `https://acme.example.com` for tenant `acme`.
+2. **Extensibility** — `RemoteServiceConfiguration` is a `Dictionary<string, string?>`, so packages like `Volo.Abp.Http.Client.IdentityModel` can tack on extra keys (`IdentityClient`, `UseCurrentAccessToken`) without subclassing or changing the schema.
+
+## Module Registration
+
+```csharp
+[DependsOn(typeof(AbpMultiTenancyAbstractionsModule))]
+public class AbpRemoteServicesModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+        Configure<AbpRemoteServiceOptions>(configuration);
+    }
+}
+```
+
+The whole module is one binding — `AbpRemoteServiceOptions` is bound from the root `IConfiguration`, so the `RemoteServices` section in `appsettings.json` materialises with no further code.
+
+## Configuration Model
+
+### `AbpRemoteServiceOptions`
+
+```csharp
+public class AbpRemoteServiceOptions
+{
+    public RemoteServiceConfigurationDictionary RemoteServices { get; set; } = new();
+}
+```
+
+A single dictionary of configurations keyed by remote-service name. The name is what each client proxy registration is bound to via `AddHttpClientProxies(assembly, "Default")`.
+
+### `RemoteServiceConfigurationDictionary`
+
+```csharp
+public class RemoteServiceConfigurationDictionary
+    : Dictionary<string, RemoteServiceConfiguration?>
+{
+    public const string DefaultName = "Default";
+
+    public RemoteServiceConfiguration? Default {
+        get => this.GetOrDefault(DefaultName);
+        set => this[DefaultName] = value;
+    }
+
+    public RemoteServiceConfiguration GetConfigurationOrDefault(string name)
+        => this.GetOrDefault(name)
+           ?? Default
+           ?? throw new AbpException($"Remote service '{name}' was not found and there is no default configuration.");
+
+    public RemoteServiceConfiguration? GetConfigurationOrDefaultOrNull(string name)
+        => this.GetOrDefault(name) ?? Default;
+}
+```
+
+| Member | Behaviour |
+| ------ | --------- |
+| `Default` | Convenience accessor for the `"Default"` entry. |
+| `GetConfigurationOrDefault(name)` | Returns the named entry, falls back to `Default`, throws if neither exists. |
+| `GetConfigurationOrDefaultOrNull(name)` | Same, but returns `null` instead of throwing — useful for "if no remote is configured, use the in-process implementation" scenarios. |
+
+### `RemoteServiceConfiguration`
+
+```csharp
+public class RemoteServiceConfiguration : Dictionary<string, string?>
+{
+    public string BaseUrl {
+        get => this.GetOrDefault(nameof(BaseUrl))!;
+        set => this[nameof(BaseUrl)] = value;
+    }
+
+    public string? Version {
+        get => this.GetOrDefault(nameof(Version));
+        set => this[nameof(Version)] = value;
+    }
+
+    public RemoteServiceConfiguration() {}
+
+    public RemoteServiceConfiguration(string baseUrl, string? version = null)
+    {
+        this[nameof(BaseUrl)] = baseUrl;
+        this[nameof(Version)] = version;
+    }
+
+    public RemoteServiceConfiguration(RemoteServiceConfiguration configuration)
+    {
+        foreach (var keyValuePair in configuration)
+            this.Add(keyValuePair.Key, keyValuePair.Value);
+    }
+}
+```
+
+| Built-in key | Type | Meaning |
+| ------------ | ---- | ------- |
+| `BaseUrl` | `string` | URL the proxies prepend to every action URL. Multi-tenant placeholder `{0}` is supported. |
+| `Version` | `string?` | Preferred API version. Resolved against `ActionApiDescriptionModel.SupportedVersions` per call (see [API Versioning](./api-versioning)). |
+
+Additional keys are added by companion packages:
+
+| Key | Defined by | Purpose |
+| --- | ---------- | ------- |
+| `IdentityClient` | `Volo.Abp.Http.Client.IdentityModel` | Selects the `IdentityClients:{name}` entry to acquire a token from. |
+| `UseCurrentAccessToken` | `Volo.Abp.Http.Client.IdentityModel.Web/WebAssembly/MauiBlazor` | When `"false"`, forces a fresh token instead of reusing the current user's. |
+
+The copy constructor matters when implementing custom providers — see the multi-tenant rewrite below.
+
+## `appsettings.json` Example
+
+```json
+{
+  "RemoteServices": {
+    "Default": {
+      "BaseUrl": "https://api.example.com/",
+      "Version": "1.0"
+    },
+    "Reporting": {
+      "BaseUrl": "https://reports.example.com/",
+      "IdentityClient": "Reporting"
+    },
+    "BookService": {
+      "BaseUrl": "https://{0}.bookstore.com/",
+      "Version": "2.1"
+    }
+  }
+}
+```
+
+The `BookService` entry uses the tenant-rewrite placeholder — `IMultiTenantUrlProvider` substitutes the current tenant's identifier at call time.
+
+## `IRemoteServiceConfigurationProvider`
+
+```csharp
+public interface IRemoteServiceConfigurationProvider
+{
+    [ItemNotNull]
+    Task<RemoteServiceConfiguration> GetConfigurationOrDefaultAsync(string name);
+
+    Task<RemoteServiceConfiguration?> GetConfigurationOrDefaultOrNullAsync(string name);
+}
+```
+
+Two variants mirroring the underlying dictionary methods. The throwing variant is what `ClientProxyBase` uses on every call:
+
+```csharp
+var remoteServiceConfig = await RemoteServiceConfigurationProvider
+    .GetConfigurationOrDefaultAsync(clientConfig.RemoteServiceName);
+```
+
+### `RemoteServiceConfigurationProviderExtensions`
+
+```csharp
+public static class RemoteServiceConfigurationProviderExtensions
+{
+    public static Task<RemoteServiceConfiguration> GetConfigurationOrDefaultAsync(
+        this IRemoteServiceConfigurationProvider provider)
+        => provider.GetConfigurationOrDefaultAsync(RemoteServiceConfigurationDictionary.DefaultName);
+
+    public static Task<RemoteServiceConfiguration?> GetConfigurationOrDefaultOrNullAsync(
+        this IRemoteServiceConfigurationProvider provider)
+        => provider.GetConfigurationOrDefaultOrNullAsync(RemoteServiceConfigurationDictionary.DefaultName);
+}
+```
+
+Parameterless overloads that look up `"Default"`. Cleaner call site:
+
+```csharp
+var cfg = await _provider.GetConfigurationOrDefaultAsync(); // implicitly "Default"
+```
+
+### Default implementation: `RemoteServiceConfigurationProvider`
+
+```csharp
+public class RemoteServiceConfigurationProvider
+    : IRemoteServiceConfigurationProvider, IScopedDependency
+{
+    protected AbpRemoteServiceOptions Options { get; }
+    protected IMultiTenantUrlProvider MultiTenantUrlProvider { get; }
+    protected ICurrentTenant CurrentTenant { get; }
+
+    public RemoteServiceConfigurationProvider(
+        IOptionsMonitor<AbpRemoteServiceOptions> options,
+        IMultiTenantUrlProvider multiTenantUrlProvider,
+        ICurrentTenant currentTenant)
+    {
+        MultiTenantUrlProvider = multiTenantUrlProvider;
+        CurrentTenant = currentTenant;
+        Options = options.CurrentValue;
+    }
+
+    public virtual async Task<RemoteServiceConfiguration> GetConfigurationOrDefaultAsync(string name)
+        => (await GetMultiTenantConfigurationAsync(Options.RemoteServices.GetConfigurationOrDefault(name)))!;
+
+    public virtual async Task<RemoteServiceConfiguration?> GetConfigurationOrDefaultOrNullAsync(string name)
+        => await GetMultiTenantConfigurationAsync(Options.RemoteServices.GetConfigurationOrDefaultOrNull(name));
+
+    protected virtual async Task<RemoteServiceConfiguration?> GetMultiTenantConfigurationAsync(
+        RemoteServiceConfiguration? configuration)
+    {
+        if (configuration == null) return configuration;
+
+        var baseUrl = await MultiTenantUrlProvider.GetUrlAsync(configuration.BaseUrl);
+        if (baseUrl == configuration.BaseUrl) return configuration;
+
+        var multiTenantConfiguration = new RemoteServiceConfiguration(configuration)
+        {
+            BaseUrl = baseUrl
+        };
+        return multiTenantConfiguration;
+    }
+}
+```
+
+| Detail | Significance |
+| ------ | ------------ |
+| `IScopedDependency` | Configuration resolution is scoped — one per request/tenant. The provider doesn't cache anything itself. |
+| `IOptionsMonitor<AbpRemoteServiceOptions>` | Reads `CurrentValue` so live reconfigurations (e.g. via Consul/etcd) are picked up. |
+| `GetMultiTenantConfigurationAsync` | Substitutes `BaseUrl` against `IMultiTenantUrlProvider`. Uses the copy constructor to avoid mutating the original configuration (which would leak across tenants). |
+| `BaseUrl == configuration.BaseUrl` short-circuit | No clone if the URL was unchanged. |
+
+## Multi-tenancy Walk-through
+
+Suppose `AbpRemoteServiceOptions.RemoteServices["Default"]` is:
+
+```json
+{ "BaseUrl": "https://{0}.example.com/", "Version": "1.0" }
+```
+
+For tenant `acme`:
+
+1. `IMultiTenantUrlProvider.GetUrlAsync("https://{0}.example.com/")` returns `https://acme.example.com/`.
+2. The provider clones the configuration, swaps `BaseUrl`, and returns the clone.
+3. The original entry in `RemoteServices["Default"]` is untouched, so concurrent calls from tenant `globex` see a different clone with `https://globex.example.com/`.
+
+If `IMultiTenantUrlProvider` returns the same string (no placeholders), the original instance is returned — no allocation.
+
+## Programmatic Configuration
+
+You can override `AppSettings`-driven defaults from code:
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    Configure<AbpRemoteServiceOptions>(options =>
+    {
+        options.RemoteServices.Default =
+            new RemoteServiceConfiguration("https://api.example.com/")
+            {
+                Version = "1.0"
+            };
+
+        options.RemoteServices["Reporting"] =
+            new RemoteServiceConfiguration("https://reports.example.com/");
+    });
+}
+```
+
+Because the underlying type is a `Dictionary`, indexer assignment behaves exactly as you'd expect.
+
+## Custom Provider
+
+If you need configuration to come from a custom source (Consul, KeyVault, a tenant-aware DB), implement `IRemoteServiceConfigurationProvider` and replace the default:
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class DbRemoteServiceConfigurationProvider
+    : IRemoteServiceConfigurationProvider, IScopedDependency
+{
+    private readonly IRemoteServiceRepository _repo;
+    private readonly ICurrentTenant _currentTenant;
+
+    public DbRemoteServiceConfigurationProvider(
+        IRemoteServiceRepository repo, ICurrentTenant currentTenant)
+    {
+        _repo = repo;
+        _currentTenant = currentTenant;
+    }
+
+    public async Task<RemoteServiceConfiguration> GetConfigurationOrDefaultAsync(string name)
+    {
+        var entity = await _repo.FindAsync(name, _currentTenant.Id);
+        return new RemoteServiceConfiguration(entity!.BaseUrl, entity.Version);
+    }
+
+    public async Task<RemoteServiceConfiguration?> GetConfigurationOrDefaultOrNullAsync(string name)
+    {
+        var entity = await _repo.FindAsync(name, _currentTenant.Id);
+        return entity == null
+            ? null
+            : new RemoteServiceConfiguration(entity.BaseUrl, entity.Version);
+    }
+}
+```
+
+Multi-tenant URL rewriting now becomes your responsibility — if you still want it, call `IMultiTenantUrlProvider.GetUrlAsync` inside your provider.
+
+## How the Configuration is Consumed
+
+Every ABP HTTP client component goes through the provider:
+
+| Component | Use |
+| --------- | --- |
+| `DynamicHttpProxyInterceptor<T>` | `GetActionApiDescriptionModel(invocation)` reads `BaseUrl` to know where to fetch `/api/abp/api-definition`. |
+| `ClientProxyBase<T>` | Reads `BaseUrl` when constructing `requestMessage.RequestUri`. Reads `Version` for API version negotiation. Looks at `IdentityClient` / `UseCurrentAccessToken` via the IdentityModel extension methods. |
+| `ApiDescriptionFinder` | Caches the API description model by `BaseUrl`. |
+
+## Summary table
+
+| Type | Lifecycle | Lives in |
+| ---- | --------- | -------- |
+| `AbpRemoteServicesModule` | – | `Volo.Abp.RemoteServices/Volo/Abp/RemoteServices/` |
+| `AbpRemoteServiceOptions` | options | `Volo.Abp.RemoteServices/Volo/Abp/Http/Client/` |
+| `RemoteServiceConfigurationDictionary` | – | `Volo.Abp.RemoteServices/Volo/Abp/Http/Client/` |
+| `RemoteServiceConfiguration` | – | `Volo.Abp.RemoteServices/Volo/Abp/Http/Client/` |
+| `IRemoteServiceConfigurationProvider` | scoped (default impl) | `Volo.Abp.RemoteServices/Volo/Abp/Http/Client/` |
+| `RemoteServiceConfigurationProvider` | scoped | `Volo.Abp.RemoteServices/Volo/Abp/Http/Client/` |
+| `RemoteServiceConfigurationProviderExtensions` | static | `Volo.Abp.RemoteServices/Volo/Abp/Http/Client/` |
+
+## See also
+
+- [HTTP Client](./http-client) — the primary consumer of `IRemoteServiceConfigurationProvider`.
+- [Client IdentityModel](./http-client-identitymodel) — adds `IdentityClient` / `UseCurrentAccessToken` extension keys.
+- [API Versioning](./api-versioning) — explains how `Version` interacts with `ActionApiDescriptionModel.SupportedVersions`.

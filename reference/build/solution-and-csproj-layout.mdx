@@ -1,0 +1,351 @@
+---
+title: "Solution and csproj layout"
+sidebarTitle: "Sln Layout"
+description: "How abpframework/abp partitions its code into framework/, modules/*, templates/*, and npm/ solutions, how common.props/Directory.Build.props/Directory.Packages.props are inherited, and how downstream templates mirror the shape."
+---
+
+The ABP repository is a **collection of solutions**, not one. Each top-level folder owns a `.slnx` (or `.sln`) and its own `src/` / `test/` tree. The build pipeline iterates over them. The same `Directory.Build.props` / `Directory.Packages.props` / `common.props` apply to every solution.
+
+## Top-level layout
+
+```text abp/
+abp/
+├── global.json                # SDK pin (10.0.100, latestFeature)
+├── Directory.Build.props      # IsTestProject + coverlet
+├── Directory.Packages.props   # Central package versions
+├── common.props               # Package metadata + Version=10.1.0
+├── common.test.props          # Test-only properties
+├── configureawait.props       # ConfigureAwait.Fody for Release
+├── NuGet.Config
+├── framework/                 # The framework — one solution
+│   ├── Volo.Abp.slnx
+│   ├── src/
+│   └── test/
+├── modules/                   # Each module is its own solution
+│   ├── identity/
+│   │   ├── src/
+│   │   └── test/
+│   ├── openiddict/
+│   ├── permission-management/
+│   ├── audit-logging/
+│   └── …
+├── templates/                 # Project templates (solutions)
+│   ├── app/aspnet-core/
+│   ├── app-nolayers/aspnet-core/
+│   ├── module/aspnet-core/
+│   ├── microservice/
+│   ├── console/
+│   ├── maui/aspnet-core/
+│   └── wpf/aspnet-core/
+├── source-code/               # Standalone copies (.SourceCode) used by some commercial paths
+├── npm/                       # Angular/ng-packs + MVC NPM packages
+├── nupkg/                     # NuGet pack/push scripts (no nupkgs committed)
+├── build/                     # PowerShell drivers used by CI
+├── deploy/                    # PowerShell pipeline used at release time
+├── ai-rules/                  # AI rules (see AI Rules ref)
+└── tools/                     # nuget.exe + changelog generator + L10N synchroniser
+```
+
+## Solution files (`.slnx` everywhere)
+
+ABP has moved to the JSON-ish XML `.slnx` format. The framework solution itself:
+
+```text framework/Volo.Abp.slnx
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Volo.Abp.Core/Volo.Abp.Core.csproj" />
+    <Project Path="src/Volo.Abp.AspNetCore/Volo.Abp.AspNetCore.csproj" />
+    <!-- …240+ projects… -->
+  </Folder>
+  <Folder Name="/test/">
+    <Project Path="test/AbpTestBase/AbpTestBase.csproj" />
+    <Project Path="test/Volo.Abp.AspNetCore.Tests/Volo.Abp.AspNetCore.Tests.csproj" />
+    <!-- … -->
+  </Folder>
+</Solution>
+```
+
+Each module's solution is the same shape, smaller:
+
+```text modules/identity/Volo.Abp.Identity.slnx
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Volo.Abp.Identity.Application/Volo.Abp.Identity.Application.csproj" />
+    <Project Path="src/Volo.Abp.Identity.Application.Contracts/Volo.Abp.Identity.Application.Contracts.csproj" />
+    <Project Path="src/Volo.Abp.Identity.Domain/Volo.Abp.Identity.Domain.csproj" />
+    <!-- … per-module DDD layers, EF Core, Mongo, HTTP, Blazor, Web -->
+  </Folder>
+  <Folder Name="/test/">
+    <Project Path="test/Volo.Abp.Identity.Application.Tests/Volo.Abp.Identity.Application.Tests.csproj" />
+    <Project Path="test/Volo.Abp.Identity.Domain.Tests/Volo.Abp.Identity.Domain.Tests.csproj" />
+    <Project Path="test/Volo.Abp.Identity.EntityFrameworkCore.Tests/Volo.Abp.Identity.EntityFrameworkCore.Tests.csproj" />
+    <Project Path="test/Volo.Abp.Identity.MongoDB.Tests/Volo.Abp.Identity.MongoDB.Tests.csproj" />
+    <Project Path="test/Volo.Abp.Identity.AspNetCore.Tests/Volo.Abp.Identity.AspNetCore.Tests.csproj" />
+    <Project Path="test/Volo.Abp.Identity.TestBase/Volo.Abp.Identity.TestBase.csproj" />
+  </Folder>
+</Solution>
+```
+
+## Which solutions get built
+
+`build/common.ps1` is the single source of truth for "which solutions does CI care about?":
+
+```powershell build/common.ps1 (excerpt)
+$full = $args[0]
+
+$rootFolder = (Get-Item -Path "./" -Verbose).FullName
+
+# List of solutions used only in development mode
+$solutionPaths = @(
+        "../framework",
+        "../modules/basic-theme",
+        "../modules/users",
+        "../modules/permission-management",
+        "../modules/setting-management",
+        "../modules/feature-management",
+        "../modules/identity",
+        "../modules/identityserver",
+        "../modules/openiddict",
+        "../modules/tenant-management",
+        "../modules/audit-logging",
+        "../modules/background-jobs",
+        "../modules/account",
+        "../modules/cms-kit",
+        "../modules/blob-storing-database"
+    )
+
+if ($full -eq "-f")
+{
+    # Additional solutions needed for a release build
+    $solutionPaths += (
+        "../modules/client-simulation",
+        "../modules/virtual-file-explorer",
+        "../modules/docs",
+        "../modules/blogging",
+        "../templates/module/aspnet-core",
+        "../templates/app/aspnet-core",
+        "../templates/console",
+        "../templates/app-nolayers/aspnet-core",
+        "../abp_io/AbpIoLocalization",
+        "../source-code"
+    )
+    if ($env:OS -eq "Windows_NT") {
+        $solutionPaths += "../templates/wpf"
+    }
+}
+```
+
+Two builds shapes:
+
+| Caller | Solutions iterated |
+| --- | --- |
+| `build/build-all.ps1` (no `-f`) | "Dev set": framework + 14 modules. Used by CI on PRs. |
+| `build/build-all-release.ps1` (passes `-f`) | "Full set": dev set + templates + console + source-code copies (+ wpf on Windows). Used by `deploy/1-fetch-and-build.ps1`. |
+
+For every entry, the driver `cd`s in and runs `dotnet build`:
+
+```powershell build/build-all.ps1
+foreach ($solutionPath in $solutionPaths) {
+    $solutionAbsPath = (Join-Path $rootFolder $solutionPath)
+    Set-Location $solutionAbsPath
+    dotnet build
+    # error handling
+}
+```
+
+```mermaid
+flowchart LR
+  A["./build/build-all.ps1"] --> B["foreach solution in `$solutionPaths`"]
+  B --> C["framework"]
+  B --> D["modules/identity"]
+  B --> E["modules/openiddict"]
+  B --> F["modules/permission-management"]
+  B --> G["…14 modules total…"]
+  H["./build/build-all-release.ps1"] --> B
+  H --> I["templates/app/aspnet-core"]
+  H --> J["templates/module/aspnet-core"]
+  H --> K["source-code"]
+```
+
+## Project naming inside each solution
+
+ABP uses one PascalCase namespace per project, and the folder mirrors it. Inside `framework/src/Volo.Abp.AspNetCore.Mvc`:
+
+```text
+framework/src/Volo.Abp.AspNetCore.Mvc/
+├── Volo.Abp.AspNetCore.Mvc.csproj
+├── *.abppkg                       # ABP package descriptor (Studio uses it)
+├── *.abppkg.analyze.json          # static analysis hints
+├── AbpAspNetCoreMvcModule.cs      # the entry point (extends AbpModule)
+└── …namespaces mirror folders…
+```
+
+A typical csproj header is short — MSBuild conventions and `common.props` do the work:
+
+```xml framework/src/Volo.Abp.EntityFrameworkCore.SqlServer/Volo.Abp.EntityFrameworkCore.SqlServer.csproj
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\..\common.props" />
+  <Import Project="..\..\..\configureawait.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>Volo.Abp.EntityFrameworkCore.SqlServer</AssemblyName>
+    <PackageId>Volo.Abp.EntityFrameworkCore.SqlServer</PackageId>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Volo.Abp.EntityFrameworkCore\Volo.Abp.EntityFrameworkCore.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" />
+    <PackageReference Include="Microsoft.Data.SqlClient" />
+  </ItemGroup>
+</Project>
+```
+
+Note three things:
+
+1. **Explicit `<Import Project="..\..\..\common.props" />`** — relative paths walk up to the repo root. There's no `Directory.Build.props` auto-import for this; the explicit import keeps the property bag deterministic.
+2. **Explicit `configureawait.props`** for release-time Fody weaving.
+3. **Versionless `PackageReference`** — central package management does the rest. See [Central Pkgs](/reference/config/directory-packages-and-versions).
+
+Test projects do the same with `common.test.props`:
+
+```xml framework/test/AbpTestBase/AbpTestBase.csproj
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\..\common.test.props" />
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>AbpTestBase</AssemblyName>
+    <PackageId>AbpTestBase</PackageId>
+    <RootNamespace />
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Volo.Abp.TestBase\Volo.Abp.TestBase.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="NSubstitute" />
+    <PackageReference Include="Shouldly" />
+    <PackageReference Include="xunit" />
+  </ItemGroup>
+</Project>
+```
+
+## Template solutions (`templates/app/aspnet-core/`)
+
+The official application template is itself a buildable solution. Generating a new solution copies this tree and renames `MyCompanyName.MyProjectName` to the chosen company/project pair. Layout:
+
+```text templates/app/aspnet-core/
+├── MyCompanyName.MyProjectName.slnx
+├── common.props                                # template-local common.props
+├── NuGet.Config
+├── .gitignore / .prettierrc / .gitattributes
+└── src/
+    ├── MyCompanyName.MyProjectName.Application.Contracts/
+    ├── MyCompanyName.MyProjectName.Application/
+    ├── MyCompanyName.MyProjectName.Domain.Shared/
+    ├── MyCompanyName.MyProjectName.Domain/
+    ├── MyCompanyName.MyProjectName.EntityFrameworkCore/
+    ├── MyCompanyName.MyProjectName.HttpApi/
+    ├── MyCompanyName.MyProjectName.HttpApi.Client/
+    ├── MyCompanyName.MyProjectName.HttpApi.Host/
+    ├── MyCompanyName.MyProjectName.HttpApi.HostWithIds/
+    ├── MyCompanyName.MyProjectName.AuthServer/
+    ├── MyCompanyName.MyProjectName.DbMigrator/
+    ├── MyCompanyName.MyProjectName.Web/
+    ├── MyCompanyName.MyProjectName.Web.Host/
+    ├── MyCompanyName.MyProjectName.Blazor*/        # multiple Blazor variants
+    └── MyCompanyName.MyProjectName.MongoDB/
+└── test/
+    ├── MyCompanyName.MyProjectName.Domain.Tests/
+    ├── MyCompanyName.MyProjectName.Application.Tests/
+    ├── MyCompanyName.MyProjectName.EntityFrameworkCore.Tests/
+    └── MyCompanyName.MyProjectName.HttpApi.Client.ConsoleTestApp/
+```
+
+The template's own `common.props` is **separate** from the repo's `common.props` — that's the source of truth for the new solution's version, language version, and `AbpProjectType`:
+
+```xml templates/app/aspnet-core/common.props
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Version>1.0.0</Version>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <AbpProjectType>app</AbpProjectType>
+  </PropertyGroup>
+
+  <Target Name="NoWarnOnRazorViewImportedTypeConflicts" BeforeTargets="RazorCoreCompile">
+    <PropertyGroup>
+      <NoWarn>$(NoWarn);0436</NoWarn>
+    </PropertyGroup>
+  </Target>
+
+  <ItemGroup>
+    <Content Remove="$(UserProfile)\.nuget\packages\*\*\contentFiles\any\*\*.abppkg*" />
+  </ItemGroup>
+</Project>
+```
+
+Two practical things this file does:
+
+| Element | Purpose |
+| --- | --- |
+| `<AbpProjectType>app</AbpProjectType>` | Tells the ABP CLI / Studio "this is an application solution". Other templates set `module` or `microservice`. |
+| `Content Remove="*.abppkg*"` | Stops the generated `.csproj` from re-packaging upstream modules' `.abppkg` files. Without it, every consumer would ship every upstream module's package descriptor. |
+
+## Template variants under `templates/`
+
+| Folder | What it produces |
+| --- | --- |
+| `templates/app/aspnet-core` | Layered DDD app, with both `Mvc`, `Blazor*`, `AuthServer`, `HttpApi.Host`, and `HttpApi.HostWithIds` (tiered). |
+| `templates/app-nolayers/aspnet-core` | Single-project "no layers" app for small projects. |
+| `templates/module/aspnet-core` | Re-distributable ABP module template (Domain → Application → EF/Mongo → HttpApi). |
+| `templates/microservice` | Microservices reference solution. |
+| `templates/console` | A console app showcasing `AbpApplicationCreationOptions`. |
+| `templates/maui/aspnet-core` | MAUI host wired to ABP. |
+| `templates/wpf/aspnet-core` | WPF host (Windows-only in CI). |
+
+Each is independently buildable from its own `.slnx`.
+
+## `npm/` solution (JS/TS side)
+
+The `npm/` tree is a Yarn workspace that holds two roots:
+
+- `npm/ng-packs` — Angular libraries `@abp/ng.core`, `@abp/ng.identity`, `@abp/ng.account`, plus the schematics package.
+- `npm/packs` — the MVC-side npm packages (`@abp/aspnetcore.mvc.ui`, `@abp/utils`, etc.) consumed by Razor bundling.
+
+Both are versioned by `npm/package-update-script.js` and published independently of NuGet — see [Publish](/reference/build/nuget-and-npm-publishing).
+
+## Property file inheritance, in order
+
+When `dotnet build` runs in any solution:
+
+```mermaid
+flowchart TD
+  A["MSBuild starts on a leaf .csproj"] --> B["Auto-imports Directory.Build.props<br/>(walks up dirs)"]
+  B --> C["Reads Directory.Packages.props<br/>(central versions)"]
+  C --> D["Explicit `<Import>` for ../../common.props"]
+  D --> E["Explicit `<Import>` for ../../configureawait.props (when Release)"]
+  E --> F["Per-project PropertyGroup<br/>(TargetFramework, AssemblyName, …)"]
+  F --> G["PackageReferences resolved versionlessly"]
+```
+
+Property precedence matters: a value set in the leaf `.csproj` wins over `common.props`, which in turn wins over `Directory.Build.props` because of MSBuild's import-then-define semantics.
+
+## How downstream solutions should mirror this
+
+1. Keep one **root `Directory.Packages.props`** with `ManagePackageVersionsCentrally=true`.
+2. Keep one **root `common.props`** that holds your `Version` and `AbpProjectType`.
+3. Each `.csproj` does `<Import Project="..\..\..\common.props" />` (or wherever the file lives) — don't rely on `Directory.Build.props` auto-import for it. Explicit imports make the dependency graph readable.
+4. Use **`.slnx`** if you can — both ABP and the latest `dotnet sln` support it.
+5. Group `src/` and `test/` under solution folders the same way `framework/Volo.Abp.slnx` does.
+
+## Related references
+
+- [SDK Pinning](/reference/config/global-json-and-sdk) — the `global.json` shared by every solution.
+- [Central Pkgs](/reference/config/directory-packages-and-versions) — the versions story.
+- [Build CI](/reference/build/build-pipelines) — how `.github/workflows/build-and-test.yml` invokes `build-all.ps1`.
+- [Publish](/reference/build/nuget-and-npm-publishing) — how each solution becomes packages.
+- [Testing strategy](/reference/build/testing-strategy) — `test/` layout convention.

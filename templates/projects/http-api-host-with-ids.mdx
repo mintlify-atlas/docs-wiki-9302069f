@@ -1,0 +1,411 @@
+---
+title: "HttpApi.Host (with embedded IdentityServer)"
+description: "Reference for the HttpApi.HostWithIds template project: a single ASP.NET Core host that exposes the application's HTTP API and simultaneously acts as the OpenIddict authorization server."
+icon: "server"
+keywords: ["abp", "HttpApi.Host", "HostWithIds", "OpenIddict", "Account.Web.OpenIddict", "Swagger", "non-tiered API host"]
+---
+
+The `HttpApi.HostWithIds` project is the **non-tiered** API host produced by ABP's application templates. Unlike the [separated AuthServer](./auth-server) host, this single process exposes both:
+
+- The **HTTP API** of your application (auto-generated controllers from your application services), and
+- The **OpenIddict authorization server** endpoints (login, token, userinfo, consent, logout) via `AbpAccountWebOpenIddictModule`.
+
+It is used by Angular and Blazor WebAssembly templates when the **Tiered** option is *not* selected. Browsers/SPAs authenticate against this host directly; tokens issued here are validated locally via OpenIddict.
+
+<Info>
+This page documents the project source as it ships in the `templates/app/aspnet-core/src/MyCompanyName.MyProjectName.HttpApi.HostWithIds` folder of the ABP repository. File and class names you see (`MyProjectNameHttpApiHostModule`, `MyProjectNameBrandingProvider`, etc.) are replaced by the template engine with your real project name during `abp new`.
+</Info>
+
+## When to use this template
+
+<CardGroup cols={2}>
+  <Card title="Use HostWithIds when…" icon="check">
+    Your solution has a single API tier (Angular SPA, Blazor WASM, or mobile) and you want one process that issues tokens *and* serves API endpoints. Simpler ops, lower cloud cost.
+  </Card>
+  <Card title="Avoid HostWithIds when…" icon="x">
+    You need to scale the auth server independently, run multiple back-end APIs against a shared identity provider, or sign tokens with a hardware-backed key in a dedicated process. Use the separate [AuthServer](./auth-server) instead.
+  </Card>
+</CardGroup>
+
+## Project file
+
+Project SDK is `Microsoft.NET.Sdk.Web`, targets `net10.0`, and pulls in the shared `common.props`:
+
+```xml MyCompanyName.MyProjectName.HttpApi.HostWithIds.csproj
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+    <PreserveCompilationReferences>true</PreserveCompilationReferences>
+    <UserSecretsId>MyCompanyName.MyProjectName-4681b4fd-151f-4221-84a4-929d86723e4c</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Serilog.AspNetCore" Version="9.0.0" />
+    <PackageReference Include="Serilog.Sinks.Async" Version="2.1.0" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.AspNetCore.MultiTenancy\Volo.Abp.AspNetCore.MultiTenancy.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Autofac\Volo.Abp.Autofac.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.AspNetCore.Serilog\Volo.Abp.AspNetCore.Serilog.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Swashbuckle\Volo.Abp.Swashbuckle.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\account\src\Volo.Abp.Account.Web.OpenIddict\Volo.Abp.Account.Web.OpenIddict.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Volo.Abp.AspNetCore.Mvc.UI.Theme.LeptonXLite" Version="5.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Application\MyCompanyName.MyProjectName.Application.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.EntityFrameworkCore\MyCompanyName.MyProjectName.EntityFrameworkCore.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.HttpApi\MyCompanyName.MyProjectName.HttpApi.csproj" />
+  </ItemGroup>
+
+</Project>
+```
+
+The combination of `Volo.Abp.Account.Web.OpenIddict` (login UI + OpenIddict endpoints) and the LeptonX Lite theme is what makes this project a *full* OpenIddict server. The LeptonX Lite theme is required because the OpenIddict login/consent/error pages are MVC Razor Pages that depend on a bundled theme.
+
+| Project reference | Why it's here |
+| --- | --- |
+| `Volo.Abp.Autofac` | Replaces the default DI with Autofac for property injection and dynamic proxying. |
+| `Volo.Abp.AspNetCore.MultiTenancy` | Resolves the current tenant from host header / cookie / claim. |
+| `Volo.Abp.AspNetCore.Serilog` | Adds the request/correlation enrichers used by `app.UseAbpSerilogEnrichers()`. |
+| `Volo.Abp.Swashbuckle` | ABP's Swagger integration with auth & dynamic schema names. |
+| `Volo.Abp.Account.Web.OpenIddict` | Account UI pages **and** OpenIddict server endpoints (`/connect/token`, `/connect/authorize`, …). |
+| `Volo.Abp.AspNetCore.Mvc.UI.Theme.LeptonXLite` | Default theme used by the embedded login pages. |
+
+## Program.cs
+
+`Program.cs` follows the standard ABP minimal-host pattern: configure Serilog, build the web application with the module, initialize the ABP application, then run.
+
+```csharp Program.cs
+public class Program
+{
+    public async static Task<int> Main(string[] args)
+    {
+        Log.Logger = new LoggerConfiguration()
+#if DEBUG
+            .MinimumLevel.Debug()
+#else
+            .MinimumLevel.Information()
+#endif
+            .MinimumLevel.Override("Microsoft", LogEventLevel.Information)
+            .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
+            .Enrich.FromLogContext()
+            .WriteTo.Async(c => c.File("Logs/logs.txt"))
+            .WriteTo.Async(c => c.Console())
+            .CreateLogger();
+
+        try
+        {
+            Log.Information("Starting MyCompanyName.MyProjectName.HttpApi.Host.");
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Host.AddAppSettingsSecretsJson()
+                .UseAutofac()
+                .UseSerilog();
+            await builder.AddApplicationAsync<MyProjectNameHttpApiHostModule>();
+            var app = builder.Build();
+            await app.InitializeApplicationAsync();
+            await app.RunAsync();
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            if (ex is HostAbortedException) { throw; }
+            Log.Fatal(ex, "Host terminated unexpectedly!");
+            return 1;
+        }
+        finally
+        {
+            Log.CloseAndFlush();
+        }
+    }
+}
+```
+
+A few details to highlight:
+
+- `AddAppSettingsSecretsJson()` is an ABP extension that loads `appsettings.secrets.json` from the content root and the user's home directory; it's how production secrets are typically injected without committing them.
+- `UseAutofac()` swaps the DI container before any module loads — required so module conventions (property injection, interception) work.
+- `builder.AddApplicationAsync<TModule>()` registers the ABP module system on the host builder; calls to `PreConfigureServices` / `ConfigureServices` of all modules in the dependency graph happen here.
+- `app.InitializeApplicationAsync()` runs `OnApplicationInitialization` on every module — this is where the middleware pipeline is assembled.
+- A `HostAbortedException` is rethrown so EF Core design-time tooling (which intentionally aborts the host) can detect it.
+
+## The module class
+
+`MyProjectNameHttpApiHostModule` is where the host's behavior is defined. Its `DependsOn` list pulls in the application, EF Core, HTTP API, theme, account-with-openiddict, multi-tenancy, Serilog, and Swagger modules:
+
+```csharp
+[DependsOn(
+    typeof(MyProjectNameHttpApiModule),
+    typeof(AbpAutofacModule),
+    typeof(AbpAspNetCoreMultiTenancyModule),
+    typeof(MyProjectNameApplicationModule),
+    typeof(MyProjectNameEntityFrameworkCoreModule),
+    typeof(AbpAspNetCoreMvcUiLeptonXLiteThemeModule),
+    typeof(AbpAccountWebOpenIddictModule),
+    typeof(AbpAspNetCoreSerilogModule),
+    typeof(AbpSwashbuckleModule)
+)]
+public class MyProjectNameHttpApiHostModule : AbpModule { /* ... */ }
+```
+
+### PreConfigureServices — OpenIddict validation
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    PreConfigure<OpenIddictBuilder>(builder =>
+    {
+        builder.AddValidation(options =>
+        {
+            options.AddAudiences("MyProjectName");
+            options.UseLocalServer();
+            options.UseAspNetCore();
+        });
+    });
+}
+```
+
+Because the API and the auth server live in the same process, validation uses `UseLocalServer()` — no HTTP round-trip is needed to fetch the OpenID configuration / signing keys. The expected audience claim is the API name (`MyProjectName`).
+
+### ConfigureServices
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    var configuration = context.Services.GetConfiguration();
+    var hostingEnvironment = context.Services.GetHostingEnvironment();
+
+    ConfigureAuthentication(context);
+    ConfigureBundles();
+    ConfigureUrls(configuration);
+    ConfigureConventionalControllers();
+    ConfigureVirtualFileSystem(context);
+    ConfigureCors(context, configuration);
+    ConfigureSwaggerServices(context, configuration);
+}
+```
+
+Each helper is a focused, copy-pasteable extension point.
+
+<AccordionGroup>
+  <Accordion title="ConfigureAuthentication" icon="key">
+    Forwards bearer-token authentication to the OpenIddict validation scheme and turns on **dynamic claims** so claim changes (role/permission updates) become visible without a re-login.
+
+    ```csharp
+    context.Services.ForwardIdentityAuthenticationForBearer(
+        OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme);
+    context.Services.Configure<AbpClaimsPrincipalFactoryOptions>(options =>
+    {
+        options.IsDynamicClaimsEnabled = true;
+    });
+    ```
+  </Accordion>
+
+  <Accordion title="ConfigureUrls" icon="link">
+    Wires the well-known application URLs ABP uses for password reset / email confirmation links and for CORS redirects.
+
+    ```csharp
+    Configure<AppUrlOptions>(options =>
+    {
+        options.Applications["MVC"].RootUrl = configuration["App:SelfUrl"];
+        options.RedirectAllowedUrls.AddRange(
+            configuration["App:RedirectAllowedUrls"]?.Split(',') ?? Array.Empty<string>());
+
+        options.Applications["Angular"].RootUrl = configuration["App:ClientUrl"];
+        options.Applications["Angular"].Urls[AccountUrlNames.PasswordReset] = "account/reset-password";
+    });
+    ```
+  </Accordion>
+
+  <Accordion title="ConfigureConventionalControllers" icon="route">
+    Auto-generates HTTP controllers from every application service exposed by the `Application` assembly. This is the **dynamic API** feature that lets you skip writing controller plumbing.
+
+    ```csharp
+    Configure<AbpAspNetCoreMvcOptions>(options =>
+    {
+        options.ConventionalControllers
+               .Create(typeof(MyProjectNameApplicationModule).Assembly);
+    });
+    ```
+  </Accordion>
+
+  <Accordion title="ConfigureVirtualFileSystem" icon="folder-tree">
+    Only in **Development**: replaces embedded resources (Razor views, JS/CSS) with physical files from sibling projects so editing them shows up immediately without a rebuild.
+  </Accordion>
+
+  <Accordion title="ConfigureSwaggerServices" icon="book">
+    Registers Swashbuckle with OAuth2 authorization-code flow so the Swagger UI can hit `/connect/authorize` and bring back a token:
+
+    ```csharp
+    context.Services.AddAbpSwaggerGenWithOAuth(
+        configuration["AuthServer:Authority"]!,
+        new Dictionary<string, string> { {"MyProjectName", "MyProjectName API"} },
+        options =>
+        {
+            options.SwaggerDoc("v1", new OpenApiInfo { Title = "MyProjectName API", Version = "v1" });
+            options.DocInclusionPredicate((docName, description) => true);
+            options.CustomSchemaIds(type => type.FullName);
+        });
+    ```
+  </Accordion>
+
+  <Accordion title="ConfigureCors" icon="globe">
+    Reads `App:CorsOrigins`, strips trailing slashes, exposes ABP-specific headers (correlation ID, tenant, return URL), and allows wildcard subdomains:
+
+    ```csharp
+    builder
+        .WithOrigins(configuration["App:CorsOrigins"]?
+            .Split(",", StringSplitOptions.RemoveEmptyEntries)
+            .Select(o => o.RemovePostFix("/"))
+            .ToArray() ?? Array.Empty<string>())
+        .WithAbpExposedHeaders()
+        .SetIsOriginAllowedToAllowWildcardSubdomains()
+        .AllowAnyHeader()
+        .AllowAnyMethod()
+        .AllowCredentials();
+    ```
+  </Accordion>
+</AccordionGroup>
+
+### OnApplicationInitialization — middleware order
+
+The middleware order matters; ABP middleware must wrap (not be wrapped by) `UseRouting` / `UseAuthorization`.
+
+```csharp
+public override void OnApplicationInitialization(ApplicationInitializationContext context)
+{
+    var app = context.GetApplicationBuilder();
+    var env = context.GetEnvironment();
+
+    if (env.IsDevelopment()) app.UseDeveloperExceptionPage();
+    app.UseAbpRequestLocalization();
+    if (!env.IsDevelopment()) app.UseErrorPage();
+
+    app.UseCorrelationId();
+    app.MapAbpStaticAssets();
+    app.UseRouting();
+    app.UseCors();
+    app.UseAuthentication();
+    app.UseAbpOpenIddictValidation();
+
+    if (MultiTenancyConsts.IsEnabled) app.UseMultiTenancy();
+
+    app.UseUnitOfWork();
+    app.UseDynamicClaims();
+    app.UseAuthorization();
+
+    app.UseSwagger();
+    app.UseAbpSwaggerUI(c =>
+    {
+        c.SwaggerEndpoint("/swagger/v1/swagger.json", "MyProjectName API");
+        var configuration = context.ServiceProvider.GetRequiredService<IConfiguration>();
+        c.OAuthClientId(configuration["AuthServer:SwaggerClientId"]);
+        c.OAuthScopes("MyProjectName");
+    });
+
+    app.UseAuditing();
+    app.UseAbpSerilogEnrichers();
+    app.UseConfiguredEndpoints();
+}
+```
+
+| Middleware | Responsibility |
+| --- | --- |
+| `UseAbpRequestLocalization` | Resolves culture from query/cookie/header, applies it to thread. |
+| `UseErrorPage` | Renders a friendly error page for non-API browsers in non-dev. |
+| `UseCorrelationId` | Generates / propagates the `X-Correlation-Id` header. |
+| `MapAbpStaticAssets` | Maps embedded resources of every module (CSS, JS, images). |
+| `UseAuthentication` + `UseAbpOpenIddictValidation` | Authenticates the bearer/cookie and validates JWT/reference tokens. |
+| `UseMultiTenancy` | Resolves the current tenant (skipped when `MultiTenancyConsts.IsEnabled == false`). |
+| `UseUnitOfWork` | Opens an ambient unit-of-work scope per request. |
+| `UseDynamicClaims` | Pulls fresh role/permission claims from the dynamic claim store. |
+| `UseConfiguredEndpoints` | Maps controllers + endpoints registered by all modules. |
+
+## appsettings.json
+
+```json appsettings.json
+{
+  "App": {
+    "SelfUrl": "https://localhost:44305",
+    "ClientUrl": "http://localhost:4200",
+    "CorsOrigins": "https://*.MyProjectName.com,http://localhost:4200,https://localhost:44307",
+    "RedirectAllowedUrls": "http://localhost:4200,https://localhost:44307"
+  },
+  "ConnectionStrings": {
+    "Default": "Server=(LocalDb)\\MSSQLLocalDB;Database=MyProjectName;Trusted_Connection=True;TrustServerCertificate=True"
+  },
+  "AuthServer": {
+    "Authority": "https://localhost:44305",
+    "RequireHttpsMetadata": false,
+    "SwaggerClientId": "MyProjectName_Swagger"
+  },
+  "StringEncryption": {
+    "DefaultPassPhrase": "gsKnGZ041HLL4IM8"
+  }
+}
+```
+
+<Warning>
+Notice that `AuthServer:Authority` and `App:SelfUrl` point to the **same host** (`44305`). That is the defining property of HostWithIds: it is its own authority. Compare with the [Web.Host](./web-host) page, where `Authority` points to a *separate* AuthServer process on `44301`.
+</Warning>
+
+| Key | Purpose |
+| --- | --- |
+| `App:SelfUrl` | Used for the `MVC` application URL (used in emails). |
+| `App:ClientUrl` | Default Angular SPA URL used for password-reset / email-confirm links. |
+| `App:CorsOrigins` | Comma-separated origins added to the default CORS policy. |
+| `App:RedirectAllowedUrls` | OpenIddict allowed post-redirect URLs (CSRF defense for redirects). |
+| `AuthServer:Authority` | URL used by Swagger UI to redirect for OAuth2. |
+| `AuthServer:SwaggerClientId` | Client used by the in-browser Swagger UI to acquire tokens. |
+| `StringEncryption:DefaultPassPhrase` | Symmetric key used by ABP's string encryption helpers. |
+
+## File layout
+
+```
+MyCompanyName.MyProjectName.HttpApi.HostWithIds/
+├── Controllers/                        # Optional custom MVC controllers
+├── Properties/launchSettings.json
+├── wwwroot/                            # Static assets + global-styles.css
+├── appsettings.json
+├── appsettings.Development.json
+├── abp.resourcemapping.js              # Maps npm packages to wwwroot/libs
+├── package.json                        # npm packages restored by `abp install-libs`
+├── web.config                          # IIS / Azure App Service config
+├── MyProjectNameBrandingProvider.cs    # Implements IBrandingProvider for the login UI
+├── MyProjectNameHttpApiHostModule.cs
+└── Program.cs
+```
+
+## Endpoints exposed
+
+<CardGroup cols={2}>
+  <Card title="API" icon="plug">
+    `/api/app/*` — auto-generated from application services.
+    `/api/account/*` — register, profile, password reset.
+    `/api/identity/*` — users, roles, claims (when Identity module is referenced).
+  </Card>
+  <Card title="OpenIddict" icon="lock">
+    `/connect/authorize`, `/connect/token`, `/connect/userinfo`,
+    `/connect/logout`, `/connect/introspect`, `/.well-known/openid-configuration`.
+  </Card>
+  <Card title="UI (login flow)" icon="user">
+    `/Account/Login`, `/Account/Register`, `/Account/ForgotPassword`,
+    `/connect/authorize` consent page.
+  </Card>
+  <Card title="Diagnostics" icon="gauge">
+    `/swagger/index.html` — Swagger UI with OAuth2.
+    `/swagger/v1/swagger.json` — OpenAPI document.
+  </Card>
+</CardGroup>
+
+## Related templates
+
+- [AuthServer](./auth-server) — the separate, tiered OpenIddict host.
+- [Web.Host](./web-host) — an MVC client that authenticates against this or against the AuthServer.
+- [DbMigrator](./db-migrator) — seeds the `OpenIddict_Applications` table so the Swagger client and SPA clients exist.

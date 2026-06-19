@@ -1,0 +1,291 @@
+---
+title: "BLOB Storing Database Provider MongoDB Integration"
+sidebarTitle: "BLOB DB Mongo"
+description: "Reference for Volo.Abp.BlobStoring.Database.MongoDB — Mongo DbContext, collection mappings and MongoDB repository implementations."
+---
+
+The **`Volo.Abp.BlobStoring.Database.MongoDB`** package is the MongoDB counterpart to the [EF Core integration](./blob-storing-database-ef-core.mdx) for the [Database BLOB Storing provider](./blob-storing-database-domain.mdx). It persists `DatabaseBlobContainer` and `DatabaseBlob` aggregate roots as documents inside the `Abp*` collections.
+
+It depends on `BlobStoringDatabaseDomainModule` (the entities and `DatabaseBlobProvider`) and on `AbpMongoDbModule` (the MongoDB integration package).
+
+## Module: `BlobStoringDatabaseMongoDbModule`
+
+```csharp
+[DependsOn(
+    typeof(BlobStoringDatabaseDomainModule),
+    typeof(AbpMongoDbModule)
+    )]
+public class BlobStoringDatabaseMongoDbModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMongoDbContext<BlobStoringMongoDbContext>(options =>
+        {
+            options.AddRepository<DatabaseBlobContainer, MongoDbDatabaseBlobContainerRepository>();
+            options.AddRepository<DatabaseBlob, MongoDbDatabaseBlobRepository>();
+        });
+    }
+}
+```
+
+`AddMongoDbContext` registers `BlobStoringMongoDbContext` with the MongoDB integration, and the two `AddRepository` calls bind the Mongo implementations to the `IDatabaseBlob*Repository` contracts that `DatabaseBlobProvider` resolves.
+
+Reference the module from your host:
+
+```csharp
+[DependsOn(
+    typeof(BlobStoringDatabaseMongoDbModule),
+    typeof(MyAppDomainModule)
+)]
+public class MyAppMongoDbModule : AbpModule { }
+```
+
+## Connection string
+
+The context inherits the connection-string convention from the BLOB Storing database domain layer:
+
+```csharp
+[ConnectionStringName(AbpBlobStoringDatabaseDbProperties.ConnectionStringName)]
+public class BlobStoringMongoDbContext : AbpMongoDbContext, IBlobStoringMongoDbContext
+```
+
+The connection string lookup uses the constant `AbpBlobStoringDatabaseDbProperties.ConnectionStringName = "AbpBlobStoring"`. Define either a dedicated connection string or rely on the `Default` fallback:
+
+```json
+{
+  "ConnectionStrings": {
+    "Default": "mongodb://localhost:27017/MyApp",
+    "AbpBlobStoring": "mongodb://localhost:27017/MyAppBlobs"
+  }
+}
+```
+
+<Tip>
+Storing BLOBs in a separate Mongo database keeps your main collections small and makes it easy to apply different replication / archive policies for binary content.
+</Tip>
+
+## `IBlobStoringMongoDbContext`
+
+The interface allows you to merge the BLOB collections into your host context using `[ReplaceDbContext]`:
+
+```csharp
+[ConnectionStringName(AbpBlobStoringDatabaseDbProperties.ConnectionStringName)]
+public interface IBlobStoringMongoDbContext : IAbpMongoDbContext
+{
+    IMongoCollection<DatabaseBlobContainer> BlobContainers { get; }
+
+    IMongoCollection<DatabaseBlob> Blobs { get; }
+}
+```
+
+## `BlobStoringMongoDbContext`
+
+```csharp
+[ConnectionStringName(AbpBlobStoringDatabaseDbProperties.ConnectionStringName)]
+public class BlobStoringMongoDbContext
+    : AbpMongoDbContext, IBlobStoringMongoDbContext
+{
+    public IMongoCollection<DatabaseBlobContainer> BlobContainers
+        => Collection<DatabaseBlobContainer>();
+
+    public IMongoCollection<DatabaseBlob> Blobs
+        => Collection<DatabaseBlob>();
+
+    protected override void CreateModel(IMongoModelBuilder modelBuilder)
+    {
+        base.CreateModel(modelBuilder);
+
+        modelBuilder.ConfigureBlobStoring();
+    }
+}
+```
+
+Each property uses the helper `Collection<TEntity>()` provided by `AbpMongoDbContext`, which resolves the collection name through the registered model. `CreateModel` then invokes the extension method that names the collections.
+
+## Collection mappings
+
+`BlobStoringMongoDbContextExtensions.ConfigureBlobStoring()` is the single place where the collection names are assigned:
+
+```csharp
+public static class BlobStoringMongoDbContextExtensions
+{
+    public static void ConfigureBlobStoring(this IMongoModelBuilder builder)
+    {
+        Check.NotNull(builder, nameof(builder));
+
+        builder.Entity<DatabaseBlobContainer>(b =>
+        {
+            b.CollectionName = AbpBlobStoringDatabaseDbProperties.DbTablePrefix + "BlobContainers";
+        });
+
+        builder.Entity<DatabaseBlob>(b =>
+        {
+            b.CollectionName = AbpBlobStoringDatabaseDbProperties.DbTablePrefix + "Blobs";
+        });
+    }
+}
+```
+
+### Generated collections
+
+| Collection | Document shape | Notes |
+| --- | --- | --- |
+| `AbpBlobContainers` | `_id`, `TenantId`, `Name`, `ExtraProperties`, `ConcurrencyStamp`, audit fields | One document per container. |
+| `AbpBlobs` | `_id`, `TenantId`, `ContainerId`, `Name`, `Content` (`BinData`), `ExtraProperties`, audit fields | Binary content stored inline in the document. |
+
+<Warning>
+MongoDB documents are limited to **16 MB** by default. Files larger than that must be stored via GridFS or an external provider (FileSystem, S3, Azure). The `DatabaseBlobProvider` does **not** transparently fall back to GridFS.
+</Warning>
+
+### Indexes
+
+The MongoDB integration does not declare custom indexes for the BLOB collections. If your workload performs many `FindAsync(containerId, name)` lookups, add a compound index in your host:
+
+```csharp
+public override async Task OnApplicationInitializationAsync(
+    ApplicationInitializationContext context)
+{
+    var ctx = context.ServiceProvider.GetRequiredService<IBlobStoringMongoDbContext>();
+    await ctx.Blobs.Indexes.CreateOneAsync(new CreateIndexModel<DatabaseBlob>(
+        Builders<DatabaseBlob>.IndexKeys
+            .Ascending(x => x.ContainerId)
+            .Ascending(x => x.Name)));
+}
+```
+
+## Integrating with the host context
+
+To consolidate the BLOB collections into your application's Mongo context, replace the registered context:
+
+```csharp
+[ReplaceDbContext(typeof(IBlobStoringMongoDbContext))]
+[ConnectionStringName("Default")]
+public class MyAppMongoDbContext : AbpMongoDbContext, IBlobStoringMongoDbContext
+{
+    public IMongoCollection<DatabaseBlobContainer> BlobContainers
+        => Collection<DatabaseBlobContainer>();
+
+    public IMongoCollection<DatabaseBlob> Blobs
+        => Collection<DatabaseBlob>();
+
+    protected override void CreateModel(IMongoModelBuilder modelBuilder)
+    {
+        base.CreateModel(modelBuilder);
+
+        modelBuilder.ConfigureBlobStoring();
+        // ... your own entities ...
+    }
+}
+```
+
+`MongoDbDatabaseBlobRepository` and `MongoDbDatabaseBlobContainerRepository` then operate against `MyAppMongoDbContext` without changing the provider.
+
+## Repository: `MongoDbDatabaseBlobContainerRepository`
+
+```csharp
+public class MongoDbDatabaseBlobContainerRepository
+    : MongoDbRepository<IBlobStoringMongoDbContext, DatabaseBlobContainer, Guid>,
+      IDatabaseBlobContainerRepository
+{
+    public MongoDbDatabaseBlobContainerRepository(
+        IMongoDbContextProvider<IBlobStoringMongoDbContext> dbContextProvider)
+        : base(dbContextProvider)
+    {
+    }
+
+    public virtual async Task<DatabaseBlobContainer> FindAsync(
+        string name, CancellationToken cancellationToken = default)
+    {
+        return await base.FindAsync(
+            x => x.Name == name,
+            cancellationToken: GetCancellationToken(cancellationToken));
+    }
+}
+```
+
+* Inherits `MongoDbRepository<TDbContext, TEntity, TKey>` so every method from `IRepository<DatabaseBlobContainer, Guid>` is available.
+* `FindAsync(string)` delegates to the base predicate overload, taking advantage of any tenant filter applied automatically.
+
+## Repository: `MongoDbDatabaseBlobRepository`
+
+```csharp
+public class MongoDbDatabaseBlobRepository
+    : MongoDbRepository<IBlobStoringMongoDbContext, DatabaseBlob, Guid>,
+      IDatabaseBlobRepository
+{
+    public MongoDbDatabaseBlobRepository(
+        IMongoDbContextProvider<IBlobStoringMongoDbContext> dbContextProvider)
+        : base(dbContextProvider) { }
+
+    public virtual async Task<DatabaseBlob> FindAsync(
+        Guid containerId, string name, CancellationToken cancellationToken = default)
+    {
+        cancellationToken = GetCancellationToken(cancellationToken);
+
+        return await (await GetQueryableAsync(cancellationToken))
+            .FirstOrDefaultAsync(
+                x => x.ContainerId == containerId && x.Name == name,
+                cancellationToken);
+    }
+
+    public virtual async Task<bool> ExistsAsync(
+        Guid containerId, string name, CancellationToken cancellationToken = default)
+    {
+        cancellationToken = GetCancellationToken(cancellationToken);
+
+        return await (await GetQueryableAsync(cancellationToken))
+            .AnyAsync(
+                x => x.ContainerId == containerId && x.Name == name,
+                cancellationToken);
+    }
+
+    public virtual async Task<bool> DeleteAsync(
+        Guid containerId, string name,
+        bool autoSave = false,
+        CancellationToken cancellationToken = default)
+    {
+        var blob = await FindAsync(containerId, name, cancellationToken);
+        if (blob == null)
+        {
+            return false;
+        }
+
+        await base.DeleteAsync(blob, autoSave, cancellationToken);
+        return true;
+    }
+}
+```
+
+| Method | Notes |
+| --- | --- |
+| `FindAsync(containerId, name)` | Uses `IMongoQueryable<T>` to translate the LINQ predicate to a Mongo filter. |
+| `ExistsAsync(containerId, name)` | Performs a `count` style check via `AnyAsync` so the binary content is never deserialised. |
+| `DeleteAsync(containerId, name)` | Materialises the document, calls the base `DeleteAsync(entity, autoSave)`, returns `false` for misses. |
+
+## Multi-tenancy
+
+`DatabaseBlobContainer` and `DatabaseBlob` implement `IMultiTenant`, so the standard ABP MongoDB tenant filter ensures each tenant only sees its own BLOBs. `DatabaseBlobProvider` reads the current tenant from `ICurrentTenant` before creating containers or BLOBs, so writes are always tagged correctly.
+
+To work across tenants from a host service (for example, an admin migration), open a tenant scope around the BLOB operation:
+
+```csharp
+using (_currentTenant.Change(targetTenantId))
+{
+    await _blobContainer.SaveAsync("welcome.pdf", stream);
+}
+```
+
+## Testing
+
+The reference fixture in this repository (`Volo.Abp.BlobStoring.Database.MongoDB.Tests`) spins up an in-process Mongo instance via Mongo2Go and exercises the provider end-to-end. The same `BackgroundJobRepository_Tests`-style approach can be used in downstream applications.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Domain layer" icon="boxes-stacked" href="./blob-storing-database-domain.mdx">
+    Aggregate roots, repository contracts and provider.
+  </Card>
+  <Card title="EF Core implementation" icon="database" href="./blob-storing-database-ef-core.mdx">
+    Equivalent integration for relational databases.
+  </Card>
+</CardGroup>

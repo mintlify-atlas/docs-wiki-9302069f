@@ -1,0 +1,290 @@
+---
+title: "MAUI Bundling — BundleManager, AppData Asset Deployment, AbpBlazorWebView"
+sidebarTitle: "MAUI Bundling"
+description: "Volo.Abp.AspNetCore.Components.MauiBlazor.Bundling: ships MAUI-specific bundlers, the IMauiBlazorContentFileProvider that bridges AppData with the virtual file system, the BundleManager that copies assets out of MauiAssets on startup, and the AbpBlazorWebView subclass that exposes the composite file provider to BlazorWebView."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Components.MauiBlazor.Bundling` is the **on-device bundling** layer for
+MAUI Blazor. Where the WASM version emits `wwwroot/global.css` at *publish* time, the MAUI
+version assembles the bundle at *app-start* time and writes it to `FileSystem.AppDataDirectory`
+so the embedded `BlazorWebView` can serve it like normal static content.
+
+Source:
+[`framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor.Bundling/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor.Bundling).
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreComponentsMauiBlazorModule),
+    typeof(AbpAspNetCoreBundlingModule)
+)]
+public class AbpAspNetCoreComponentsMauiBlazorBundlingModule : AbpModule
+{
+    public override async Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+    {
+        await InitialGlobalAssetsAsync(context);
+    }
+
+    protected virtual async Task InitialGlobalAssetsAsync(ApplicationInitializationContext context)
+    {
+        var bundlingOptions = context.ServiceProvider.GetRequiredService<IOptions<AbpBundlingOptions>>().Value;
+        if (!bundlingOptions.GlobalAssets.Enabled) return;
+
+        var bundleManager = context.ServiceProvider.GetRequiredService<BundleManager>();
+        var mauiBlazorContentFileProvider = context.ServiceProvider.GetRequiredService<IMauiBlazorContentFileProvider>();
+        var dynamicFileProvider = context.ServiceProvider.GetRequiredService<IDynamicFileProvider>();
+
+        // build global.css
+        if (!bundlingOptions.GlobalAssets.GlobalStyleBundleName.IsNullOrWhiteSpace())
+        {
+            var styleFiles = await bundleManager.GetStyleBundleFilesAsync(bundlingOptions.GlobalAssets.GlobalStyleBundleName);
+            var styles = string.Empty;
+            foreach (var file in styleFiles)
+            {
+                var fileContent = await mauiBlazorContentFileProvider.GetFileInfo(file.FileName).ReadAsStringAsync();
+                if (!bundleManager.IsBundlingEnabled())
+                {
+                    fileContent = CssRelativePath.Adjust(fileContent, file.FileName,
+                        Path.Combine(Directory.GetCurrentDirectory(), "wwwroot"));
+                    styles += $"/*{file.FileName}*/\n{fileContent}\n\n";
+                }
+                else
+                {
+                    styles += $"{fileContent}\n\n";
+                }
+            }
+
+            dynamicFileProvider.AddOrUpdate(new InMemoryFileInfo(
+                "/wwwroot/" + bundlingOptions.GlobalAssets.CssFileName,
+                Encoding.UTF8.GetBytes(styles),
+                bundlingOptions.GlobalAssets.CssFileName));
+        }
+
+        // ... same for scripts ...
+    }
+}
+```
+
+On startup, the module:
+
+1. Reads `AbpBundlingOptions.GlobalAssets`.
+2. Asks `BundleManager` for the resolved file list of the global bundles.
+3. For each file, reads its content through `IMauiBlazorContentFileProvider`.
+4. Concatenates everything into one `global.css` / `global.js`.
+5. Publishes the result via `IDynamicFileProvider` so the `BlazorWebView` (with its composite
+   file provider — see [`AbpBlazorWebView`](#abpblazorwebview) below) can serve it.
+
+## `IMauiBlazorContentFileProvider`
+
+```csharp
+public interface IMauiBlazorContentFileProvider : IFileProvider
+{
+    string ContentRootPath { get; }
+}
+
+public class MauiBlazorContentFileProvider : IMauiBlazorContentFileProvider, ISingletonDependency
+{
+    public string ContentRootPath => FileSystem.Current.AppDataDirectory;
+
+    protected virtual IFileProvider CreateFileProvider()
+    {
+        var assetsDirectory = Path.Combine(ContentRootPath, "wwwroot");
+        if (!Path.Exists(assetsDirectory)) Directory.CreateDirectory(assetsDirectory);
+        return new CompositeFileProvider(new PhysicalFileProvider(assetsDirectory), _virtualFileProvider);
+    }
+}
+```
+
+The provider is a `CompositeFileProvider` that searches **physical AppData first** and falls back
+to `IVirtualFileProvider`. That ordering matters: when the bundle module copies a file from the
+embedded `MauiAssets` to AppData, it overrides the read of the embedded version transparently.
+
+The provider also rewrites `subpath` lookups: if the request misses, it retries under `/wwwroot` —
+preserving the look-and-feel of a normal Razor host where everything is `wwwroot`-relative.
+
+## `BundleManager`
+
+```csharp
+public class BundleManager : BundleManagerBase, ITransientDependency
+{
+    public override bool IsBundlingEnabled() => Options.Mode switch
+    {
+        BundlingMode.None => false,
+        BundlingMode.Bundle or BundlingMode.BundleAndMinify => true,
+        BundlingMode.Auto => !IsDebug(),
+        _ => throw new AbpException($"Unhandled {nameof(BundlingMode)}: {Options.Mode}")
+    };
+
+    protected override bool IsMinficationEnabled() => Options.Mode switch
+    {
+        BundlingMode.None or BundlingMode.Bundle => false,
+        BundlingMode.BundleAndMinify => true,
+        BundlingMode.Auto => !IsDebug(),
+        _ => throw new AbpException($"Unhandled {nameof(BundlingMode)}: {Options.Mode}")
+    };
+
+    protected override async Task<List<BundleFile>> GetBundleFilesAsync(List<IBundleContributor> contributors)
+    {
+        var files = await base.GetBundleFilesAsync(contributors);
+        foreach (var file in files) await CopyFileToAppDataDirectoryAsync(file);
+        return files;
+    }
+}
+```
+
+The key behaviour is `CopyFileToAppDataDirectoryAsync`:
+
+```csharp
+protected virtual async Task CopyFileToAppDataDirectoryAsync(BundleFile file)
+{
+    if (file.IsExternalFile) return;
+
+    var fileName = Path.Combine("wwwroot", file.FileName);
+    if (MauiBlazorContentFileProvider.GetFileInfo(fileName).Exists) return;
+
+    try
+    {
+        await using var inputStream = await FileSystem.Current.OpenAppPackageFileAsync(fileName);
+        var targetFile = Path.Combine(FileSystem.Current.AppDataDirectory, fileName);
+        var fileDirectory = Path.GetDirectoryName(targetFile)!;
+        if (!Path.Exists(fileDirectory)) Directory.CreateDirectory(fileDirectory);
+        await using var outputStream = File.Create(targetFile);
+        await inputStream.CopyToAsync(outputStream);
+    }
+    catch (Exception e)
+    {
+        Logger.LogError($"Could not copy the file to the app data directory: {fileName}", e);
+    }
+}
+```
+
+`FileSystem.Current.OpenAppPackageFileAsync` reads from the **MauiAssets** packaged with the app
+(e.g. `_content/Volo.Abp.AspNetCore.Components.MauiBlazor.Theming/libs/bootstrap/css/bootstrap.min.css`).
+Once read, the file is written to `AppData/wwwroot/...` and the next time the WebView requests it
+the `PhysicalFileProvider` (registered first in the composite) returns it directly — no asset
+extraction overhead after the first run.
+
+## Bundling modes
+
+`AbpBundlingOptions.Mode`:
+
+| Mode | Behaviour |
+| --- | --- |
+| `None` | Each file referenced individually — useful for debugging with un-minified contents. |
+| `Bundle` | Files concatenated, not minified — same readability, fewer HTTP roundtrips. |
+| `BundleAndMinify` | Standard production behaviour. |
+| `Auto` | Bundle + minify in Release, none in Debug (`#if DEBUG`). |
+
+## `MauiBlazorBundlerBase` & concrete bundlers
+
+```csharp
+public abstract class MauiBlazorBundlerBase : BundlerBase
+{
+    protected IMauiBlazorContentFileProvider MauiBlazorContentFileProvider { get; }
+
+    protected override IFileInfo FindFileInfo(string file)
+        => MauiBlazorContentFileProvider.GetFileInfo(file);
+}
+
+public class ScriptBundler : MauiBlazorBundlerBase, IScriptBundler
+{
+    public override string FileExtension => "js";
+
+    protected override string ProcessBeforeAddingToTheBundle(IBundlerContext context, string filePath, string fileContent)
+        => fileContent.EnsureEndsWith(';') + Environment.NewLine;
+}
+
+public class StyleBundler : MauiBlazorBundlerBase, IStyleBundler
+{
+    public override string FileExtension => "css";
+
+    public string GetAbsolutePath(string relativePath)
+        => Path.Combine(_mauiBlazorContentFileProvider.ContentRootPath, "wwwroot", relativePath.RemovePreFix("/")).Replace("file://", "");
+
+    protected override string ProcessBeforeAddingToTheBundle(IBundlerContext context, string filePath, string fileContent)
+        => CssRelativePath.Adjust(fileContent, GetAbsolutePath(filePath), GetAbsolutePath(context.BundleRelativePath));
+}
+```
+
+`StyleBundler.ProcessBeforeAddingToTheBundle` rewrites every `url(...)` reference in a CSS file to
+be relative to the final bundle path — important because the bundle ends up under
+`AppData/wwwroot/global.css` while the source files might be under `AppData/wwwroot/libs/...`,
+and the cascaded `url(...)` references must keep resolving.
+
+`ScriptBundler.ProcessBeforeAddingToTheBundle` simply ensures every concatenated JS file ends with
+`;` to prevent ASI bugs at the joins.
+
+## `AbpBlazorWebView`
+
+```csharp
+public class AbpBlazorWebView : BlazorWebView
+{
+    public override IFileProvider CreateFileProvider(string contentRootDir)
+        => new CompositeFileProvider(
+            Handler!.GetRequiredService<IMauiBlazorContentFileProvider>(),
+            base.CreateFileProvider(contentRootDir));
+}
+```
+
+The MAUI app's XAML uses `<bundling:AbpBlazorWebView />` instead of the stock
+`<BlazorWebView />`. The override prepends `IMauiBlazorContentFileProvider` to the chain so
+URLs like `/global.css` resolve against the in-memory generated bundle (via `IDynamicFileProvider`)
+before falling through to the MAUI default file resolution.
+
+## End-to-end deployment flow
+
+```mermaid
+sequenceDiagram
+    participant App as MAUI App
+    participant Mod as MauiBlazor.Bundling Module
+    participant BM as BundleManager
+    participant FS as FileSystem (AppData)
+    participant DFP as IDynamicFileProvider
+    participant WV as AbpBlazorWebView
+    App->>Mod: OnApplicationInitializationAsync
+    Mod->>BM: GetStyleBundleFilesAsync("MauiBlazor.Global")
+    BM->>FS: ensure AppData/wwwroot
+    BM->>FS: copy each MauiAsset file (first run only)
+    BM-->>Mod: List<BundleFile>
+    Mod->>DFP: AddOrUpdate("/wwwroot/global.css", merged bytes)
+    Note over Mod,DFP: same for global.js
+    App->>WV: render Razor
+    WV->>DFP: GET /global.css
+    DFP-->>WV: bytes
+```
+
+## Customising the bundle
+
+To append a brand stylesheet:
+
+```csharp
+Configure<AbpBundlingOptions>(options =>
+{
+    options.StyleBundles.Configure(MauiBlazorStandardBundles.Styles.Global,
+        bundle => bundle.AddFiles("/css/brand.css"));
+});
+```
+
+Add the file as a `MauiAsset` build action so it ships with the package. The `BundleManager` will
+copy it to AppData on first run, the style bundler will merge it into `global.css`, and the
+WebView will serve it.
+
+## Next steps
+
+<CardGroup cols={2}>
+<Card title="MAUI Theming" icon="palette" href="/aspnetcore/components/components-mauiblazor-theming">
+The theming chain module that depends on this one.
+</Card>
+<Card title="MAUI Blazor" icon="mobile" href="/aspnetcore/components/components-mauiblazor">
+Host services and accessor replacements.
+</Card>
+<Card title="WASM Bundling" icon="cube" href="/aspnetcore/components/components-webassembly-theming-bundling">
+WebAssembly equivalent (publish-time vs. on-device).
+</Card>
+<Card title="MAUI Client" icon="mobile-screen" href="/aspnetcore/components/maui-client">
+The non-Blazor MAUI client module.
+</Card>
+</CardGroup>

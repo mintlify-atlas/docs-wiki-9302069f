@@ -1,0 +1,190 @@
+---
+title: "WASM Theming — WebAssemblyComponentBundleManager & Theming chain"
+sidebarTitle: "WASM Theming"
+description: "Volo.Abp.AspNetCore.Components.WebAssembly.Theming wires the WebAssembly theming chain by depending on the Bundling module and the Web Theming module, and ships the stub component bundle manager used by Razor components at runtime."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Components.WebAssembly.Theming` is a thin **chain module** that, together
+with [`*.Theming.Bundling`](/aspnetcore/components/components-webassembly-theming-bundling),
+delivers the full Blazor WebAssembly UI stack:
+
+- Standard layouts (`StandardLayouts.Application/Account/Empty/Public`) via
+  [`*.Web.Theming`](/aspnetcore/components/components-web-theming).
+- Global assets pipeline (CSS/JS produced into `wwwroot/global.css`, `wwwroot/global.js` at
+  publish time) via `*.Theming.Bundling`.
+- A stub `IComponentBundleManager` implementation suited to WASM, where bundles are pre-baked
+  into the published `wwwroot`.
+
+Source:
+[`framework/src/Volo.Abp.AspNetCore.Components.WebAssembly.Theming/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Components.WebAssembly.Theming).
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreComponentsWebAssemblyThemingBundlingModule),
+    typeof(AbpAspNetCoreComponentsWebThemingModule),
+    typeof(AbpAspNetCoreComponentsWebAssemblyModule)
+)]
+public class AbpAspNetCoreComponentsWebAssemblyThemingModule : AbpModule
+{
+}
+```
+
+The module body is empty — it exists to **compose** the chain so a theme module needs only one
+`[DependsOn(typeof(AbpAspNetCoreComponentsWebAssemblyThemingModule))]` to inherit:
+
+- The shared theming abstractions (`ITheme`, `IThemeManager`, `PageLayout`, layout hooks,
+  page toolbars).
+- The WASM host services (`AddApplicationAsync`, auth state provider, cached configuration client).
+- Bundle definitions, contributors and the *global assets* pipeline that emits a single CSS file
+  and a single JS file for the published WASM app.
+
+## `WebAssemblyComponentBundleManager`
+
+```csharp
+public class WebAssemblyComponentBundleManager : IComponentBundleManager, ITransientDependency
+{
+    public virtual Task<IReadOnlyList<string>> GetStyleBundleFilesAsync(string bundleName)
+        => Task.FromResult<IReadOnlyList<string>>(new List<string>());
+
+    public virtual Task<IReadOnlyList<string>> GetScriptBundleFilesAsync(string bundleName)
+        => Task.FromResult<IReadOnlyList<string>>(new List<string>());
+}
+```
+
+Why empty? Because in WebAssembly hosting the bundling step is performed by the build/publish
+pipeline of the **server** project (the host that serves `wwwroot`). At runtime the WASM client
+loads the already-merged `global.css` / `global.js`, so the manager has nothing per-request to
+resolve. Razor components that query it will simply receive an empty list and skip dynamic
+`<link>` / `<script>` rendering — exactly what we want for a pre-bundled SPA.
+
+If you need to override this behaviour (e.g. to compose ad-hoc bundles from in-memory contributors
+during E2E tests), derive from `WebAssemblyComponentBundleManager` and replace the registration
+in your module.
+
+## Legacy `ComponentsComponentsBundleContributor`
+
+```csharp
+[Obsolete("This class is obsolete and will be removed in the future versions. Use GlobalAssets instead.")]
+public class ComponentsComponentsBundleContributor : IBundleContributor
+{
+    public void AddScripts(BundleContext context)
+    {
+        context.Add("_content/Microsoft.AspNetCore.Components.WebAssembly.Authentication/AuthenticationService.js");
+        context.Add("_content/Volo.Abp.AspNetCore.Components.Web/libs/abp/js/abp.js");
+        context.Add("_content/Volo.Abp.AspNetCore.Components.Web/libs/abp/js/lang-utils.js");
+        context.Add("_content/Volo.Abp.AspNetCore.Components.Web/libs/abp/js/authentication-state-listener.js");
+    }
+
+    public void AddStyles(BundleContext context)
+    {
+        context.BundleDefinitions.Insert(0, new BundleDefinition
+        {
+            Source = "_content/Volo.Abp.AspNetCore.Components.WebAssembly.Theming/libs/bootstrap/css/bootstrap.min.css"
+        });
+        context.BundleDefinitions.Insert(1, new BundleDefinition
+        {
+            Source = "_content/Volo.Abp.AspNetCore.Components.WebAssembly.Theming/libs/fontawesome/css/all.css"
+        });
+
+        context.Add("_content/Volo.Abp.AspNetCore.Components.Web/libs/abp/css/abp.css");
+        context.Add("_content/Volo.Abp.AspNetCore.Components.WebAssembly.Theming/libs/flag-icon/css/flag-icon.css");
+        context.Add("_content/Blazorise/blazorise.css");
+        context.Add("_content/Blazorise.Bootstrap5/blazorise.bootstrap5.css");
+        context.Add("_content/Blazorise.Snackbar/blazorise.snackbar.css");
+        context.Add("_content/Volo.Abp.BlazoriseUI/volo.abp.blazoriseui.css");
+    }
+}
+```
+
+This is the **previous-generation** bundle contributor still kept for backwards-compatibility with
+projects that used the original WASM bundling system. New projects should rely on the
+**GlobalAssets** pipeline defined in [`*.Theming.Bundling`](/aspnetcore/components/components-webassembly-theming-bundling),
+which produces a single merged CSS/JS file at publish time.
+
+## Why two packages?
+
+| Concern | `*.WebAssembly.Theming` | `*.WebAssembly.Theming.Bundling` |
+| --- | --- | --- |
+| Full theming chain (Theming + Bundling + WASM host) | ✅ | ❌ |
+| Bundle contributors and `GlobalAssets` | inherited via DependsOn | ✅ owns them |
+| Stub `IComponentBundleManager` | ✅ | ❌ |
+| Used by | Theme packages, host project | The host project's build/publish pipeline |
+| Dependency overhead | Brings the whole Blazorise + nav stack | Only `AbpAspNetCoreMvcUiBundlingAbstractionsModule` |
+
+Splitting allows lightweight scenarios — e.g. a custom Blazor host that *only* wants to participate
+in the global-assets bundling to merge its own CSS into a single file — to depend on the bundling
+module without inheriting the entire theming chain.
+
+## Composition diagram
+
+```mermaid
+flowchart LR
+    A[Volo.Abp.AspNetCore.Components.WebAssembly] -->|DependsOn| C
+    B[Volo.Abp.AspNetCore.Components.WebAssembly.Theming.Bundling] -->|DependsOn| C
+    D[Volo.Abp.AspNetCore.Components.Web.Theming] -->|DependsOn| C[Volo.Abp.AspNetCore.Components.WebAssembly.Theming]
+    C --> E[Theme: LeptonXLite, Basic, ...]
+    E --> F[Host project Program.cs]
+    style C fill:#ffd
+```
+
+## What ships under `_content/Volo.Abp.AspNetCore.Components.WebAssembly.Theming/libs/`
+
+Static assets shipped via Razor Class Library `_content` virtual paths:
+
+| Path | Purpose |
+| --- | --- |
+| `libs/bootstrap/css/bootstrap.min.css` | Bootstrap layout primitives. |
+| `libs/fontawesome/css/all.css` | FontAwesome icon font + CSS. |
+| `libs/flag-icon/css/flag-icon.css` | Country flag icons used by the language switcher. |
+
+These files end up in `bin/{Configuration}/{tfm}/staticwebassets` and are merged into the published
+`wwwroot` of the host project automatically by the SDK.
+
+## Typical project setup
+
+A WASM project's startup module:
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreComponentsWebAssemblyThemingModule),
+    typeof(MyApplicationContractsModule),
+    typeof(MyHttpApiClientModule)
+)]
+public class MyBlazorClientModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpThemingOptions>(o =>
+        {
+            o.Themes.Add<LeptonXLiteTheme>();
+            o.DefaultThemeName = LeptonXLiteTheme.Name;
+        });
+
+        Configure<AbpRouterOptions>(o => o.AppAssembly = typeof(MyBlazorClientModule).Assembly);
+    }
+}
+```
+
+That single `[DependsOn]` is enough to pull in the entire Blazor WASM stack — theming, bundling,
+authentication, cached configuration, exception forwarding, language switching.
+
+## Next steps
+
+<CardGroup cols={2}>
+<Card title="WASM Bundling" icon="package" href="/aspnetcore/components/components-webassembly-theming-bundling">
+The bundle definitions and contributors registered for the global-assets pipeline.
+</Card>
+<Card title="WebAssembly Module" icon="cube" href="/aspnetcore/components/components-webassembly">
+The host-bootstrap module.
+</Card>
+<Card title="Web Theming" icon="palette" href="/aspnetcore/components/components-web-theming">
+The shared theme abstraction layer.
+</Card>
+<Card title="Server Theming" icon="server" href="/aspnetcore/components/components-server-theming">
+Server-side equivalent for Blazor Server.
+</Card>
+</CardGroup>

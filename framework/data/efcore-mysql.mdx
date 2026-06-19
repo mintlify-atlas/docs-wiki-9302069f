@@ -1,0 +1,199 @@
+---
+title: "EF Core MySQL provider (official)"
+sidebarTitle: "EF Core – MySQL"
+description: "Volo.Abp.EntityFrameworkCore.MySQL targets Oracle's official MySql.EntityFrameworkCore — UseMySQL, sequential GUIDs, DB-function global filters."
+---
+
+`Volo.Abp.EntityFrameworkCore.MySQL` integrates the **official** Oracle/MySQL connector (`MySql.EntityFrameworkCore`). If you prefer the Pomelo connector, use the sister package [`Volo.Abp.EntityFrameworkCore.MySQL.Pomelo`](/framework/data/efcore-mysql-pomelo) instead.
+
+## Package contents
+
+| File | Purpose |
+| --- | --- |
+| `Volo/Abp/EntityFrameworkCore/MySQL/AbpEntityFrameworkCoreMySQLModule.cs` | Module registration; sets sequential-GUID strategy and enables DB-function filters. |
+| `Volo/Abp/EntityFrameworkCore/AbpDbContextConfigurationContextMySQLExtensions.cs` | `context.UseMySQL(...)`. |
+| `Volo/Abp/EntityFrameworkCore/AbpDbContextOptionsMySQLExtensions.cs` | `options.UseMySQL(...)` and `options.UseMySQL<TDbContext>(...)`. |
+| `Microsoft/EntityFrameworkCore/AbpMySQLModelBuilderExtensions.cs` | `modelBuilder.UseMySQL()` — marks the model with `EfCoreDatabaseProvider.MySql`. |
+| `Volo/Abp/EntityFrameworkCore/ConnectionStrings/MySQLConnectionStringChecker.cs` | `MySql.Data.MySqlClient`-based `IConnectionStringChecker`. |
+
+## .NET dependencies
+
+| Package | Why |
+| --- | --- |
+| `MySql.EntityFrameworkCore` | Oracle's official EF Core provider. |
+| `MySql.Data` | Used directly by `MySQLConnectionStringChecker`. |
+| `Volo.Abp.EntityFrameworkCore` | Provides `AbpDbContext<>`, options, modeling extensions. |
+
+<Note>The package namespace is the Oracle namespace `MySql.EntityFrameworkCore.Infrastructure.MySQLDbContextOptionsBuilder`. The Pomelo equivalent lives under `Microsoft.EntityFrameworkCore.Infrastructure.MySqlDbContextOptionsBuilder` — the two packages cannot coexist in the same `DbContext`.</Note>
+
+## `AbpEntityFrameworkCoreMySQLModule`
+
+```csharp Volo/Abp/EntityFrameworkCore/MySQL/AbpEntityFrameworkCoreMySQLModule.cs
+[DependsOn(typeof(AbpEntityFrameworkCoreModule))]
+public class AbpEntityFrameworkCoreMySQLModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpSequentialGuidGeneratorOptions>(options =>
+        {
+            if (options.DefaultSequentialGuidType == null)
+                options.DefaultSequentialGuidType = SequentialGuidType.SequentialAsString;
+        });
+
+        Configure<AbpEfCoreGlobalFilterOptions>(options =>
+        {
+            options.UseDbFunction = true;
+        });
+    }
+}
+```
+
+- **`SequentialAsString`** — MySQL stores GUIDs as `CHAR(36)` by default; string-sequential ids keep the b-tree ordered without pre-splitting indices.
+- **`UseDbFunction = true`** — soft-delete and multi-tenant filters compile to UDF-style scalar functions that EF Core inlines. The official MySQL connector accepts them on MySQL 5.7+ / MariaDB 10.2+.
+
+## `context.UseMySQL(...)`
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpDbContextConfigurationContextMySQLExtensions.cs
+public static class AbpDbContextConfigurationContextMySQLExtensions
+{
+    public static DbContextOptionsBuilder UseMySQL(
+        this AbpDbContextConfigurationContext context,
+        Action<MySql.EntityFrameworkCore.Infrastructure.MySQLDbContextOptionsBuilder>? mySQLOptionsAction = null)
+    {
+        if (context.ExistingConnection != null)
+        {
+            return context.DbContextOptions.UseMySQL(context.ExistingConnection, optionsBuilder =>
+            {
+                optionsBuilder.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+                mySQLOptionsAction?.Invoke(optionsBuilder);
+            });
+        }
+        else
+        {
+            return context.DbContextOptions.UseMySQL(context.ConnectionString, optionsBuilder =>
+            {
+                optionsBuilder.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+                mySQLOptionsAction?.Invoke(optionsBuilder);
+            });
+        }
+    }
+}
+```
+
+The `optionsBuilder` parameter is the Oracle-namespaced `MySQLDbContextOptionsBuilder` — *not* the Pomelo one. Watch for clash if both providers are referenced.
+
+## `options.UseMySQL(...)`
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpDbContextOptionsMySQLExtensions.cs
+public static class AbpDbContextOptionsMySQLExtensions
+{
+    public static void UseMySQL(
+        this AbpDbContextOptions options,
+        Action<MySql.EntityFrameworkCore.Infrastructure.MySQLDbContextOptionsBuilder>? mySQLOptionsAction = null)
+        => options.Configure(context => context.UseMySQL(mySQLOptionsAction));
+
+    public static void UseMySQL<TDbContext>(
+        this AbpDbContextOptions options,
+        Action<MySql.EntityFrameworkCore.Infrastructure.MySQLDbContextOptionsBuilder>? mySQLOptionsAction = null)
+        where TDbContext : AbpDbContext<TDbContext>
+        => options.Configure<TDbContext>(context => context.UseMySQL(mySQLOptionsAction));
+}
+```
+
+## `modelBuilder.UseMySQL()`
+
+```csharp Microsoft/EntityFrameworkCore/AbpMySQLModelBuilderExtensions.cs
+public static class AbpMySQLModelBuilderExtensions
+{
+    public static void UseMySQL(this ModelBuilder modelBuilder)
+    {
+        modelBuilder.SetDatabaseProvider(EfCoreDatabaseProvider.MySql);
+    }
+}
+```
+
+## Connection-string probe
+
+```csharp Volo/Abp/EntityFrameworkCore/ConnectionStrings/MySQLConnectionStringChecker.cs
+[Dependency(ReplaceServices = true)]
+public class MySQLConnectionStringChecker : IConnectionStringChecker, ITransientDependency
+{
+    public virtual async Task<AbpConnectionStringCheckResult> CheckAsync(string connectionString)
+    {
+        var result = new AbpConnectionStringCheckResult();
+        try
+        {
+            var connString = new MySqlConnectionStringBuilder(connectionString)
+            {
+                ConnectionLifeTime = 1
+            };
+
+            var oldDatabaseName = connString.Database;
+            connString.Database = "mysql";
+
+            await using var conn = new MySqlConnection(connString.ConnectionString);
+            await conn.OpenAsync();
+            result.Connected = true;
+            await conn.ChangeDatabaseAsync(oldDatabaseName);
+            result.DatabaseExists = true;
+
+            await conn.CloseAsync();
+            return result;
+        }
+        catch (Exception)
+        {
+            return result;
+        }
+    }
+}
+```
+
+The probe opens the system `mysql` database (always present) before attempting to switch to the requested one — the same pattern used by SQL Server.
+
+## Provider quirks
+
+- **`row_format=DYNAMIC`** — MySQL row size limits trip up the default identity strings ABP uses. When migrations fail with "Row size too large", set `b.MigrationsAssembly(...)` and adjust the offending columns to `varchar(64)` or shorter, or migrate with the `ROW_FORMAT=DYNAMIC` table option.
+- **GUIDs vs `binary(16)`** — the official connector stores `Guid` as `char(36)`. ABP's `SequentialAsString` strategy is sympathetic to that. If you switch to `binary(16)` for storage size, also switch `AbpSequentialGuidGeneratorOptions.DefaultSequentialGuidType = SequentialGuidType.SequentialAsBinary`.
+- **Case sensitivity** — MySQL tables are case sensitive on Linux but not on Windows. Stick with all-lowercase table names if you need to redeploy across platforms.
+- **No `INCLUDE` indexes** — `HasIncludeProperties` from EF Core won't translate. Use covering indexes via raw migrations.
+- **Charsets** — set `b.CharSet(MySqlCharSet.Utf8mb4)` (Oracle namespace) inside `UseMySQL` if you need full 4-byte UTF-8 support (emoji, supplementary planes).
+
+## Typical wiring
+
+```csharp
+[DependsOn(typeof(AbpEntityFrameworkCoreMySQLModule))]
+public class MyAppEntityFrameworkCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<MyAppDbContext>(options =>
+        {
+            options.AddDefaultRepositories(includeAllEntities: true);
+        });
+
+        Configure<AbpDbContextOptions>(options =>
+        {
+            options.UseMySQL();
+        });
+    }
+}
+```
+
+## Choosing between official and Pomelo
+
+| Concern | Official (`MySql.EntityFrameworkCore`) | Pomelo (`Pomelo.EntityFrameworkCore.MySql`) |
+| --- | --- | --- |
+| Maintainer | Oracle | Pomelo Foundation (community) |
+| Connector | `MySql.Data` (`MySql.Data.MySqlClient`) | `MySqlConnector` |
+| MariaDB support | Limited | First-class — uses `ServerVersion.AutoDetect()` |
+| Async I/O | Sync internally | Truly async via `MySqlConnector` |
+| Migrations history table | `__EFMigrationsHistory` | Same |
+| Connector identifier in `Database.ProviderName` | `MySql.Data.MySqlClient` | `Pomelo.EntityFrameworkCore.MySql` |
+
+Both map to `EfCoreDatabaseProvider.MySql` for the global filter pipeline, so ABP-level behaviour is identical.
+
+## Related pages
+
+- [EF Core](/framework/data/entity-framework-core) — base `AbpDbContext` behaviour.
+- [MySQL (Pomelo)](/framework/data/efcore-mysql-pomelo) — alternative connector.
+- [Data Module](/framework/data/data-module) — connection-string lookup.

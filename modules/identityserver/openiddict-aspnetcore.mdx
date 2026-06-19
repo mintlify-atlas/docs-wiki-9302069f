@@ -1,0 +1,756 @@
+---
+title: "OpenIddict ASP.NET Core Integration"
+description: "Volo.Abp.OpenIddict.AspNetCore — server-side wiring, AuthorizeController, TokenController grants, UserInfo, EndSession, claims-principal pipeline, extension grants, and wildcard-domain support."
+icon: "globe"
+keywords: ["Volo.Abp.OpenIddict.AspNetCore", "AbpOpenIddictAspNetCoreModule", "AuthorizeController", "TokenController", "UserInfoController", "openiddict refresh token", "openiddict password grant", "openiddict client credentials", "openiddict extension grants"]
+---
+
+`Volo.Abp.OpenIddict.AspNetCore` is the package that turns the OpenIddict module into a working **OAuth 2.0 / OpenID Connect authorization server** over ASP.NET Core. It contains:
+
+- The `AbpOpenIddictAspNetCoreModule` that calls `services.AddOpenIddict().AddServer(...)`.
+- Five endpoint controllers (`AuthorizeController`, `TokenController` partials, `UserInfoController`, `LogoutController`, plus an `AbpOpenIdDictControllerBase`).
+- The **claims-principal pipeline** (`AbpOpenIddictClaimsPrincipalManager`, `AbpDefaultOpenIddictClaimsPrincipalHandler`).
+- **Extension grants** for custom grant types.
+- **Wildcard-domain** redirect-uri validation event handlers.
+- **OpenIddict server event handlers** (`AttachScopes`, `RemoveClaimsFromClientCredentialsGrantType`, `AttachCultureInfo`).
+
+## Module class
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreMvcUiThemeSharedModule),
+    typeof(AbpAspNetCoreMultiTenancyModule),
+    typeof(AbpOpenIddictDomainModule)
+)]
+public class AbpOpenIddictAspNetCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        AddOpenIddictServer(context.Services);
+
+        Configure<AbpOpenIddictClaimsPrincipalOptions>(options =>
+        {
+            options.ClaimsPrincipalHandlers.Add<AbpDefaultOpenIddictClaimsPrincipalHandler>();
+        });
+
+        Configure<RazorViewEngineOptions>(options =>
+        {
+            options.ViewLocationFormats.Add("/Volo/Abp/OpenIddict/Views/{1}/{0}.cshtml");
+        });
+    }
+    // ...
+}
+```
+
+Two things happen besides server wiring:
+
+1. The default claims-principal handler is appended — this is the piece that assigns claim destinations (access vs identity token) per scope.
+2. An extra Razor view location is added so the embedded `Authorize.cshtml` (consent screen) can be discovered.
+
+## OpenIddict-server wiring
+
+`AddOpenIddictServer` is the heart of this module. It is reproduced almost verbatim from source:
+
+```csharp
+private void AddOpenIddictServer(IServiceCollection services)
+{
+    var builderOptions = services.ExecutePreConfiguredActions<AbpOpenIddictAspNetCoreOptions>();
+
+    if (builderOptions.UpdateAbpClaimTypes)
+    {
+        AbpClaimTypes.UserId              = OpenIddictConstants.Claims.Subject;
+        AbpClaimTypes.Role                = OpenIddictConstants.Claims.Role;
+        AbpClaimTypes.UserName            = OpenIddictConstants.Claims.PreferredUsername;
+        AbpClaimTypes.Name                = OpenIddictConstants.Claims.GivenName;
+        AbpClaimTypes.SurName             = OpenIddictConstants.Claims.FamilyName;
+        AbpClaimTypes.PhoneNumber         = OpenIddictConstants.Claims.PhoneNumber;
+        AbpClaimTypes.PhoneNumberVerified = OpenIddictConstants.Claims.PhoneNumberVerified;
+        AbpClaimTypes.Email               = OpenIddictConstants.Claims.Email;
+        AbpClaimTypes.EmailVerified       = OpenIddictConstants.Claims.EmailVerified;
+        AbpClaimTypes.ClientId            = OpenIddictConstants.Claims.ClientId;
+    }
+
+    var openIddictBuilder = services.AddOpenIddict()
+        .AddServer(builder =>
+        {
+            builder
+                .SetAuthorizationEndpointUris("connect/authorize", "connect/authorize/callback")
+                .SetDeviceAuthorizationEndpointUris("device")
+                .SetIntrospectionEndpointUris("connect/introspect")
+                .SetEndSessionEndpointUris("connect/endsession")
+                .SetPushedAuthorizationEndpointUris("connect/par")
+                .SetRevocationEndpointUris("connect/revocat")
+                .SetTokenEndpointUris("connect/token")
+                .SetUserInfoEndpointUris("connect/userinfo")
+                .SetEndUserVerificationEndpointUris("connect/verify");
+
+            builder
+                .AllowAuthorizationCodeFlow()
+                .AllowHybridFlow()
+                .AllowImplicitFlow()
+                .AllowPasswordFlow()
+                .AllowClientCredentialsFlow()
+                .AllowRefreshTokenFlow()
+                .AllowDeviceAuthorizationFlow()
+                .AllowNoneFlow()
+                .AllowTokenExchangeFlow();
+
+            builder.RegisterScopes(new[]
+            {
+                OpenIddictConstants.Scopes.OpenId,
+                OpenIddictConstants.Scopes.Email,
+                OpenIddictConstants.Scopes.Profile,
+                OpenIddictConstants.Scopes.Phone,
+                OpenIddictConstants.Scopes.Roles,
+                OpenIddictConstants.Scopes.Address,
+                OpenIddictConstants.Scopes.OfflineAccess
+            });
+
+            builder.UseAspNetCore()
+                .EnableAuthorizationEndpointPassthrough()
+                .EnableTokenEndpointPassthrough()
+                .EnableUserInfoEndpointPassthrough()
+                .EnableEndSessionEndpointPassthrough()
+                .EnableEndUserVerificationEndpointPassthrough()
+                .EnableStatusCodePagesIntegration();
+
+            if (builderOptions.AddDevelopmentEncryptionAndSigningCertificate)
+            {
+                builder
+                    .AddDevelopmentEncryptionCertificate()
+                    .AddDevelopmentSigningCertificate();
+            }
+
+            builder.DisableAccessTokenEncryption();
+
+            // Wildcard-domain handler replacements happen here (see below).
+
+            builder.AddEventHandler(RemoveClaimsFromClientCredentialsGrantType.Descriptor);
+            builder.AddEventHandler(AttachScopes.Descriptor);
+            builder.AddEventHandler(AttachCultureInfo.Descriptor);
+
+            services.ExecutePreConfiguredActions(builder);
+        });
+}
+```
+
+### Endpoint map
+
+| Endpoint | Path | Backed by |
+| --- | --- | --- |
+| Authorization | `connect/authorize` + `connect/authorize/callback` | `AuthorizeController` |
+| Device | `device` | OpenIddict server (passthrough enabled) |
+| Introspection | `connect/introspect` | OpenIddict server |
+| End session (logout) | `connect/endsession` | `LogoutController` (`EndSessionController.cs`) |
+| Pushed Authorization Request | `connect/par` | OpenIddict server |
+| Revocation | `connect/revocat` | OpenIddict server |
+| Token | `connect/token` | `TokenController` |
+| UserInfo | `connect/userinfo` | `UserInfoController` |
+| End-user verification | `connect/verify` | OpenIddict server (passthrough) |
+
+### Enabled flows
+
+`AuthorizationCode`, `Hybrid`, `Implicit`, `Password`, `ClientCredentials`, `RefreshToken`, `DeviceAuthorization`, `None`, `TokenExchange`.
+
+### Pre-registered scopes
+
+`openid`, `email`, `profile`, `phone`, `roles`, `address`, `offline_access`.
+
+### `AbpOpenIddictAspNetCoreOptions`
+
+```csharp
+public class AbpOpenIddictAspNetCoreOptions
+{
+    public bool   UpdateAbpClaimTypes                          { get; set; } = true;
+    public bool   AddDevelopmentEncryptionAndSigningCertificate { get; set; } = true;
+    public bool   AttachCultureInfo                            { get; set; } = true;
+    public string SelectAccountPage                            { get; set; } = "~/Account/SelectAccount";
+}
+```
+
+Configure them with `PreConfigure<AbpOpenIddictAspNetCoreOptions>(...)` (because they are read **inside** `AddOpenIddictServer`).
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `UpdateAbpClaimTypes` | `true` | Rewrites `AbpClaimTypes.UserId`, `Role`, `UserName`, … to use OpenIddict's standard claim names. Required for downstream ABP services that read claims by `AbpClaimTypes`. |
+| `AddDevelopmentEncryptionAndSigningCertificate` | `true` | Auto-generate dev X.509 certs. Disable in production. |
+| `AttachCultureInfo` | `true` | Causes `AttachCultureInfo` event handler to inject the current culture into the response so downstream cookie auth respects locale. |
+| `SelectAccountPage` | `"~/Account/SelectAccount"` | Where the `AuthorizeController` redirects when `prompt=select_account` is requested. |
+
+## Endpoints — controllers
+
+All controllers derive from `AbpOpenIdDictControllerBase`:
+
+```csharp
+public abstract class AbpOpenIdDictControllerBase : AbpController
+{
+    protected SignInManager<IdentityUser>      SignInManager      => LazyServiceProvider.LazyGetRequiredService<SignInManager<IdentityUser>>();
+    protected IdentityUserManager              UserManager        => LazyServiceProvider.LazyGetRequiredService<IdentityUserManager>();
+    protected IOpenIddictApplicationManager    ApplicationManager => LazyServiceProvider.LazyGetRequiredService<IOpenIddictApplicationManager>();
+    protected IOpenIddictAuthorizationManager  AuthorizationManager => LazyServiceProvider.LazyGetRequiredService<IOpenIddictAuthorizationManager>();
+    protected IOpenIddictScopeManager          ScopeManager       => LazyServiceProvider.LazyGetRequiredService<IOpenIddictScopeManager>();
+    protected IOpenIddictTokenManager          TokenManager       => LazyServiceProvider.LazyGetRequiredService<IOpenIddictTokenManager>();
+    protected AbpOpenIddictClaimsPrincipalManager OpenIddictClaimsPrincipalManager
+        => LazyServiceProvider.LazyGetRequiredService<AbpOpenIddictClaimsPrincipalManager>();
+    protected IAbpClaimsPrincipalFactory       AbpClaimsPrincipalFactory
+        => LazyServiceProvider.LazyGetRequiredService<IAbpClaimsPrincipalFactory>();
+    // ...
+
+    protected virtual Task<OpenIddictRequest> GetOpenIddictServerRequestAsync(HttpContext httpContext);
+    protected virtual Task<bool>              HasFormValueAsync(string name);
+    protected virtual Task<bool>              PreSignInCheckAsync(IdentityUser user);
+    protected virtual Task<IEnumerable<string>> GetResourcesAsync(ImmutableArray<string> scopes);
+}
+```
+
+`PreSignInCheckAsync` is shared by every grant: it returns `false` if the user is inactive, not allowed to sign in, or locked out — same logic as ASP.NET Core Identity but reusable from any grant.
+
+### `AuthorizeController` (`connect/authorize`)
+
+The interactive endpoint. The exact algorithm from source:
+
+1. `await HttpContext.AuthenticateAsync(IdentityConstants.ApplicationScheme)` to see if there is a valid auth cookie.
+2. If not authenticated, or `prompt=login`, or `max_age=0`, or `max_age` exceeded → either return `LoginRequired` (when `prompt=none`) or `Challenge` to the login page (with the original querystring preserved as `RedirectUri`).
+3. If `prompt=select_account` → redirect to `AbpOpenIddictAspNetCoreOptions.SelectAccountPage`.
+4. If dynamic claims are enabled, build a dynamic principal via `IAbpClaimsPrincipalFactory.CreateDynamicAsync`.
+5. Look up the application by `client_id`; if it doesn't exist → `InvalidOperationException`.
+6. Look up existing permanent authorizations for `(subject, client, status=valid, type=permanent, scopes=requested)`.
+7. Branch on `ConsentType`:
+
+```csharp
+switch (await ApplicationManager.GetConsentTypeAsync(application))
+{
+    case OpenIddictConstants.ConsentTypes.External when !authorizations.Any():
+        return Forbid(/* ConsentRequired */);
+
+    case OpenIddictConstants.ConsentTypes.Implicit:
+    case OpenIddictConstants.ConsentTypes.External when authorizations.Any():
+    case OpenIddictConstants.ConsentTypes.Explicit when authorizations.Any()
+            && !request.HasPromptValue(OpenIddictConstants.PromptValues.Consent):
+
+        var principal = await SignInManager.CreateUserPrincipalAsync(user);
+        // ... preserve sid, RememberMe, set scopes/resources/authorization id
+        await OpenIddictClaimsPrincipalManager.HandleAsync(request, principal);
+        return SignIn(principal, OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+
+    case OpenIddictConstants.ConsentTypes.Explicit when request.HasPromptValue(OpenIddictConstants.PromptValues.None):
+    case OpenIddictConstants.ConsentTypes.Systematic when request.HasPromptValue(OpenIddictConstants.PromptValues.None):
+        return Forbid(/* ConsentRequired */);
+
+    default:
+        return View("Authorize", new AuthorizeViewModel
+        {
+            ApplicationName = await ApplicationManager.GetDisplayNameAsync(application),
+            Scope = request.Scope
+        });
+}
+```
+
+The companion `HandleCallbackAsync` (`[Route("callback")]`) is invoked after the user posts back the consent form. It either honors `deny` (Forbid) or rebuilds the principal, creates an `OpenIddictAuthorization` of type `permanent` if none yet exists, and signs in via `OpenIddictServerAspNetCoreDefaults.AuthenticationScheme`.
+
+### `TokenController` (`connect/token`)
+
+The token endpoint is a **partial class** — one file per grant type:
+
+```
+TokenController.cs                       // dispatcher
+TokenController.Password.cs              // resource owner password credentials
+TokenController.AuthorizationCode.cs     // authorization_code
+TokenController.RefreshToken.cs          // refresh_token
+TokenController.ClientCredentials.cs     // client_credentials
+TokenController.DeviceCode.cs            // urn:ietf:params:oauth:grant-type:device_code
+TokenController.TokenExchange.cs         // urn:ietf:params:oauth:grant-type:token-exchange
+```
+
+The dispatcher itself is small:
+
+```csharp
+[Route("connect/token")]
+[IgnoreAntiforgeryToken]
+[ApiExplorerSettings(IgnoreApi = true)]
+public partial class TokenController : AbpOpenIdDictControllerBase
+{
+    [HttpGet, HttpPost, Produces("application/json")]
+    public virtual async Task<IActionResult> HandleAsync()
+    {
+        var request = await GetOpenIddictServerRequestAsync(HttpContext);
+
+        if (request.IsPasswordGrantType())           return await HandlePasswordAsync(request);
+        if (request.IsAuthorizationCodeGrantType())  return await HandleAuthorizationCodeAsync(request);
+        if (request.IsRefreshTokenGrantType())       return await HandleRefreshTokenAsync(request);
+        if (request.IsDeviceCodeGrantType())         return await HandleDeviceCodeAsync(request);
+        if (request.IsClientCredentialsGrantType())  return await HandleClientCredentialsAsync(request);
+        if (request.IsTokenExchangeGrantType())      return await HandleTokenExchangeGrantTypeAsync(request);
+
+        // Extension grants
+        var extensionGrantsOptions = HttpContext.RequestServices
+            .GetRequiredService<IOptions<AbpOpenIddictExtensionGrantsOptions>>();
+        var extensionTokenGrant = extensionGrantsOptions.Value.Find<ITokenExtensionGrant>(request.GrantType);
+        if (extensionTokenGrant != null)
+        {
+            return await extensionTokenGrant.HandleAsync(new ExtensionGrantContext(HttpContext, request));
+        }
+
+        throw new AbpException(string.Format(L["TheSpecifiedGrantTypeIsNotImplemented"], request.GrantType));
+    }
+}
+```
+
+### Password grant — the long one
+
+`TokenController.Password.cs::HandlePasswordAsync` is the most involved grant. Highlights:
+
+1. Resolve the tenant via `ITenantConfigurationProvider.GetAsync(saveResolveResult: false)` and enter a `CurrentTenant.Change(tenant?.Id)` scope.
+2. If the username looks like an email and there's no user with that name, swap it for `UserManager.FindByEmailAsync(...).UserName`.
+3. Walk `AbpIdentityOptions.ExternalLoginProviders` first — external IdPs (LDAP, etc.) get a chance to authenticate.
+4. Resolve the user via `UserManager.FindByNameAsync(request.Username)`. If `null` → `Invalid grant` (and write a security log entry with `OpenIddictSecurityLogActionConsts.LoginInvalidUserName`).
+5. `SignInManager.CheckPasswordSignInAsync(user, request.Password, true)` and branch on result:
+
+| `SignInResult` | Behavior |
+| --- | --- |
+| `Succeeded` | If TFA enabled → `HandleTwoFactorLoginAsync`; otherwise `SetSuccessResultAsync`. |
+| `IsLockedOut` | `AbpOpenIddictErrors.AccountLocked` returned. |
+| `IsNotAllowed` + bad password | Generic invalid-grant. |
+| `IsNotAllowed` + must change password | `HandleShouldChangePasswordOnNextLoginAsync` returns a challenge with a `changePasswordToken`. |
+| `IsNotAllowed` + periodic password change required | `HandlePeriodicallyChangePasswordAsync` (same shape). |
+| `IsNotAllowed` + active but unconfirmed | `HandleConfirmUserAsync` returns parameters with `userId`, `email`, `phoneNumber`. |
+| `IsNotAllowed` + inactive | `AbpOpenIddictErrors.AccountInactive`. |
+| TFA required | `HandleTwoFactorLoginAsync` returns parameters with `userId`, `twoFactorToken`. |
+
+Every outcome is written to `IdentitySecurityLogManager.SaveAsync` with a constant from `OpenIddictSecurityLogActionConsts`.
+
+### Refresh token grant
+
+```csharp
+protected virtual async Task<IActionResult> HandleRefreshTokenAsync(OpenIddictRequest request)
+{
+    var principal = (await HttpContext.AuthenticateAsync(
+        OpenIddictServerAspNetCoreDefaults.AuthenticationScheme)).Principal;
+
+    if (AbpClaimsPrincipalFactoryOptions.Value.IsDynamicClaimsEnabled)
+    {
+        principal = await AbpClaimsPrincipalFactory.CreateDynamicAsync(principal);
+        if (principal == null)
+            return Forbid(/* InvalidGrant "The token is no longer valid." */);
+    }
+
+    using (CurrentTenant.Change(principal.FindTenantId()))
+    {
+        var user = await UserManager.GetUserAsync(principal);
+        if (user == null)               return Forbid(/* InvalidGrant */);
+        if (!await PreSignInCheckAsync(user)) return Forbid(/* "The user is no longer allowed to sign in." */);
+
+        await OpenIddictClaimsPrincipalManager.HandleAsync(request, principal);
+        return SignIn(principal, OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+    }
+}
+```
+
+Key points:
+
+- The principal is **re-materialized** on each refresh through `AbpClaimsPrincipalFactory.CreateDynamicAsync` when dynamic claims are enabled — this is how role / permission changes propagate to long-lived sessions.
+- `PreSignInCheckAsync` re-validates that the user is still active and not locked out.
+- Tenant resolution flows from the principal via `FindTenantId()`.
+
+The same pattern applies to `HandleAuthorizationCodeAsync` (essentially identical body — the difference is what scheme issued the principal originally).
+
+### Client credentials grant
+
+Distinct because there is no user:
+
+```csharp
+protected virtual async Task<IActionResult> HandleClientCredentialsAsync(OpenIddictRequest request)
+{
+    var application = await ApplicationManager.FindByClientIdAsync(request.ClientId)
+        ?? throw new InvalidOperationException(L["TheApplicationDetailsCannotBeFound"]);
+
+    var identity = new ClaimsIdentity(
+        TokenValidationParameters.DefaultAuthenticationType,
+        OpenIddictConstants.Claims.PreferredUsername, OpenIddictConstants.Claims.Role);
+
+    identity.AddClaim(OpenIddictConstants.Claims.Subject,
+        await ApplicationManager.GetClientIdAsync(application));
+    identity.AddClaim(OpenIddictConstants.Claims.PreferredUsername,
+        await ApplicationManager.GetDisplayNameAsync(application));
+
+    var principal = new ClaimsPrincipal(identity);
+    principal.SetScopes(request.GetScopes());
+    principal.SetResources(await GetResourcesAsync(request.GetScopes()));
+
+    await OpenIddictClaimsPrincipalManager.HandleAsync(request, principal);
+
+    return SignIn(principal, OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+}
+```
+
+The `Subject` and `PreferredUsername` claims are stripped on the way out by `RemoveClaimsFromClientCredentialsGrantType` (see below).
+
+### `UserInfoController` (`connect/userinfo`)
+
+```csharp
+[Route("connect/userinfo")]
+[Authorize(AuthenticationSchemes = OpenIddictServerAspNetCoreDefaults.AuthenticationScheme)]
+public class UserInfoController : AbpOpenIdDictControllerBase
+{
+    [HttpGet, HttpPost, Produces("application/json")]
+    public virtual async Task<IActionResult> Userinfo()
+    {
+        var claims = await GetUserInfoClaims();
+        if (claims == null)
+        {
+            return Challenge(/* InvalidToken "bound to an account that no longer exists." */);
+        }
+        return Ok(claims);
+    }
+
+    protected virtual async Task<Dictionary<string, object>> GetUserInfoClaims()
+    {
+        var user = await UserManager.GetUserAsync(User);
+        if (user == null) return null;
+
+        var claims = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            [OpenIddictConstants.Claims.Subject] = await UserManager.GetUserIdAsync(user)
+        };
+
+        if (User.HasScope(OpenIddictConstants.Scopes.Profile))
+        {
+            claims[AbpClaimTypes.TenantId]                       = user.TenantId;
+            claims[OpenIddictConstants.Claims.PreferredUsername] = user.UserName;
+            claims[OpenIddictConstants.Claims.FamilyName]        = user.Surname;
+            claims[OpenIddictConstants.Claims.GivenName]         = user.Name;
+        }
+
+        if (User.HasScope(OpenIddictConstants.Scopes.Email))
+        {
+            claims[OpenIddictConstants.Claims.Email]         = await UserManager.GetEmailAsync(user);
+            claims[OpenIddictConstants.Claims.EmailVerified] = await UserManager.IsEmailConfirmedAsync(user);
+        }
+
+        if (User.HasScope(OpenIddictConstants.Scopes.Phone))
+        {
+            claims[OpenIddictConstants.Claims.PhoneNumber]         = await UserManager.GetPhoneNumberAsync(user);
+            claims[OpenIddictConstants.Claims.PhoneNumberVerified] = await UserManager.IsPhoneNumberConfirmedAsync(user);
+        }
+
+        if (User.HasScope(OpenIddictConstants.Scopes.Roles))
+        {
+            claims[OpenIddictConstants.Claims.Role] = await UserManager.GetRolesAsync(user);
+        }
+
+        return claims;
+    }
+}
+```
+
+The shape is opinionated and easy to extend — override `GetUserInfoClaims` and add your own claims (e.g. `picture`, custom organization id) per scope.
+
+### `LogoutController` (`connect/endsession`)
+
+```csharp
+[Route("connect/endsession")]
+public class LogoutController : AbpOpenIdDictControllerBase
+{
+    [HttpGet]
+    public virtual async Task<IActionResult> GetAsync()
+    {
+        await SignInManager.SignOutAsync();
+        return SignOut(authenticationSchemes: OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+    }
+}
+```
+
+OpenIddict-core takes over and redirects to `post_logout_redirect_uri`.
+
+## Claims-principal pipeline
+
+ABP adds a small pipeline that **runs between** the controller building a principal and OpenIddict serialising tokens. Every grant calls:
+
+```csharp
+await OpenIddictClaimsPrincipalManager.HandleAsync(request, principal);
+```
+
+The manager iterates every registered `IAbpOpenIddictClaimsPrincipalHandler`:
+
+```csharp
+public class AbpOpenIddictClaimsPrincipalManager : ISingletonDependency
+{
+    public virtual async Task HandleAsync(OpenIddictRequest openIddictRequest, ClaimsPrincipal principal)
+    {
+        using var scope = ServiceScopeFactory.CreateScope();
+        foreach (var providerType in Options.Value.ClaimsPrincipalHandlers)
+        {
+            var provider = (IAbpOpenIddictClaimsPrincipalHandler)scope.ServiceProvider
+                .GetRequiredService(providerType);
+            await provider.HandleAsync(
+                new AbpOpenIddictClaimsPrincipalHandlerContext(scope.ServiceProvider, openIddictRequest, principal));
+        }
+    }
+}
+```
+
+### Default handler — claim destinations
+
+`AbpDefaultOpenIddictClaimsPrincipalHandler` walks every claim on the principal and sets its destinations (access token vs identity token) based on the scope set on the request. The full matrix:
+
+| Claim type | Always | If scope = `profile` | If scope = `email` | If scope = `roles` | Security-stamp claim |
+| --- | --- | --- | --- | --- | --- |
+| `tenant_id` (ABP) | AccessToken + IdToken | — | — | — | — |
+| `session_id` (ABP) | AccessToken + IdToken | — | — | — | — |
+| `preferred_username` | AccessToken | + IdToken | — | — | — |
+| `unique_name` | AccessToken | + IdToken | — | — | — |
+| `email` | AccessToken | — | + IdToken | — | — |
+| `role` | AccessToken | — | — | + IdToken | — |
+| any other | AccessToken | — | — | — | **never included** |
+
+The security-stamp claim is hard-excluded from both tokens — it's a secret used by ASP.NET Core Identity.
+
+### Add your own handler
+
+```csharp
+public class MyExtraClaimsHandler : IAbpOpenIddictClaimsPrincipalHandler, ITransientDependency
+{
+    public Task HandleAsync(AbpOpenIddictClaimsPrincipalHandlerContext context)
+    {
+        var claim = new Claim("dept", "engineering");
+        claim.SetDestinations(OpenIddictConstants.Destinations.AccessToken);
+        context.Principal.Identities.First().AddClaim(claim);
+        return Task.CompletedTask;
+    }
+}
+
+// In your module:
+Configure<AbpOpenIddictClaimsPrincipalOptions>(o => o.ClaimsPrincipalHandlers.Add<MyExtraClaimsHandler>());
+```
+
+## Extension grants
+
+You can register grant types not covered by the dispatcher (LDAP exchange, magic links, JWT bearer assertions, …):
+
+```csharp
+public interface IExtensionGrant
+{
+    string Name { get; }
+    Task<IActionResult> HandleAsync(ExtensionGrantContext context);
+}
+
+public interface ITokenExtensionGrant : IExtensionGrant { }
+
+public class ExtensionGrantContext
+{
+    public HttpContext      HttpContext { get; }
+    public OpenIddictRequest Request    { get; }
+}
+```
+
+Implementation example:
+
+```csharp
+public class MagicLinkExtensionGrant : ITokenExtensionGrant
+{
+    public string Name => "magic_link";
+
+    public async Task<IActionResult> HandleAsync(ExtensionGrantContext context)
+    {
+        var token = context.Request.GetParameter("token")?.ToString();
+        // ... validate the link, resolve the user, build a principal, SignIn(...)
+    }
+}
+```
+
+Register it:
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    PreConfigure<OpenIddictServerBuilder>(b => b.AllowCustomFlow("magic_link"));
+}
+
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    Configure<AbpOpenIddictExtensionGrantsOptions>(options =>
+    {
+        options.Grants["magic_link"] = new MagicLinkExtensionGrant();
+    });
+}
+```
+
+`AbpOpenIddictExtensionGrantsOptions.Find<ITokenExtensionGrant>(grantType)` is what `TokenController` uses to resolve them.
+
+## OpenIddict server event handlers added by ABP
+
+Three custom server handlers are wired by `AbpOpenIddictAspNetCoreModule`:
+
+| Descriptor | Event | Purpose |
+| --- | --- | --- |
+| `RemoveClaimsFromClientCredentialsGrantType` | `ProcessSignInContext` | When the request is `client_credentials`, removes `Subject` and `PreferredUsername` from the principal before the access token is generated. |
+| `AttachScopes` | `HandleConfigurationRequestContext` | Augments the OIDC `.well-known/openid-configuration`'s `scopes_supported` with every scope from `IOpenIddictScopeRepository`. |
+| `AttachCultureInfo` | `ApplyTokenResponseContext` (and friends) | Attaches the current request's `CultureInfo` to the response so cookie-based downstream auth shows the right language. Only added if `AbpOpenIddictAspNetCoreOptions.AttachCultureInfo` is `true`. |
+
+### `RemoveClaimsFromClientCredentialsGrantType`
+
+```csharp
+public class RemoveClaimsFromClientCredentialsGrantType
+    : IOpenIddictServerHandler<OpenIddictServerEvents.ProcessSignInContext>
+{
+    public static OpenIddictServerHandlerDescriptor Descriptor { get; }
+        = OpenIddictServerHandlerDescriptor.CreateBuilder<OpenIddictServerEvents.ProcessSignInContext>()
+            .AddFilter<OpenIddictServerHandlerFilters.RequireAccessTokenGenerated>()
+            .UseSingletonHandler<RemoveClaimsFromClientCredentialsGrantType>()
+            .SetOrder(OpenIddictServerHandlers.PrepareAccessTokenPrincipal.Descriptor.Order - 1)
+            .SetType(OpenIddictServerHandlerType.Custom)
+            .Build();
+
+    public virtual ValueTask HandleAsync(OpenIddictServerEvents.ProcessSignInContext context)
+    {
+        if (context.Request.IsClientCredentialsGrantType())
+        {
+            context.Principal?.RemoveClaims(OpenIddictConstants.Claims.Subject);
+            context.Principal?.RemoveClaims(OpenIddictConstants.Claims.PreferredUsername);
+        }
+        return default;
+    }
+}
+```
+
+### `AttachScopes`
+
+```csharp
+public class AttachScopes : IOpenIddictServerHandler<OpenIddictServerEvents.HandleConfigurationRequestContext>
+{
+    public static OpenIddictServerHandlerDescriptor Descriptor { get; }
+        = OpenIddictServerHandlerDescriptor.CreateBuilder<OpenIddictServerEvents.HandleConfigurationRequestContext>()
+            .UseSingletonHandler<AttachScopes>()
+            .SetOrder(OpenIddictServerHandlers.Discovery.AttachScopes.Descriptor.Order + 1)
+            .SetType(OpenIddictServerHandlerType.Custom)
+            .Build();
+
+    public virtual async ValueTask HandleAsync(OpenIddictServerEvents.HandleConfigurationRequestContext context)
+    {
+        var scopes = await _scopeRepository.GetListAsync();
+        context.Scopes.UnionWith(scopes.Select(x => x.Name));
+    }
+}
+```
+
+### Bus / server events ABP-specific overrides at a glance
+
+| Built-in OpenIddict handler removed by ABP | Replaced by | Activated when |
+| --- | --- | --- |
+| `OpenIddictServerHandlers.Authentication.ValidateClientRedirectUri` | `AbpValidateClientRedirectUri` | Wildcard domain support enabled. |
+| `OpenIddictServerHandlers.Authentication.ValidateRedirectUriParameter` | `AbpValidateRedirectUriParameter` | Wildcard domain support enabled. |
+| `OpenIddictServerHandlers.Session.ValidateClientPostLogoutRedirectUri` | `AbpValidateClientPostLogoutRedirectUri` | Wildcard domain support enabled. |
+| `OpenIddictServerHandlers.Session.ValidatePostLogoutRedirectUriParameter` | `AbpValidatePostLogoutRedirectUriParameter` | Wildcard domain support enabled. |
+| `OpenIddictServerHandlers.Session.ValidateAuthorizedParty` | `AbpValidateAuthorizedParty` | Wildcard domain support enabled. |
+
+## Wildcard domain support
+
+```csharp
+public class AbpOpenIddictWildcardDomainOptions
+{
+    public bool EnableWildcardDomainSupport { get; set; }
+
+    /// <summary>
+    /// Wildcard domains format. For example: https://*.abp.io
+    /// </summary>
+    public HashSet<string> WildcardDomainsFormat { get; }
+}
+```
+
+Enable in `PreConfigureServices`:
+
+```csharp
+PreConfigure<AbpOpenIddictWildcardDomainOptions>(options =>
+{
+    options.EnableWildcardDomainSupport = true;
+    options.WildcardDomainsFormat.Add("https://*.contoso.com");
+    options.WildcardDomainsFormat.Add("https://*.preview.contoso.com");
+});
+```
+
+The five `Abp*` event handlers above replace OpenIddict's strict equality checks with a wildcard match. Useful for multi-tenant SaaS where each tenant gets its own subdomain.
+
+## Multitenancy resource validation
+
+The module is registered with `AbpAspNetCoreMultiTenancyModule`, so the standard ABP tenant resolvers run on every request to the authorization server (`__tenant` querystring, header, cookie, host, …). The `TokenController.Password` flow goes one step further and uses `ITenantConfigurationProvider.GetAsync(saveResolveResult: false)` so that **tenants resolved by username** (rather than by hostname) don't mutate the request's tenant id outside the grant scope.
+
+## Resource server middleware
+
+The package also exposes a small extension to wire a downstream resource server to the same authority:
+
+```csharp
+public static class ApplicationBuilderAbpOpenIddictMiddlewareExtension
+{
+    public static IApplicationBuilder UseAbpOpenIddictValidation(this IApplicationBuilder app,
+        string schema = OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme)
+    {
+        return app.Use(async (ctx, next) =>
+        {
+            if (ctx.User.Identity?.IsAuthenticated != true)
+            {
+                var result = await ctx.AuthenticateAsync(schema);
+                if (result.Succeeded && result.Principal != null)
+                {
+                    ctx.User = result.Principal;
+                }
+            }
+            await next();
+        });
+    }
+}
+```
+
+Call `app.UseAbpOpenIddictValidation()` in your API host's pipeline; it falls back to OpenIddict's validation scheme when the request hasn't been authenticated by an earlier middleware.
+
+## Error codes & security log identity
+
+```csharp
+public static class AbpOpenIddictErrors
+{
+    public const string AccountLocked   = "account_locked";
+    public const string AccountInactive = "account_inactive";
+}
+
+public static class OpenIddictSecurityLogIdentityConsts
+{
+    public const string OpenIddict = "OpenIddict";
+}
+```
+
+These are surfaced to the caller in the `error` field of the token-endpoint JSON response and to ABP's `IdentitySecurityLogManager` respectively. The full set of action names lives in `OpenIddictSecurityLogActionConsts` (e.g. `LoginSucceeded`, `LoginInvalidUserName`, `LoginRequiresTwoFactor`, `LoginNotAllowed`, …).
+
+## Putting it all together
+
+```csharp
+[DependsOn(
+    typeof(AbpOpenIddictAspNetCoreModule),
+    typeof(AbpOpenIddictEntityFrameworkCoreModule), // or AbpOpenIddictMongoDbModule
+    typeof(AbpAccountWebOpenIddictModule)           // login UI
+)]
+public class MyAuthServerModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<AbpOpenIddictAspNetCoreOptions>(options =>
+        {
+            options.AddDevelopmentEncryptionAndSigningCertificate = false; // production
+        });
+
+        PreConfigure<OpenIddictServerBuilder>(builder =>
+        {
+            builder.AddSigningCertificate(/* x509 cert */);
+            builder.AddEncryptionCertificate(/* x509 cert */);
+            builder.SetAccessTokenLifetime(TimeSpan.FromHours(1));
+        });
+    }
+}
+```
+
+## Related pages
+
+- [openiddict-module](./openiddict-module) — module-level overview.
+- [openiddict-domain](./openiddict-domain) — entities, repositories, stores, managers, token cleanup.
+- [openiddict-ef-core](./openiddict-ef-core) — EF Core persistence.
+- [openiddict-mongodb](./openiddict-mongodb) — MongoDB persistence.
+- [openiddict-application](./openiddict-application) — application layer / building admin APIs.
+- [openiddict-pro-domain](./openiddict-pro-domain) — what's in the commercial Pro module.

@@ -1,0 +1,527 @@
+---
+title: "Inside templates/app/aspnet-core: src, hosts and the test tree"
+sidebarTitle: "Layered AspNet"
+description: "Concrete walk through the 22 projects under templates/app/aspnet-core/src/: csproj excerpts, host Program.cs, Web/AuthServer/HttpApi.Host/Blazor module classes."
+---
+
+This page walks the actual file tree of `templates/app/aspnet-core/`. Every code excerpt is copied verbatim from the source; placeholder names (`MyCompanyName.MyProjectName`) are what the CLI rewrites after extraction.
+
+## Top-level layout
+
+```
+templates/app/aspnet-core/
+├── MyCompanyName.MyProjectName.slnx        # XML solution
+├── MyCompanyName.MyProjectName.sln.DotSettings
+├── NuGet.Config                            # dev feeds
+├── README.md
+├── common.props                            # imported by every csproj
+├── src/                                    # 22 projects
+└── test/                                   # 7 projects
+```
+
+`MyCompanyName.MyProjectName.slnx` lists every project under `src/` and `test/` in two folder groups. The CLI rewrites the placeholder in the file name and the project paths during extraction.
+
+```xml
+<!-- templates/app/aspnet-core/MyCompanyName.MyProjectName.slnx (excerpt) -->
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/MyCompanyName.MyProjectName.Application/MyCompanyName.MyProjectName.Application.csproj" />
+    <Project Path="src/MyCompanyName.MyProjectName.Application.Contracts/MyCompanyName.MyProjectName.Application.Contracts.csproj" />
+    <Project Path="src/MyCompanyName.MyProjectName.AuthServer/MyCompanyName.MyProjectName.AuthServer.csproj" />
+    <Project Path="src/MyCompanyName.MyProjectName.Blazor.Server/MyCompanyName.MyProjectName.Blazor.Server.csproj" />
+    <Project Path="src/MyCompanyName.MyProjectName.Blazor.WebApp/MyCompanyName.MyProjectName.Blazor.WebApp.csproj" />
+    <!-- ... -->
+    <Project Path="src/MyCompanyName.MyProjectName.Web/MyCompanyName.MyProjectName.Web.csproj" />
+  </Folder>
+  <Folder Name="/test/">
+    <Project Path="test/MyCompanyName.MyProjectName.Application.Tests/MyCompanyName.MyProjectName.Application.Tests.csproj" />
+    <!-- ... -->
+  </Folder>
+</Solution>
+```
+
+## src/ folder
+
+| Folder | Output kind | Highlights |
+| --- | --- | --- |
+| `MyCompanyName.MyProjectName.Domain.Shared` | classlib | localisation JSON, enums, `MyProjectNameConsts` |
+| `MyCompanyName.MyProjectName.Domain` | classlib | settings, OpenIddict seeding, data seed contributors |
+| `MyCompanyName.MyProjectName.Application.Contracts` | classlib | DTOs, app service interfaces, permissions |
+| `MyCompanyName.MyProjectName.Application` | classlib | app services + Mapperly mapping profiles |
+| `MyCompanyName.MyProjectName.EntityFrameworkCore` | classlib | `MyProjectNameDbContext`, migrations, EF repositories |
+| `MyCompanyName.MyProjectName.MongoDB` | classlib | Mongo collection mappings + repositories |
+| `MyCompanyName.MyProjectName.HttpApi` | classlib | ABP controllers (one per app service interface) |
+| `MyCompanyName.MyProjectName.HttpApi.Client` | classlib | `AddXxxHttpApiClient` extension methods |
+| `MyCompanyName.MyProjectName.HttpApi.Host` | web | Stand-alone REST host |
+| `MyCompanyName.MyProjectName.HttpApi.HostWithIds` | web | API host that also serves OpenIddict (legacy single-host) |
+| `MyCompanyName.MyProjectName.Web` | web | MVC + Razor + LeptonX Lite |
+| `MyCompanyName.MyProjectName.Web.Host` | web | MVC consuming a remote API (tiered) |
+| `MyCompanyName.MyProjectName.AuthServer` | web | Stand-alone OpenIddict authorisation server |
+| `MyCompanyName.MyProjectName.Blazor` | web (WASM) | Blazor WebAssembly standalone host |
+| `MyCompanyName.MyProjectName.Blazor.Server` | web | Blazor Server, non-tiered |
+| `MyCompanyName.MyProjectName.Blazor.Server.Tiered` | web | Blazor Server consuming a remote API |
+| `MyCompanyName.MyProjectName.Blazor.Client` | razor classlib | Razor component library shared by host variants |
+| `MyCompanyName.MyProjectName.Blazor.WebApp` | web | Blazor "Unified" WebApp host |
+| `MyCompanyName.MyProjectName.Blazor.WebApp.Client` | razor classlib | Client (WASM) side of the WebApp |
+| `MyCompanyName.MyProjectName.Blazor.WebApp.Tiered` | web | WebApp consuming a remote API |
+| `MyCompanyName.MyProjectName.Blazor.WebApp.Tiered.Client` | razor classlib | Client side of the tiered WebApp |
+| `MyCompanyName.MyProjectName.DbMigrator` | exe | Generic Host console that runs migrations and seeds |
+
+## common.props
+
+Every project starts with `<Import Project="..\..\common.props" />`. The file is small but important — it sets `AbpProjectType=app`, which the CLI later uses to dispatch `install-libs`:
+
+```xml
+<!-- templates/app/aspnet-core/common.props -->
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Version>1.0.0</Version>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <AbpProjectType>app</AbpProjectType>
+  </PropertyGroup>
+
+  <Target Name="NoWarnOnRazorViewImportedTypeConflicts" BeforeTargets="RazorCoreCompile">
+    <PropertyGroup>
+      <NoWarn>$(NoWarn);0436</NoWarn>
+    </PropertyGroup>
+  </Target>
+</Project>
+```
+
+## Domain layer
+
+`MyCompanyName.MyProjectName.Domain.csproj` shows the canonical domain-layer reference set: it pulls every ABP module's `*.Domain` project so they can contribute aggregates and settings into the global model.
+
+```xml
+<!-- templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Domain/MyCompanyName.MyProjectName.Domain.csproj -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\common.props" />
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Domain.Shared\..." />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Emailing\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\identity\src\Volo.Abp.Identity.Domain\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\identity\src\Volo.Abp.PermissionManagement.Domain.Identity\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\background-jobs\src\Volo.Abp.BackgroundJobs.Domain\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\audit-logging\src\Volo.Abp.AuditLogging.Domain\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\tenant-management\src\Volo.Abp.TenantManagement.Domain\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\feature-management\src\Volo.Abp.FeatureManagement.Domain\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\setting-management\src\Volo.Abp.SettingManagement.Domain\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\openiddict\src\Volo.Abp.OpenIddict.Domain\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\openiddict\src\Volo.Abp.PermissionManagement.Domain.OpenIddict\..." />
+  </ItemGroup>
+</Project>
+```
+
+The `..\..\..\..\..\framework\...` paths are stripped when the template is packaged: they only exist so the template builds inside the framework solution. The packaged template references the `Volo.Abp.*` NuGet packages instead.
+
+## Application layer
+
+```xml
+<!-- templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Application/MyCompanyName.MyProjectName.Application.csproj -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\common.props" />
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Domain\..." />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Application.Contracts\..." />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Each ABP module contributes its *.Application -->
+    <ProjectReference Include="..\..\..\..\..\modules\account\src\Volo.Abp.Account.Application\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\identity\src\Volo.Abp.Identity.Application\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\permission-management\src\Volo.Abp.PermissionManagement.Application\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\tenant-management\src\Volo.Abp.TenantManagement.Application\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\feature-management\src\Volo.Abp.FeatureManagement.Application\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\setting-management\src\Volo.Abp.SettingManagement.Application\..." />
+  </ItemGroup>
+</Project>
+```
+
+Notice how the Application layer never references `EntityFrameworkCore` — persistence stays at the host boundary.
+
+## EntityFrameworkCore layer
+
+```xml
+<!-- templates/app/aspnet-core/src/MyCompanyName.MyProjectName.EntityFrameworkCore/MyCompanyName.MyProjectName.EntityFrameworkCore.csproj -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\common.props" />
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Domain\..." />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.EntityFrameworkCore.SqlServer\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\permission-management\src\Volo.Abp.PermissionManagement.EntityFrameworkCore\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\setting-management\src\Volo.Abp.SettingManagement.EntityFrameworkCore\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\identity\src\Volo.Abp.Identity.EntityFrameworkCore\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\background-jobs\src\Volo.Abp.BackgroundJobs.EntityFrameworkCore\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\audit-logging\src\Volo.Abp.AuditLogging.EntityFrameworkCore\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\tenant-management\src\Volo.Abp.TenantManagement.EntityFrameworkCore\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\feature-management\src\Volo.Abp.FeatureManagement.EntityFrameworkCore\..." />
+    <ProjectReference Include="..\..\..\..\..\modules\openiddict\src\Volo.Abp.OpenIddict.EntityFrameworkCore\..." />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Tools" Version="10.0.2">
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+  </ItemGroup>
+</Project>
+```
+
+## MVC Web host
+
+`MyCompanyName.MyProjectName.Web` is the default `-u mvc` host. Its `Program.cs` is the standard ABP Generic Host bootstrap with Serilog wiring:
+
+```csharp
+// templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Web/Program.cs
+public class Program
+{
+    public async static Task<int> Main(string[] args)
+    {
+        Log.Logger = new LoggerConfiguration()
+#if DEBUG
+            .MinimumLevel.Debug()
+#else
+            .MinimumLevel.Information()
+#endif
+            .MinimumLevel.Override("Microsoft", LogEventLevel.Information)
+            .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
+            .Enrich.FromLogContext()
+            .WriteTo.Async(c => c.File("Logs/logs.txt"))
+            .WriteTo.Async(c => c.Console())
+            .CreateLogger();
+
+        try
+        {
+            Log.Information("Starting web host.");
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Host.AddAppSettingsSecretsJson()
+                .UseAutofac()
+                .UseSerilog();
+            await builder.AddApplicationAsync<MyProjectNameWebModule>();
+            var app = builder.Build();
+            await app.InitializeApplicationAsync();
+            await app.RunAsync();
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            if (ex is HostAbortedException) { throw; }
+            Log.Fatal(ex, "Host terminated unexpectedly!");
+            return 1;
+        }
+        finally
+        {
+            Log.CloseAndFlush();
+        }
+    }
+}
+```
+
+The `MyProjectNameWebModule` `[DependsOn]` attribute pulls together every layer plus all UI modules of the framework:
+
+```csharp
+// templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Web/MyProjectNameWebModule.cs
+[DependsOn(
+    typeof(MyProjectNameHttpApiModule),
+    typeof(MyProjectNameApplicationModule),
+    typeof(MyProjectNameEntityFrameworkCoreModule),
+    typeof(AbpAutofacModule),
+    typeof(AbpIdentityWebModule),
+    typeof(AbpSettingManagementWebModule),
+    typeof(AbpAccountWebOpenIddictModule),
+    typeof(AbpAspNetCoreMvcUiLeptonXLiteThemeModule),
+    typeof(AbpTenantManagementWebModule),
+    typeof(AbpAspNetCoreSerilogModule),
+    typeof(AbpSwashbuckleModule)
+)]
+public class MyProjectNameWebModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context) { /* ... */ }
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        ConfigureAuthentication(context);
+        ConfigureUrls(configuration);
+        ConfigureBundles();
+        ConfigureVirtualFileSystem(hostingEnvironment);
+        ConfigureNavigationServices();
+        ConfigureAutoApiControllers();
+        ConfigureSwaggerServices(context.Services);
+
+        context.Services.AddMapperlyObjectMapper<MyProjectNameWebModule>();
+    }
+}
+```
+
+The host `csproj` adds the LeptonX Lite theme (from NuGet, not a project reference) plus the framework UI projects (project-referenced inside the framework build, package-referenced when published):
+
+```xml
+<!-- templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Web/MyCompanyName.MyProjectName.Web.csproj -->
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <Import Project="..\..\common.props" />
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName.Web</RootNamespace>
+    <UserSecretsId>MyCompanyName.MyProjectName-4681b4fd-151f-4221-84a4-929d86723e4c</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- <TEMPLATE-REMOVE> -->
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.AspNetCore.Mvc.UI.MultiTenancy\..." />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared\..." />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Mapperly\..." />
+    <!-- </TEMPLATE-REMOVE> -->
+    <PackageReference Include="Volo.Abp.AspNetCore.Mvc.UI.Theme.LeptonXLite" Version="5.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Application\..." />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.HttpApi\..." />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.EntityFrameworkCore\..." />
+  </ItemGroup>
+</Project>
+```
+
+The `<TEMPLATE-REMOVE>` block is stripped by `zip-templates.ps1` before the package is published — those references only exist so the template compiles in-place inside the framework solution.
+
+## HttpApi.Host
+
+`MyCompanyName.MyProjectName.HttpApi.Host` is the API host used when the UI talks to the backend over HTTP (i.e. Angular, tiered Blazor, mobile). Its `Program.cs` is essentially identical to the `Web` host:
+
+```csharp
+// templates/app/aspnet-core/src/MyCompanyName.MyProjectName.HttpApi.Host/Program.cs
+Log.Information("Starting MyCompanyName.MyProjectName.HttpApi.Host.");
+var builder = WebApplication.CreateBuilder(args);
+builder.Host.AddAppSettingsSecretsJson()
+    .UseAutofac()
+    .UseSerilog();
+await builder.AddApplicationAsync<MyProjectNameHttpApiHostModule>();
+var app = builder.Build();
+await app.InitializeApplicationAsync();
+await app.RunAsync();
+```
+
+The host module pulls in Redis-backed caching, distributed locking (for OpenIddict signing certificate rotation), Multi-Tenancy, and the JWT bearer authentication module:
+
+```csharp
+// templates/app/aspnet-core/src/MyCompanyName.MyProjectName.HttpApi.Host/MyProjectNameHttpApiHostModule.cs
+[DependsOn(
+    typeof(MyProjectNameHttpApiModule),
+    typeof(AbpAutofacModule),
+    typeof(AbpCachingStackExchangeRedisModule),
+    typeof(AbpDistributedLockingModule),
+    typeof(AbpAspNetCoreMvcUiMultiTenancyModule),
+    typeof(AbpAspNetCoreAuthenticationJwtBearerModule),
+    typeof(MyProjectNameApplicationModule),
+    typeof(MyProjectNameEntityFrameworkCoreModule),
+    typeof(AbpAspNetCoreSerilogModule),
+    typeof(AbpSwashbuckleModule)
+)]
+public class MyProjectNameHttpApiHostModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+        var hostingEnvironment = context.Services.GetHostingEnvironment();
+
+        ConfigureConventionalControllers();
+        ConfigureAuthentication(context, configuration);
+        ConfigureCache(configuration);
+        ConfigureVirtualFileSystem(context);
+        ConfigureDataProtection(context, configuration, hostingEnvironment);
+        // ... CORS, Swagger ...
+    }
+}
+```
+
+```xml
+<!-- templates/app/aspnet-core/src/MyCompanyName.MyProjectName.HttpApi.Host/MyCompanyName.MyProjectName.HttpApi.Host.csproj -->
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <Import Project="..\..\common.props" />
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Serilog.AspNetCore" Version="9.0.0" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.2" />
+    <PackageReference Include="Microsoft.AspNetCore.DataProtection.StackExchangeRedis" Version="10.0.2" />
+    <PackageReference Include="DistributedLock.Redis" Version="1.1.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Application\..." />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.EntityFrameworkCore\..." />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.HttpApi\..." />
+  </ItemGroup>
+</Project>
+```
+
+## AuthServer
+
+When the solution is tiered (or you simply want a dedicated identity host), `MyCompanyName.MyProjectName.AuthServer` runs OpenIddict on a separate process. Its layout mirrors `Web` (it is also Razor Pages + LeptonX) but the module dependencies focus on identity:
+
+```
+src/MyCompanyName.MyProjectName.AuthServer/
+├── MyCompanyName.MyProjectName.AuthServer.csproj
+├── MyProjectNameAuthServerModule.cs
+├── MyProjectNameBrandingProvider.cs
+├── Pages/                # Razor Pages for the OAuth screens
+├── Program.cs
+├── Properties/launchSettings.json
+├── abp.resourcemapping.js
+├── appsettings.json
+├── package.json
+├── web.config
+└── wwwroot/
+```
+
+`Program.cs` is identical in shape to `Web` (Serilog → Autofac → `AddApplicationAsync<MyProjectNameAuthServerModule>()` → run). The module wires OpenIddict, the account module's OpenIddict Web project, and the LeptonX Lite UI.
+
+## Blazor host variants
+
+The template ships **every** Blazor flavour so users can flip between them by changing the startup project. The matrix:
+
+| Folder | What it is |
+| --- | --- |
+| `Blazor` | Stand-alone Blazor WebAssembly (no server). Uses `HttpApi.Client`. |
+| `Blazor.Server` | Blazor Server, hosts `Application` directly. |
+| `Blazor.Server.Tiered` | Blazor Server, calls a remote API via `HttpApi.Client`. |
+| `Blazor.Client` | Razor class library shared by every host (UI components). |
+| `Blazor.WebApp` | Blazor "Unified" WebApp (server-prerender + WASM hand-off). Non-tiered. |
+| `Blazor.WebApp.Client` | Client (WASM) side of `Blazor.WebApp`. |
+| `Blazor.WebApp.Tiered` | WebApp variant calling a remote API. |
+| `Blazor.WebApp.Tiered.Client` | Client side of the tiered WebApp. |
+
+Each host has its own `MyProjectNameBlazorModule` (or `MyProjectNameBlazorWebAppModule`), `MyProjectNameComponentBase`, `MyProjectNameBrandingProvider`, and the standard ABP Serilog `Program.cs`.
+
+## DbMigrator
+
+`DbMigrator` is the console you run to apply migrations and seed the initial admin user / OpenIddict applications.
+
+```csharp
+// templates/app/aspnet-core/src/MyCompanyName.MyProjectName.DbMigrator/Program.cs
+class Program
+{
+    static async Task Main(string[] args)
+    {
+        Log.Logger = new LoggerConfiguration()
+            .MinimumLevel.Information()
+            .MinimumLevel.Override("Microsoft", LogEventLevel.Warning)
+            .MinimumLevel.Override("Volo.Abp", LogEventLevel.Warning)
+            .Enrich.FromLogContext()
+            .WriteTo.Async(c => c.File("Logs/logs.txt"))
+            .WriteTo.Async(c => c.Console())
+            .CreateLogger();
+
+        await CreateHostBuilder(args).RunConsoleAsync();
+    }
+
+    public static IHostBuilder CreateHostBuilder(string[] args) =>
+        Host.CreateDefaultBuilder(args)
+            .AddAppSettingsSecretsJson()
+            .ConfigureLogging((c, l) => l.ClearProviders())
+            .ConfigureServices((c, services) =>
+            {
+                services.AddHostedService<DbMigratorHostedService>();
+            });
+}
+```
+
+The csproj is the only project here that emits an `Exe`:
+
+```xml
+<!-- templates/app/aspnet-core/src/MyCompanyName.MyProjectName.DbMigrator/MyCompanyName.MyProjectName.DbMigrator.csproj -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\common.props" />
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.2" />
+    <PackageReference Include="Serilog.Extensions.Hosting" Version="9.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Autofac\..." />
+    <!-- <TEMPLATE-REMOVE IF-NOT='TIERED'>  -->
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Caching.StackExchangeRedis\..." />
+    <!-- </TEMPLATE-REMOVE> -->
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Application.Contracts\..." />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.EntityFrameworkCore\..." />
+  </ItemGroup>
+</Project>
+```
+
+`<TEMPLATE-REMOVE IF-NOT='TIERED'>` is a conditional removal — the Redis caching reference stays only when the tiered solution is generated.
+
+## test/ folder
+
+| Project | Purpose |
+| --- | --- |
+| `Application.Tests` | xUnit + Shouldly tests for app services |
+| `Domain.Tests` | Aggregate / domain service tests |
+| `EntityFrameworkCore.Tests` | Repositories against SQLite-in-memory |
+| `MongoDB.Tests` | Repositories against EphemeralMongo |
+| `Web.Tests` | MVC integration tests using `WebApplicationFactory` |
+| `HttpApi.Client.ConsoleTestApp` | Console that exercises `HttpApi.Client` against a running host |
+| `TestBase` | Shared test fixture + builders |
+
+The `TestBase` project pulls every domain layer plus the in-memory persistence helpers; the other test projects depend on `TestBase` and the corresponding `src/` project they exercise.
+
+## Docker support
+
+There is no Dockerfile inside `templates/app/aspnet-core/` itself — the open-source layered template leaves containerisation to the user. The [module template](/templates/module-template), however, ships a working `Dockerfile` for `HttpApi.Host`, and the Pro layered template (downloaded from the Pro feed by `abp new -t app-pro`) adds Dockerfiles per host. Use the module's Dockerfile as a reference if you want to add one to the open-source layered solution:
+
+```dockerfile
+# Pattern reused from templates/module/aspnet-core/host/MyCompanyName.MyProjectName.HttpApi.Host/Dockerfile
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS base
+WORKDIR /app
+EXPOSE 80
+ENV ASPNETCORE_URLS=http://+:80
+
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+WORKDIR /src
+COPY . .
+WORKDIR /src/src/MyCompanyName.MyProjectName.HttpApi.Host
+RUN dotnet restore -nowarn:msb3202,nu1503
+RUN dotnet build --no-restore -c Release -o /app
+
+FROM build AS publish
+RUN dotnet publish --no-restore -c Release -o /app
+
+FROM base AS final
+WORKDIR /app
+COPY --from=publish /app .
+ENTRYPOINT ["dotnet", "MyCompanyName.MyProjectName.HttpApi.Host.dll"]
+```
+
+## See also
+
+- [Layered app overview](/templates/app-layered-overview) — the project map and dependency graph.
+- [Layered Angular](/templates/app-angular) — the SPA half that consumes `HttpApi.Host`.
+- [Layered solution explanation](/overview/layered-solution) — narrative walk-through of the same projects.
+- [`abp new`](/tooling/cli/new-command) — flags that affect which subset of these projects is kept.

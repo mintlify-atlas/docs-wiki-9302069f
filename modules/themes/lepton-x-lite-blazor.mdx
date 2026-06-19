@@ -1,0 +1,263 @@
+---
+title: "LeptonX Lite Blazor Shared Components Reference for ABP"
+sidebarTitle: "LeptonX Blazor"
+description: "Reference for the shared LeptonX Lite Blazor packages — theme registration, MainLayout, components and how Blazor WebAssembly hosts wire them up."
+---
+
+The **LeptonX Lite Blazor** packages provide the Razor components, theme registration and bundling for Blazor solutions. They are split into a **shared web** layer (consumed by both Blazor Server and Blazor WebAssembly) and host-specific packages:
+
+| Package | Layer | Use case |
+| --- | --- | --- |
+| `Volo.Abp.AspNetCore.Components.Web.LeptonXLiteTheme` | Shared | `LeptonXLiteTheme` class, `MainLayout`, navmenu, brand component, language switch. |
+| `Volo.Abp.AspNetCore.Components.WebAssembly.LeptonXLiteTheme` | WebAssembly host | Routing helpers, login redirect, bundle contributors used by WASM hosts. |
+| `Volo.Abp.AspNetCore.Components.WebAssembly.LeptonXLiteTheme.Bundling` | WebAssembly host | Stand-alone bundling module referenced by the WASM host. |
+| `Volo.Abp.AspNetCore.Components.Server.LeptonXLiteTheme` | Blazor Server | Bundles, toolbar contributor, server-side login display. *(See [LeptonX Lite Blazor Server](./lepton-x-lite-blazor-server.mdx).)* |
+
+This page focuses on the **shared web layer** and the **Blazor WebAssembly host**.
+
+## Installation (Blazor WebAssembly)
+
+The startup template wires the packages automatically. For a manual install on a Blazor WASM solution:
+
+```bash
+# In the Blazor host project (server-side host of the WASM app)
+dotnet add package Volo.Abp.AspNetCore.Components.WebAssembly.LeptonXLiteTheme.Bundling
+
+# In the Blazor.Client / WASM project
+dotnet add package Volo.Abp.AspNetCore.Components.WebAssembly.LeptonXLiteTheme
+```
+
+Swap the `[DependsOn]` declarations in both modules:
+
+```diff
+// Blazor host
+[DependsOn(
+-    typeof(AbpAspNetCoreComponentsWebAssemblyBasicThemeBundlingModule),
++    typeof(AbpAspNetCoreComponentsWebAssemblyLeptonXLiteThemeBundlingModule),
+)]
+public class MyProjectNameHostModule : AbpModule { }
+```
+
+```diff
+// Blazor.Client
+[DependsOn(
+-    typeof(AbpAspNetCoreComponentsWebAssemblyBasicThemeModule),
++    typeof(AbpAspNetCoreComponentsWebAssemblyLeptonXLiteThemeModule),
+)]
+public class MyProjectNameBlazorClientModule : AbpModule { }
+```
+
+Update `Routes.razor` in the WASM client so the default layout points at the LeptonX Lite `MainLayout`:
+
+```csharp
+@using Volo.Abp.AspNetCore.Components.Web.LeptonXLiteTheme.Themes.LeptonXLite
+@using Volo.Abp.AspNetCore.Components.WebAssembly.WebApp
+
+<Router AppAssembly="typeof(Program).Assembly"
+        AdditionalAssemblies="WebAppAdditionalAssembliesHelper.GetAssemblies<YourBlazorClientModule>()">
+    <Found Context="routeData">
+        <AuthorizeRouteView RouteData="routeData" DefaultLayout="typeof(MainLayout)">
+            <NotAuthorized>
+                <RedirectToLogin />
+            </NotAuthorized>
+        </AuthorizeRouteView>
+    </Found>
+</Router>
+```
+
+`AuthorizeRouteView`'s `DefaultLayout="typeof(MainLayout)"` is what makes every routed page render inside the LeptonX Lite shell.
+
+## Shared module: `AbpAspNetCoreComponentsWebLeptonXLiteThemeModule`
+
+The shared Web module:
+
+* Registers `LeptonXLiteTheme` as `ITheme` and sets `AbpThemingOptions.DefaultThemeName = LeptonXLiteTheme.Name` when no other theme has claimed the slot.
+* Adds the embedded virtual file set so the Razor components (under `Themes/LeptonXLite/...`) and static assets are available without a physical file.
+* Ships the cross-cutting components used by both Server and WebAssembly hosts (`MainLayout`, `NavMenu`, `Breadcrumbs`, `LanguageSwitch`, …).
+
+```csharp
+[ThemeName(Name)]
+public class LeptonXLiteTheme : ITheme, ITransientDependency
+{
+    public const string Name = "LeptonXLite";
+
+    public virtual Type GetLayout(string name, bool fallbackToDefault = true)
+    {
+        switch (name)
+        {
+            case StandardLayouts.Application:
+            case StandardLayouts.Account:
+            case StandardLayouts.Empty:
+                return typeof(MainLayout);
+            default:
+                return fallbackToDefault
+                    ? typeof(MainLayout)
+                    : typeof(NullLayout);
+        }
+    }
+}
+```
+
+Like the [Basic Theme Blazor variant](./basic-theme.mdx#blazor-shared-basictheme-web-project), the Blazor LeptonX Lite implementation collapses all three layouts onto `MainLayout` — individual pages opt in via `[Layout(typeof(MainLayout))]` or set the layout in `Routes.razor`.
+
+## `MainLayout`
+
+`MainLayout` is the entry point for the theme chrome (sidebar, top navbar, toolbar slot, content area). It lives in the shared Web project at:
+
+```
+Themes/LeptonXLite/MainLayout.razor
+```
+
+You override it via DI in your Blazor application:
+
+```html
+@using Volo.Abp.AspNetCore.Components.Web.LeptonXLiteTheme.Themes.LeptonXLite
+@using Volo.Abp.DependencyInjection
+
+@inherits MainLayout
+@attribute [ExposeServices(typeof(MainLayout))]
+@attribute [Dependency(ReplaceServices = true)]
+
+@Name
+
+@code {
+    string Name = "My Main Layout";
+}
+```
+
+For a code-behind-only override:
+
+```csharp
+[ExposeServices(typeof(MainLayout))]
+[Dependency(ReplaceServices = true)]
+namespace LeptonXLite.DemoApp.Blazor.MyComponents
+{
+    public partial class MyMainLayout
+    {
+        public string Name = "My Main Layout";
+    }
+}
+```
+
+`ExposeServices(typeof(MainLayout))` + `[Dependency(ReplaceServices = true)]` is the canonical way to override an ABP-registered component without forking the theme.
+
+## Components
+
+LeptonX Lite Blazor mirrors the MVC component palette, exposing the same logical regions as `.razor` components. The most commonly overridden ones:
+
+| Component | File | Notes |
+| --- | --- | --- |
+| `MainLayout` | `Themes/LeptonXLite/MainLayout.razor` | Top-level chrome. |
+| `NavMenu` | `Themes/LeptonXLite/NavMenu.razor` | Sidebar menu, renders `IMenuProvider` entries. |
+| `Breadcrumbs` | `Themes/LeptonXLite/Breadcrumbs.razor` | Auto-populated by the active page. |
+| `Branding` | `Themes/LeptonXLite/Branding.razor` | Logo & company name; override `IBrandingProvider` to change values without forking the component. |
+| `LanguageSwitch` | `Themes/LeptonXLite/LanguageSwitch.razor` | Reads `ILanguageProvider`. |
+| `PageAlerts` | `Themes/LeptonXLite/PageAlerts.razor` | Renders ABP page alerts. |
+| `LoginDisplay` | Host specific | See the Server/WebAssembly login displays in their host packages. |
+
+To replace a component, add a `.razor` file at the same path under your own project and use the `ExposeServices` + `ReplaceServices` pattern shown above.
+
+## Branding provider
+
+`IBrandingProvider` is the easiest way to swap the brand text and logo paths without touching the markup. The startup template generates one for you:
+
+```csharp
+public class MyProjectNameBrandingProvider : DefaultBrandingProvider
+{
+    public override string AppName => "MyProject";
+
+    public override string LogoUrl => "/images/logo/logo-light.png";
+
+    public override string LogoReverseUrl => "/images/logo/logo-dark.png";
+}
+```
+
+`DefaultBrandingProvider` exposes `LogoUrl` and `LogoReverseUrl` (used in dark mode) plus `AppName`. The `Branding` component reads from this provider, so a simple override flows through without any layout changes.
+
+## Toolbars
+
+`LeptonXLiteToolbars` declares two toolbar names used by the layout:
+
+| Constant | Region |
+| --- | --- |
+| `LeptonXLiteToolbars.Main` | Desktop navbar toolbar. |
+| `LeptonXLiteToolbars.MainMobile` | Mobile navbar toolbar. |
+
+Contribute by implementing `IToolbarContributor` (registered automatically via `AbpToolbarOptions.Contributors`):
+
+```csharp
+public class MyToolbarContributor : IToolbarContributor
+{
+    public Task ConfigureToolbarAsync(IToolbarConfigurationContext context)
+    {
+        if (context.Toolbar.Name == LeptonXLiteToolbars.Main)
+        {
+            context.Toolbar.Items.Add(new ToolbarItem(typeof(MyToolbarComponent)));
+        }
+        return Task.CompletedTask;
+    }
+}
+```
+
+## Blazor WebAssembly host module
+
+`AbpAspNetCoreComponentsWebAssemblyLeptonXLiteThemeModule` depends on the shared Web module and adds WASM-only pieces:
+
+* `RedirectToLogin` component that the `Routes.razor` snippet above renders for unauthorised users.
+* WebAssembly-specific routing helpers (`WebAppAdditionalAssembliesHelper`) used to discover module assemblies for page routing.
+
+The **bundling** sister module (`...Bundling`) registers the style/script bundles consumed by the WASM host. It defines:
+
+```csharp
+public static class LeptonXLiteThemeBundles
+{
+    public static class Styles
+    {
+        public const string Global = "LeptonXLite.Global";
+    }
+
+    public static class Scripts
+    {
+        public const string Global = "LeptonXLite.Global";
+    }
+}
+```
+
+These keys match the MVC theme so a tiered solution can share bundle configuration code paths between the MVC HttpApi.Host and the WASM client.
+
+## Configuring the router
+
+`AbpRouterOptions` exposes both the application assembly and the discovered additional assemblies so the router can wire up routes contributed by modules:
+
+```csharp
+Configure<AbpRouterOptions>(options =>
+{
+    options.AppAssembly = typeof(MyProjectNameBlazorClientModule).Assembly;
+});
+```
+
+If you customise `Routes.razor` for Blazor Server use `RouterOptions.Value.AdditionalAssemblies` instead — see the [LeptonX Lite Blazor Server](./lepton-x-lite-blazor-server.mdx) page for the exact template.
+
+## Customising via Virtual File System
+
+Because the theme uses the standard ABP Virtual File System, **every** embedded asset can be overridden without recompiling the package. Just mirror the path in your Blazor project:
+
+```
+Themes/LeptonXLite/Themes/LeptonXLite/MainLayout.razor
+Themes/LeptonXLite/Themes/LeptonXLite/NavMenu.razor
+Themes/LeptonXLite/Themes/LeptonXLite/Breadcrumbs.razor
+```
+
+To override CSS, drop a file with the same name under `wwwroot/` in your host:
+
+```
+wwwroot/global-styles.css  // referenced by LeptonXLiteThemeBundles.Styles.Global
+```
+
+## Related pages
+
+<CardGroup cols={3}>
+  <Card title="Basic Theme" icon="palette" href="./basic-theme.mdx" />
+  <Card title="LeptonX Lite MVC" icon="palette" href="./lepton-x-lite-mvc.mdx" />
+  <Card title="LeptonX Lite Server" icon="palette" href="./lepton-x-lite-blazor-server.mdx" />
+</CardGroup>

@@ -1,0 +1,278 @@
+---
+title: "Identity Domain Shared Layer"
+sidebarTitle: "Domain Shared"
+description: "Reference for Volo.Abp.Identity.Domain.Shared — constants, error codes, the IdentitySettingNames hierarchy, the IdentityClaimValueType enum, distributed event ETOs and the AbpIdentityDomainSharedModule."
+---
+
+The **`Volo.Abp.Identity.Domain.Shared`** package is the bottom of the Identity module stack. It contains only **types that are safe to reference from any layer** — constants, enums, error codes, distributed event ETOs and the localization resource — without dragging in `Microsoft.AspNetCore.Identity`, EF Core, MongoDB or any other heavyweight dependency.
+
+```csharp
+[DependsOn(
+    typeof(AbpUsersDomainSharedModule),
+    typeof(AbpValidationModule),
+    typeof(AbpFeaturesModule)
+)]
+public class AbpIdentityDomainSharedModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.AddEmbedded<AbpIdentityDomainSharedModule>();
+        });
+
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Resources
+                .Add<IdentityResource>("en")
+                .AddBaseTypes(typeof(AbpValidationResource))
+                .AddVirtualJson("/Volo/Abp/Identity/Localization");
+        });
+
+        Configure<AbpExceptionLocalizationOptions>(options =>
+        {
+            options.MapCodeNamespace("Volo.Abp.Identity", typeof(IdentityResource));
+        });
+    }
+}
+```
+
+The two configuration calls do three important things:
+
+1. **Embed the localisation JSON** in the assembly via the virtual file system.
+2. **Register `IdentityResource`** as a localisation resource with `AbpValidationResource` as a base type — so validation messages composed against this resource fall through to the validation defaults.
+3. **Map every exception whose error code starts with `Volo.Abp.Identity:`** to `IdentityResource`, which is what makes [`IdentityErrorCodes`](#identityerrorcodes) values display as localized strings to end users.
+
+## Constants
+
+The module exposes its column-length and field-length budgets as **static, mutable** properties so application developers can override them in `Program.cs` *before* the database is created — useful when you need, for example, an OU display name longer than 128 characters.
+
+### `IdentityUserConsts`
+
+```csharp
+public static class IdentityUserConsts
+{
+    public static int MaxUserNameLength { get; set; } = AbpUserConsts.MaxUserNameLength;
+    public static int MaxNameLength { get; set; } = AbpUserConsts.MaxNameLength;
+    public static int MaxSurnameLength { get; set; } = AbpUserConsts.MaxSurnameLength;
+    public static int MaxNormalizedUserNameLength { get; set; } = MaxUserNameLength;
+    public static int MaxEmailLength { get; set; } = AbpUserConsts.MaxEmailLength;
+    public static int MaxNormalizedEmailLength { get; set; } = MaxEmailLength;
+    public static int MaxPhoneNumberLength { get; set; } = AbpUserConsts.MaxPhoneNumberLength;
+    public static int MaxPasswordLength { get; set; } = 128;       // input clear-text
+    public static int MaxPasswordHashLength { get; set; } = 256;   // stored hash
+    public static int MaxSecurityStampLength { get; set; } = 256;
+    public static int MaxLoginProviderLength { get; set; } = 16;
+}
+```
+
+### `IdentityRoleConsts`
+
+```csharp
+public static class IdentityRoleConsts
+{
+    public static int MaxNameLength { get; set; } = 256;
+    public static int MaxNormalizedNameLength { get; set; } = 256;
+}
+```
+
+### `OrganizationUnitConsts`
+
+```csharp
+public static class OrganizationUnitConsts
+{
+    public static int MaxDisplayNameLength { get; set; } = 128;
+
+    public const int MaxDepth         = 16;
+    public const int CodeUnitLength   = 5;
+    public const int MaxCodeLength    = MaxDepth * (CodeUnitLength + 1) - 1;  // = 95
+}
+```
+
+`MaxDepth`, `CodeUnitLength` and `MaxCodeLength` are `const`s (not properties) because they determine the schema of the materialised `Code` column. Changing them after the database is created would corrupt existing OU codes.
+
+### Other length-budget constants
+
+| Class | Purpose |
+| --- | --- |
+| `IdentityUserClaimConsts` | `MaxClaimTypeLength`, `MaxClaimValueLength`. |
+| `IdentityRoleClaimConsts` | `MaxClaimTypeLength`, `MaxClaimValueLength`. |
+| `IdentityUserLoginConsts` | `MaxLoginProviderLength`, `MaxProviderKeyLength`, `MaxProviderDisplayNameLength`. |
+| `IdentityUserTokenConsts` | `MaxLoginProviderLength`, `MaxNameLength`, `MaxValueLength`. |
+| `IdentityClaimTypeConsts` | `MaxNameLength`, `MaxRegexLength`, `MaxDescriptionLength`. |
+| `IdentitySecurityLogConsts` | `MaxApplicationNameLength`, `MaxIdentityLength`, `MaxActionLength`, `MaxUserNameLength`, `MaxBrowserInfoLength`, `MaxClientIdLength`, `MaxCorrelationIdLength`, `MaxClientIpAddressLength`. |
+| `IdentitySessionConsts` | Field-length budgets for `IdentitySession`. |
+| `IdentityUserPasskeyConsts` | Field-length budgets for WebAuthn passkeys. |
+| `IdentityUserPasswordHistoriesConsts` | `MaxPasswordHashLength`. |
+
+### `IdentitySecurityLogActionConsts`
+
+The set of well-known **action names** written into the `Action` column of `AbpSecurityLogs`. Override any of them in `Program.cs` if you want a different display string.
+
+```csharp
+public class IdentitySecurityLogActionConsts
+{
+    public static string LoginSucceeded { get; set; } = "LoginSucceeded";
+    public static string LoginLockedout { get; set; } = "LoginLockedout";
+    public static string LoginNotAllowed { get; set; } = "LoginNotAllowed";
+    public static string LoginRequiresTwoFactor { get; set; } = "LoginRequiresTwoFactor";
+    public static string LoginFailed { get; set; } = "LoginFailed";
+    public static string LoginInvalidUserName { get; set; } = "LoginInvalidUserName";
+    public static string LoginInvalidUserNameOrPassword { get; set; } = "LoginInvalidUserNameOrPassword";
+    public static string Logout { get; set; } = "Logout";
+    public static string ChangeUserName { get; set; } = "ChangeUserName";
+    public static string ChangeEmail { get; set; } = "ChangeEmail";
+    public static string ChangePhoneNumber { get; set; } = "ChangePhoneNumber";
+    public static string ChangePassword { get; set; } = "ChangePassword";
+    public static string TwoFactorEnabled { get; set; } = "TwoFactorEnabled";
+    public static string TwoFactorDisabled { get; set; } = "TwoFactorDisabled";
+}
+```
+
+`IdentitySecurityLogIdentityConsts` provides the matching `Identity` column (the *subject* — `"Identity"`, `"Account"`, `"OpenIddict"`, …).
+
+### `LinkUserTokenProviderConsts`
+
+Names of the token *purposes* used by [`IdentityLinkUserManager`](./identity-domain.mdx#identitylinkusermanager) when generating link-confirmation tokens.
+
+## `IdentityClaimValueType`
+
+```csharp
+namespace Volo.Abp.Identity;
+
+public enum IdentityClaimValueType
+{
+    String,
+    Int,
+    Boolean,
+    DateTime
+}
+```
+
+Used by `IdentityClaimType.ValueType` to constrain what kind of value a custom claim is allowed to carry. The Web/Blazor UI uses this to render the correct input control (textbox, number, checkbox, datepicker) when editing claims.
+
+## Settings — `IdentitySettingNames`
+
+`IdentitySettingNames` is the single source of truth for the `Abp.Identity.*` setting keys. Every key is also referenced from the Account, OpenIddict, Tenant Management and AbpStudio templates — that's why the constants live in this lowest-level package.
+
+```csharp
+namespace Volo.Abp.Identity.Settings;
+
+public static class IdentitySettingNames
+{
+    private const string Prefix = "Abp.Identity";
+
+    public static class Password
+    {
+        public const string RequiredLength;
+        public const string RequiredUniqueChars;
+        public const string RequireNonAlphanumeric;
+        public const string RequireLowercase;
+        public const string RequireUppercase;
+        public const string RequireDigit;
+        public const string ForceUsersToPeriodicallyChangePassword;
+        public const string PasswordChangePeriodDays;
+        public const string EnablePreventPasswordReuse;
+        public const string PreventPasswordReuseCount;
+    }
+
+    public static class Lockout
+    {
+        public const string AllowedForNewUsers;
+        public const string LockoutDuration;
+        public const string MaxFailedAccessAttempts;
+    }
+
+    public static class SignIn
+    {
+        public const string RequireConfirmedEmail;
+        public const string RequireEmailVerificationToRegister;
+        public const string EnablePhoneNumberConfirmation;
+        public const string RequireConfirmedPhoneNumber;
+    }
+
+    public static class User
+    {
+        public const string IsUserNameUpdateEnabled;
+        public const string IsEmailUpdateEnabled;
+    }
+
+    public static class OrganizationUnit
+    {
+        public const string MaxUserMembershipCount;
+    }
+}
+```
+
+See [the parent module page](./identity-module.mdx#settings--identitysettingnames) for the per-key table mapping each setting to its `IdentityOptions` counterpart.
+
+## Error codes — `IdentityErrorCodes`
+
+```csharp
+public static class IdentityErrorCodes
+{
+    public const string UserSelfDeletion                = "Volo.Abp.Identity:010001";
+    public const string MaxAllowedOuMembership          = "Volo.Abp.Identity:010002";
+    public const string ExternalUserPasswordChange      = "Volo.Abp.Identity:010003";
+    public const string DuplicateOrganizationUnitDisplayName = "Volo.Abp.Identity:010004";
+    public const string StaticRoleRenaming              = "Volo.Abp.Identity:010005";
+    public const string StaticRoleDeletion              = "Volo.Abp.Identity:010006";
+    public const string UsersCanNotChangeTwoFactor      = "Volo.Abp.Identity:010007";
+    public const string CanNotChangeTwoFactor           = "Volo.Abp.Identity:010008";
+    public const string YouCannotDelegateYourself       = "Volo.Abp.Identity:010009";
+    public const string ClaimNameExist                  = "Volo.Abp.Identity:010021";
+    public const string CanNotUpdateStaticClaimType     = "Volo.Abp.Identity:010022";
+    public const string CanNotDeleteStaticClaimType     = "Volo.Abp.Identity:010023";
+}
+```
+
+Each code is thrown as a `BusinessException` from a manager method. The `AbpExceptionLocalizationOptions.MapCodeNamespace("Volo.Abp.Identity", typeof(IdentityResource))` call in `AbpIdentityDomainSharedModule` is what bridges these codes to the **localized** messages found in `Localization/Resources/en.json`.
+
+When a manager throws `BusinessException(IdentityErrorCodes.MaxAllowedOuMembership)`, the framework looks up the key `Volo.Abp.Identity:010002` in `IdentityResource` and renders, e.g.: *“This user already reached the maximum number of organization unit memberships.”*
+
+## Distributed event ETOs
+
+These plain-data records are emitted on the [distributed event bus](../../framework/infrastructure/event-bus/distributed/index.mdx) whenever the matching entity changes. Other microservices in the same solution can subscribe to keep denormalised projections in sync.
+
+| ETO | Fired when |
+| --- | --- |
+| `IdentityRoleEto` | `IdentityRole` created / updated / deleted (`AutoEventSelectors`). |
+| `IdentityRoleNameChangedEto` | `IdentityRole.Name` changed — carries `OldName`, `Name`, `TenantId`, `Id`. |
+| `IdentityClaimTypeEto` | `IdentityClaimType` created / updated / deleted. |
+| `IdentityUserEmailChangedEto` | `IdentityUser.Email` changed — carries `OldEmail`, `Email`, `TenantId`, `Id`. |
+| `IdentityUserUserNameChangedEto` | `IdentityUser.UserName` changed. |
+| `OrganizationUnitEto` | `OrganizationUnit` created / updated / deleted. |
+
+## Object-extension constants — `IdentityModuleExtensionConsts`
+
+```csharp
+public static class IdentityModuleExtensionConsts
+{
+    public const string ModuleName = "Identity";
+
+    public static class EntityNames
+    {
+        public const string User             = "User";
+        public const string Role             = "Role";
+        public const string ClaimType        = "ClaimType";
+        public const string OrganizationUnit = "OrganizationUnit";
+        public const string IdentitySession  = "IdentitySession";
+    }
+}
+```
+
+These literal strings are used by `ObjectExtensionManager` to identify extension property targets — see `IdentityModuleExtensionConfiguration` for the typed wrapper that lets you configure extra properties on the user / role / claim-type / OU entities globally.
+
+## `IUserRoleFinder` / `RoleFinderResult` / `UserFinderResult`
+
+A lightweight, persistence-agnostic abstraction for asking *"which roles does this user have?"* without pulling the entire `IdentityUser` aggregate. It is consumed by the framework's authorization layer and is also implemented by the HTTP API client as `HttpClientUserRoleFinder` for cross-service authorization in microservice deployments.
+
+```csharp
+public interface IUserRoleFinder
+{
+    Task<string[]> GetRoleNamesAsync(Guid userId);
+    Task<string[]> GetRolesOfUsersAsync(IEnumerable<Guid> userIds);
+}
+```
+
+Continue to the [Domain](./identity-domain.mdx) page for the aggregates and managers built on top of these constants.

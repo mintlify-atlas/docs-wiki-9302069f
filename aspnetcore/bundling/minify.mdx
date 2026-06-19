@@ -1,0 +1,278 @@
+---
+title: "Volo.Abp.Minify NUglify wrapper for JS, CSS and HTML"
+sidebarTitle: "Minify"
+description: "AbpMinifyModule with NUglifyJavascriptMinifier, NUglifyCssMinifier and NUglifyHtmlMinifier — uniform IMinifier contract powering the bundling pipeline and ad-hoc minification."
+---
+
+## Purpose
+
+`Volo.Abp.Minify` is the **thin DI-friendly wrapper** around the
+[NUglify](https://github.com/xoofx/NUglify) library. It exposes a single uniform `IMinifier`
+contract and three asset-specific marker interfaces (`IJavascriptMinifier`, `ICssMinifier`,
+`IHtmlMinifier`) that the [bundling engine](/aspnetcore/bundling/bundling-core) and other
+modules inject without ever taking a direct dependency on NUglify.
+
+Splitting the abstraction from the implementation means:
+
+- The bundling pipeline can be swapped to a different minifier (e.g. a CLI process running esbuild) by replacing `IJavascriptMinifier` in DI without touching `BundlerBase`.
+- Test code can supply a no-op minifier.
+- The same `IMinifier` surface is reused outside of bundling — e.g. when emitting inline `<script>` tags via the theme.
+
+## Module
+
+```csharp
+public class AbpMinifyModule : AbpModule
+{
+}
+```
+
+No `ConfigureServices`, no `OnApplicationInitialization`. The three NUglify implementations
+register themselves as `ITransientDependency`.
+
+## Public surface
+
+| Type | Kind | Lifetime | Role |
+| --- | --- | --- | --- |
+| `IMinifier` | interface | — | The single method `Minify(source, fileName?, originalFileName?)`. |
+| `IJavascriptMinifier` | interface | — | Marker that DI uses to inject the JS minifier. |
+| `ICssMinifier` | interface | — | Marker for CSS. |
+| `IHtmlMinifier` | interface | — | Marker for HTML. |
+| `NUglifyMinifierBase` | abstract class | — | Implements the `IMinifier.Minify` orchestration; subclasses pick the NUglify entry-point. |
+| `NUglifyJavascriptMinifier` | class | Transient | Calls `Uglify.Js`. |
+| `NUglifyCssMinifier` | class | Transient | Calls `Uglify.Css`. |
+| `NUglifyHtmlMinifier` | class | Transient | Calls `Uglify.Html`. |
+| `NUglifyException` | exception | — | Thrown by `NUglifyMinifierBase` when NUglify reports errors or throws. Carries `Errors`. |
+
+## `IMinifier`
+
+```csharp
+public interface IMinifier
+{
+    string Minify(
+        string source,
+        string? fileName = null,
+        string? originalFileName = null);
+}
+```
+
+| Parameter | Role |
+| --- | --- |
+| `source` | The raw text to minify. |
+| `fileName` | Hint passed to NUglify as `sourceFileName` for use in source maps and error messages. |
+| `originalFileName` | The pre-bundling file name; included in exception messages when the engine reports errors. The bundling pipeline uses this to point you at the source file even when NUglify only knows about a synthetic name. |
+
+## Marker interfaces
+
+```csharp
+namespace Volo.Abp.Minify.Scripts;
+public interface IJavascriptMinifier : IMinifier {}
+
+namespace Volo.Abp.Minify.Styles;
+public interface ICssMinifier : IMinifier {}
+
+namespace Volo.Abp.Minify.Html;
+public interface IHtmlMinifier : IMinifier {}
+```
+
+These are not extension points by themselves — they exist so DI can resolve "the minifier
+for JS" without ambiguity. The bundling engine asks for `IJavascriptMinifier`, gets
+`NUglifyJavascriptMinifier`, and never knows about NUglify.
+
+If you want to **replace** a minifier, register a concrete class implementing the marker
+interface and ABP's [`AbpDependencyInjectionRegistrar`](/framework/fundamentals/dependency-injection)
+will treat it as the new transient registration:
+
+```csharp
+[ExposeServices(typeof(IJavascriptMinifier))]
+public class EsbuildJavascriptMinifier : IJavascriptMinifier, ITransientDependency
+{
+    public string Minify(string source, string? fileName = null, string? originalFileName = null)
+    {
+        // spawn esbuild, return its stdout
+    }
+}
+```
+
+## `NUglifyMinifierBase`
+
+```csharp
+public abstract class NUglifyMinifierBase : IMinifier, ITransientDependency
+{
+    public string Minify(string source, string? fileName = null, string? originalFileName = null)
+    {
+        try
+        {
+            var result = UglifySource(source, fileName);
+            CheckErrors(result, originalFileName);
+            return result.Code;
+        }
+        catch (Exception e)
+        {
+            var errorMessage = "There is an error in uglifying the given source code!";
+            if (originalFileName != null)
+                errorMessage += " Original file: " + originalFileName;
+
+            throw new NUglifyException($"{errorMessage}{Environment.NewLine}{e.Message}", e);
+        }
+    }
+
+    protected abstract UglifyResult UglifySource(string source, string? fileName);
+}
+```
+
+The base class:
+
+1. Calls the subclass-specific `UglifySource` (which picks the right `Uglify.Js / Css / Html`).
+2. Checks `result.HasErrors`. If true, joins every `UglifyError.ToString()` into a multi-line message and throws an `NUglifyException` with the list attached.
+3. Wraps any exception thrown by the call itself (e.g. invalid source code) into the same `NUglifyException` type — so callers only catch one type.
+
+### Error-vs-exception distinction
+
+```csharp
+private static void CheckErrors(UglifyResult result, string? originalFileName)
+{
+    if (result.HasErrors)
+    {
+        var errorMessage = "There are some errors on uglifying the given source code!";
+
+        if (originalFileName != null)
+            errorMessage += " Original file: " + originalFileName;
+
+        throw new NUglifyException(
+            $"{errorMessage}{Environment.NewLine}" +
+                result.Errors.Select(err => err.ToString()).JoinAsString(Environment.NewLine),
+            result.Errors
+        );
+    }
+}
+```
+
+NUglify reports two kinds of failures:
+
+- **Errors in `UglifyResult.Errors`** — recoverable, NUglify still returns `result.Code`. ABP treats them as fatal anyway because returning half-minified code can break browser execution silently.
+- **Thrown exceptions** — typically an internal parse failure. Wrapped in `NUglifyException` so callers always catch the same type.
+
+## Concrete implementations
+
+```csharp
+public class NUglifyJavascriptMinifier : NUglifyMinifierBase, IJavascriptMinifier
+{
+    protected override UglifyResult UglifySource(string source, string? fileName)
+        => Uglify.Js(source, fileName);
+}
+
+public class NUglifyCssMinifier : NUglifyMinifierBase, ICssMinifier
+{
+    protected override UglifyResult UglifySource(string source, string? fileName)
+        => Uglify.Css(source, fileName);
+}
+
+public class NUglifyHtmlMinifier : NUglifyMinifierBase, IHtmlMinifier
+{
+    protected override UglifyResult UglifySource(string source, string? fileName)
+        => Uglify.Html(source, sourceFileName: fileName);
+}
+```
+
+Three lines each. The default NUglify settings are used for every call — there are no
+ABP-side knobs on the minification options. Apps that need to tweak NUglify (e.g. preserve
+JS comments matching a specific pattern) replace the registration of `IJavascriptMinifier`
+entirely:
+
+```csharp
+public class MyJavascriptMinifier : NUglifyMinifierBase, IJavascriptMinifier
+{
+    protected override UglifyResult UglifySource(string source, string? fileName)
+        => Uglify.Js(source, fileName, new CodeSettings
+        {
+            PreserveImportantComments = true,
+            LocalRenaming = LocalRenaming.CrunchAll
+        });
+}
+```
+
+The framework class uses no `[ExposeServices]` — `MyJavascriptMinifier` automatically wins
+when registered last (per ABP's convention-based DI).
+
+## `NUglifyException`
+
+```csharp
+public class NUglifyException : AbpException
+{
+    public List<UglifyError>? Errors { get; set; }
+
+    public NUglifyException(string message, List<UglifyError> errors) : base(message)
+    {
+        Errors = errors;
+    }
+
+    public NUglifyException(string message, Exception innerException) : base(message, innerException)
+    {
+    }
+}
+```
+
+- `Errors` is populated only on the `result.HasErrors == true` path. On a thrown inner exception, `Errors` is `null` and the inner exception holds the detail.
+- `AbpException` is caught by the framework's global exception filter, so a runtime minification failure surfaces as a server error rather than a half-rendered bundle.
+
+## Integration with the bundling pipeline
+
+`BundlerBase` (in `Volo.Abp.AspNetCore.Bundling`) takes an `IMinifier` in its constructor:
+
+```csharp
+protected BundlerBase(IMinifier minifier, IOptions<AbpBundlingOptions> bundlingOptions)
+{
+    _minifier = minifier;
+    _bundlingOptions = bundlingOptions.Value;
+}
+```
+
+The concrete `ScriptBundler` / `StyleBundler` pass `IJavascriptMinifier` and `ICssMinifier`
+respectively. For each file in the bundle:
+
+1. If the bundle context's `IsMinificationEnabled == false`, the content is appended as-is.
+2. If the file's path is in `AbpBundlingOptions.MinificationIgnoredFiles`, the content is appended as-is even when minification is on (used for already-minified vendor scripts).
+3. Otherwise the content goes through `IMinifier.Minify(content, file, file)` and the result is appended.
+
+So `NUglify` only ever sees per-file content, not the whole concatenated bundle —
+preserves source-file boundaries in error messages.
+
+## Usage outside of bundling
+
+`AbpMinifyModule` is referenced explicitly by `AbpAspNetCoreBundlingModule`, but any module
+can take a dependency on it and inject `IMinifier` directly:
+
+```csharp
+public class MinifyingCdnUploader : ITransientDependency
+{
+    private readonly IJavascriptMinifier _jsMinifier;
+
+    public MinifyingCdnUploader(IJavascriptMinifier jsMinifier)
+    {
+        _jsMinifier = jsMinifier;
+    }
+
+    public string Prepare(string sourceJs, string filePath)
+        => _jsMinifier.Minify(sourceJs, fileName: filePath, originalFileName: filePath);
+}
+```
+
+The same pattern works for HTML (for e.g. embedded email templates) and CSS.
+
+## Lifetime summary
+
+| Service | Lifetime |
+| --- | --- |
+| `NUglifyJavascriptMinifier` (`IJavascriptMinifier`, `IMinifier`) | Transient |
+| `NUglifyCssMinifier` (`ICssMinifier`, `IMinifier`) | Transient |
+| `NUglifyHtmlMinifier` (`IHtmlMinifier`, `IMinifier`) | Transient |
+
+NUglify is itself stateless once constructed, so transient lifetime is essentially free —
+nothing is allocated per call beyond the `UglifyResult`.
+
+<Tip>
+The CSS minifier rewrites whitespace inside `data:` URLs the same way as it does in normal
+selectors. If you embed binary blobs (SVG, Base64 fonts) and depend on whitespace inside,
+add the source path to `AbpBundlingOptions.MinificationIgnoredFiles` to bypass minification
+for that file only.
+</Tip>

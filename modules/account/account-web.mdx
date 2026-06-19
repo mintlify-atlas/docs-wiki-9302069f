@@ -1,0 +1,622 @@
+---
+title: "Account.Web — Razor Pages UI and Profile Tabs"
+sidebarTitle: "Account.Web"
+description: "Reference for Volo.Abp.Account.Web — Login / Register / Logout / ForgotPassword / ResetPassword / Manage Razor Pages, the AbpAccountOptions, the ProfileManagement contributor model, and the /api/account/login MVC controller."
+---
+
+## Purpose
+
+`Volo.Abp.Account.Web` is the **MVC Razor Pages UI** for the Account module. It ships the
+nine pages a user actually navigates through (Login, Register, Logout, LoggedOut,
+ForgotPassword, ResetPassword, ResetPasswordConfirmation, PasswordResetLinkSent, Manage,
+AccessDenied), the supporting view components for the *Profile* page, a
+`ProfileManagementPageOptions` contributor model, an `AbpAccountOptions` settings object,
+a user-menu contributor, an MVC controller that exposes `/api/account/login` for cookie
+sign-in, and embedded JS/CSS bundles.
+
+The whole thing depends on `AbpIdentityAspNetCoreModule` for `SignInManager<IdentityUser>`
+and on `AbpAccountApplicationContractsModule` for the DTOs.
+
+Source: [`modules/account/src/Volo.Abp.Account.Web/`](https://github.com/abpframework/abp/tree/dev/modules/account/src/Volo.Abp.Account.Web).
+
+## Public surface
+
+| Type | File | Role |
+| --- | --- | --- |
+| `AbpAccountWebModule` | `AbpAccountWebModule.cs` | Module bootstrap; wires options, menu, profile page, bundles. |
+| `AbpAccountOptions` | `AbpAccountOptions.cs` | Configures the Windows-authentication scheme name. |
+| `AbpAccountUserMenuContributor` | `AbpAccountUserMenuContributor.cs` | Adds *My Account* / *Logout* to `StandardMenus.User`. |
+| `ProfileDtoToPersonalInfoModelMapper` | `AbpAccountWebMappers.cs` | Mapperly mapper between `ProfileDto` and the personal-info form. |
+| `LoginModel`, `RegisterModel`, `LogoutModel`, `LoggedOutModel`, `ForgotPasswordModel`, `ResetPasswordModel`, `ResetPasswordConfirmationModel`, `PasswordResetLinkSentModel`, `ManageModel`, `AccessDeniedModel` | `Pages/Account/*.cshtml.cs` | Razor Page models. |
+| `AccountPageModel` | `Pages/Account/AccountPageModel.cs` | Base class. |
+| `AccountController` | `Areas/Account/Controllers/AccountController.cs` | `POST /api/account/login` MVC controller. |
+| `AbpLoginResult`, `LoginResultType`, `UserLoginInfo` | `Areas/Account/Controllers/Models/*.cs` | DTOs for the login endpoint. |
+| `IProfileManagementPageContributor` | `ProfileManagement/IProfileManagementPageContributor.cs` | Profile-tab contributor contract. |
+| `ProfileManagementPageOptions` | `ProfileManagement/ProfileManagementPageOptions.cs` | Holds the list of contributors. |
+| `ProfileManagementPageCreationContext` | `ProfileManagement/ProfileManagementPageCreationContext.cs` | DI scope + groups list passed to contributors. |
+| `ProfileManagementPageGroup` | `ProfileManagement/ProfileManagementPageGroup.cs` | A single tab: id + display name + view-component type + optional parameter. |
+| `AccountProfileManagementPageContributor` | `ProfileManagement/AccountProfileManagementPageContributor.cs` | Built-in contributor (Password + PersonalInfo tabs). |
+| `AccountProfilePasswordManagementGroupViewComponent` + `ChangePasswordInfoModel` | `Pages/Account/Components/ProfileManagementGroup/Password/*` | Password tab. |
+| `AccountProfilePersonalInfoManagementGroupViewComponent` + `PersonalInfoModel` | `Pages/Account/Components/ProfileManagementGroup/PersonalInfo/*` | Personal-info tab. |
+
+## Module bootstrap
+
+```csharp modules/account/src/Volo.Abp.Account.Web/AbpAccountWebModule.cs
+[DependsOn(
+    typeof(AbpAccountApplicationContractsModule),
+    typeof(AbpIdentityAspNetCoreModule),
+    typeof(AbpMapperlyModule),
+    typeof(AbpAspNetCoreMvcUiThemeSharedModule),
+    typeof(AbpExceptionHandlingModule)
+    )]
+public class AbpAccountWebModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.PreConfigure<AbpMvcDataAnnotationsLocalizationOptions>(options =>
+        {
+            options.AddAssemblyResource(
+                typeof(AccountResource),
+                typeof(AbpAccountWebModule).Assembly,
+                typeof(AbpAccountApplicationContractsModule).Assembly
+            );
+        });
+
+        PreConfigure<IMvcBuilder>(mvcBuilder =>
+        {
+            mvcBuilder.AddApplicationPartIfNotExists(typeof(AbpAccountWebModule).Assembly);
+        });
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.AddEmbedded<AbpAccountWebModule>();
+        });
+
+        Configure<AbpNavigationOptions>(options =>
+        {
+            options.MenuContributors.Add(new AbpAccountUserMenuContributor());
+        });
+
+        ConfigureProfileManagementPage();
+
+        context.Services.AddMapperlyObjectMapper<AbpAccountWebModule>();
+
+        Configure<DynamicJavaScriptProxyOptions>(options =>
+        {
+            options.DisableModule(AccountRemoteServiceConsts.ModuleName);
+        });
+    }
+
+    private void ConfigureProfileManagementPage()
+    {
+        Configure<RazorPagesOptions>(options =>
+        {
+            options.Conventions.AuthorizePage("/Account/Manage");
+        });
+
+        Configure<ProfileManagementPageOptions>(options =>
+        {
+            options.Contributors.Add(new AccountProfileManagementPageContributor());
+        });
+
+        Configure<AbpBundlingOptions>(options =>
+        {
+            options.ScriptBundles
+                .Configure(typeof(ManageModel).FullName,
+                    configuration =>
+                    {
+                        configuration.AddFiles("/client-proxies/account-proxy.js");
+                        configuration.AddFiles("/Pages/Account/Components/ProfileManagementGroup/Password/Default.js");
+                        configuration.AddFiles("/Pages/Account/Components/ProfileManagementGroup/PersonalInfo/Default.js");
+                    });
+        });
+    }
+}
+```
+
+Significant configuration:
+
+- **`AddAssemblyResource(typeof(AccountResource), ...)`** binds the data-annotations
+  localizer to `AccountResource`, so `[Display(Name = "DisplayName:UserName")]` resolves
+  through the Account JSON files.
+- **`AddApplicationPartIfNotExists`** ensures the Razor Pages and the
+  `Areas/Account/Controllers/AccountController` are visible to MVC.
+- **`DisableModule("account")`** silences the auto-generated JS proxy in favour of the
+  curated `client-proxies/account-proxy.js` bundle.
+- **`AuthorizePage("/Account/Manage")`** forces authentication for the *Manage profile*
+  page.
+- **`ProfileManagementPageOptions.Contributors.Add(...)`** plugs the built-in
+  Password+PersonalInfo contributor in.
+
+## `AbpAccountOptions`
+
+```csharp modules/account/src/Volo.Abp.Account.Web/AbpAccountOptions.cs
+public class AbpAccountOptions
+{
+    /// <summary>
+    /// Default value: "Windows".
+    /// </summary>
+    public string WindowsAuthenticationSchemeName { get; set; }
+
+    public AbpAccountOptions()
+    {
+        WindowsAuthenticationSchemeName = "Windows";
+    }
+}
+```
+
+Used by `LoginModel.OnPostExternalLogin` to recognise the IIS-integrated Windows-auth
+scheme and short-circuit external sign-in.
+
+## User menu
+
+```csharp modules/account/src/Volo.Abp.Account.Web/AbpAccountUserMenuContributor.cs
+public class AbpAccountUserMenuContributor : IMenuContributor
+{
+    public virtual Task ConfigureMenuAsync(MenuConfigurationContext context)
+    {
+        if (context.Menu.Name != StandardMenus.User)
+            return Task.CompletedTask;
+
+        var uiResource      = context.GetLocalizer<AbpUiResource>();
+        var accountResource = context.GetLocalizer<AccountResource>();
+
+        context.Menu.AddItem(new ApplicationMenuItem("Account.Manage", accountResource["MyAccount"],
+            url: "~/Account/Manage", icon: "fa fa-cog", order: 1000, null));
+        context.Menu.AddItem(new ApplicationMenuItem("Account.Logout", uiResource["Logout"],
+            url: "~/Account/Logout", icon: "fa fa-power-off", order: int.MaxValue - 1000));
+
+        return Task.CompletedTask;
+    }
+}
+```
+
+`StandardMenus.User` is the dropdown shown next to the user avatar in the standard
+LeptonX / Basic themes.
+
+## Razor pages
+
+| Route | Page | Code-behind |
+| --- | --- | --- |
+| `/Account/Login` | `Login.cshtml` | `LoginModel` |
+| `/Account/Register` | `Register.cshtml` | `RegisterModel` |
+| `/Account/Logout` | `Logout.cshtml` | `LogoutModel` |
+| `/Account/LoggedOut` | `LoggedOut.cshtml` | `LoggedOutModel` |
+| `/Account/ForgotPassword` | `ForgotPassword.cshtml` | `ForgotPasswordModel` |
+| `/Account/PasswordResetLinkSent` | `PasswordResetLinkSent.cshtml` | `PasswordResetLinkSentModel` |
+| `/Account/ResetPassword` | `ResetPassword.cshtml` | `ResetPasswordModel` |
+| `/Account/ResetPasswordConfirmation` | `ResetPasswordConfirmation.cshtml` | `ResetPasswordConfirmationModel` |
+| `/Account/Manage` | `Manage.cshtml` | `ManageModel` |
+| `/Account/AccessDenied` | `AccessDenied.cshtml` | `AccessDeniedModel` |
+
+### `AccountPageModel`
+
+```csharp modules/account/src/Volo.Abp.Account.Web/Pages/Account/AccountPageModel.cs
+public abstract class AccountPageModel : AbpPageModel
+{
+    public IAccountAppService           AccountAppService           { get; set; }
+    public SignInManager<IdentityUser>  SignInManager               { get; set; }
+    public IdentityUserManager          UserManager                 { get; set; }
+    public IdentitySecurityLogManager   IdentitySecurityLogManager  { get; set; }
+    public IOptions<IdentityOptions>    IdentityOptions             { get; set; }
+    public IExceptionToErrorInfoConverter ExceptionToErrorInfoConverter { get; set; }
+
+    protected AccountPageModel()
+    {
+        LocalizationResourceType = typeof(AccountResource);
+        ObjectMapperContext = typeof(AbpAccountWebModule);
+    }
+
+    protected virtual void CheckCurrentTenant(Guid? tenantId)
+    {
+        if (CurrentTenant.Id != tenantId)
+            throw new ApplicationException($"Current tenant is different than given tenant. " +
+                                           $"CurrentTenant.Id: {CurrentTenant.Id}, given tenantId: {tenantId}");
+    }
+}
+```
+
+All concrete page models inherit from it and get the framework's `SignInManager`,
+`UserManager`, security-log manager, and dynamic identity options via property injection.
+
+### `LoginModel` — the heart of the UI
+
+```csharp modules/account/src/Volo.Abp.Account.Web/Pages/Account/Login.cshtml.cs
+public class LoginModel : AccountPageModel
+{
+    [HiddenInput][BindProperty(SupportsGet = true)] public string ReturnUrl     { get; set; }
+    [HiddenInput][BindProperty(SupportsGet = true)] public string ReturnUrlHash { get; set; }
+
+    [BindProperty] public LoginInputModel LoginInput { get; set; }
+
+    public bool EnableLocalLogin { get; set; }
+
+    public IEnumerable<ExternalProviderModel> ExternalProviders         { get; set; }
+    public IEnumerable<ExternalProviderModel> VisibleExternalProviders => ExternalProviders.Where(x => !String.IsNullOrWhiteSpace(x.DisplayName));
+
+    public bool   IsExternalLoginOnly  => EnableLocalLogin == false && ExternalProviders?.Count() == 1;
+    public string ExternalLoginScheme  => IsExternalLoginOnly ? ExternalProviders?.SingleOrDefault()?.AuthenticationScheme : null;
+
+    protected IAuthenticationSchemeProvider SchemeProvider { get; }
+    protected AbpAccountOptions             AccountOptions { get; }
+    protected IdentityDynamicClaimsPrincipalContributorCache IdentityDynamicClaimsPrincipalContributorCache { get; }
+}
+```
+
+On `OnGetAsync`:
+
+```csharp
+public virtual async Task<IActionResult> OnGetAsync()
+{
+    LoginInput ??= new LoginInputModel();
+    ExternalProviders   = await GetExternalProviders();
+    EnableLocalLogin    = await SettingProvider.IsTrueAsync(AccountSettingNames.EnableLocalLogin);
+    if (IsExternalLoginOnly)
+        return await OnPostExternalLogin(ExternalProviders.First().AuthenticationScheme);
+    return Page();
+}
+```
+
+The page calls `IAuthenticationSchemeProvider.GetAllSchemesAsync()` to discover Google /
+Microsoft / OIDC / SAML providers and renders one button per provider via a partial.
+
+### `ForgotPasswordModel`
+
+```csharp modules/account/src/Volo.Abp.Account.Web/Pages/Account/ForgotPassword.cshtml.cs
+public class ForgotPasswordModel : AccountPageModel
+{
+    [Required, EmailAddress, DynamicStringLength(typeof(IdentityUserConsts), nameof(IdentityUserConsts.MaxEmailLength))]
+    [BindProperty] public string Email { get; set; }
+
+    [HiddenInput][BindProperty(SupportsGet = true)] public string ReturnUrl     { get; set; }
+    [HiddenInput][BindProperty(SupportsGet = true)] public string ReturnUrlHash { get; set; }
+
+    public virtual async Task<IActionResult> OnPostAsync()
+    {
+        try
+        {
+            await AccountAppService.SendPasswordResetCodeAsync(new SendPasswordResetCodeDto
+            {
+                Email = Email,
+                AppName = "MVC",
+                ReturnUrl = ReturnUrl,
+                ReturnUrlHash = ReturnUrlHash
+            });
+        }
+        catch (UserFriendlyException e)
+        {
+            Alerts.Danger(GetLocalizeExceptionMessage(e));
+            return Page();
+        }
+        return RedirectToPage("./PasswordResetLinkSent", new { Email, ReturnUrl, ReturnUrlHash });
+    }
+}
+```
+
+Note `AppName = "MVC"` is the key the email link is built from. If you host the password
+reset page elsewhere, change this value and add a matching `AppUrlOptions` entry.
+
+### `ManageModel`
+
+```csharp modules/account/src/Volo.Abp.Account.Web/Pages/Account/Manage.cshtml.cs
+public class ManageModel : AccountPageModel
+{
+    public ProfileManagementPageCreationContext ProfileManagementPageCreationContext { get; private set; }
+
+    protected ProfileManagementPageOptions Options { get; }
+
+    public ManageModel(IOptions<ProfileManagementPageOptions> options)
+    {
+        Options = options.Value;
+    }
+
+    public virtual async Task<IActionResult> OnGetAsync()
+    {
+        ProfileManagementPageCreationContext = new ProfileManagementPageCreationContext(ServiceProvider);
+        foreach (var contributor in Options.Contributors)
+            await contributor.ConfigureAsync(ProfileManagementPageCreationContext);
+        // … return-URL validation …
+        return Page();
+    }
+}
+```
+
+The page iterates contributors and renders one Bootstrap tab per `ProfileManagementPageGroup`.
+
+### `RegisterModel` highlights
+
+```csharp modules/account/src/Volo.Abp.Account.Web/Pages/Account/Register.cshtml.cs
+public class RegisterModel : AccountPageModel
+{
+    [BindProperty(SupportsGet = true)] public string ReturnUrl     { get; set; }
+    [BindProperty(SupportsGet = true)] public string ReturnUrlHash { get; set; }
+    [BindProperty]                     public PostInput Input      { get; set; }
+
+    [BindProperty(SupportsGet = true)] public bool   IsExternalLogin        { get; set; }
+    [BindProperty(SupportsGet = true)] public string ExternalLoginAuthSchema { get; set; }
+
+    public IEnumerable<ExternalProviderModel> ExternalProviders { get; set; }
+    public bool   EnableLocalRegister { get; set; }
+    public bool   IsExternalLoginOnly => EnableLocalRegister == false && ExternalProviders?.Count() == 1;
+    public string ExternalLoginScheme => IsExternalLoginOnly ? ExternalProviders?.SingleOrDefault()?.AuthenticationScheme : null;
+}
+```
+
+`RegisterModel.OnPostAsync` calls `IAccountAppService.RegisterAsync(...)`, then signs the
+new user in via `SignInManager<IdentityUser>.SignInAsync`.
+
+## `/api/account/login` MVC controller
+
+```csharp modules/account/src/Volo.Abp.Account.Web/Areas/Account/Controllers/AccountController.cs
+[RemoteService(Name = AccountRemoteServiceConsts.RemoteServiceName)]
+[Controller]
+[ControllerName("Login")]
+[Area("account")]
+[Route("api/account")]
+public class AccountController : AbpControllerBase
+{
+    protected SignInManager<IdentityUser>     SignInManager              { get; }
+    protected IdentityUserManager             UserManager                { get; }
+    protected ISettingProvider                SettingProvider            { get; }
+    protected IdentitySecurityLogManager      IdentitySecurityLogManager { get; }
+    protected IOptions<IdentityOptions>       IdentityOptions            { get; }
+    protected IdentityDynamicClaimsPrincipalContributorCache IdentityDynamicClaimsPrincipalContributorCache { get; }
+
+    [HttpPost]
+    [Route("login")]
+    public virtual async Task<AbpLoginResult> Login(UserLoginInfo login)
+    {
+        await CheckLocalLoginAsync();
+        ValidateLoginInfo(login);
+        // … sign in via SignInManager, return AbpLoginResult …
+    }
+}
+```
+
+This is the *cookie-auth* sign-in endpoint used by SPA frontends that share the same
+domain as the MVC host. It is intentionally separate from the REST-only controllers in
+`Volo.Abp.Account.HttpApi`.
+
+### Login DTOs
+
+```csharp modules/account/src/Volo.Abp.Account.Web/Areas/Account/Controllers/Models/UserLoginInfo.cs
+public class UserLoginInfo
+{
+    [Required, StringLength(255)]                                          public string UserNameOrEmailAddress { get; set; }
+    [Required, StringLength(32), DataType(DataType.Password), DisableAuditing] public string Password           { get; set; }
+    public bool RememberMe { get; set; }
+}
+```
+
+```csharp modules/account/src/Volo.Abp.Account.Web/Areas/Account/Controllers/Models/LoginResultType.cs
+public enum LoginResultType : byte
+{
+    Success                  = 1,
+    InvalidUserNameOrPassword = 2,
+    NotAllowed               = 3,
+    LockedOut                = 4,
+    RequiresTwoFactor        = 5
+}
+```
+
+```csharp modules/account/src/Volo.Abp.Account.Web/Areas/Account/Controllers/Models/AbpLoginResult.cs
+public class AbpLoginResult
+{
+    public AbpLoginResult(LoginResultType result) { Result = result; }
+
+    public LoginResultType Result      { get; }
+    public string          Description => Result.ToString();
+}
+```
+
+## Profile-management contributor model
+
+### Options
+
+```csharp modules/account/src/Volo.Abp.Account.Web/ProfileManagement/ProfileManagementPageOptions.cs
+public class ProfileManagementPageOptions
+{
+    public List<IProfileManagementPageContributor> Contributors { get; }
+
+    public ProfileManagementPageOptions()
+    {
+        Contributors = new List<IProfileManagementPageContributor>();
+    }
+}
+```
+
+### Contributor contract
+
+```csharp modules/account/src/Volo.Abp.Account.Web/ProfileManagement/IProfileManagementPageContributor.cs
+public interface IProfileManagementPageContributor
+{
+    Task ConfigureAsync(ProfileManagementPageCreationContext context);
+}
+```
+
+### Creation context
+
+```csharp modules/account/src/Volo.Abp.Account.Web/ProfileManagement/ProfileManagementPageCreationContext.cs
+public class ProfileManagementPageCreationContext
+{
+    public IServiceProvider              ServiceProvider { get; }
+    public List<ProfileManagementPageGroup> Groups       { get; }
+
+    public ProfileManagementPageCreationContext(IServiceProvider serviceProvider)
+    {
+        ServiceProvider = serviceProvider;
+        Groups          = new List<ProfileManagementPageGroup>();
+    }
+}
+```
+
+### Group definition
+
+```csharp modules/account/src/Volo.Abp.Account.Web/ProfileManagement/ProfileManagementPageGroup.cs
+public class ProfileManagementPageGroup
+{
+    public string Id            { get; set; }   // non-null, non-empty
+    public string DisplayName   { get; set; }   // non-null, non-empty
+    public Type   ComponentType { get; set; }   // non-null
+    public object Parameter     { get; set; }
+
+    public ProfileManagementPageGroup(string id, string displayName, Type componentType, object parameter = null) { … }
+}
+```
+
+### Built-in contributor
+
+```csharp modules/account/src/Volo.Abp.Account.Web/ProfileManagement/AccountProfileManagementPageContributor.cs
+public class AccountProfileManagementPageContributor : IProfileManagementPageContributor
+{
+    public async Task ConfigureAsync(ProfileManagementPageCreationContext context)
+    {
+        var l = context.ServiceProvider.GetRequiredService<IStringLocalizer<AccountResource>>();
+
+        if (await IsPasswordChangeEnabled(context))
+        {
+            context.Groups.Add(new ProfileManagementPageGroup(
+                "Volo.Abp.Account.Password",
+                l["ProfileTab:Password"],
+                typeof(AccountProfilePasswordManagementGroupViewComponent)));
+        }
+
+        context.Groups.Add(new ProfileManagementPageGroup(
+            "Volo.Abp.Account.PersonalInfo",
+            l["ProfileTab:PersonalInfo"],
+            typeof(AccountProfilePersonalInfoManagementGroupViewComponent)));
+    }
+
+    protected virtual async Task<bool> IsPasswordChangeEnabled(ProfileManagementPageCreationContext context)
+    {
+        var userManager = context.ServiceProvider.GetRequiredService<IdentityUserManager>();
+        var currentUser = context.ServiceProvider.GetRequiredService<ICurrentUser>();
+        var user        = await userManager.GetByIdAsync(currentUser.GetId());
+        return !user.IsExternal;
+    }
+}
+```
+
+External (federated) users do not see the *Password* tab.
+
+### View components
+
+`AccountProfilePasswordManagementGroupViewComponent` renders the *Password* tab and
+defines an inline `ChangePasswordInfoModel`:
+
+```csharp modules/account/src/Volo.Abp.Account.Web/Pages/Account/Components/ProfileManagementGroup/Password/AccountProfilePasswordManagementGroupViewComponent.cs
+public class AccountProfilePasswordManagementGroupViewComponent : AbpViewComponent
+{
+    public class ChangePasswordInfoModel
+    {
+        [Required] [DataType(DataType.Password)] [DisableAuditing]
+        [Display(Name = "DisplayName:CurrentPassword")]
+        public string CurrentPassword    { get; set; }
+
+        [Required] [DataType(DataType.Password)] [DisableAuditing]
+        [Display(Name = "DisplayName:NewPassword")]
+        public string NewPassword        { get; set; }
+
+        [Required] [DataType(DataType.Password)] [DisableAuditing]
+        [Display(Name = "DisplayName:NewPasswordConfirm")]
+        public string NewPasswordConfirm { get; set; }
+
+        public bool   HideOldPasswordInput { get; set; }
+    }
+}
+```
+
+`AccountProfilePersonalInfoManagementGroupViewComponent` renders the *Personal info* tab
+and defines a `PersonalInfoModel` that inherits `ExtensibleObject` so custom user fields
+appear too:
+
+```csharp modules/account/src/Volo.Abp.Account.Web/Pages/Account/Components/ProfileManagementGroup/PersonalInfo/AccountProfilePersonalInfoManagementGroupViewComponent.cs
+public class PersonalInfoModel : ExtensibleObject, IHasConcurrencyStamp
+{
+    [Required] [Display(Name = "DisplayName:UserName")]    public string UserName        { get; set; }
+    [Required] [Display(Name = "DisplayName:Email")]       public string Email           { get; set; }
+              [Display(Name = "DisplayName:Name")]         public string Name            { get; set; }
+              [Display(Name = "DisplayName:Surname")]      public string Surname         { get; set; }
+              [Display(Name = "DisplayName:PhoneNumber")]  public string PhoneNumber     { get; set; }
+    [HiddenInput]                                          public string ConcurrencyStamp{ get; set; }
+}
+```
+
+Mapping between `ProfileDto` and `PersonalInfoModel` is handled by the Mapperly mapper:
+
+```csharp modules/account/src/Volo.Abp.Account.Web/AbpAccountWebMappers.cs
+[Mapper(RequiredMappingStrategy = RequiredMappingStrategy.Target)]
+[MapExtraProperties]
+public partial class ProfileDtoToPersonalInfoModelMapper :
+    MapperBase<ProfileDto, AccountProfilePersonalInfoManagementGroupViewComponent.PersonalInfoModel>
+{
+    public override partial AccountProfilePersonalInfoManagementGroupViewComponent.PersonalInfoModel Map(ProfileDto source);
+    public override partial void Map(ProfileDto source,
+        AccountProfilePersonalInfoManagementGroupViewComponent.PersonalInfoModel destination);
+}
+```
+
+`[MapExtraProperties]` is what makes `ConfigureIdentity(...)` extra properties show up on
+the Personal-info tab.
+
+## Object-extension surfacing
+
+```csharp modules/account/src/Volo.Abp.Account.Web/AbpAccountWebModule.cs
+public override void PostConfigureServices(ServiceConfigurationContext context)
+{
+    OneTimeRunner.Run(() =>
+    {
+        ModuleExtensionConfigurationHelper
+            .ApplyEntityConfigurationToUi(
+                IdentityModuleExtensionConsts.ModuleName,
+                IdentityModuleExtensionConsts.EntityNames.User,
+                editFormTypes: new[] { typeof(AccountProfilePersonalInfoManagementGroupViewComponent.PersonalInfoModel) }
+            );
+    });
+}
+```
+
+Any property added via `ObjectExtensionManager.Instance.Modules().ConfigureIdentity(...)`
+shows up in the *Personal info* tab without any razor work.
+
+## Adding a custom profile tab
+
+```csharp
+public class MyApiKeysContributor : IProfileManagementPageContributor
+{
+    public Task ConfigureAsync(ProfileManagementPageCreationContext context)
+    {
+        var l = context.ServiceProvider.GetRequiredService<IStringLocalizer<MyAppResource>>();
+        context.Groups.Add(new ProfileManagementPageGroup(
+            "MyApp.ApiKeys",
+            l["ProfileTab:ApiKeys"],
+            typeof(MyApiKeysViewComponent)));
+        return Task.CompletedTask;
+    }
+}
+
+// In your module:
+Configure<ProfileManagementPageOptions>(o => o.Contributors.Add(new MyApiKeysContributor()));
+```
+
+## Bundles
+
+The module ships three JavaScript bundles for `ManageModel`:
+
+| File | Role |
+| --- | --- |
+| `/client-proxies/account-proxy.js` | Hand-crafted JS proxy for the Account REST API. |
+| `/Pages/Account/Components/ProfileManagementGroup/Password/Default.js` | Validates the *Change password* form. |
+| `/Pages/Account/Components/ProfileManagementGroup/PersonalInfo/Default.js` | Validates the *Personal info* form. |
+
+## Takeaways
+
+<Card title="A complete end-user UI built on a tiny contributor model" icon="window">
+`Volo.Abp.Account.Web` ships ten Razor Pages, one MVC controller, three Razor view
+components, and a four-type contributor model that lets host applications add custom
+profile tabs without touching the framework. Every form reads from / writes through
+`IProfileAppService` so the same logic stays consistent with the REST API.
+</Card>

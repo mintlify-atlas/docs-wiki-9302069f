@@ -1,0 +1,313 @@
+---
+title: "Volo.Abp.SettingManagement.Application"
+sidebarTitle: "Application"
+description: "EmailSettingsAppService and TimeZoneSettingsAppService — the two opinionated setting editors ABP ships out of the box for hosts and tenants."
+---
+
+## What this package provides
+
+`Volo.Abp.SettingManagement.Application` is intentionally small. Unlike the Permission Management
+module which exposes a *generic* permission editor, the Setting Management module ships **two
+purpose-built app services** for the settings every ABP host needs an editor for:
+
+- `EmailSettingsAppService` — SMTP host / port / credentials, default sender, send-a-test-email
+- `TimeZoneSettingsAppService` — host or tenant time zone selection
+
+Custom setting editors (display name, tenant features, branding…) are application-specific and
+live in the host module. The Setting Management module just provides the persistence + read/write
+plumbing — see the [Domain page](/modules/settings/setting-management-domain) for `ISettingManager`.
+
+The contracts package additionally defines:
+
+- The `SettingManagementPermissions` constants (`Emailing`, `EmailingTest`, `TimeZone`)
+- `SettingManagementPermissionDefinitionProvider` that registers them
+- The `AllowChangingEmailSettings` feature checker
+- `SettingManagementRemoteServiceConsts` (`RemoteServiceName = "AbpSettingManagement"`,
+  `ModuleName  = "abpSettingManagement"`)
+
+## Module classes
+
+```csharp Volo/Abp/SettingManagement/AbpSettingManagementApplicationModule.cs
+[DependsOn(
+    typeof(AbpDddApplicationModule),
+    typeof(AbpSettingManagementDomainModule),
+    typeof(AbpSettingManagementApplicationContractsModule),
+    typeof(AbpEmailingModule),
+    typeof(AbpTimingModule),
+    typeof(AbpUsersAbstractionModule)
+)]
+public class AbpSettingManagementApplicationModule : AbpModule
+{
+}
+```
+
+The dependencies are the units of business logic the app services touch: `AbpEmailing` for the
+`IEmailSender` test send, `AbpTiming` for the IANA timezone list, and `AbpUsersAbstraction` for the
+`UserDeletedEventHandler` that wipes a user's settings when their identity row is removed.
+
+The contracts module is a pure contract package with no runtime — safe to depend on from HTTP API
+client and Blazor WebAssembly projects.
+
+## Permissions
+
+```csharp Volo/Abp/SettingManagement/SettingManagementPermissions.cs
+public class SettingManagementPermissions
+{
+    public const string GroupName = "SettingManagement";
+
+    public const string Emailing      = GroupName + ".Emailing";
+    public const string EmailingTest  = Emailing  + ".Test";
+    public const string TimeZone      = GroupName + ".TimeZone";
+}
+```
+
+Both app services are decorated with `[Authorize(SettingManagementPermissions.X)]`, so editors are
+gated by the standard ABP permission system.
+
+## `IEmailSettingsAppService`
+
+```csharp Volo/Abp/SettingManagement/IEmailSettingsAppService.cs
+public interface IEmailSettingsAppService : IApplicationService
+{
+    Task<EmailSettingsDto> GetAsync();
+    Task UpdateAsync(UpdateEmailSettingsDto input);
+    Task SendTestEmailAsync(SendTestEmailInput input);
+}
+```
+
+### DTOs
+
+| DTO | Shape |
+| --- | --- |
+| `EmailSettingsDto` | SMTP host, port, username, password, domain, SSL, default-credentials, default-from-address, default-from-display-name |
+| `UpdateEmailSettingsDto` | Same fields plus `[Required]` on the from-address/from-display-name and `[DisableAuditing]` on the password |
+| `SendTestEmailInput` | `SenderEmailAddress`, `TargetEmailAddress`, `Subject`, `Body` |
+
+```csharp Volo/Abp/SettingManagement/UpdateEmailSettingsDto.cs
+public class UpdateEmailSettingsDto
+{
+    [MaxLength(256)] public string SmtpHost { get; set; }
+    [Range(1, 65535)] public int SmtpPort { get; set; }
+    [MaxLength(1024)] public string SmtpUserName { get; set; }
+
+    [MaxLength(1024)]
+    [DataType(DataType.Password)]
+    [DisableAuditing]
+    public string SmtpPassword { get; set; }
+
+    [MaxLength(1024)] public string SmtpDomain { get; set; }
+    public bool SmtpEnableSsl { get; set; }
+    public bool SmtpUseDefaultCredentials { get; set; }
+
+    [MaxLength(1024), Required] public string DefaultFromAddress { get; set; }
+    [MaxLength(1024), Required] public string DefaultFromDisplayName { get; set; }
+}
+```
+
+`[DisableAuditing]` on `SmtpPassword` is important — without it, ABP's audit log would record a
+clear-text password whenever an admin updates email settings.
+
+### Implementation
+
+```csharp Volo/Abp/SettingManagement/EmailSettingsAppService.cs
+[Authorize(SettingManagementPermissions.Emailing)]
+public class EmailSettingsAppService : SettingManagementAppServiceBase, IEmailSettingsAppService
+{
+    protected ISettingManager SettingManager { get; }
+    protected IEmailSender EmailSender { get; }
+
+    public virtual async Task<EmailSettingsDto> GetAsync()
+    {
+        await CheckFeatureAsync();
+
+        var settingsDto = new EmailSettingsDto
+        {
+            SmtpHost = await SettingProvider.GetOrNullAsync(EmailSettingNames.Smtp.Host),
+            SmtpPort = Convert.ToInt32(await SettingProvider.GetOrNullAsync(EmailSettingNames.Smtp.Port)),
+            // …
+        };
+
+        if (CurrentTenant.IsAvailable)
+        {
+            settingsDto.SmtpHost = await SettingManager.GetOrNullForTenantAsync(
+                EmailSettingNames.Smtp.Host, CurrentTenant.GetId(), false);
+            settingsDto.SmtpUserName = await SettingManager.GetOrNullForTenantAsync(
+                EmailSettingNames.Smtp.UserName, CurrentTenant.GetId(), false);
+            settingsDto.SmtpDomain = await SettingManager.GetOrNullForTenantAsync(
+                EmailSettingNames.Smtp.Domain, CurrentTenant.GetId(), false);
+        }
+
+        return settingsDto;
+    }
+
+    public virtual async Task UpdateAsync(UpdateEmailSettingsDto input)
+    {
+        await CheckFeatureAsync();
+
+        await SettingManager.SetForTenantOrGlobalAsync(
+            CurrentTenant.Id, EmailSettingNames.Smtp.Host, input.SmtpHost);
+        await SettingManager.SetForTenantOrGlobalAsync(
+            CurrentTenant.Id, EmailSettingNames.Smtp.Port, input.SmtpPort.ToString());
+        await SettingManager.SetForTenantOrGlobalAsync(
+            CurrentTenant.Id, EmailSettingNames.Smtp.UserName, input.SmtpUserName);
+        if (!input.SmtpPassword.IsNullOrWhiteSpace())
+        {
+            await SettingManager.SetForTenantOrGlobalAsync(
+                CurrentTenant.Id, EmailSettingNames.Smtp.Password, input.SmtpPassword);
+        }
+        // …rest of the fields
+    }
+
+    [Authorize(SettingManagementPermissions.EmailingTest)]
+    public virtual async Task SendTestEmailAsync(SendTestEmailInput input)
+    {
+        await CheckFeatureAsync();
+
+        try
+        {
+            await EmailSender.SendAsync(
+                input.SenderEmailAddress, input.TargetEmailAddress, input.Subject, input.Body);
+        }
+        catch (Exception e)
+        {
+            Logger.LogError("Error sending test email: " + e);
+            throw new UserFriendlyException(L["MailSendingFailed"]);
+        }
+    }
+
+    protected virtual async Task CheckFeatureAsync()
+    {
+        await FeatureChecker.CheckEnabledAsync(SettingManagementFeatures.Enable);
+        if (CurrentTenant.IsAvailable)
+        {
+            await FeatureChecker.CheckEnabledAsync(SettingManagementFeatures.AllowChangingEmailSettings);
+        }
+    }
+}
+```
+
+Three behaviours worth noting:
+
+1. **Read uses the framework `ISettingProvider`**, write uses `ISettingManager`. The provider walks
+   the full fallback chain (default → configuration → global → tenant → user), so the editor
+   always shows the effective value, even if the tenant hasn't overridden anything.
+2. **`SetForTenantOrGlobalAsync`** automatically picks global when `CurrentTenant.Id == null` and
+   per-tenant otherwise. The host editor writes to the global scope; the tenant editor writes to
+   the tenant scope.
+3. **The empty password is preserved** — `if (!input.SmtpPassword.IsNullOrWhiteSpace())` means an
+   editor can save the form without retyping the password. This pairs with the SmtpPassword on the
+   `GetAsync` DTO being intentionally omitted.
+
+### Feature gating
+
+`CheckFeatureAsync` checks two feature flags:
+
+- `SettingManagementFeatures.Enable` — the whole module is on for the current tenant
+- `SettingManagementFeatures.AllowChangingEmailSettings` — tenants are *allowed* to override SMTP
+  settings (some SaaS hosts want to centralise outbound mail and disable this for tenants)
+
+`AllowChangingEmailSettingsFeatureSimpleStateChecker` exposes the same check declaratively for
+attribute-based gating.
+
+## `ITimeZoneSettingsAppService`
+
+```csharp Volo/Abp/SettingManagement/ITimeZoneSettingsAppService.cs
+public interface ITimeZoneSettingsAppService : IApplicationService
+{
+    Task<string> GetAsync();
+    Task<List<NameValue>> GetTimezonesAsync();
+    Task UpdateAsync(string timezone);
+}
+```
+
+The implementation does the smallest sensible thing: read or write `TimingSettingNames.TimeZone`,
+expose the list of IANA timezones, and treat `"Unspecified"` as a delete:
+
+```csharp Volo/Abp/SettingManagement/TimeZoneSettingsAppService.cs
+[Authorize(SettingManagementPermissions.TimeZone)]
+public class TimeZoneSettingsAppService : SettingManagementAppServiceBase, ITimeZoneSettingsAppService
+{
+    protected ISettingManager SettingManager { get; }
+    protected ITimezoneProvider TimezoneProvider { get; }
+    private const string UnspecifiedTimeZone = "Unspecified";
+
+    public virtual async Task<string> GetAsync()
+    {
+        var timezone = CurrentTenant.GetMultiTenancySide() == MultiTenancySides.Host
+            ? await SettingManager.GetOrNullGlobalAsync(TimingSettingNames.TimeZone)
+            : await SettingManager.GetOrNullForCurrentTenantAsync(TimingSettingNames.TimeZone);
+
+        if (timezone.IsNullOrWhiteSpace())
+            timezone = UnspecifiedTimeZone;
+
+        return timezone;
+    }
+
+    public virtual Task<List<NameValue>> GetTimezonesAsync()
+    {
+        var timezones = TimeZoneHelper.GetTimezones(TimezoneProvider.GetIanaTimezones());
+        timezones.Insert(0, new NameValue { Name = L["DefaultTimeZone"], Value = UnspecifiedTimeZone });
+        return Task.FromResult(timezones);
+    }
+}
+```
+
+## App-service base
+
+`SettingManagementAppServiceBase` is a thin `ApplicationService` that fixes
+`LocalizationResource = typeof(AbpSettingManagementResource)` and `ObjectMapperContext =
+typeof(AbpSettingManagementApplicationModule)`, so both built-in services inherit consistent
+localization out of the box.
+
+## `UserDeletedEventHandler`
+
+```csharp Volo/Abp/SettingManagement/UserDeletedEventHandler.cs
+```
+
+This handler reacts to `EntityDeletedEto<UserEto>` and calls `ISettingManager.DeleteAsync(
+UserSettingValueProvider.ProviderName, user.Id.ToString())` to remove every per-user setting belonging
+to the deleted account. It's a small but important piece of GDPR housekeeping that ships out of
+the box.
+
+## Building your own setting editor
+
+The two built-in services are deliberately scoped — most production hosts ship additional editors
+(branding, localization defaults, payment provider keys, …) by directly injecting `ISettingManager`
+into a custom app service:
+
+```csharp
+[Authorize(MyAppPermissions.AppSettings.Default)]
+public class AppSettingsAppService : ApplicationService, IAppSettingsAppService
+{
+    private readonly ISettingManager _settingManager;
+
+    public AppSettingsAppService(ISettingManager settingManager) => _settingManager = settingManager;
+
+    public async Task<AppSettingsDto> GetAsync()
+    {
+        return new AppSettingsDto
+        {
+            PageSize = await SettingProvider.GetOrNullAsync(MySettings.PageSize),
+            SupportEmail = await SettingProvider.GetOrNullAsync(MySettings.SupportEmail)
+        };
+    }
+
+    public async Task UpdateAsync(UpdateAppSettingsDto input)
+    {
+        await _settingManager.SetForTenantOrGlobalAsync(
+            CurrentTenant.Id, MySettings.PageSize, input.PageSize);
+        await _settingManager.SetForTenantOrGlobalAsync(
+            CurrentTenant.Id, MySettings.SupportEmail, input.SupportEmail);
+    }
+}
+```
+
+The convention to remember: **read with `ISettingProvider`** (so you walk the fallback chain)
+**and write with `ISettingManager`** (so the change persists at the right scope).
+
+## Where to go next
+
+- HTTP transport: [`Volo.Abp.SettingManagement.HttpApi`](/modules/settings/setting-management-http-api)
+- Persistence: [`EntityFrameworkCore`](/modules/settings/setting-management-ef-core) ·
+  [`MongoDB`](/modules/settings/setting-management-mongodb)
+- Domain internals: [`Volo.Abp.SettingManagement.Domain`](/modules/settings/setting-management-domain)

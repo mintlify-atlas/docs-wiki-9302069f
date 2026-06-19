@@ -1,0 +1,186 @@
+---
+title: "Feature management HTTP endpoints"
+sidebarTitle: "Feature management endpoints"
+description: "Reference for Volo.Abp.FeatureManagement.HttpApi — the single FeaturesController that lets administrators read, set and reset feature values for tenants and editions."
+icon: "toggle-on"
+keywords:
+  - "FeaturesController"
+  - "/api/feature-management/features"
+  - "IFeatureAppService"
+  - "GetFeatureListResultDto"
+  - "UpdateFeaturesDto"
+  - "FeatureValue"
+  - "EditionFeatureProvider"
+  - "TenantFeatureProvider"
+---
+
+`Volo.Abp.FeatureManagement.HttpApi` is the smallest CRUD surface in ABP: a single controller, three actions, one DTO pair. Even so it powers every tenant/edition feature-toggle UI in the framework, the [Tenant management dashboard](./tenant-management-endpoints.mdx), and per-edition gating in Pro modules.
+
+Source: [`modules/feature-management/src/Volo.Abp.FeatureManagement.HttpApi/Volo/Abp/FeatureManagement/FeaturesController.cs`](https://github.com/abpframework/abp/blob/dev/modules/feature-management/src/Volo.Abp.FeatureManagement.HttpApi/Volo/Abp/FeatureManagement/FeaturesController.cs).
+
+```csharp
+[RemoteService(Name = FeatureManagementRemoteServiceConsts.RemoteServiceName)]
+[Area(FeatureManagementRemoteServiceConsts.ModuleName)]
+[Route("api/feature-management/features")]
+public class FeaturesController : AbpControllerBase, IFeatureAppService
+```
+
+| Constant | Value |
+| --- | --- |
+| `RemoteServiceName` | `"AbpFeatureManagement"` |
+| `ModuleName` | `"feature-management"` |
+
+## Endpoints
+
+| Verb | Path | Method | Returns | Permission |
+| --- | --- | --- | --- | --- |
+| `GET` | `/api/feature-management/features?providerName=&providerKey=` | `GetAsync(string providerName, string providerKey)` | `GetFeatureListResultDto` | `AbpTenantManagement.Tenants.ManageFeatures` (for `providerName=T`) |
+| `PUT` | `/api/feature-management/features?providerName=&providerKey=` | `UpdateAsync(string providerName, string providerKey, UpdateFeaturesDto input)` | `204` | same |
+| `DELETE` | `/api/feature-management/features?providerName=&providerKey=` | `DeleteAsync(string providerName, string providerKey)` | `204` | same |
+
+### Provider keys
+
+| `providerName` | `providerKey` | What it scopes |
+| --- | --- | --- |
+| `T` | `Tenant.Id` (GUID string) | Per-tenant value (overrides edition + default). |
+| `E` | Edition id (GUID string) | Per-edition value (Pro `Editions` module). |
+| `C` | (ignored) | Reads configuration / appsettings.json fallback. |
+
+`null` providerName + null providerKey reads the default value (= `FeatureDefinitionRecord.DefaultValue`).
+
+## DTOs
+
+### `GetFeatureListResultDto`
+
+```csharp
+public class GetFeatureListResultDto
+{
+    public List<FeatureGroupDto> Groups { get; set; }
+}
+
+public class FeatureGroupDto
+{
+    public string Name { get; set; }
+    public string DisplayName { get; set; }
+    public List<FeatureDto> Features { get; set; }
+}
+
+public class FeatureDto
+{
+    public string Name { get; set; }
+    public string DisplayName { get; set; }
+    public string Value { get; set; }
+    public string Provider { get; set; }      // grant origin ("Tenant", "Edition", "Default")
+    public string Description { get; set; }
+    public string ValueType { get; set; }     // JSON of IValueType
+    public string Depth { get; set; }         // for hierarchical features
+    public string ParentName { get; set; }
+}
+```
+
+`ValueType` carries the serialised `IValueType` from `Volo.Abp.Validation.StringValues` — e.g. `ToggleStringValueType` with no validator, or `FreeTextStringValueType` with a regex or numeric validator. The admin UI uses it to pick the right input control.
+
+### `UpdateFeaturesDto`
+
+```csharp
+public class UpdateFeaturesDto
+{
+    public List<UpdateFeatureDto> Features { get; set; }
+}
+
+public class UpdateFeatureDto
+{
+    public string Name { get; set; }
+    public string Value { get; set; }       // null => use parent / default
+}
+```
+
+Sending `Value = null` removes the per-scope override; sending an empty string sets the value to `""`. To clear *every* override for a scope in one go, use `DELETE` instead of repeated `PUT` calls.
+
+## How values are resolved
+
+`IFeatureChecker.GetOrNullAsync(name)` walks an ordered chain of `IFeatureValueProvider`s — defaults are User → Tenant → Edition → Configuration → Default:
+
+```mermaid
+flowchart LR
+    Code["Code: FeatureChecker.GetOrNullAsync('PdfExport')"]
+    Code --> U[UserFeatureValueProvider]
+    U -->|null| T[TenantFeatureValueProvider]
+    T -->|null| E[EditionFeatureValueProvider]
+    E -->|null| C[ConfigurationFeatureValueProvider]
+    C -->|null| D[DefaultValueFeatureValueProvider]
+    D --> Result["Value string"]
+```
+
+The chain is configured through [`FeatureManagementOptions`](https://github.com/abpframework/abp/blob/dev/modules/feature-management/src/Volo.Abp.FeatureManagement.Domain/Volo/Abp/FeatureManagement/FeatureManagementOptions.cs); module providers (`EditionFeatureManagementProvider`, `TenantFeatureManagementProvider`) ultimately call `IFeatureManagementStore.GetOrNullAsync(name, providerName, providerKey)` which reads a `FeatureValue` row.
+
+## Side-effects
+
+| Action | Cache invalidation |
+| --- | --- |
+| `PUT` / `DELETE` | `FeatureValueCacheItemInvalidator` raises `EntityChangedEvent<FeatureValue>` → all cluster nodes flush their `IDistributedCache<FeatureValueCacheItem>`. |
+| `PUT` of a *parent* toggle to `"false"` | `FeatureManager` does not cascade — child features keep their stored values, but `IFeatureChecker.IsEnabledAsync` checks the parent at every call so the child becomes effectively disabled. |
+
+## Permissions
+
+```csharp
+public static class FeatureManagementPermissions
+{
+    public const string GroupName = "FeatureManagement";
+    public const string ManageHostFeatures = GroupName + ".ManageHostFeatures";
+}
+```
+
+In addition, *every consumer* of the endpoint must hold the permission required by its own module:
+
+| Provider | Required permission |
+| --- | --- |
+| `T` (tenant) | `AbpTenantManagement.Tenants.ManageFeatures` |
+| `E` (edition, Pro) | `AbpSaas.Editions.ManageFeatures` |
+| `H` (host, Pro) | `FeatureManagement.ManageHostFeatures` |
+
+The `FeatureAppService` checks the per-provider policy via [`AllowedProviders`](https://github.com/abpframework/abp/blob/dev/modules/feature-management/src/Volo.Abp.FeatureManagement.Domain/Volo/Abp/FeatureManagement/FeatureDefinitionRecord.cs) before returning data.
+
+## Feature definitions
+
+Features are declared in code:
+
+```csharp
+public class MyFeatureDefinitionProvider : FeatureDefinitionProvider
+{
+    public override void Define(IFeatureDefinitionContext context)
+    {
+        var group = context.AddGroup("MyApp", L("MyApp"));
+
+        group.AddFeature(
+            "MyApp.PdfExport",
+            defaultValue: "false",
+            displayName: L("PdfExport"),
+            valueType: new ToggleStringValueType());
+    }
+}
+```
+
+[`StaticFeatureSaver`](https://github.com/abpframework/abp/blob/dev/modules/feature-management/src/Volo.Abp.FeatureManagement.Domain/Volo/Abp/FeatureManagement/StaticFeatureSaver.cs) mirrors the in-code definitions into `FeatureDefinitionRecord` / `FeatureGroupDefinitionRecord` rows on startup so they appear in the UI without a database migration.
+
+## Client-side consumption
+
+For features marked `IsVisibleToClients = true`, the current values are bundled into the [`/abp/application-configuration`](./abp-application-configuration-endpoint.mdx) response under `Features.Values[name]`. The Angular `ConfigStateService.getFeature(name)` and Blazor `IFeatureChecker.IsEnabledAsync(name)` read from there without hitting the database again.
+
+## Error responses
+
+| Status | Code | Cause |
+| --- | --- | --- |
+| `400` | `Volo.Abp.FeatureManagement:UnknownFeature` | `Name` not registered. |
+| `400` | `Volo.Abp.FeatureManagement:InvalidValue` | Fails the registered `IValueType` validator. |
+| `400` | `Volo.Abp.FeatureManagement:ProviderNotAllowed` | The feature's `AllowedProviders` list excludes the supplied `providerName`. |
+| `403` | `Volo.Abp.Authorization:010001` | Missing permission. |
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Permission/Setting/Feature entities" icon="sliders" href="../models/permission-setting-feature-entities" />
+  <Card title="Permission management endpoints" icon="lock" href="./permission-management-endpoints" />
+  <Card title="Tenant management endpoints" icon="building" href="./tenant-management-endpoints" />
+  <Card title="ABP application configuration" icon="cog" href="./abp-application-configuration-endpoint" />
+</CardGroup>

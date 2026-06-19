@@ -1,0 +1,437 @@
+---
+title: "Volo.Abp.TenantManagement.Domain"
+sidebarTitle: "Tenant Domain"
+description: "Tenant aggregate, TenantManager domain service, ITenantRepository, TenantConnectionString and the caching TenantStore that drive ABP's host-side multi-tenant CRUD."
+keywords: ["ABP tenant management", "TenantManager", "ITenantRepository", "Tenant aggregate", "TenantConnectionString", "TenantStore", "ABP multi-tenancy domain"]
+---
+
+## What this package provides
+
+`Volo.Abp.TenantManagement.Domain` is the **host-side** domain layer for the ABP Tenant
+Management module. It turns the generic [multi-tenancy primitives](/framework/multitenancy)
+(`ICurrentTenant`, `ITenantStore`, `TenantConfiguration`) into a fully-fledged CRUD aggregate
+backed by a persistent `Tenant` table:
+
+- A `Tenant` aggregate root with a name, a normalized name, an `EntityVersion` for distributed
+  event ordering, and a child collection of `TenantConnectionString` value entities.
+- A `TenantManager` domain service that creates and renames tenants while running validation
+  rules and publishing local invalidation events.
+- An `ITenantRepository` contract that the EF Core and MongoDB providers implement, with
+  helpers for filtering, paging and `FindByNameAsync`.
+- An `AbpTenantValidator` (`ITenantValidator`) that enforces uniqueness of normalized names.
+- A `TenantStore` implementation of the framework-level `ITenantStore` that wraps the
+  repository with a `TenantConfigurationCacheItem` distributed cache.
+- A `TenantConfigurationCacheItemInvalidator` plus distributed-event mappings that keep the
+  cache and any downstream services in sync when tenants change.
+
+The bootstrap module wires the cache, object mapping and ETO registration:
+
+```csharp Volo/Abp/TenantManagement/AbpTenantManagementDomainModule.cs
+[DependsOn(typeof(AbpMultiTenancyModule))]
+[DependsOn(typeof(AbpTenantManagementDomainSharedModule))]
+[DependsOn(typeof(AbpDataModule))]
+[DependsOn(typeof(AbpDddDomainModule))]
+[DependsOn(typeof(AbpMapperlyModule))]
+[DependsOn(typeof(AbpCachingModule))]
+public class AbpTenantManagementDomainModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMapperlyObjectMapper<AbpTenantManagementDomainModule>();
+
+        Configure<AbpDistributedEntityEventOptions>(options =>
+        {
+            options.EtoMappings.Add<Tenant, TenantEto>(typeof(AbpTenantManagementDomainModule));
+        });
+    }
+}
+```
+
+The `TenantEto` is the serialized shape that ships across the bus when a tenant is created,
+updated or deleted — downstream modules (Identity, FeatureManagement, SettingManagement, …)
+listen to it so they can react to host-side tenant changes without taking a hard dependency on
+this module.
+
+<Tip>
+Read [Volo.Abp.MultiTenancy](/framework/multitenancy) first if you only need the *framework*
+side (the `ICurrentTenant`/`ITenantStore` contracts). This module is the **CRUD implementation**
+of those contracts — install it only when your host application needs to manage tenants at
+runtime.
+</Tip>
+
+## The `Tenant` aggregate
+
+`Tenant` is a full-audited aggregate keyed by `Guid`. It implements `IHasEntityVersion` so the
+event bus can order out-of-order `TenantEto` messages, and it owns its connection strings as a
+child collection.
+
+```csharp Volo/Abp/TenantManagement/Tenant.cs
+public class Tenant : FullAuditedAggregateRoot<Guid>, IHasEntityVersion
+{
+    public virtual string Name { get; protected set; }
+
+    public virtual string NormalizedName { get; protected set; }
+
+    public virtual int EntityVersion { get; protected set; }
+
+    public virtual List<TenantConnectionString> ConnectionStrings { get; protected set; }
+
+    protected internal Tenant(Guid id, [NotNull] string name, [CanBeNull] string normalizedName)
+        : base(id)
+    {
+        SetName(name);
+        SetNormalizedName(normalizedName);
+
+        ConnectionStrings = new List<TenantConnectionString>();
+    }
+}
+```
+
+Notice the constructor is `protected internal`: callers create tenants through `TenantManager`,
+never with `new Tenant(...)`. That keeps the validation/normalization rules in one place.
+
+### Connection-string helpers
+
+Connection strings are managed exclusively through the aggregate. The helpers below are how the
+application service and the `TenantConnectionStringsModal` add, replace or remove entries
+without ever touching the EF context:
+
+```csharp Volo/Abp/TenantManagement/Tenant.cs
+[CanBeNull]
+public virtual string FindDefaultConnectionString()
+{
+    return FindConnectionString(Data.ConnectionStrings.DefaultConnectionStringName);
+}
+
+[CanBeNull]
+public virtual string FindConnectionString(string name)
+{
+    return ConnectionStrings.FirstOrDefault(c => c.Name == name)?.Value;
+}
+
+public virtual void SetDefaultConnectionString(string connectionString)
+{
+    SetConnectionString(Data.ConnectionStrings.DefaultConnectionStringName, connectionString);
+}
+
+public virtual void SetConnectionString(string name, string connectionString)
+{
+    var tenantConnectionString = ConnectionStrings.FirstOrDefault(x => x.Name == name);
+
+    if (tenantConnectionString != null)
+    {
+        tenantConnectionString.SetValue(connectionString);
+    }
+    else
+    {
+        ConnectionStrings.Add(new TenantConnectionString(Id, name, connectionString));
+    }
+}
+
+public virtual void RemoveConnectionString(string name)
+{
+    var tenantConnectionString = ConnectionStrings.FirstOrDefault(x => x.Name == name);
+
+    if (tenantConnectionString != null)
+    {
+        ConnectionStrings.Remove(tenantConnectionString);
+    }
+}
+```
+
+`SetName` and `SetNormalizedName` are also `protected internal` and run length checks against
+`TenantConsts.MaxNameLength` (default **64**) using `Check.NotNullOrWhiteSpace`.
+
+### `TenantConnectionString`
+
+`TenantConnectionString` is a value-entity owned by `Tenant`. It uses a composite primary key
+of `(TenantId, Name)` so a single tenant can hold multiple named connection strings (for
+example a default plus a separate `AbpAuditLogging` connection):
+
+```csharp Volo/Abp/TenantManagement/TenantConnectionString.cs
+public class TenantConnectionString : Entity
+{
+    public virtual Guid TenantId { get; protected set; }
+
+    public virtual string Name { get; protected set; }
+
+    public virtual string Value { get; protected set; }
+
+    public TenantConnectionString(Guid tenantId, [NotNull] string name, [NotNull] string value)
+    {
+        TenantId = tenantId;
+        Name = Check.NotNullOrWhiteSpace(name, nameof(name), TenantConnectionStringConsts.MaxNameLength);
+        SetValue(value);
+    }
+
+    public virtual void SetValue([NotNull] string value)
+    {
+        Value = Check.NotNullOrWhiteSpace(value, nameof(value), TenantConnectionStringConsts.MaxValueLength);
+    }
+
+    public override object[] GetKeys()
+    {
+        return new object[] { TenantId, Name };
+    }
+}
+```
+
+The framework reads the **default** connection string via the well-known
+`Data.ConnectionStrings.DefaultConnectionStringName` constant, while modules can call
+`FindConnectionString("AbpAuditLogging")` (or any other name) to discover per-tenant overrides
+declared with `[ConnectionStringName]` on their `DbContext`.
+
+### Length limits
+
+| Constant | Default | Used by |
+| --- | --- | --- |
+| `TenantConsts.MaxNameLength` | 64 | `Tenant.Name`, `Tenant.NormalizedName` |
+| `TenantConsts.MaxPasswordLength` | 128 | `TenantCreateDto.AdminPassword` validation |
+| `TenantConsts.MaxAdminEmailAddressLength` | 256 | `TenantCreateDto.AdminEmailAddress` |
+| `TenantConnectionStringConsts.MaxNameLength` | 64 | `TenantConnectionString.Name` |
+| `TenantConnectionStringConsts.MaxValueLength` | 1024 | `TenantConnectionString.Value` |
+
+All four are `static`/settable — bump them in your host module's `PreConfigureServices` if you
+need longer values before EF model creation runs.
+
+## `TenantManager` and validation
+
+`TenantManager` is a thin `DomainService` that centralizes creation and renaming. It collaborates
+with three injected services:
+
+```csharp Volo/Abp/TenantManagement/TenantManager.cs
+public class TenantManager : DomainService, ITenantManager
+{
+    protected ITenantValidator TenantValidator { get; }
+    protected ITenantNormalizer TenantNormalizer { get; }
+    protected ILocalEventBus LocalEventBus { get; }
+
+    public virtual async Task<Tenant> CreateAsync(string name)
+    {
+        Check.NotNull(name, nameof(name));
+
+        var tenant = new Tenant(GuidGenerator.Create(), name, TenantNormalizer.NormalizeName(name));
+        await TenantValidator.ValidateAsync(tenant);
+        return tenant;
+    }
+
+    public virtual async Task ChangeNameAsync(Tenant tenant, string name)
+    {
+        Check.NotNull(tenant, nameof(tenant));
+        Check.NotNull(name, nameof(name));
+
+        await LocalEventBus.PublishAsync(new TenantChangedEvent(tenant.Id, tenant.NormalizedName));
+
+        tenant.SetName(name);
+        tenant.SetNormalizedName(TenantNormalizer.NormalizeName(name));
+        await TenantValidator.ValidateAsync(tenant);
+    }
+}
+```
+
+| Member | Purpose |
+| --- | --- |
+| `CreateAsync(name)` | Allocates a `Guid`, normalizes the name, runs `ITenantValidator`, returns the new aggregate (not yet inserted). |
+| `ChangeNameAsync(tenant, name)` | Publishes a `TenantChangedEvent` *before* mutating state so the cache invalidator picks up the **old** normalized name, then renames and revalidates. |
+
+`ITenantNormalizer` is contributed by `Volo.Abp.MultiTenancy` — it is what makes lookups
+case-insensitive. The default implementation upper-invariants the string; you can swap it for
+your own (e.g. to enforce ASCII subset) by registering an `ITransientDependency` of the same
+interface.
+
+### `ITenantValidator` and the default uniqueness check
+
+```csharp Volo/Abp/TenantManagement/AbpTenantValidator.cs
+public class AbpTenantValidator : ITenantValidator, ITransientDependency
+{
+    protected ITenantRepository TenantRepository { get; }
+
+    public virtual async Task ValidateAsync(Tenant tenant)
+    {
+        Check.NotNullOrWhiteSpace(tenant.Name, nameof(tenant.Name));
+        Check.NotNullOrWhiteSpace(tenant.NormalizedName, nameof(tenant.NormalizedName));
+
+        var owner = await TenantRepository.FindByNameAsync(tenant.NormalizedName);
+        if (owner != null && owner.Id != tenant.Id)
+        {
+            throw new BusinessException("Volo.Abp.TenantManagement:DuplicateTenantName")
+                .WithData("Name", tenant.NormalizedName);
+        }
+    }
+}
+```
+
+The lookup deliberately uses `NormalizedName`, so `Acme`, `acme` and `ACME` are treated as the
+same tenant identity. Replace `AbpTenantValidator` with a custom implementation to add rules
+like reserved-name lists or DNS-label checks.
+
+<Note>
+The validator is invoked both on **create** and on **rename** — and on rename, the local event
+fires *before* the entity is mutated so the cache key for the **previous** normalized name is
+the one being invalidated.
+</Note>
+
+## `ITenantRepository`
+
+The repository contract extends `IBasicRepository<Tenant, Guid>` with the two query shapes the
+application service needs (paged search and lookup by normalized name) plus a couple of
+obsolete sync overloads kept for backwards compatibility:
+
+```csharp Volo/Abp/TenantManagement/ITenantRepository.cs
+public interface ITenantRepository : IBasicRepository<Tenant, Guid>
+{
+    Task<Tenant> FindByNameAsync(
+        string normalizedName,
+        bool includeDetails = true,
+        CancellationToken cancellationToken = default);
+
+    Task<List<Tenant>> GetListAsync(
+        string sorting = null,
+        int maxResultCount = int.MaxValue,
+        int skipCount = 0,
+        string filter = null,
+        bool includeDetails = false,
+        CancellationToken cancellationToken = default);
+
+    Task<long> GetCountAsync(
+        string filter = null,
+        CancellationToken cancellationToken = default);
+}
+```
+
+| Method | When it's called |
+| --- | --- |
+| `FindByNameAsync(normalizedName)` | `AbpTenantValidator` (uniqueness), `TenantStore.GetCacheItemAsync` (lookup by host name / domain). |
+| `GetListAsync(sorting, skip, take, filter)` | `TenantAppService.GetListAsync` for the host-side grid. The optional `filter` is a `Contains` match against `Tenant.Name`. |
+| `GetCountAsync(filter)` | Pairs with `GetListAsync` to populate `PagedResultDto<TenantDto>.TotalCount`. |
+
+`includeDetails` controls whether the `ConnectionStrings` collection is eagerly loaded — the
+EF provider implements that flag with an `Include`, the MongoDB provider returns the embedded
+documents either way.
+
+## `TenantStore` — caching `ITenantStore`
+
+The bridge between this module and the framework-level `ITenantStore` (used by every
+`MultiTenancyMiddleware` resolver) is `TenantStore`. It caches `TenantConfigurationCacheItem`
+entries through `IDistributedCache` so that resolving a tenant by name or id does not hit the
+database on every request.
+
+```csharp Volo/Abp/TenantManagement/TenantStore.cs
+public class TenantStore : ITenantStore, ITransientDependency
+{
+    protected ITenantRepository TenantRepository { get; }
+    protected IObjectMapper<AbpTenantManagementDomainModule> ObjectMapper { get; }
+    protected ICurrentTenant CurrentTenant { get; }
+    protected IDistributedCache<TenantConfigurationCacheItem> Cache { get; }
+
+    public virtual async Task<TenantConfiguration> FindAsync(string normalizedName)
+    {
+        return (await GetCacheItemAsync(null, normalizedName)).Value;
+    }
+
+    public virtual async Task<TenantConfiguration> FindAsync(Guid id)
+    {
+        return (await GetCacheItemAsync(id, null)).Value;
+    }
+
+    protected virtual async Task<TenantConfigurationCacheItem> GetCacheItemAsync(Guid? id, string normalizedName)
+    {
+        var cacheKey = CalculateCacheKey(id, normalizedName);
+
+        var cacheItem = await Cache.GetAsync(cacheKey, considerUow: true);
+        if (cacheItem?.Value != null)
+        {
+            return cacheItem;
+        }
+
+        if (id.HasValue)
+        {
+            using (CurrentTenant.Change(null))
+            {
+                var tenant = await TenantRepository.FindAsync(id.Value);
+                return await SetCacheAsync(cacheKey, tenant);
+            }
+        }
+
+        if (!normalizedName.IsNullOrWhiteSpace())
+        {
+            using (CurrentTenant.Change(null))
+            {
+                var tenant = await TenantRepository.FindByNameAsync(normalizedName);
+                return await SetCacheAsync(cacheKey, tenant);
+            }
+        }
+
+        throw new AbpException("Both id and normalizedName can't be invalid.");
+    }
+}
+```
+
+Three subtle behaviours worth knowing about:
+
+1. **`CurrentTenant.Change(null)`** is used around every read so the global query filter does
+   not filter out tenants by the caller's tenant id (tenants are stored on the **host** side).
+2. **`considerUow: true`** makes the cache participate in the current unit of work — the read
+   sees writes that have happened inside the same UoW but have not yet been committed.
+3. The cache key is computed by `TenantConfigurationCacheItem.CalculateCacheKey`, which
+   includes both id and normalized name so lookups by either path share the same cached
+   `TenantConfiguration`.
+
+`TenantConfigurationCacheItemInvalidator` listens for the `EntityChangedEventData<Tenant>` and
+the `TenantChangedEvent` published by `TenantManager` and clears the cache key on rename or
+delete. Together they make the tenant lookup eventually consistent across web farm nodes.
+
+## Aggregate diagram
+
+```mermaid
+classDiagram
+  class Tenant {
+    +Guid Id
+    +string Name
+    +string NormalizedName
+    +int EntityVersion
+    +List~TenantConnectionString~ ConnectionStrings
+    +SetName(name)
+    +SetConnectionString(name, value)
+    +FindDefaultConnectionString()
+  }
+  class TenantConnectionString {
+    +Guid TenantId
+    +string Name
+    +string Value
+    +SetValue(value)
+  }
+  class TenantManager {
+    +CreateAsync(name) Tenant
+    +ChangeNameAsync(tenant, name)
+  }
+  class AbpTenantValidator {
+    +ValidateAsync(tenant)
+  }
+  class TenantStore {
+    +FindAsync(id) TenantConfiguration
+    +FindAsync(normalizedName) TenantConfiguration
+    +GetListAsync() IReadOnlyList~TenantConfiguration~
+  }
+  Tenant "1" *-- "*" TenantConnectionString
+  TenantManager ..> Tenant : creates / renames
+  TenantManager ..> AbpTenantValidator : validates with
+  TenantStore ..> ITenantRepository : reads through
+```
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Application Layer" icon="layer-group" href="/modules/tenant/tenant-management-application">
+    `TenantAppService`, DTOs and the permission definitions consumed by the UI and HTTP API.
+  </Card>
+  <Card title="HTTP API" icon="server" href="/modules/tenant/tenant-management-http-api">
+    `TenantController` and the `api/multi-tenancy/tenants` endpoint surface.
+  </Card>
+  <Card title="EF Core Provider" icon="database" href="/modules/tenant/tenant-management-ef-core">
+    `TenantManagementDbContext`, table mapping and `EfCoreTenantRepository`.
+  </Card>
+  <Card title="Multi-tenancy framework" icon="users-rectangle" href="/framework/multitenancy">
+    The `ICurrentTenant` / `ITenantStore` / resolver pipeline that this module plugs into.
+  </Card>
+</CardGroup>

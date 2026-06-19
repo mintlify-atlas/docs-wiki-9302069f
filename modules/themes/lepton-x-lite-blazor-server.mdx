@@ -1,0 +1,263 @@
+---
+title: "LeptonX Lite Theme Reference for ABP Blazor Server Hosts"
+sidebarTitle: "LeptonX Server"
+description: "Reference for Volo.Abp.AspNetCore.Components.Server.LeptonXLiteTheme — bundles, App.razor wiring and toolbar contributors for Blazor Server hosts."
+---
+
+The **`Volo.Abp.AspNetCore.Components.Server.LeptonXLiteTheme`** package adds the Blazor Server pieces of [LeptonX Lite](./lepton-x-lite-blazor.mdx) — the style/script bundle definitions, the server-side `LoginDisplay`, and the toolbar contributor that wires the user menu into the navbar.
+
+It depends on the **shared web** layer (`AbpAspNetCoreComponentsWebLeptonXLiteThemeModule`) and on `AbpAspNetCoreComponentsServerThemingModule` (the framework's server-side theming infrastructure).
+
+<Info>
+For Blazor WebAssembly hosts use [LeptonX Lite Blazor](./lepton-x-lite-blazor.mdx) instead. Both pages share the `LeptonXLiteTheme` class, layouts and components from `Volo.Abp.AspNetCore.Components.Web.LeptonXLiteTheme`.
+</Info>
+
+## Installation
+
+The theme is pre-installed in the Blazor Server startup template. To convert an existing project from the Basic Theme:
+
+```bash
+dotnet add package Volo.Abp.AspNetCore.Components.Server.LeptonXLiteTheme
+```
+
+Swap the dependency:
+
+```diff
+[DependsOn(
+-    typeof(AbpAspNetCoreComponentsServerBasicThemeModule),
++    typeof(AbpAspNetCoreComponentsServerLeptonXLiteThemeModule)
+)]
+public class MyProjectNameBlazorModule : AbpModule { }
+```
+
+Replace the bundle name in your `AbpBundlingOptions` configuration:
+
+```diff
+options.StyleBundles.Configure(
+-   BlazorBasicThemeBundles.Styles.Global,
++   BlazorLeptonXLiteThemeBundles.Styles.Global,
+    bundle =>
+    {
+        bundle.AddFiles("/blazor-global-styles.css");
+        // Keep this only if you use Blazor CSS isolation
+        bundle.AddFiles("/MyProjectName.Blazor.styles.css");
+    });
+```
+
+Update `App.razor` (under `Components/`) to reference the new bundles:
+
+```csharp
+@using Volo.Abp.AspNetCore.Components.Server.LeptonXLiteTheme.Bundling
+
+<AbpStyles BundleName="@BlazorLeptonXLiteThemeBundles.Styles.Global" />
+<AbpScripts BundleName="@BlazorLeptonXLiteThemeBundles.Scripts.Global" />
+```
+
+Finally update `Routes.razor` so the router resolves the LeptonX Lite `MainLayout`:
+
+```csharp
+@using Volo.Abp.AspNetCore.Components.Web.LeptonXLiteTheme.Themes.LeptonXLite
+@using Volo.Abp.AspNetCore.Components.Web.Theming.Routing
+@using Microsoft.Extensions.Options
+@inject IOptions<AbpRouterOptions> RouterOptions
+
+<Router AppAssembly="typeof(Program).Assembly"
+        AdditionalAssemblies="RouterOptions.Value.AdditionalAssemblies">
+    <Found Context="routeData">
+        <AuthorizeRouteView RouteData="routeData" DefaultLayout="typeof(MainLayout)">
+            <NotAuthorized>
+                <RedirectToLogin />
+            </NotAuthorized>
+        </AuthorizeRouteView>
+    </Found>
+</Router>
+```
+
+`RouterOptions.Value.AdditionalAssemblies` lets module-contributed pages be routed — the startup template wires this in the Blazor module's `OnApplicationInitializationAsync`.
+
+## Module: `AbpAspNetCoreComponentsServerLeptonXLiteThemeModule`
+
+The Blazor Server module mirrors the Basic Theme equivalent:
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreComponentsWebLeptonXLiteThemeModule),
+    typeof(AbpAspNetCoreComponentsServerThemingModule)
+    )]
+public class AbpAspNetCoreComponentsServerLeptonXLiteThemeModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpToolbarOptions>(options =>
+        {
+            options.Contributors.Add(new LeptonXLiteThemeToolbarContributor());
+        });
+
+        Configure<AbpBundlingOptions>(options =>
+        {
+            options.StyleBundles.Add(BlazorLeptonXLiteThemeBundles.Styles.Global, bundle =>
+            {
+                bundle
+                    .AddBaseBundles(BlazorStandardBundles.Styles.Global)
+                    .AddContributors(typeof(BlazorLeptonXLiteThemeStyleContributor));
+            });
+
+            options.ScriptBundles.Add(BlazorLeptonXLiteThemeBundles.Scripts.Global, bundle =>
+            {
+                bundle
+                    .AddBaseBundles(BlazorStandardBundles.Scripts.Global)
+                    .AddContributors(typeof(BlazorLeptonXLiteThemeScriptContributor));
+            });
+        });
+    }
+}
+```
+
+Responsibilities:
+
+* Layer the shared LeptonX Lite components on top of the server-side theming pipeline.
+* Add the `LeptonXLiteThemeToolbarContributor` that exposes the user menu / language switch on the desktop navbar.
+* Define the Blazor-specific style and script bundles, both layered on top of `BlazorStandardBundles`.
+
+## Bundles
+
+`BlazorLeptonXLiteThemeBundles` declares the bundle keys you reference from `App.razor`:
+
+```csharp
+public class BlazorLeptonXLiteThemeBundles
+{
+    public static class Styles
+    {
+        public static string Global = "Blazor.LeptonXLiteTheme.Global";
+    }
+
+    public static class Scripts
+    {
+        public static string Global = "Blazor.LeptonXLiteTheme.Global";
+    }
+}
+```
+
+| Bundle key | Purpose |
+| --- | --- |
+| `Blazor.LeptonXLiteTheme.Global` (styles) | Adds `theme.css` (`/_content/Volo.Abp.AspNetCore.Components.Web.LeptonXLiteTheme/...`) and any files you append via `Configure(...)`. |
+| `Blazor.LeptonXLiteTheme.Global` (scripts) | Layered on top of `BlazorStandardBundles.Scripts.Global`; add module-specific scripts here. |
+
+Append your CSS:
+
+```csharp
+Configure<AbpBundlingOptions>(options =>
+{
+    options.StyleBundles.Configure(
+        BlazorLeptonXLiteThemeBundles.Styles.Global,
+        bundle =>
+        {
+            bundle.AddFiles("/blazor-global-styles.css");
+        });
+});
+```
+
+## Toolbar contributor
+
+The Server toolbar contributor inserts the user menu (login display, switch theme dropdown) and the language switch on the desktop navbar. It checks the active theme before adding items so it cohabits cleanly with other themes:
+
+```csharp
+public class LeptonXLiteThemeToolbarContributor : IToolbarContributor
+{
+    public async Task ConfigureToolbarAsync(IToolbarConfigurationContext context)
+    {
+        if (!(context.Theme is LeptonXLiteTheme))
+        {
+            return;
+        }
+
+        if (context.Toolbar.Name == LeptonXLiteToolbars.Main)
+        {
+            // Language switch and login display added here
+        }
+
+        if (context.Toolbar.Name == LeptonXLiteToolbars.MainMobile)
+        {
+            // Mobile-only toolbar items
+        }
+    }
+}
+```
+
+Add your own contributor by registering it with `AbpToolbarOptions.Contributors.Add(new MyContributor())` in your Blazor module's `ConfigureServices`.
+
+## `LoginDisplay`
+
+The Server package ships a `LoginDisplay.razor` component pre-wired to the AuthN flow used by Blazor Server hosts (cookie/OpenIddict). It is rendered inside the navbar by the layout component and reads from `AuthenticationStateProvider`.
+
+To override it (for example, to show extra profile info), use the standard ABP component replacement pattern:
+
+```csharp
+[ExposeServices(typeof(LoginDisplay))]
+[Dependency(ReplaceServices = true)]
+public partial class MyLoginDisplay : LoginDisplay
+{
+    // Add your own properties / methods here
+}
+```
+
+## `AbpRouterOptions`
+
+The Blazor Server template configures the router options once in `ConfigureServices`:
+
+```csharp
+Configure<AbpRouterOptions>(options =>
+{
+    options.AppAssembly = typeof(MyProjectNameBlazorModule).Assembly;
+});
+```
+
+…and pulls the discovered additional assemblies from it inside the SignalR endpoint registration in `OnApplicationInitializationAsync`:
+
+```csharp
+endpoints.MapBlazorHub();
+endpoints.MapFallbackToPage("/_Host");
+
+// inside builder configuration:
+builder.AddAdditionalAssemblies(
+    builder.ServiceProvider
+        .GetRequiredService<IOptions<AbpRouterOptions>>().Value
+        .AdditionalAssemblies.ToArray());
+```
+
+The same option type is then consumed by your `Routes.razor` snippet (`@inject IOptions<AbpRouterOptions> RouterOptions`).
+
+## Customizing the theme
+
+Because the Blazor Server module re-exposes the shared Web layer, every customization shown in the [LeptonX Lite Blazor](./lepton-x-lite-blazor.mdx) page also applies here:
+
+* Override `MainLayout`, `NavMenu`, `Branding`, `LanguageSwitch`, etc. by adding files at the same path under `Themes/LeptonXLite/...`.
+* Replace `IBrandingProvider` to control the brand text/logo.
+* Add toolbar items via `IToolbarContributor` using the `LeptonXLiteToolbars.Main` and `LeptonXLiteToolbars.MainMobile` constants.
+* Adjust the global bundle by appending CSS/JS to `BlazorLeptonXLiteThemeBundles.Styles.Global` / `.Scripts.Global`.
+
+## Switching back to Basic Theme
+
+Use the reverse of the install steps:
+
+```diff
+[DependsOn(
+-    typeof(AbpAspNetCoreComponentsServerLeptonXLiteThemeModule),
++    typeof(AbpAspNetCoreComponentsServerBasicThemeModule)
+)]
+```
+
+```diff
+- options.StyleBundles.Configure(BlazorLeptonXLiteThemeBundles.Styles.Global, ...)
++ options.StyleBundles.Configure(BlazorBasicThemeBundles.Styles.Global, ...)
+```
+
+Remember to update both `App.razor` and `Routes.razor` to reference the Basic Theme `MainLayout` accordingly.
+
+## Related pages
+
+<CardGroup cols={3}>
+  <Card title="Basic Theme" icon="palette" href="./basic-theme.mdx" />
+  <Card title="LeptonX Lite MVC" icon="palette" href="./lepton-x-lite-mvc.mdx" />
+  <Card title="LeptonX Lite Blazor" icon="palette" href="./lepton-x-lite-blazor.mdx" />
+</CardGroup>

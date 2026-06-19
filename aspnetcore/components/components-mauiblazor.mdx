@@ -1,0 +1,285 @@
+---
+title: "MAUI Blazor — Hybrid Host for .NET MAUI BlazorWebView"
+sidebarTitle: "MAUI Blazor"
+description: "Volo.Abp.AspNetCore.Components.MauiBlazor brings ABP services into a .NET MAUI hybrid app: a HTTP message handler for MAUI, a Preferences-backed language provider, MAUI implementations of ICurrentTenantAccessor, ICurrentTimezoneProvider, IServerUrlProvider, IPrincipalAccessor, ITenantStore and a remote application configuration cache."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Components.MauiBlazor` is the host module for **.NET MAUI Blazor Hybrid**
+apps — Razor components running inside a `BlazorWebView` on iOS, Android, macOS, or Windows.
+
+It replays the same pattern used by the WASM module — but with native MAUI services (`Preferences`,
+`SecureStorage`, `FileSystem`) standing in for browser APIs — and registers the MAUI-equivalents
+of every accessor that depends on `HttpContext`.
+
+Source:
+[`framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor).
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreMvcClientCommonModule),
+    typeof(AbpUiModule),
+    typeof(AbpAspNetCoreComponentsWebModule)
+)]
+public class AbpAspNetCoreComponentsMauiBlazorModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<AbpHttpClientBuilderOptions>(options =>
+        {
+            options.ProxyClientBuildActions.Add((_, builder) =>
+            {
+                builder.AddHttpMessageHandler<AbpMauiBlazorClientHttpMessageHandler>();
+            });
+        });
+    }
+
+    public async override Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+    {
+        await context.ServiceProvider.GetRequiredService<IClientScopeServiceProviderAccessor>().ServiceProvider
+            .GetRequiredService<MauiBlazorCachedApplicationConfigurationClient>().InitializeAsync();
+        await context.ServiceProvider.GetRequiredService<IClientScopeServiceProviderAccessor>().ServiceProvider
+            .GetRequiredService<AbpComponentsClaimsCache>().InitializeAsync();
+        await SetCurrentLanguageAsync(context.ServiceProvider);
+    }
+
+    private static async Task SetCurrentLanguageAsync(IServiceProvider serviceProvider)
+    {
+        var configurationClient = serviceProvider.GetRequiredService<ICachedApplicationConfigurationClient>();
+        var utilsService = serviceProvider.GetRequiredService<IAbpUtilsService>();
+        var configuration = await configurationClient.GetAsync();
+        var cultureName = configuration.Localization?.CurrentCulture?.CultureName;
+        if (!cultureName.IsNullOrEmpty())
+        {
+            var culture = new CultureInfo(cultureName!);
+            CultureInfo.DefaultThreadCurrentCulture = culture;
+            CultureInfo.DefaultThreadCurrentUICulture = culture;
+        }
+
+        if (CultureInfo.CurrentUICulture.TextInfo.IsRightToLeft)
+        {
+            await utilsService.AddClassToTagAsync("body", "rtl");
+        }
+    }
+}
+```
+
+The module:
+
+1. Attaches `AbpMauiBlazorClientHttpMessageHandler` to every ABP client proxy in `PreConfigureServices`.
+2. Initializes the cached application configuration & claims cache on app start.
+3. Applies the user's culture to the current thread and toggles the `rtl` body class.
+
+## `AbpMauiBlazorClientHttpMessageHandler`
+
+```csharp
+public class AbpMauiBlazorClientHttpMessageHandler : DelegatingHandler, ITransientDependency
+{
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _uiPageProgressService.Go(null, options => options.Type = UiPageProgressType.Info);
+            await SetLanguageAsync(request);
+            await SetTimeZoneAsync(request);
+            return await base.SendAsync(request, cancellationToken);
+        }
+        finally
+        {
+            await _uiPageProgressService.Go(-1);
+        }
+    }
+}
+```
+
+| Compared to the Blazor version | MAUI version |
+| --- | --- |
+| Reads language from `localStorage` via JS interop | Reads from `IMauiBlazorSelectedLanguageProvider` (typically `Preferences.Get`) |
+| Reads anti-forgery cookie | Skipped — MAUI talks to a remote API over bearer token so anti-forgery doesn't apply |
+| Reads time zone from `ICurrentTimezoneProvider` | Same; provider implementation is `MauiBlazorCurrentTimezoneProvider` |
+
+## Language provider
+
+```csharp
+public interface IMauiBlazorSelectedLanguageProvider
+{
+    Task<string?> GetSelectedLanguageAsync();
+    Task SetSelectedLanguageAsync(string? language);
+}
+
+public class NullMauiBlazorSelectedLanguageProvider : IMauiBlazorSelectedLanguageProvider, ISingletonDependency
+{
+    public Task<string?> GetSelectedLanguageAsync() => Task.FromResult<string?>(null);
+    public Task SetSelectedLanguageAsync(string? language) => Task.CompletedTask;
+}
+```
+
+The MAUI app's `MauiProgram.cs` replaces the null provider with a `Preferences`-backed
+implementation:
+
+```csharp
+public class PreferencesLanguageProvider : IMauiBlazorSelectedLanguageProvider, ISingletonDependency
+{
+    public Task<string?> GetSelectedLanguageAsync()
+        => Task.FromResult(Preferences.Get("Abp.SelectedLanguage", null));
+
+    public Task SetSelectedLanguageAsync(string? language)
+    {
+        if (language == null) Preferences.Remove("Abp.SelectedLanguage");
+        else Preferences.Set("Abp.SelectedLanguage", language);
+        return Task.CompletedTask;
+    }
+}
+```
+
+## Server URL provider
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class MauiBlazorServerUrlProvider : IServerUrlProvider, ITransientDependency
+{
+    public async Task<string> GetBaseUrlAsync(string? remoteServiceName = null)
+    {
+        var remoteServiceConfiguration = await RemoteServiceConfigurationProvider
+            .GetConfigurationOrDefaultAsync(remoteServiceName ?? RemoteServiceConfigurationDictionary.DefaultName);
+        return remoteServiceConfiguration.BaseUrl.EnsureEndsWith('/');
+    }
+}
+```
+
+Reads from `AbpRemoteServiceOptions` — typically configured from a `MauiAsset` `appsettings.json`
+shipped with the package — but can be overridden at runtime by exposing a settings page that
+updates `RemoteServiceConfigurationProvider` (use case: per-user backend URLs in white-label apps).
+
+## Remote tenant store
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class MauiBlazorRemoteTenantStore : ITenantStore, ITransientDependency
+{
+    public async Task<TenantConfiguration?> FindAsync(string normalizedName)
+    {
+        var cacheKey = CreateCacheKey(normalizedName);
+        return await Cache.GetOrAddAsync(
+            cacheKey,
+            async () => CreateTenantConfiguration(await TenantAppService.FindTenantByNameAsync(normalizedName))!,
+            () => new DistributedCacheEntryOptions
+            {
+                AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(5)
+            });
+    }
+    // similar overload for FindAsync(Guid id)
+    public Task<IReadOnlyList<TenantConfiguration>> GetListAsync(bool includeDetails = false)
+        => Task.FromResult<IReadOnlyList<TenantConfiguration>>(Array.Empty<TenantConfiguration>());
+}
+```
+
+`ITenantStore` normally talks to a database; on the client there is no database, so the MAUI store
+calls the remote `AbpTenantClientProxy` over HTTP and caches the result in an in-memory distributed
+cache for 5 minutes.
+
+## Accessor replacements
+
+| Type | Replaces | Source |
+| --- | --- | --- |
+| `MauiBlazorCurrentTenantAccessor` | `ICurrentTenantAccessor` | Reads from `ApplicationConfigurationCache.CurrentTenant`. |
+| `MauiBlazorCurrentTimezoneProvider` | `ICurrentTimezoneProvider` | Reads from the cached `Timing.TimeZone`. |
+| `MauiBlazorCurrentTimezoneService` | new | Helper exposing async getters used by header writers. |
+| `MauiBlazorCurrentPrincipalAccessor` | `ICurrentPrincipalAccessor` | Wraps the cached `ClaimsPrincipal`. |
+| `MauiBlazorServerUrlProvider` | `IServerUrlProvider` | Remote service URLs. |
+| `MauiCurrentApplicationConfigurationCacheResetService` | `ICurrentApplicationConfigurationCacheResetService` | Triggers a `MauiBlazorCachedApplicationConfigurationClient.InitializeAsync()` reload. |
+| `MauiBlazorCachedApplicationConfigurationClient` | `ICachedApplicationConfigurationClient` | Fetches config + dynamic localization, populates `ApplicationConfigurationCache`. |
+
+## `MauiBlazorCachedApplicationConfigurationClient`
+
+The client follows the same two-call pattern as the WASM version:
+
+```csharp
+public virtual async Task InitializeAsync()
+{
+    var configurationDto = await ApplicationConfigurationClientProxy.GetAsync(
+        new ApplicationConfigurationRequestOptions { IncludeLocalizationResources = false });
+
+    var localizationDto = await ApplicationLocalizationClientProxy.GetAsync(
+        new ApplicationLocalizationRequestDto {
+            CultureName = configurationDto.Localization.CurrentCulture.Name,
+            OnlyDynamics = true });
+
+    configurationDto.Localization.Resources = localizationDto.Resources;
+    Cache.Set(configurationDto);
+    // ...
+}
+```
+
+`ApplicationConfigurationCache` is a singleton — its lifetime matches the running MAUI app —
+and exposes an `ApplicationConfigurationChanged` event subscribed to by `AbpComponentsClaimsCache`
+so claim-driven `<AuthorizeView>` re-renders after a successful login.
+
+## Typical MAUI bootstrap
+
+```csharp
+public static class MauiProgram
+{
+    public static MauiApp CreateMauiApp()
+    {
+        var builder = MauiApp.CreateBuilder();
+        builder
+            .UseMauiApp<App>()
+            .ConfigureFonts(...);
+
+        builder.Services.AddMauiBlazorWebView();
+        builder.Services.AddAbpAspNetCoreComponentsMauiBlazor<MyMauiBlazorClientModule>();
+
+        var app = builder.Build();
+        app.Services.GetRequiredService<IAbpApplicationWithExternalServiceProvider>()
+            .InitializeAsync(app.Services).GetAwaiter().GetResult();
+        return app;
+    }
+}
+```
+
+(`AddAbpAspNetCoreComponentsMauiBlazor` is provided by the host project template and wraps
+`builder.Services.AddApplication<TStartupModule>(...)` with the MAUI-specific defaults.)
+
+## Hybrid lifecycle
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant M as MAUI App
+    participant W as BlazorWebView
+    participant C as Cached Config Client
+    participant API as Remote API
+    U->>M: launch
+    M->>M: AbpAspNetCoreComponentsMauiBlazorModule.OnApplicationInitializationAsync
+    M->>C: InitializeAsync()
+    C->>API: GET /api/abp/application-configuration
+    API-->>C: ApplicationConfigurationDto
+    C->>API: GET /api/abp/application-localization?onlyDynamics=true
+    API-->>C: dynamic resources
+    M->>W: BlazorWebView root component initializes
+    W->>M: AbpComponentBase resolves CurrentUser from cache
+    U->>W: click "Save"
+    W->>API: POST via AbpMauiBlazorClientHttpMessageHandler
+    Note over W,API: Accept-Language + time-zone headers attached
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+<Card title="MAUI Theming" icon="palette" href="/aspnetcore/components/components-mauiblazor-theming">
+The MAUI Blazor bundle layer.
+</Card>
+<Card title="MAUI Bundling" icon="package" href="/aspnetcore/components/components-mauiblazor-bundling">
+Asset deployment from `MauiAssets` to AppData using `BundleManager` and `MauiBlazorContentFileProvider`.
+</Card>
+<Card title="MAUI Client" icon="mobile-screen" href="/aspnetcore/components/maui-client">
+The non-Blazor MAUI client module (XAML / Shell apps).
+</Card>
+<Card title="Components Web" icon="globe" href="/aspnetcore/components/components-web">
+The shared layer used by all hosts.
+</Card>
+</CardGroup>

@@ -1,0 +1,395 @@
+---
+title: "Web Theming — ITheme, Layouts, Page Toolbars, Layout Hooks"
+sidebarTitle: "Web Theming"
+description: "Volo.Abp.AspNetCore.Components.Web.Theming: the theming abstractions (ITheme/IThemeManager/IThemeSelector), the Standard layouts catalogue, page toolbars, layout hooks, breadcrumbs, and the dynamic layout component shared by all Blazor flavours."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Components.Web.Theming` defines **how Blazor themes are discovered and
+selected** in ABP applications, along with everything a theme is *expected to render*: layouts,
+page toolbars, header, breadcrumbs, layout hooks, the toolbar/menu contributor pipeline, and
+the dynamic layout component.
+
+It is the bridge between the UI-agnostic [`Components.Web`](/aspnetcore/components/components-web)
+package and concrete themes (LeptonX Lite, LeptonX, Basic, Lepton). It also pulls in
+[`Volo.Abp.BlazoriseUI`](/aspnetcore/components/blazorise-ui) so themes can use Blazorise primitives.
+
+Source lives under
+[`framework/src/Volo.Abp.AspNetCore.Components.Web.Theming/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Components.Web.Theming).
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpBlazoriseUIModule),
+    typeof(AbpUiNavigationModule)
+)]
+public class AbpAspNetCoreComponentsWebThemingModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpDynamicLayoutComponentOptions>(options =>
+        {
+            options.Components.Add(typeof(AbpAuthenticationState), null);
+        });
+    }
+}
+```
+
+Registering `AbpAuthenticationState` as a dynamic layout component is what wires the cross-tab
+login/logout listener (described in [Components Web](/aspnetcore/components/components-web)) into
+every theme — themes only have to render `<DynamicLayoutComponent />` somewhere in the shell.
+
+## Theme abstractions
+
+```csharp
+public interface ITheme
+{
+    Type GetLayout(string name, bool fallbackToDefault = true);
+}
+
+public interface IThemeManager
+{
+    ITheme CurrentTheme { get; }
+}
+
+public interface IThemeSelector
+{
+    ThemeInfo GetCurrentThemeInfo();
+}
+```
+
+A **theme** is just a class that implements `ITheme` and returns the `Type` of a Razor layout for
+a logical name. Themes register themselves through `AbpThemingOptions`:
+
+```csharp
+Configure<AbpThemingOptions>(options =>
+{
+    options.Themes.Add<LeptonXLiteTheme>();
+    options.DefaultThemeName = LeptonXLiteTheme.Name;
+});
+```
+
+| Type | Role |
+| --- | --- |
+| `ITheme` | Logical mapping: `(layoutName) -> Type`. |
+| `IThemeManager` | Resolves `CurrentTheme` via `IThemeSelector`, caches per-scope. |
+| `IThemeSelector` | Picks one `ThemeInfo` from the configured set. Default = first registered, or the one matching `DefaultThemeName`. |
+| `AbpThemingOptions` | Holds the `ThemeDictionary` and `DefaultThemeName`. |
+| `ThemeInfo` | Validated wrapper: `Type ThemeType`, `string Name` (from `[ThemeName]` or class name). |
+| `ThemeDictionary` | `Dictionary<string, ThemeInfo>` keyed by theme name. |
+| `ThemeNameAttribute` | `[ThemeName("LeptonXLite")]` on a theme class. |
+| `DefaultThemeManager` | `IScopedDependency`. Caches `CurrentTheme` for the lifetime of the circuit/page. |
+| `DefaultThemeSelector` | `ITransientDependency`. Resolves via options. |
+
+### `ThemeNameAttribute`
+
+```csharp
+[AttributeUsage(AttributeTargets.Class)]
+public class ThemeNameAttribute : Attribute
+{
+    public string Name { get; set; }
+    public ThemeNameAttribute(string name) { Name = name; }
+
+    public static string GetName(Type themeType)
+        => themeType.GetCustomAttributes(true).OfType<ThemeNameAttribute>()
+                    .FirstOrDefault()?.Name ?? themeType.Name;
+}
+```
+
+### `DefaultThemeSelector`
+
+```csharp
+public virtual ThemeInfo GetCurrentThemeInfo()
+{
+    if (!Options.Themes.Any())
+        throw new AbpException($"No theme registered! Use {nameof(AbpThemingOptions)} to register themes.");
+
+    if (Options.DefaultThemeName == null)
+        return Options.Themes.Values.First();
+
+    var themeInfo = Options.Themes.Values.FirstOrDefault(t => t.Name == Options.DefaultThemeName);
+    if (themeInfo == null)
+        throw new AbpException("Default theme is configured but it's not found in the registered themes: " + Options.DefaultThemeName);
+
+    return themeInfo;
+}
+```
+
+## Standard layouts
+
+```csharp
+public static class StandardLayouts
+{
+    public const string Application = "Application";
+    public const string Account     = "Account";
+    public const string Public      = "Public";
+    public const string Empty       = "Empty";
+}
+```
+
+A theme typically maps these four to concrete Razor components:
+
+```csharp
+public class LeptonXLiteTheme : ITheme
+{
+    public Type GetLayout(string name, bool fallbackToDefault = true) => name switch
+    {
+        StandardLayouts.Application => typeof(MainLayout),
+        StandardLayouts.Account     => typeof(AccountLayout),
+        StandardLayouts.Empty       => typeof(EmptyLayout),
+        _ when fallbackToDefault    => typeof(MainLayout),
+        _ => throw new AbpException($"No layout found: {name}")
+    };
+}
+```
+
+Pages choose their layout with the `[Layout]` attribute, while shared layouts (e.g. the public
+landing page) can switch on the requested layout name with `IThemeManager.CurrentTheme.GetLayout`.
+
+## `PageLayout` — per-page state
+
+```csharp
+public class PageLayout : IScopedDependency, INotifyPropertyChanged
+{
+    public virtual string? Title { get; set; }
+    public string? MenuItemName { get; set; }
+    public bool ShowToolbar { get; set; } = true;
+    public virtual ObservableCollection<BreadcrumbItem> BreadcrumbItems { get; }
+    public virtual ObservableCollection<PageToolbarItem> ToolbarItems { get; }
+    public event PropertyChangedEventHandler? PropertyChanged;
+    public void Reset();
+}
+```
+
+A `[Inject] PageLayout PageLayout` field gives every page a shared, observable view-model for the
+header. Setting `PageLayout.Title = L["Books"]` re-renders the breadcrumbs and tab title.
+
+## `PageHeader`
+
+`PageHeader.razor` is the standard header rendered at the top of every application page. It binds
+to `PageLayout` and accepts a `Toolbar` parameter:
+
+```csharp
+[Parameter] public string? Title { get; set; } // delegates to PageLayout.Title
+[Parameter] public bool BreadcrumbShowHome { get; set; } = true;
+[Parameter] public bool BreadcrumbShowCurrent { get; set; } = true;
+[Parameter] public RenderFragment ChildContent { get; set; } = default!;
+[Parameter] public List<BreadcrumbItem> BreadcrumbItems { get; set; }
+[Parameter] public PageToolbar? Toolbar { get; set; }
+```
+
+`PageHeaderOptions` toggles whether the theme is responsible for rendering each part:
+
+```csharp
+public class PageHeaderOptions
+{
+    public bool RenderPageTitle { get; set; } = true;
+    public bool RenderBreadcrumbs { get; set; } = true;
+    public bool RenderToolbar { get; set; } = true;
+}
+```
+
+Set `RenderToolbar = false` when the theme draws its own toolbar somewhere else (e.g. fixed footer);
+`PageHeader` will then **push** the items into `PageLayout.ToolbarItems` for the theme to render.
+
+## Page toolbar contributor pipeline
+
+```csharp
+public class PageToolbar
+{
+    public PageToolbarContributorList Contributors { get; set; }
+}
+
+public interface IPageToolbarContributor
+{
+    Task ContributeAsync(PageToolbarContributionContext context);
+}
+
+public interface IPageToolbarManager
+{
+    Task<PageToolbarItem[]> GetItemsAsync(PageToolbar toolbar);
+}
+
+public class PageToolbarItem
+{
+    [NotNull] public Type ComponentType { get; }
+    public Dictionary<string, object?>? Arguments { get; set; }
+    public int Order { get; set; }
+}
+```
+
+`PageToolbarManager.GetItemsAsync` runs each contributor in a **fresh DI scope** and returns the
+items sorted by `Order`:
+
+```csharp
+public virtual async Task<PageToolbarItem[]> GetItemsAsync(PageToolbar toolbar)
+{
+    if (toolbar == null || !toolbar.Contributors.Any())
+        return Array.Empty<PageToolbarItem>();
+
+    using (var scope = ServiceScopeFactory.CreateScope())
+    {
+        var context = new PageToolbarContributionContext(scope.ServiceProvider);
+        foreach (var contributor in toolbar.Contributors)
+            await contributor.ContributeAsync(context);
+        return context.Items.OrderBy(i => i.Order).ToArray();
+    }
+}
+```
+
+The static `PageToolbarExtensions` helpers make it easy to add a strongly-typed item from a module:
+
+```csharp
+Configure<AbpPageToolbarOptions>(options =>
+{
+    options.Configure<UserManagement>(toolbar =>
+    {
+        toolbar.AddButton<ExportToCsvButton>(order: 100);
+    });
+});
+```
+
+`SimplePageToolbarContributor` is the built-in component-based contributor — pass a component
+type and the manager will render it.
+
+## Layout hooks
+
+```csharp
+public partial class LayoutHook : ComponentBase
+{
+    [Parameter] public string Name { get; set; } = default!;
+    [Parameter] public string? Layout { get; set; }
+    [Inject] protected IOptions<AbpLayoutHookOptions> LayoutHookOptions { get; set; } = default!;
+}
+```
+
+Themes drop `<LayoutHook Name="@LayoutHooks.Head.Last" />` markers into the shell. Modules then
+register components against named hooks via `AbpLayoutHookOptions` (defined in `Volo.Abp.Ui`) and
+the framework renders them when the layout component initializes — no theme changes required to
+inject e.g. a CSS file into `<head>`.
+
+## Dynamic layout component
+
+```csharp
+public class AbpDynamicLayoutComponentOptions
+{
+    [NotNull]
+    public Dictionary<Type, IDictionary<string, object>?> Components { get; set; } = new();
+}
+
+public partial class DynamicLayoutComponent : ComponentBase
+{
+    [Inject]
+    protected IOptions<AbpDynamicLayoutComponentOptions> AbpDynamicLayoutComponentOptions { get; set; } = default!;
+}
+```
+
+`DynamicLayoutComponent` renders every entry in `Options.Components` once per circuit. Modules use
+this to install **invisible** layout-wide behaviour (telemetry, presence indicators, cross-tab
+listeners). The Theming module itself registers `AbpAuthenticationState`.
+
+## Toolbar contributor pipeline (top-bar / menu)
+
+Distinct from the **page** toolbar above, `Toolbar*` types model the **top app-bar** menu:
+
+```csharp
+public static class StandardToolbars { public const string Main = "Main"; }
+
+public interface IToolbarContributor
+{
+    Task ConfigureToolbarAsync(IToolbarConfigurationContext context);
+}
+
+public class Toolbar
+{
+    public string Name { get; }
+    public List<ToolbarItem> Items { get; }
+}
+
+public class ToolbarItem
+{
+    public Type ComponentType { get; set; }
+    public int Order { get; set; }
+}
+
+public interface IToolbarManager { Task<Toolbar> GetAsync(string name); }
+public class ToolbarManager : IToolbarManager { /* runs Options.Contributors against a scope */ }
+
+public class AbpToolbarOptions
+{
+    public List<IToolbarContributor> Contributors { get; }
+}
+```
+
+A module contributes a language switcher / user menu / search box to the main top bar by
+implementing `IToolbarContributor` and adding it to `AbpToolbarOptions.Contributors`.
+
+## Bundling abstraction
+
+```csharp
+public interface IComponentBundleManager
+{
+    Task<IReadOnlyList<string>> GetStyleBundleFilesAsync(string bundleName);
+    Task<IReadOnlyList<string>> GetScriptBundleFilesAsync(string bundleName);
+}
+```
+
+Each host (`*.Server.Theming`, `*.WebAssembly.Theming`, `*.MauiBlazor.Theming`) provides its own
+implementation that resolves the bundle through the appropriate file provider; pages call it
+through this interface so theme components never see host-specific types.
+
+## Routing options
+
+```csharp
+public class AbpRouterOptions
+{
+    public Assembly AppAssembly { get; set; } = default!;
+    public RouterAssemblyList AdditionalAssemblies { get; }
+}
+
+public class RouterAssemblyList : List<Assembly> { }
+```
+
+Themes inject `IOptions<AbpRouterOptions>` and feed `AppAssembly` + `AdditionalAssemblies` into
+`<Router>` so modules can contribute pages without the host project having to reference each
+module assembly explicitly.
+
+## Putting it together
+
+```mermaid
+flowchart TB
+    Theme[ITheme implementation]
+    Layout[Razor Layout component]
+    PageHeader[PageHeader.razor]
+    PageLayout[PageLayout - scoped state]
+    ToolbarMgr[PageToolbarManager]
+    LayoutHook[LayoutHook.razor]
+    Hooks[AbpLayoutHookOptions]
+    Dyn[DynamicLayoutComponent]
+    Theme -->|GetLayout| Layout
+    Layout -->|renders| PageHeader
+    Layout -->|renders| LayoutHook
+    Layout -->|renders| Dyn
+    PageHeader -->|Toolbar param| ToolbarMgr
+    PageHeader -->|reads/writes| PageLayout
+    LayoutHook -->|reads| Hooks
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+<Card title="Server Theming" icon="server" href="/aspnetcore/components/components-server-theming">
+Server-side `IComponentBundleManager` and Blazor.Global bundle definitions.
+</Card>
+<Card title="WASM Theming" icon="cube" href="/aspnetcore/components/components-webassembly-theming">
+The bundle contributor for `BlazorWebAssembly.Global` and the WASM bundle manager.
+</Card>
+<Card title="MAUI Theming" icon="mobile" href="/aspnetcore/components/components-mauiblazor-theming">
+MAUI Blazor bundle layer with on-device asset deployment.
+</Card>
+<Card title="Blazorise UI" icon="grid" href="/aspnetcore/components/blazorise-ui">
+Concrete Blazorise components consumed by themes (PageAlert, AbpExtensibleDataGrid, …).
+</Card>
+</CardGroup>

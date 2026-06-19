@@ -1,0 +1,339 @@
+---
+title: "ABP Framework Architecture Layers and Subsystems"
+sidebarTitle: "Architecture"
+description: "Layered map of ABP: Volo.Abp.Core kernel, modularity, DDD, data, ASP.NET Core hosting, modules and tooling — grounded in source paths."
+---
+
+The ABP solution is split into a small immutable kernel (`framework/src/Volo.Abp.Core`), a fan-out of feature packages under `framework/src/Volo.Abp.*`, eighteen first-party application modules under `modules/`, and ready-to-build solution templates under `templates/`. The boundaries below are not conceptual — every layer is a distinct set of `.csproj` directories with explicit `ProjectReference` edges, and every cross-cutting concern is realised as an `AbpModule` subclass with `[DependsOn(...)]` attributes wiring it into the dependency graph.
+
+<Note>
+  Every claim on this page cites a concrete file under `/home/daytona/repos/abpframework/abp/`. Counts come from `ls framework/src | wc -l` (169 packages) and `ls modules` (19 entries including `README.md`).
+</Note>
+
+## The seven layers, top down
+
+ABP is best read as a stack where each layer references the one directly below it. The kernel is at the bottom; modules and templates sit at the top.
+
+```mermaid
+flowchart TB
+    Tooling["Tooling & Templates<br/>templates/, tools/, build/, deploy/, studio/"]
+    Modules["Application Modules<br/>modules/account, identity, openiddict, ..."]
+    Web["ASP.NET Core / Blazor / MAUI<br/>Volo.Abp.AspNetCore.*"]
+    Infra["Infrastructure<br/>Volo.Abp.EntityFrameworkCore.*, .MongoDB, .Dapper, .EventBus.*, .BackgroundJobs.*, .BlobStoring.*, .Caching.*"]
+    Cross["Cross-Cutting<br/>Volo.Abp.Auditing, .Authorization, .Validation, .Localization, .Settings, .Features, .ExceptionHandling, .MultiTenancy"]
+    DDD["Domain-Driven Design<br/>Volo.Abp.Ddd.Domain.Shared, .Domain, .Application.Contracts, .Application, .Specifications, .ObjectExtending"]
+    Kernel["Kernel<br/>Volo.Abp.Core (AbpApplicationBase, AbpModule, ModuleLoader, DI, Options)"]
+
+    Tooling --> Modules
+    Modules --> Web
+    Modules --> DDD
+    Web --> Cross
+    Web --> Infra
+    Infra --> Cross
+    Cross --> DDD
+    DDD --> Kernel
+    Infra --> Kernel
+```
+
+Each box maps to a directory or coherent prefix under `framework/src/`. The arrows are project references, not lifecycle calls.
+
+## Layer 1 — Kernel (`Volo.Abp.Core`)
+
+The kernel lives at `framework/src/Volo.Abp.Core/Volo/Abp/`. It exports no business types — only the application bootstrap, the module system, ambient services and a small set of value primitives.
+
+| Symbol                              | File                                                                                  | Role                                                                                                |
+| ----------------------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `IAbpApplication`                   | `Volo/Abp/IAbpApplication.cs`                                                          | Top-level facade with `StartupModuleType`, `Services`, `ServiceProvider`, `Modules`.                |
+| `AbpApplicationBase`                | `Volo/Abp/AbpApplicationBase.cs`                                                       | Common ctor, `LoadModules`, `ConfigureServices(Async)`, `InitializeModules(Async)`, `Shutdown`.    |
+| `AbpApplicationWithInternalServiceProvider` | `Volo/Abp/AbpApplicationWithInternalServiceProvider.cs`                       | Variant that owns the `IServiceCollection` and builds its own provider.                            |
+| `AbpApplicationWithExternalServiceProvider` | `Volo/Abp/AbpApplicationWithExternalServiceProvider.cs`                       | Variant for hosts that already built `IServiceCollection` (ASP.NET Core, generic host).            |
+| `AbpApplicationFactory`             | `Volo/Abp/AbpApplicationFactory.cs`                                                    | Static `Create` / `CreateAsync` overloads — see implementation below.                              |
+| `AbpApplicationCreationOptions`     | `Volo/Abp/AbpApplicationCreationOptions.cs`                                            | Holds `Services`, `PlugInSources`, `Configuration`, `SkipConfigureServices`, `ApplicationName`.    |
+| `AbpHostEnvironment`                | `Volo/Abp/AbpHostEnvironment.cs`                                                       | Tiny POCO `{ string? EnvironmentName }` used through `IAbpHostEnvironment`.                        |
+| `IAbpModule`                        | `Volo/Abp/Modularity/IAbpModule.cs`                                                    | The two-method contract: `ConfigureServicesAsync` and `ConfigureServices`.                         |
+| `AbpModule`                         | `Volo/Abp/Modularity/AbpModule.cs`                                                     | Abstract base with all lifecycle hooks and `Configure<TOptions>` helpers.                          |
+| `ModuleLoader`                      | `Volo/Abp/Modularity/ModuleLoader.cs`                                                  | Discovers modules from the startup module + plugin sources and topologically sorts them.           |
+| `ModuleManager`                     | `Volo/Abp/Modularity/ModuleManager.cs`                                                 | Invokes lifecycle contributors over the sorted module list.                                        |
+| `DependsOnAttribute`                | `Volo/Abp/Modularity/DependsOnAttribute.cs`                                            | `[AttributeUsage(AttributeTargets.Class, AllowMultiple = true)]` carrying `Type[] DependedTypes`.  |
+| `ServiceConfigurationContext`       | `Volo/Abp/Modularity/ServiceConfigurationContext.cs`                                   | `IServiceCollection Services`, `IConfiguration Configuration`, indexer `[string]` over `Items`.    |
+| `ApplicationInitializationContext`  | `Volo/Abp/ApplicationInitializationContext.cs`                                         | Passed to `OnApplicationInitialization(Async)` — exposes `IServiceProvider`.                       |
+| `ApplicationShutdownContext`        | `Volo/Abp/ApplicationShutdownContext.cs`                                               | Passed to `OnApplicationShutdown(Async)`.                                                          |
+
+`AbpApplicationFactory.CreateAsync<TStartupModule>` (lines 11–22 of `Volo/Abp/AbpApplicationFactory.cs`) flips `options.SkipConfigureServices = true`, constructs an `AbpApplicationWithInternalServiceProvider`, and then awaits `ConfigureServicesAsync`:
+
+```csharp
+public async static Task<IAbpApplicationWithInternalServiceProvider> CreateAsync<TStartupModule>(
+    Action<AbpApplicationCreationOptions>? optionsAction = null)
+    where TStartupModule : IAbpModule
+{
+    var app = Create(typeof(TStartupModule), options =>
+    {
+        options.SkipConfigureServices = true;
+        optionsAction?.Invoke(options);
+    });
+    await app.ConfigureServicesAsync();
+    return app;
+}
+```
+
+This is the entry point cited from every `Program.cs` in `templates/app/aspnet-core/src/MyCompanyName.MyProjectName.*.Host/Program.cs` and from non-web hosts.
+
+### Sub-folders of `Volo.Abp.Core`
+
+| Folder                                  | Purpose                                                                                                                |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `Volo/Abp/Modularity/`                  | All module abstractions and `ModuleLoader`/`ModuleManager`. 25 files (see `ls`).                                       |
+| `Volo/Abp/DependencyInjection/`         | `ITransientDependency`, `IScopedDependency`, `ISingletonDependency`, `[Dependency]`, conventional registrars.          |
+| `Volo/Abp/Options/`                     | Pre/post option configuration helpers used by `AbpModule.PreConfigure<TOptions>` / `PostConfigureAll<TOptions>`.       |
+| `Volo/Abp/Aspects/`, `DynamicProxy/`    | Hooks for `Volo.Abp.Castle.Core` interception used by auditing, authorization, UoW etc.                                |
+| `Volo/Abp/Threading/`                   | `AsyncHelper.RunSync` (used by `AbpApplicationBase.SetupTelemetryTracking`).                                            |
+| `Volo/Abp/Collections/`                 | `ITypeList<TBase>`, `IServiceProviderAccessor`-style helpers.                                                          |
+| `Volo/Abp/ExceptionHandling/`           | `IExceptionSubscriber`, `IUserFriendlyException`.                                                                      |
+| `Volo/Abp/Localization/`                | Bootstrap pieces of localization (`Volo.Abp.Localization.Abstractions` builds on top).                                  |
+| `Volo/Abp/Internal/`                    | Init logging (`IInitLoggerFactory`), telemetry (`ITelemetryService`).                                                  |
+| `Volo/Abp/IO/`, `Text/`, `Reflection/`  | Helper primitives reused by many packages.                                                                             |
+
+## Layer 2 — DDD building blocks
+
+Four packages encode the canonical layer split used by every solution template (see `overview/domain-driven-design`):
+
+| Package                                       | Path                                                                  | Role                                                                                   |
+| --------------------------------------------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `Volo.Abp.Ddd.Domain.Shared`                  | `framework/src/Volo.Abp.Ddd.Domain.Shared/`                           | Cross-layer enums, constants, exceptions, localization resources.                      |
+| `Volo.Abp.Ddd.Domain`                         | `framework/src/Volo.Abp.Ddd.Domain/`                                  | `Entity`, `AggregateRoot`, `BasicAggregateRoot`, `IRepository`, `DomainService`.       |
+| `Volo.Abp.Ddd.Application.Contracts`          | `framework/src/Volo.Abp.Ddd.Application.Contracts/`                   | DTOs, paged/sorted request types, application service interfaces.                     |
+| `Volo.Abp.Ddd.Application`                    | `framework/src/Volo.Abp.Ddd.Application/`                             | `ApplicationService`, `CrudAppService`, `ReadOnlyAppService` and CRUD generics.        |
+
+`Volo.Abp.Specifications` adds the specification pattern; `Volo.Abp.ObjectExtending` powers the `ExtraProperties` dictionary on every `AggregateRoot` (see `AggregateRoot.cs` lines 12–24).
+
+## Layer 3 — Data access
+
+Storage is pluggable: each provider is an `AbpModule` that maps `IRepository<TEntity, TKey>` to a concrete implementation.
+
+| Package                                          | Path                                                              | Provider                          |
+| ------------------------------------------------ | ----------------------------------------------------------------- | --------------------------------- |
+| `Volo.Abp.Data`                                  | `framework/src/Volo.Abp.Data/`                                    | Connection-string resolution, data filters, seed contributor pipeline. |
+| `Volo.Abp.EntityFrameworkCore`                   | `framework/src/Volo.Abp.EntityFrameworkCore/`                     | Generic EF Core repo + `AbpDbContext`.   |
+| `Volo.Abp.EntityFrameworkCore.SqlServer`         | `framework/src/Volo.Abp.EntityFrameworkCore.SqlServer/`           | SQL Server-specific options.       |
+| `Volo.Abp.EntityFrameworkCore.PostgreSql`        | `framework/src/Volo.Abp.EntityFrameworkCore.PostgreSql/`          | Npgsql provider.                   |
+| `Volo.Abp.EntityFrameworkCore.MySQL`             | `framework/src/Volo.Abp.EntityFrameworkCore.MySQL/`               | Oracle MySQL.                      |
+| `Volo.Abp.EntityFrameworkCore.MySQL.Pomelo`      | `framework/src/Volo.Abp.EntityFrameworkCore.MySQL.Pomelo/`        | Pomelo MySQL.                      |
+| `Volo.Abp.EntityFrameworkCore.Oracle`            | `framework/src/Volo.Abp.EntityFrameworkCore.Oracle/`              | Oracle ODP.NET.                    |
+| `Volo.Abp.EntityFrameworkCore.Oracle.Devart`     | `framework/src/Volo.Abp.EntityFrameworkCore.Oracle.Devart/`       | Devart Oracle.                     |
+| `Volo.Abp.EntityFrameworkCore.Sqlite`            | `framework/src/Volo.Abp.EntityFrameworkCore.Sqlite/`              | SQLite.                            |
+| `Volo.Abp.MongoDB`                               | `framework/src/Volo.Abp.MongoDB/`                                 | MongoDB.Driver-based repositories. |
+| `Volo.Abp.Dapper`                                | `framework/src/Volo.Abp.Dapper/`                                  | Optional Dapper integration.       |
+| `Volo.Abp.MemoryDb`                              | `framework/src/Volo.Abp.MemoryDb/`                                | In-memory test store.              |
+| `Volo.Abp.Uow`                                   | `framework/src/Volo.Abp.Uow/`                                     | `IUnitOfWork`, `IUnitOfWorkManager`, `[UnitOfWork]`. |
+
+## Layer 4 — Cross-cutting concerns
+
+These run as interceptors or middleware around every method call dispatched through DI:
+
+| Package                              | Path                                                          | Concern                                                                  |
+| ------------------------------------ | ------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `Volo.Abp.Auditing`                  | `framework/src/Volo.Abp.Auditing/`                            | Audit log scope around `IApplicationService` and `AbpController`.       |
+| `Volo.Abp.Authorization`             | `framework/src/Volo.Abp.Authorization/`                       | `[Authorize]`, `IAuthorizationService`, permission grants.              |
+| `Volo.Abp.Validation`                | `framework/src/Volo.Abp.Validation/`                          | Method-parameter validation via `IValidationEnabled`.                   |
+| `Volo.Abp.FluentValidation`          | `framework/src/Volo.Abp.FluentValidation/`                    | Plug-in for the FluentValidation library (`FluentValidation 12.0.0`).   |
+| `Volo.Abp.Localization`              | `framework/src/Volo.Abp.Localization/`                        | Resource-class-based `IStringLocalizer`.                                |
+| `Volo.Abp.Settings`                  | `framework/src/Volo.Abp.Settings/`                            | Setting providers + `ISettingProvider`.                                 |
+| `Volo.Abp.Features`                  | `framework/src/Volo.Abp.Features/`                            | Feature flag definitions and checks.                                    |
+| `Volo.Abp.GlobalFeatures`            | `framework/src/Volo.Abp.GlobalFeatures/`                      | Compile-time / startup-time feature gates.                              |
+| `Volo.Abp.MultiTenancy`              | `framework/src/Volo.Abp.MultiTenancy/`                        | `CurrentTenant`, `TenantResolver`, multi-tenant connection strings.     |
+| `Volo.Abp.ExceptionHandling`         | `framework/src/Volo.Abp.ExceptionHandling/`                   | Exception subscribers and friendly translations.                        |
+| `Volo.Abp.MultiLingualObjects`       | `framework/src/Volo.Abp.MultiLingualObjects/`                 | Entity translation helpers.                                              |
+| `Volo.Abp.ObjectExtending`           | `framework/src/Volo.Abp.ObjectExtending/`                     | Runtime "extra properties" without schema change.                       |
+| `Volo.Abp.Security`                  | `framework/src/Volo.Abp.Security/`                            | `ICurrentUser`, `ICurrentPrincipalAccessor`.                            |
+
+## Layer 5 — Infrastructure services
+
+These supply external integrations or reusable engines:
+
+| Package                                        | Path                                                                 | Engine                                                              |
+| ---------------------------------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `Volo.Abp.Caching`                             | `framework/src/Volo.Abp.Caching/`                                    | `IDistributedCache<T>` over `Microsoft.Extensions.Caching`.         |
+| `Volo.Abp.Caching.StackExchangeRedis`          | `framework/src/Volo.Abp.Caching.StackExchangeRedis/`                 | Redis provider.                                                     |
+| `Volo.Abp.EventBus` + `.Abstractions`          | `framework/src/Volo.Abp.EventBus*/`                                  | Local + distributed event bus contracts.                            |
+| `Volo.Abp.EventBus.RabbitMQ`                   | `framework/src/Volo.Abp.EventBus.RabbitMQ/`                          | RabbitMQ broker.                                                    |
+| `Volo.Abp.EventBus.Kafka`                      | `framework/src/Volo.Abp.EventBus.Kafka/`                             | Confluent.Kafka broker.                                             |
+| `Volo.Abp.EventBus.Azure`                      | `framework/src/Volo.Abp.EventBus.Azure/`                             | Azure Service Bus broker.                                           |
+| `Volo.Abp.EventBus.Dapr`                       | `framework/src/Volo.Abp.EventBus.Dapr/`                              | Dapr pub/sub.                                                       |
+| `Volo.Abp.EventBus.Rebus`                      | `framework/src/Volo.Abp.EventBus.Rebus/`                             | Rebus broker.                                                       |
+| `Volo.Abp.BackgroundJobs` + `.Abstractions`    | `framework/src/Volo.Abp.BackgroundJobs*/`                            | Persistent job contracts.                                           |
+| `Volo.Abp.BackgroundJobs.HangFire/.Quartz/.RabbitMQ/.TickerQ` | `framework/src/Volo.Abp.BackgroundJobs.{HangFire,Quartz,RabbitMQ,TickerQ}/` | Concrete providers. |
+| `Volo.Abp.BackgroundWorkers` + `.Hangfire/.Quartz/.TickerQ`  | `framework/src/Volo.Abp.BackgroundWorkers*/`                  | Periodic worker scheduling.                                         |
+| `Volo.Abp.BlobStoring*`                        | `framework/src/Volo.Abp.BlobStoring*` (9 packages)                    | Pluggable BLOB stores (`Azure`, `Aws`, `Google`, `Aliyun`, `Minio`, `Bunny`, `FileSystem`, `Memory`). |
+| `Volo.Abp.Emailing` / `Volo.Abp.MailKit`       | `framework/src/Volo.Abp.{Emailing,MailKit}/`                         | Email abstraction + MailKit backend.                                |
+| `Volo.Abp.Sms*`                                | `framework/src/Volo.Abp.Sms*` (3 packages)                           | SMS abstraction + Aliyun/TencentCloud backends.                     |
+| `Volo.Abp.Imaging.*`                           | `framework/src/Volo.Abp.Imaging.*` (5 packages)                      | Image processing via ImageSharp / MagickNET / SkiaSharp.            |
+| `Volo.Abp.Json.*`                              | `framework/src/Volo.Abp.Json.{Newtonsoft,SystemTextJson}/`           | JSON serializer providers.                                          |
+| `Volo.Abp.AI` + `.Abstractions`                | `framework/src/Volo.Abp.AI*/`                                        | Wrapper around `Microsoft.SemanticKernel 1.67.1`.                   |
+| `Volo.Abp.TextTemplating` + `.Razor/.Scriban`  | `framework/src/Volo.Abp.TextTemplating*/`                            | Templated text rendering.                                           |
+
+## Layer 6 — ASP.NET Core / Blazor / MAUI
+
+This layer adapts the kernel + cross-cutting concerns to HTTP and UI runtimes:
+
+| Package                                        | Path                                                              | Role                                                              |
+| ---------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `Volo.Abp.AspNetCore`                          | `framework/src/Volo.Abp.AspNetCore/`                              | `AbpMiddlewareBase`, default endpoints, `UseAbpRequestLocalization`. |
+| `Volo.Abp.AspNetCore.Mvc`                      | `framework/src/Volo.Abp.AspNetCore.Mvc/`                          | `AbpController` (see file header), MVC conventions, exception filter. |
+| `Volo.Abp.AspNetCore.Mvc.UI.*`                 | `framework/src/Volo.Abp.AspNetCore.Mvc.UI.*` (10+ packages)        | Razor/MVC UI shells, theming, widgets, multi-tenancy UI.          |
+| `Volo.Abp.AspNetCore.MultiTenancy`             | `framework/src/Volo.Abp.AspNetCore.MultiTenancy/`                 | `MultiTenancyMiddleware` and 5 HTTP resolve contributors.         |
+| `Volo.Abp.AspNetCore.SignalR`                  | `framework/src/Volo.Abp.AspNetCore.SignalR/`                      | Hub integration.                                                  |
+| `Volo.Abp.AspNetCore.Serilog`                  | `framework/src/Volo.Abp.AspNetCore.Serilog/`                      | Enriches Serilog with `TenantId`/`UserId`.                        |
+| `Volo.Abp.AspNetCore.Bundling`                 | `framework/src/Volo.Abp.AspNetCore.Bundling/`                     | CSS/JS bundling.                                                  |
+| `Volo.Abp.AspNetCore.Authentication.JwtBearer` | `framework/src/Volo.Abp.AspNetCore.Authentication.JwtBearer/`    | JWT bearer wiring.                                                |
+| `Volo.Abp.AspNetCore.Authentication.OAuth`     | `framework/src/Volo.Abp.AspNetCore.Authentication.OAuth/`        | Generic OAuth.                                                    |
+| `Volo.Abp.AspNetCore.Authentication.OpenIdConnect` | `framework/src/Volo.Abp.AspNetCore.Authentication.OpenIdConnect/` | OIDC.                                                          |
+| `Volo.Abp.AspNetCore.Components.*`             | `framework/src/Volo.Abp.AspNetCore.Components.*` (11 packages)    | Blazor Server, WebAssembly, MauiBlazor, theming variants.         |
+| `Volo.Abp.BlazoriseUI`                         | `framework/src/Volo.Abp.BlazoriseUI/`                             | Blazorise component wrappers (`Blazorise 1.8.8`).                 |
+| `Volo.Abp.Http` + `.Client` + `.Abstractions`  | `framework/src/Volo.Abp.Http*/`                                  | Remote-services proxy generation, IdentityModel client.           |
+| `Volo.Abp.Swashbuckle`                         | `framework/src/Volo.Abp.Swashbuckle/`                            | Swagger filters for ABP MVC conventions.                          |
+| `Volo.Abp.Maui.Client`                         | `framework/src/Volo.Abp.Maui.Client/`                            | MAUI host helpers (`Microsoft.Maui.Controls 10.0.20`).            |
+
+## Layer 7 — Application modules
+
+The `modules/` folder ships 18 first-party functional modules (the 19th entry is `README.md`). Each is its own multi-project micro-solution following the same DDD layering:
+
+| Module                       | Path                                | What it provides                                                  |
+| ---------------------------- | ----------------------------------- | ----------------------------------------------------------------- |
+| Account                      | `modules/account/`                  | Login/register UI, password reset, profile.                       |
+| Audit Logging                | `modules/audit-logging/`            | Persistent audit log storage and UI.                              |
+| Background Jobs              | `modules/background-jobs/`          | Job storage backed by DB.                                         |
+| Basic Theme                  | `modules/basic-theme/`              | Default Bootstrap theme.                                          |
+| Blob Storing (Database)      | `modules/blob-storing-database/`    | Stores blobs in the relational DB.                                |
+| Blogging                     | `modules/blogging/`                 | Blogging functionality.                                           |
+| Client Simulation            | `modules/client-simulation/`        | Load-test client simulation.                                      |
+| CMS Kit                      | `modules/cms-kit/`                  | Pages, blogs, comments, tags, reactions.                          |
+| Docs                         | `modules/docs/`                     | Markdown documentation portal (used by abp.io).                   |
+| Feature Management           | `modules/feature-management/`       | Feature flag persistence and UI.                                  |
+| Identity                     | `modules/identity/`                 | Users, roles, OUs on top of Microsoft Identity.                   |
+| IdentityServer               | `modules/identityserver/`           | Legacy IdentityServer4 integration.                               |
+| OpenIddict                   | `modules/openiddict/`               | OpenIddict 7.2.0 server + UI.                                     |
+| Permission Management        | `modules/permission-management/`    | Grant/check permission table.                                     |
+| Setting Management           | `modules/setting-management/`       | Persistence of settings.                                          |
+| Tenant Management            | `modules/tenant-management/`        | Tenant CRUD UI.                                                   |
+| Users                        | `modules/users/`                    | `Volo.Abp.Users` shared abstractions.                             |
+| Virtual File Explorer        | `modules/virtual-file-explorer/`    | Diagnostic UI for embedded virtual filesystem.                    |
+
+## Layer 8 — Tooling, templates and build
+
+Although shipped from the same monorepo, this layer is not referenced by the runtime; it produces the runtime.
+
+| Directory       | Role                                                                                                               |
+| --------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `templates/`    | `app/`, `app-nolayers/`, `module/`, `console/`, `maui/`, `wpf/` scaffolded solutions used by `abp new`.            |
+| `tools/`        | `github-changelog-generator/`, `localization-key-synchronizer/`, `nuget/`, `smtp-prober-email-sender.exe`.        |
+| `build/`        | PowerShell driver scripts: `build-all.ps1`, `build-all-release.ps1`, `test-all.ps1`, `common.ps1`.                |
+| `deploy/`       | NuGet publish flow scripts `1-fetch-and-build.ps1` … `8-download-release-zip.ps1`.                                |
+| `nupkg/`        | NuGet packing scripts (`pack.ps1`, `push-nightly-packages-myget.ps1`).                                            |
+| `studio/`       | ABP Studio companion artefacts (`source-codes/`).                                                                  |
+| `source-code/`  | Reference source SLNX (`SourceCodes.slnx`) packaging modules as portable "source-code" zips.                       |
+| `docs/`         | English documentation source (`docs/en/`, `docs-langs.json`).                                                      |
+| `npm/`          | `ng-packs/` (Angular libraries) and `packs/` (vendor JS rolled into NuGet content).                                |
+| `ai-rules/`     | `.mdc` rule files for AI assistants (`common/`, `template-specific/`, `testing/`, `ui/`, `data/`).                |
+
+## End-to-end HTTP request flow
+
+The diagram below walks a single HTTP `POST /api/app/book` through the stack. Every box names a real file.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Kestrel
+    participant MW as MultiTenancyMiddleware<br/>(AspNetCore.MultiTenancy)
+    participant Auth as AuthN/AuthZ middleware
+    participant MVC as AbpController : Controller<br/>(AspNetCore.Mvc/AbpController.cs)
+    participant Filter as AbpExceptionFilter +<br/>UnitOfWork interceptor
+    participant App as ApplicationService<br/>(Ddd.Application/ApplicationService.cs)
+    participant Repo as IRepository<TEntity,TKey><br/>(Ddd.Domain/Repositories/IRepository.cs)
+    participant DbCtx as AbpDbContext<br/>(EntityFrameworkCore)
+    participant UoW as UnitOfWork<br/>(Uow/UnitOfWork.cs)
+
+    Kestrel->>MW: HttpContext
+    MW->>MW: ITenantConfigurationProvider.GetAsync()
+    MW->>MW: ICurrentTenant.Change(tenant?.Id)
+    MW->>Auth: next()
+    Auth->>MVC: Bound controller action
+    MVC->>Filter: Interceptors run
+    Filter->>App: CreateAsync(input)
+    App->>Repo: InsertAsync(entity, autoSave:false)
+    Repo->>DbCtx: DbSet.Add()
+    Filter->>UoW: SaveChangesAsync + CompleteAsync
+    UoW->>DbCtx: SaveChangesAsync()
+    UoW-->>Filter: committed
+    Filter-->>MVC: Result DTO
+    MVC-->>Kestrel: 200 OK
+```
+
+<Tip>
+  The `MultiTenancyMiddleware` is wired by the ASP.NET host `MyProjectNameHttpApiHostModule.OnApplicationInitialization` via `app.UseMultiTenancy()` after the auth pipeline; see the middleware in `framework/src/Volo.Abp.AspNetCore.MultiTenancy/Volo/Abp/AspNetCore/MultiTenancy/MultiTenancyMiddleware.cs`.
+</Tip>
+
+## Bootstrap flow
+
+`AbpApplicationBase`'s internal constructor (`AbpApplicationBase.cs` lines 38–70) is the single source of truth for startup ordering:
+
+```csharp
+internal AbpApplicationBase(Type startupModuleType, IServiceCollection services, Action<AbpApplicationCreationOptions>? optionsAction)
+{
+    StartupModuleType = startupModuleType;
+    Services = services;
+    services.TryAddObjectAccessor<IServiceProvider>();
+
+    var options = new AbpApplicationCreationOptions(services);
+    optionsAction?.Invoke(options);
+
+    ApplicationName = GetApplicationName(options);
+
+    services.AddSingleton<IAbpApplication>(this);
+    services.AddSingleton<IApplicationInfoAccessor>(this);
+    services.AddSingleton<IModuleContainer>(this);
+    services.AddSingleton<IAbpHostEnvironment>(new AbpHostEnvironment { EnvironmentName = options.Environment });
+
+    services.AddCoreServices();
+    services.AddCoreAbpServices(this, options);
+
+    Modules = LoadModules(services, options);
+
+    if (!options.SkipConfigureServices) { ConfigureServices(); }
+}
+```
+
+`LoadModules` (lines 143–151) delegates to `IModuleLoader` resolved from the singleton container:
+
+```csharp
+protected virtual IReadOnlyList<IAbpModuleDescriptor> LoadModules(IServiceCollection services, AbpApplicationCreationOptions options)
+{
+    return services
+        .GetSingletonInstance<IModuleLoader>()
+        .LoadModules(services, StartupModuleType, options.PlugInSources);
+}
+```
+
+Then `ConfigureServices()` (lines 281–353) iterates modules and runs the three phases — `PreConfigureServices`, `ConfigureServices`, `PostConfigureServices` — each guarded by its own try/catch that re-throws as `AbpInitializationException` with the offending module's `AssemblyQualifiedName`. The full lifecycle is covered in `overview/modularity-model`.
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Repository layout" icon="folder-tree" href="/overview/repository-layout">
+    Full inventory of every `framework/src/*` package and every `modules/*` folder.
+  </Card>
+  <Card title="Modularity model" icon="puzzle-piece" href="/overview/modularity-model">
+    `AbpModule` hooks, `[DependsOn]` ordering and `ModuleLoader` topology sort.
+  </Card>
+  <Card title="DDD layering" icon="layer-group" href="/overview/domain-driven-design">
+    `Entity`, `AggregateRoot`, `IRepository`, `ApplicationService` walked end-to-end.
+  </Card>
+  <Card title="Solution layout" icon="diagram-project" href="/overview/layered-solution">
+    Every `.csproj` in the standard `templates/app/aspnet-core/src` tree.
+  </Card>
+  <Card title="Multi-tenancy" icon="building" href="/overview/multi-tenancy">
+    `CurrentTenant`, `TenantResolver`, AspNetCore middleware + 5 contributors.
+  </Card>
+  <Card title="Tech stack & versions" icon="cube" href="/overview/tech-stack-and-versions">
+    `global.json`, `Directory.Packages.props` and central package pinning.
+  </Card>
+</CardGroup>

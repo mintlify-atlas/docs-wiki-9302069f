@@ -1,0 +1,488 @@
+---
+title: "Volo.Abp.ObjectMapping"
+sidebarTitle: "Object Mapping"
+description: "IObjectMapper, IObjectMapper<TContext>, IObjectMapper<TSource, TDestination>, IAutoObjectMappingProvider, IMapFrom / IMapTo, and DefaultObjectMapper — the resolution rules that make ObjectMapper.Map work."
+---
+
+## Why this package exists
+
+`ApplicationService` and friends expose an `ObjectMapper` property and call it constantly:
+
+```csharp
+var entity = ObjectMapper.Map<TCreateInput, TEntity>(input);
+var dto    = ObjectMapper.Map<TEntity, TGetOutputDto>(entity);
+```
+
+But the framework does **not** mandate any particular mapper implementation — you can plug in
+AutoMapper, Mapster, or write your own. `Volo.Abp.ObjectMapping` is the abstraction that makes
+this possible. It defines:
+
+- `IObjectMapper` — the generic, contextless entry point.
+- `IObjectMapper<TContext>` — the same contract scoped to a specific *mapping context*
+  (typically a "module" or a "destination DTO project").
+- `IObjectMapper<TSource, TDestination>` — explicit, type-pair mappers you can register to
+  override the auto-mapping behavior for a single conversion.
+- `IAutoObjectMappingProvider` — the bridge to a real mapping engine (e.g. AutoMapper).
+- `IMapFrom<TSource>` / `IMapTo<TDestination>` — opt-in marker interfaces that let a DTO declare
+  how to populate itself.
+- `DefaultObjectMapper` — the ABP-shipped implementation of `IObjectMapper` that orchestrates all
+  of the above.
+
+The bootstrap module registers `DefaultObjectMapper<TContext>` as the generic implementation:
+
+```csharp Volo/Abp/ObjectMapping/AbpObjectMappingModule.cs
+public class AbpObjectMappingModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.OnExposing(onServiceExposingContext =>
+        {
+            // Register types for IObjectMapper<TSource, TDestination> if implements
+            onServiceExposingContext.ExposedTypes.AddRange(
+                ReflectionHelper.GetImplementedGenericTypes(
+                    onServiceExposingContext.ImplementationType,
+                    typeof(IObjectMapper<,>)
+                ).ConvertAll(t => new ServiceIdentifier(t))
+            );
+        });
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddTransient(
+            typeof(IObjectMapper<>),
+            typeof(DefaultObjectMapper<>)
+        );
+    }
+}
+```
+
+Two registration hooks worth understanding:
+
+1. `OnExposing` enumerates every `IObjectMapper<TSource, TDestination>` interface the
+   implementation type implements and exposes them as additional service registrations. This is
+   what allows you to write `public class MyMapper : IObjectMapper<Product, ProductDto>` and have
+   it auto-registered.
+2. `AddTransient(typeof(IObjectMapper<>), typeof(DefaultObjectMapper<>))` registers the
+   *context-aware* mapper as an open generic — `IObjectMapper<MyMappingContext>` resolves to
+   `DefaultObjectMapper<MyMappingContext>` automatically.
+
+## The contracts
+
+### `IObjectMapper`
+
+```csharp Volo/Abp/ObjectMapping/IObjectMapper.cs
+public interface IObjectMapper
+{
+    IAutoObjectMappingProvider AutoObjectMappingProvider { get; }
+
+    TDestination Map<TSource, TDestination>(TSource source);
+    TDestination Map<TSource, TDestination>(TSource source, TDestination destination);
+}
+
+public interface IObjectMapper<TContext> : IObjectMapper { }
+```
+
+Two methods cover both *create new* and *map onto existing* scenarios. The same two overloads
+exist on:
+
+### `IObjectMapper<TSource, TDestination>`
+
+```csharp
+public interface IObjectMapper<in TSource, TDestination>
+{
+    TDestination Map(TSource source);
+    TDestination Map(TSource source, TDestination destination);
+}
+```
+
+Implement this interface to **override** the auto-mapping for a single type pair. The default
+mapper detects your implementation and routes the call to it instead of running the auto-mapping
+engine.
+
+### `IAutoObjectMappingProvider`
+
+```csharp Volo/Abp/ObjectMapping/IAutoObjectMappingProvider.cs
+public interface IAutoObjectMappingProvider
+{
+    TDestination Map<TSource, TDestination>(object source);
+    TDestination Map<TSource, TDestination>(TSource source, TDestination destination);
+}
+
+public interface IAutoObjectMappingProvider<TContext> : IAutoObjectMappingProvider { }
+```
+
+The adapter the underlying engine plugs into. The AutoMapper integration package
+(`Volo.Abp.AutoMapper`) ships an `AutoMapperAutoObjectMappingProvider` that implements this
+interface in terms of AutoMapper's `IMapper`.
+
+If no real provider is registered, the module falls back to:
+
+```csharp Volo/Abp/ObjectMapping/NotImplementedAutoObjectMappingProvider.cs
+public sealed class NotImplementedAutoObjectMappingProvider
+    : IAutoObjectMappingProvider, ISingletonDependency
+{
+    public TDestination Map<TSource, TDestination>(object source)
+        => throw new NotImplementedException(
+            $"Can not map from given object ({source}) to {typeof(TDestination).AssemblyQualifiedName}.");
+
+    public TDestination Map<TSource, TDestination>(TSource source, TDestination destination)
+        => throw new NotImplementedException(
+            $"Can no map from {typeof(TSource).AssemblyQualifiedName} to {typeof(TDestination).AssemblyQualifiedName}.");
+}
+```
+
+This default throws on use — making the misconfiguration loud rather than silently returning
+default(T).
+
+### `IMapFrom<TSource>` / `IMapTo<TDestination>`
+
+```csharp Volo/Abp/ObjectMapping/IMapFrom.cs
+public interface IMapFrom<in TSource>
+{
+    void MapFrom(TSource source);
+}
+```
+
+```csharp Volo/Abp/ObjectMapping/IMapTo.cs
+public interface IMapTo<TDestination>
+{
+    TDestination MapTo();
+    void MapTo(TDestination destination);
+}
+```
+
+These let a DTO control its own mapping without registering anything with the engine:
+
+```csharp
+public class ProductDto : IMapFrom<Product>
+{
+    public string Name { get; set; }
+    public decimal Price { get; set; }
+
+    public void MapFrom(Product source)
+    {
+        Name  = source.Name;
+        Price = source.Price * (1 + 0.10m);   // include tax
+    }
+}
+```
+
+If the destination type implements `IMapFrom<TSource>`, **the default mapper can construct it via
+`Activator.CreateInstance(typeof(TDestination), source)`** — see the resolution rules below.
+
+## How `DefaultObjectMapper` resolves a call
+
+```csharp Volo/Abp/ObjectMapping/DefaultObjectMapper.cs
+public virtual TDestination Map<TSource, TDestination>(TSource source)
+{
+    if (source == null) return default!;
+
+    using (var scope = ServiceProvider.CreateScope())
+    {
+        var specificMapper = scope.ServiceProvider
+            .GetService<IObjectMapper<TSource, TDestination>>();
+        if (specificMapper != null) return specificMapper.Map(source);
+
+        if (TryToMapCollection<TSource, TDestination>(scope, source, default, out var coll))
+            return coll;
+    }
+
+    if (source is IMapTo<TDestination> mapperSource)
+        return mapperSource.MapTo();
+
+    if (typeof(IMapFrom<TSource>).IsAssignableFrom(typeof(TDestination)))
+    {
+        try
+        {
+            return (TDestination)Activator.CreateInstance(typeof(TDestination), source)!;
+        }
+        catch
+        {
+            // Fall through to AutoMap on failure.
+        }
+    }
+
+    return AutoMap<TSource, TDestination>(source);
+}
+```
+
+```mermaid
+flowchart TD
+    A[Map TSource → TDestination]
+    A --> B{Is source null?}
+    B -- Yes --> Z[return default]
+    B -- No --> C{IObjectMapper&lt;TSource, TDestination&gt;<br/>registered?}
+    C -- Yes --> D[Delegate to specific mapper]
+    C -- No --> E{Is this a collection<br/>and a specific item<br/>mapper exists?}
+    E -- Yes --> F[Map each item, build collection]
+    E -- No --> G{source implements<br/>IMapTo&lt;TDestination&gt;?}
+    G -- Yes --> H[source.MapTo]
+    G -- No --> I{TDestination implements<br/>IMapFrom&lt;TSource&gt;?}
+    I -- Yes --> J[Activator.CreateInstance TDestination source]
+    J -- exception --> K
+    I -- No --> K[AutoObjectMappingProvider.Map]
+```
+
+### Resolution table
+
+| Order | Check | Behavior |
+| --- | --- | --- |
+| 1 | `source` is `null` | Returns `default(TDestination)`. |
+| 2 | `IObjectMapper<TSource, TDestination>` resolved from DI | Calls its `Map`. |
+| 3 | `TSource` and `TDestination` are both collection-shaped and a per-element mapper exists | Maps element by element (see below). |
+| 4 | `source is IMapTo<TDestination>` | Calls `source.MapTo()`. |
+| 5 | `TDestination : IMapFrom<TSource>` | Calls `new TDestination(source)` via `Activator.CreateInstance`. |
+| 6 | Fallback | Delegates to `IAutoObjectMappingProvider.Map<TSource, TDestination>(source)`. |
+
+The same ladder applies to the two-argument `Map(source, destination)` overload, but it ends in
+`destination.MapFrom(source)` if `destination is IMapFrom<TSource>`, and the
+`Activator.CreateInstance` step is skipped (the destination already exists).
+
+### Collection mapping
+
+```csharp
+protected virtual bool TryToMapCollection<TSource, TDestination>(
+    IServiceScope serviceScope, TSource source, TDestination? destination,
+    out TDestination collectionResult)
+{
+    if (!ObjectMappingHelper.IsCollectionGenericType<TSource, TDestination>(
+            out var sourceArg, out var destArg, out var definitionGeneric))
+    {
+        collectionResult = default!;
+        return false;
+    }
+
+    var mapperType = typeof(IObjectMapper<,>).MakeGenericType(sourceArg, destArg);
+    var specificMapper = serviceScope.ServiceProvider.GetService(mapperType);
+    if (specificMapper == null)
+    {
+        collectionResult = default!;
+        return false;
+    }
+
+    /* … materialize the destination collection, invoke the element mapper per item … */
+}
+```
+
+The fallback exists for the common pattern `Map<List<Product>, List<ProductDto>>` — if you've
+registered `IObjectMapper<Product, ProductDto>`, the default mapper can lift it over the
+collection without you having to register a `IObjectMapper<List<Product>, List<ProductDto>>`.
+
+Supported collection shapes (from `ObjectMappingHelper.IsCollectionGenericTypeInternal`):
+
+| Type | Treated as | Result type |
+| --- | --- | --- |
+| `T[]` | Array | `T[]` |
+| `IEnumerable<T>` | List | `List<T>` |
+| `ICollection<T>` | Collection | `Collection<T>` |
+| `IList<T>` | List | `List<T>` |
+| `List<T>` | List | `List<T>` |
+| `Collection<T>` | Collection | `Collection<T>` |
+
+The first matched mapper is cached in a `ConcurrentDictionary<string, Func<…>>` so the second and
+subsequent calls skip the reflection overhead.
+
+## Context-scoped mappers
+
+```csharp
+public class DefaultObjectMapper<TContext> : DefaultObjectMapper, IObjectMapper<TContext>
+{
+    public DefaultObjectMapper(
+        IServiceProvider serviceProvider,
+        IAutoObjectMappingProvider<TContext> autoObjectMappingProvider)
+        : base(serviceProvider, autoObjectMappingProvider)
+    {
+    }
+}
+```
+
+`IObjectMapper<TContext>` is the central piece behind **per-module mapping isolation**. Each
+module can register its own `IAutoObjectMappingProvider<MyModuleContext>` (typically an
+AutoMapper `IConfigurationProvider` scoped to that module's profiles), and any service that wants
+those mappings injects `IObjectMapper<MyModuleContext>` instead of the global one.
+
+`ApplicationService` exposes this neatly:
+
+```csharp
+protected Type? ObjectMapperContext { get; set; }
+
+protected IObjectMapper ObjectMapper => LazyServiceProvider.LazyGetService<IObjectMapper>(provider =>
+    ObjectMapperContext == null
+        ? provider.GetRequiredService<IObjectMapper>()
+        : (IObjectMapper)provider.GetRequiredService(
+            typeof(IObjectMapper<>).MakeGenericType(ObjectMapperContext)));
+```
+
+Setting `ObjectMapperContext = typeof(ShopApplicationContext)` in your app service constructor
+opts that service into the shop module's mappers — without affecting any other consumer.
+
+## The non-generic `Map` extension
+
+```csharp Volo/Abp/ObjectMapping/ObjectMapperExtensions.cs
+public static class ObjectMapperExtensions
+{
+    private static readonly MethodInfo MapToNewObjectMethod      = default!;
+    private static readonly MethodInfo MapToExistingObjectMethod = default!;
+
+    static ObjectMapperExtensions()
+    {
+        foreach (var method in typeof(IObjectMapper).GetMethods())
+        {
+            if (method.Name == nameof(IObjectMapper.Map) && method.IsGenericMethodDefinition)
+            {
+                var parameters = method.GetParameters();
+                if (parameters.Length == 1) MapToNewObjectMethod      = method;
+                else if (parameters.Length == 2) MapToExistingObjectMethod = method;
+            }
+        }
+    }
+
+    public static object Map(this IObjectMapper objectMapper,
+        Type sourceType, Type destinationType, object source)
+        => MapToNewObjectMethod
+            .MakeGenericMethod(sourceType, destinationType)
+            .Invoke(objectMapper, new[] { source })!;
+
+    public static object Map(this IObjectMapper objectMapper,
+        Type sourceType, Type destinationType, object source, object destination)
+        => MapToExistingObjectMethod
+            .MakeGenericMethod(sourceType, destinationType)
+            .Invoke(objectMapper, new[] { source, destination })!;
+}
+```
+
+These extensions are for situations where the types are only known at runtime — for example, a
+generic permission-handler factory or an audit-log enricher walking heterogeneous payloads.
+
+## Registering a specific mapper
+
+```csharp
+public class ProductDtoMapper : IObjectMapper<Product, ProductDto>, ITransientDependency
+{
+    public ProductDto Map(Product source)
+        => new ProductDto
+        {
+            Id = source.Id,
+            Name = source.Name,
+            Price = source.Price,
+            DisplayName = $"{source.Name} (${source.Price:F2})"
+        };
+
+    public ProductDto Map(Product source, ProductDto destination)
+    {
+        destination.Id = source.Id;
+        destination.Name = source.Name;
+        destination.Price = source.Price;
+        destination.DisplayName = $"{source.Name} (${source.Price:F2})";
+        return destination;
+    }
+}
+```
+
+Because `AbpObjectMappingModule` registered the `IObjectMapper<,>` interface family in
+`OnExposing`, marking the class with `ITransientDependency` is enough — no `[Dependency]` or
+explicit `services.AddTransient` is needed. The framework discovers it and the next call to
+`ObjectMapper.Map<Product, ProductDto>(product)` routes through this class instead of through
+AutoMapper.
+
+## Mapping context — when to introduce one
+
+```csharp
+public class CatalogMappingContext { }
+
+public class CatalogAutoMapperProvider :
+    IAutoObjectMappingProvider<CatalogMappingContext>,
+    ISingletonDependency
+{
+    private readonly IMapper _mapper;   // a scoped AutoMapper IMapper
+
+    public CatalogMappingContext(IConfigurationProvider configurationProvider)
+    {
+        _mapper = configurationProvider.CreateMapper();
+    }
+
+    public TDestination Map<TSource, TDestination>(object source)
+        => _mapper.Map<TDestination>(source);
+
+    public TDestination Map<TSource, TDestination>(TSource source, TDestination destination)
+        => _mapper.Map(source, destination);
+}
+
+public class CatalogAppService : ApplicationService
+{
+    public CatalogAppService()
+    {
+        ObjectMapperContext = typeof(CatalogMappingContext);
+    }
+}
+```
+
+Now `this.ObjectMapper.Map<Product, ProductDto>(p)` inside `CatalogAppService` is resolved
+through the catalog-scoped AutoMapper configuration — but the host application's other modules
+keep using *their* `IObjectMapper` registrations. The mechanism is what allows ABP's "modular
+monolith with no global mapping state" guarantee.
+
+## Putting it together
+
+```mermaid
+classDiagram
+    direction LR
+    class IObjectMapper {
+        +Map(TSource source)
+        +Map(TSource source, TDestination dest)
+    }
+    class IObjectMapper~TContext~
+    class IObjectMapper~TSource, TDest~ {
+        +Map(TSource source)
+        +Map(TSource source, TDest dest)
+    }
+    class IAutoObjectMappingProvider {
+        +Map(object source)
+        +Map(TSource source, TDest dest)
+    }
+    class IAutoObjectMappingProvider~TContext~
+    class DefaultObjectMapper
+    class DefaultObjectMapper~TContext~
+    class NotImplementedAutoObjectMappingProvider
+    class IMapFrom~TSource~
+    class IMapTo~TDestination~
+
+    IObjectMapper <|-- IObjectMapper~TContext~
+    IObjectMapper <|.. DefaultObjectMapper
+    IObjectMapper~TContext~ <|.. DefaultObjectMapper~TContext~
+    DefaultObjectMapper <|-- DefaultObjectMapper~TContext~
+    IAutoObjectMappingProvider <|-- IAutoObjectMappingProvider~TContext~
+    IAutoObjectMappingProvider <|.. NotImplementedAutoObjectMappingProvider
+    DefaultObjectMapper --> IAutoObjectMappingProvider : fallback
+    DefaultObjectMapper --> IObjectMapper~TSource, TDest~ : "specific mapper"
+```
+
+| Layer | Concrete role |
+| --- | --- |
+| `DefaultObjectMapper` | Orchestrates resolution — picks specific mapper, collection mapping, `IMapTo`, `IMapFrom`, then auto-mapper. |
+| `DefaultObjectMapper<TContext>` | Same, but scoped to a context-typed auto-mapper. |
+| `NotImplementedAutoObjectMappingProvider` | The fallback if no real provider is registered (throws). |
+| `Volo.Abp.AutoMapper.AutoMapperAutoObjectMappingProvider` | The production provider for AutoMapper integration (separate package). |
+| `IObjectMapper<TSource, TDestination>` implementations | User-supplied per-pair overrides. |
+| `IMapFrom<TSource>` / `IMapTo<TDestination>` | DTO-controlled mapping that needs no DI registration. |
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="App Services" icon="layer-group" href="/framework/ddd/application-services">
+    `CrudAppService.MapToEntity` / `MapToGetOutputDto` call `ObjectMapper.Map` — the entry point
+    most application code touches.
+  </Card>
+  <Card title="Object Extending" icon="puzzle-piece" href="/framework/ddd/object-extending">
+    `HasExtraPropertiesObjectExtendingExtensions.MapExtraPropertiesTo` cooperates with
+    `IObjectMapper` to copy the extras between entity and DTO.
+  </Card>
+  <Card title="Domain Shared" icon="puzzle-piece" href="/framework/ddd/domain-shared">
+    `EtoMappingDictionaryItem.ObjectMappingContextType` is the link between distributed events
+    and a specific `IObjectMapper<TContext>` registration.
+  </Card>
+  <Card title="Modularity" icon="cubes" href="/framework/core/modularity">
+    Where to register your `IAutoObjectMappingProvider<TContext>` and per-pair mappers.
+  </Card>
+</CardGroup>

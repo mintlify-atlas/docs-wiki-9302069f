@@ -1,0 +1,613 @@
+---
+title: "ABP Multi-Tenancy: Resolution, Storage, Isolation"
+sidebarTitle: "Multi-Tenancy"
+description: "CurrentTenant, TenantResolver and the five HTTP resolve contributors, plus shared / per-tenant / hybrid database styles."
+---
+
+ABP's multi-tenancy story is built around two primitives — `ICurrentTenant` (an ambient accessor) and `ITenantResolver` (a chain-of-responsibility resolver) — and a small set of HTTP middleware that sets the ambient value at the start of every request. Both primitives live in `framework/src/Volo.Abp.MultiTenancy/` with abstractions in `framework/src/Volo.Abp.MultiTenancy.Abstractions/`. The ASP.NET Core surface adds five HTTP-aware resolve contributors and a middleware in `framework/src/Volo.Abp.AspNetCore.MultiTenancy/`.
+
+<Note>
+  All citations are verifiable file paths. The MultiTenancy abstractions live under `framework/src/Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/` (31 files). The active runtime under `framework/src/Volo.Abp.MultiTenancy/Volo/Abp/MultiTenancy/` carries 14 source files. The AspNetCore integration under `framework/src/Volo.Abp.AspNetCore.MultiTenancy/Volo/Abp/AspNetCore/MultiTenancy/` adds 11 files (including a `Views/` Razor error page folder).
+</Note>
+
+## Key abstractions at a glance
+
+| Symbol                                       | File                                                                                                            | Role                                                                                                |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `ICurrentTenant`                             | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/ICurrentTenant.cs`                                    | Ambient tenant accessor: `IsAvailable`, `Id`, `Name`, `Change(Guid?, string?)`.                    |
+| `CurrentTenant`                              | `Volo.Abp.MultiTenancy/Volo/Abp/MultiTenancy/CurrentTenant.cs`                                                  | Default `ITransientDependency` implementation, delegates to `ICurrentTenantAccessor`.              |
+| `ICurrentTenantAccessor`                     | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/ICurrentTenantAccessor.cs`                            | `BasicTenantInfo? Current { get; set; }` — storage strategy.                                       |
+| `AsyncLocalCurrentTenantAccessor`            | `Volo.Abp.MultiTenancy/Volo/Abp/MultiTenancy/AsyncLocalCurrentTenantAccessor.cs`                                | Singleton accessor backed by `AsyncLocal<BasicTenantInfo?>`.                                       |
+| `BasicTenantInfo`                            | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/BasicTenantInfo.cs`                                   | `{ Guid? TenantId, string? Name }` — null id ⇒ host.                                              |
+| `ITenantResolver`                            | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/ITenantResolver.cs`                                   | `Task<TenantResolveResult> ResolveTenantIdOrNameAsync()`.                                          |
+| `TenantResolver`                             | `Volo.Abp.MultiTenancy/Volo/Abp/MultiTenancy/TenantResolver.cs`                                                  | Default impl iterating `AbpTenantResolveOptions.TenantResolvers` until handled.                    |
+| `ITenantResolveContributor`                  | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/ITenantResolveContributor.cs`                         | `string Name { get; }`, `Task ResolveAsync(ITenantResolveContext)`.                                 |
+| `TenantResolveContributorBase`               | `Volo.Abp.MultiTenancy/Volo/Abp/MultiTenancy/TenantResolveContributorBase.cs`                                    | Abstract base for contributors (Name + ResolveAsync).                                              |
+| `TenantResolveContext`                       | `Volo.Abp.MultiTenancy/Volo/Abp/MultiTenancy/TenantResolveContext.cs`                                            | `IServiceProvider`, mutable `TenantIdOrName`, `bool Handled`.                                       |
+| `TenantResolveResult`                        | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/TenantResolveResult.cs`                               | `TenantIdOrName` + `List<string> AppliedResolvers`.                                                |
+| `ITenantConfigurationProvider`               | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/ITenantConfigurationProvider.cs`                      | `Task<TenantConfiguration?> GetAsync(bool saveResolveResult)`.                                     |
+| `TenantConfigurationProvider`                | `Volo.Abp.MultiTenancy/Volo/Abp/MultiTenancy/TenantConfigurationProvider.cs`                                    | Composes `ITenantResolver` + `ITenantStore` + `ITenantNormalizer`.                                 |
+| `ITenantStore`                               | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/ITenantStore.cs`                                       | `FindAsync(Guid)`, `FindAsync(string)`, `GetListAsync`.                                            |
+| `TenantConfiguration`                        | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/TenantConfiguration.cs`                               | DTO carrying `Id`, `Name`, `ConnectionStrings`, `IsActive`.                                        |
+| `MultiTenantConnectionStringResolver`        | `Volo.Abp.MultiTenancy/Volo/Abp/MultiTenancy/MultiTenantConnectionStringResolver.cs`                            | `[Dependency(ReplaceServices = true)]` over `DefaultConnectionStringResolver`.                     |
+| `MultiTenantUrlProvider`                     | `Volo.Abp.MultiTenancy/Volo/Abp/MultiTenancy/MultiTenantUrlProvider.cs`                                          | Replaces `{0}`/`{{tenantId}}`/`{{tenantName}}` placeholders in URLs.                              |
+| `TenantSettingValueProvider`                 | `Volo.Abp.MultiTenancy/Volo/Abp/MultiTenancy/TenantSettingValueProvider.cs`                                     | Setting provider scoped to `CurrentTenant.Id` (provider name `T`).                                  |
+| `AbpMultiTenancyOptions`                     | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/AbpMultiTenancyOptions.cs`                            | `bool IsEnabled` (default false), `MultiTenancyDatabaseStyle DatabaseStyle = Hybrid`.              |
+| `AbpTenantResolveOptions`                    | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/AbpTenantResolveOptions.cs`                           | `List<ITenantResolveContributor> TenantResolvers`, `string? FallbackTenant`.                       |
+| `MultiTenancyDatabaseStyle`                  | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/MultiTenancyDatabaseStyle.cs`                         | `[Flags]` enum: `Shared = 1, PerTenant = 2, Hybrid = 3`.                                            |
+| `MultiTenancySides`                          | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/MultiTenancySides.cs`                                 | `[Flags] byte`: `Tenant = 1, Host = 2, Both = 3`.                                                  |
+| `TenantResolverConsts`                       | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/TenantResolverConsts.cs`                              | `public const string DefaultTenantKey = "__tenant";`                                               |
+| `TenantResolverNames`                        | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/TenantResolverNames.cs`                               | `public const string FallbackTenant = "FallbackTenant";`                                           |
+| `IMultiTenant`                               | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/IMultiTenant.cs`                                       | Marker interface for tenant-aware entities (`Guid? TenantId`).                                     |
+| `IgnoreMultiTenancyAttribute`                | `Volo.Abp.MultiTenancy.Abstractions/Volo/Abp/MultiTenancy/IgnoreMultiTenancyAttribute.cs`                       | Excludes an entity type from the tenant filter.                                                    |
+
+## `ICurrentTenant` — the ambient accessor
+
+`CurrentTenant.cs`:
+
+```csharp
+public class CurrentTenant : ICurrentTenant, ITransientDependency
+{
+    public virtual bool IsAvailable => Id.HasValue;
+    public virtual Guid? Id => _currentTenantAccessor.Current?.TenantId;
+    public string? Name => _currentTenantAccessor.Current?.Name;
+
+    private readonly ICurrentTenantAccessor _currentTenantAccessor;
+
+    public CurrentTenant(ICurrentTenantAccessor currentTenantAccessor) { _currentTenantAccessor = currentTenantAccessor; }
+
+    public IDisposable Change(Guid? id, string? name = null) => SetCurrent(id, name);
+
+    private IDisposable SetCurrent(Guid? tenantId, string? name = null)
+    {
+        var parentScope = _currentTenantAccessor.Current;
+        _currentTenantAccessor.Current = new BasicTenantInfo(tenantId, name);
+
+        return new DisposeAction<ValueTuple<ICurrentTenantAccessor, BasicTenantInfo?>>(static (state) =>
+        {
+            var (currentTenantAccessor, parentScope) = state;
+            currentTenantAccessor.Current = parentScope;
+        }, (_currentTenantAccessor, parentScope));
+    }
+}
+```
+
+`Change(...)` returns an `IDisposable` that *restores* the previous tenant — the canonical pattern for temporarily switching tenants in background jobs, seeding code, or cross-tenant migrations:
+
+```csharp
+using (CurrentTenant.Change(tenantId))
+{
+    // All repositories / DbContexts inside this scope are scoped to tenantId.
+}
+```
+
+### Storage strategy — `AsyncLocalCurrentTenantAccessor`
+
+`AsyncLocalCurrentTenantAccessor.cs`:
+
+```csharp
+public class AsyncLocalCurrentTenantAccessor : ICurrentTenantAccessor
+{
+    public static AsyncLocalCurrentTenantAccessor Instance { get; } = new();
+
+    public BasicTenantInfo? Current {
+        get => _currentScope.Value;
+        set => _currentScope.Value = value;
+    }
+
+    private readonly AsyncLocal<BasicTenantInfo?> _currentScope;
+
+    private AsyncLocalCurrentTenantAccessor()
+    {
+        _currentScope = new AsyncLocal<BasicTenantInfo?>();
+    }
+}
+```
+
+The instance is registered as a singleton in `AbpMultiTenancyModule.ConfigureServices`:
+
+```csharp
+context.Services.AddSingleton<ICurrentTenantAccessor>(AsyncLocalCurrentTenantAccessor.Instance);
+```
+
+(`AbpMultiTenancyModule.cs` — see below.) `AsyncLocal<T>` carries the value through awaits without leaking to sibling logical threads.
+
+## The resolver chain
+
+```mermaid
+flowchart LR
+    Request[HTTP request]
+    MW[MultiTenancyMiddleware]
+    Provider[TenantConfigurationProvider]
+    Resolver[TenantResolver]
+    Opts[AbpTenantResolveOptions]
+    C1[CurrentUserTenantResolveContributor]
+    C2[QueryStringTenantResolveContributor]
+    C3[RouteTenantResolveContributor]
+    C4[HeaderTenantResolveContributor]
+    C5[CookieTenantResolveContributor]
+    C6[DomainTenantResolveContributor*]
+    Store[ITenantStore]
+    Current[ICurrentTenant.Change]
+
+    Request --> MW
+    MW --> Provider
+    Provider --> Resolver
+    Resolver --> Opts
+    Opts --> C1
+    Opts --> C2
+    Opts --> C3
+    Opts --> C4
+    Opts --> C5
+    Opts -.opt-in.-> C6
+    Resolver --> Store
+    Store --> Provider
+    Provider --> MW
+    MW --> Current
+```
+
+`TenantResolver.ResolveTenantIdOrNameAsync` (`TenantResolver.cs` lines 24–56):
+
+```csharp
+public virtual async Task<TenantResolveResult> ResolveTenantIdOrNameAsync()
+{
+    var result = new TenantResolveResult();
+
+    Logger.LogDebug("Starting resolving tenant...");
+    using (var serviceScope = ServiceProvider.CreateScope())
+    {
+        var context = new TenantResolveContext(serviceScope.ServiceProvider);
+
+        foreach (var tenantResolver in Options.TenantResolvers)
+        {
+            Logger.LogDebug("Trying to resolve tenant through '{TenantResolverName}'...", tenantResolver.Name);
+            await tenantResolver.ResolveAsync(context);
+
+            result.AppliedResolvers.Add(tenantResolver.Name);
+
+            if (context.HasResolvedTenantOrHost())
+            {
+                result.TenantIdOrName = context.TenantIdOrName;
+                Logger.LogDebug("Tenant resolved by '{TenantResolverName}' as '{TenantIdOrName}'.",
+                    tenantResolver.Name, result.TenantIdOrName ?? "Host");
+                break;
+            }
+        }
+    }
+
+    if (result.TenantIdOrName.IsNullOrEmpty() && !string.IsNullOrWhiteSpace(Options.FallbackTenant))
+    {
+        result.TenantIdOrName = Options.FallbackTenant;
+        result.AppliedResolvers.Add(TenantResolverNames.FallbackTenant);
+        Logger.LogDebug("No tenant resolved. Using fallback tenant as '{FallbackTenant}'.", result.TenantIdOrName);
+    }
+    else if (result.TenantIdOrName.IsNullOrEmpty())
+    {
+        Logger.LogDebug("No tenant resolved.");
+    }
+
+    return result;
+}
+```
+
+Key behaviours:
+
+- The loop stops on the first contributor where `context.HasResolvedTenantOrHost()` returns true. `HasResolvedTenantOrHost` (`TenantResolveContext.cs`) is true if `Handled` is set *or* `TenantIdOrName` is non-null. This is why `QueryStringTenantResolveContributor` sets `Handled = true` for an empty `__tenant` query parameter — it explicitly means "force Host even though no value was supplied".
+- If nothing resolved, `AbpTenantResolveOptions.FallbackTenant` (`AbpTenantResolveOptions.cs`) is applied and the `FallbackTenant` resolver name (`TenantResolverNames.FallbackTenant`) is recorded.
+
+### Default contributor registration
+
+`AbpMultiTenancyModule.cs` (lines 19–27, framework/src/Volo.Abp.MultiTenancy/...) inserts the `CurrentUser` contributor at index 0:
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    context.Services.AddSingleton<ICurrentTenantAccessor>(AsyncLocalCurrentTenantAccessor.Instance);
+
+    var configuration = context.Services.GetConfiguration();
+    Configure<AbpDefaultTenantStoreOptions>(configuration);
+
+    Configure<AbpSettingOptions>(options =>
+    {
+        options.ValueProviders.InsertAfter(t => t == typeof(GlobalSettingValueProvider), typeof(TenantSettingValueProvider));
+    });
+
+    Configure<AbpTenantResolveOptions>(options =>
+    {
+        options.TenantResolvers.Insert(0, new CurrentUserTenantResolveContributor());
+    });
+}
+```
+
+`AbpAspNetCoreMultiTenancyModule.cs` (`framework/src/Volo.Abp.AspNetCore.MultiTenancy/Volo/Abp/AspNetCore/MultiTenancy/AbpAspNetCoreMultiTenancyModule.cs`) then appends four HTTP contributors in this order:
+
+```csharp
+[DependsOn(typeof(AbpMultiTenancyModule), typeof(AbpAspNetCoreModule))]
+public class AbpAspNetCoreMultiTenancyModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpTenantResolveOptions>(options =>
+        {
+            options.TenantResolvers.Add(new QueryStringTenantResolveContributor());
+            options.TenantResolvers.Add(new RouteTenantResolveContributor());
+            options.TenantResolvers.Add(new HeaderTenantResolveContributor());
+            options.TenantResolvers.Add(new CookieTenantResolveContributor());
+        });
+    }
+}
+```
+
+So the final default order (in an ASP.NET Core host) is:
+
+| Position | Resolver                              | Source                                                                                                            |
+| -------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| 0        | `CurrentUserTenantResolveContributor` | `framework/src/Volo.Abp.MultiTenancy/Volo/Abp/MultiTenancy/CurrentUserTenantResolveContributor.cs`                 |
+| 1        | `QueryStringTenantResolveContributor` | `framework/src/Volo.Abp.AspNetCore.MultiTenancy/Volo/Abp/AspNetCore/MultiTenancy/QueryStringTenantResolveContributor.cs` |
+| 2        | `RouteTenantResolveContributor`       | `…/RouteTenantResolveContributor.cs`                                                                              |
+| 3        | `HeaderTenantResolveContributor`      | `…/HeaderTenantResolveContributor.cs`                                                                             |
+| 4        | `CookieTenantResolveContributor`      | `…/CookieTenantResolveContributor.cs`                                                                             |
+
+`DomainTenantResolveContributor` and `FormTenantResolveContributor` are *opt-in*: applications register them explicitly. `FormTenantResolveContributor` is marked `[Obsolete]` (`FormTenantResolveContributor.cs`) because reading the form body breaks ASP.NET Core's request streaming.
+
+### Individual contributor behaviour
+
+| Contributor                              | Name          | Behaviour                                                                                                                                                |
+| ---------------------------------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CurrentUserTenantResolveContributor`    | `CurrentUser` | If `ICurrentUser.IsAuthenticated`, sets `Handled = true` and `TenantIdOrName = currentUser.TenantId?.ToString()`. Stops the chain immediately for authed users. |
+| `QueryStringTenantResolveContributor`    | `QueryString` | Reads `?__tenant=...` (key from `AbpAspNetCoreMultiTenancyOptions.TenantKey`). If key present but empty, sets `Handled = true` to force Host explicitly. |
+| `RouteTenantResolveContributor`          | `Route`       | Reads route value `__tenant`, e.g. `/{__tenant}/something`. Doesn't set `Handled` on miss.                                                                |
+| `HeaderTenantResolveContributor`         | `Header`      | Reads request header `__tenant`. Warns if multiple values provided and uses the first. Logs through `ILogger<HeaderTenantResolveContributor>`.           |
+| `CookieTenantResolveContributor`         | `Cookie`      | Reads cookie `__tenant`.                                                                                                                                |
+| `DomainTenantResolveContributor`         | `Domain`      | Matches `httpContext.Request.Host.Value` against a configured format string (`{0}.mydomain.com`), strips protocol prefixes, sets `Handled = true`.       |
+| `FormTenantResolveContributor`           | `Form`        | **Obsolete.** Reads form `__tenant` from `HasFormContentType` requests; disables request streaming.                                                       |
+
+All HTTP contributors derive from `HttpTenantResolveContributorBase` (`HttpTenantResolveContributorBase.cs`) which catches and logs exceptions so a single faulty contributor does not abort tenant resolution:
+
+```csharp
+public override async Task ResolveAsync(ITenantResolveContext context)
+{
+    var httpContext = context.GetHttpContext();
+    if (httpContext == null) { return; }
+
+    try
+    {
+        await ResolveFromHttpContextAsync(context, httpContext);
+    }
+    catch (Exception e)
+    {
+        context.ServiceProvider
+            .GetRequiredService<ILogger<HttpTenantResolveContributorBase>>()
+            .LogWarning(e.ToString());
+    }
+}
+```
+
+## `TenantConfigurationProvider` — fetch + validate
+
+`TenantConfigurationProvider.cs` runs the resolver, then looks up the persisted `TenantConfiguration` from `ITenantStore`:
+
+```csharp
+public virtual async Task<TenantConfiguration?> GetAsync(bool saveResolveResult = false)
+{
+    var resolveResult = await TenantResolver.ResolveTenantIdOrNameAsync();
+
+    if (saveResolveResult)
+    {
+        TenantResolveResultAccessor.Result = resolveResult;
+    }
+
+    TenantConfiguration? tenant = null;
+    if (resolveResult.TenantIdOrName != null)
+    {
+        tenant = await FindTenantAsync(resolveResult.TenantIdOrName);
+
+        if (tenant == null)
+        {
+            throw new BusinessException(
+                code: "Volo.AbpIo.MultiTenancy:010001",
+                message: StringLocalizer["TenantNotFoundMessage"],
+                details: StringLocalizer["TenantNotFoundDetails", resolveResult.TenantIdOrName]);
+        }
+
+        if (!tenant.IsActive)
+        {
+            throw new BusinessException(
+                code: "Volo.AbpIo.MultiTenancy:010002",
+                message: StringLocalizer["TenantNotActiveMessage"],
+                details: StringLocalizer["TenantNotActiveDetails", resolveResult.TenantIdOrName]);
+        }
+    }
+
+    return tenant;
+}
+
+protected virtual async Task<TenantConfiguration?> FindTenantAsync(string tenantIdOrName)
+{
+    if (Guid.TryParse(tenantIdOrName, out var parsedTenantId))
+        return await TenantStore.FindAsync(parsedTenantId);
+    return await TenantStore.FindAsync(TenantNormalizer.NormalizeName(tenantIdOrName)!);
+}
+```
+
+So the contract is: **resolve a name *or* a Guid, look it up, and throw business exceptions with localised messages if the tenant is missing or inactive**. The `saveResolveResult` flag stores the resolution outcome on `ITenantResolveResultAccessor` for diagnostics — the AspNetCore middleware always passes `true`.
+
+## The AspNetCore middleware
+
+`MultiTenancyMiddleware.cs` (`framework/src/Volo.Abp.AspNetCore.MultiTenancy/Volo/Abp/AspNetCore/MultiTenancy/MultiTenancyMiddleware.cs`):
+
+```csharp
+public async override Task InvokeAsync(HttpContext context, RequestDelegate next)
+{
+    TenantConfiguration? tenant = null;
+    try
+    {
+        tenant = await _tenantConfigurationProvider.GetAsync(saveResolveResult: true);
+    }
+    catch (Exception e)
+    {
+        Logger.LogException(e);
+
+        if (await _options.MultiTenancyMiddlewareErrorPageBuilder(context, e)) { return; }
+    }
+
+    if (tenant?.Id != _currentTenant.Id)
+    {
+        using (_currentTenant.Change(tenant?.Id, tenant?.Name))
+        {
+            if (_tenantResolveResultAccessor.Result != null &&
+                _tenantResolveResultAccessor.Result.AppliedResolvers.Contains(QueryStringTenantResolveContributor.ContributorName))
+            {
+                AbpMultiTenancyCookieHelper.SetTenantCookie(context, _currentTenant.Id, _options.TenantKey);
+            }
+
+            var requestCulture = await TryGetRequestCultureAsync(context);
+            if (requestCulture != null) { ... }
+
+            await next(context);
+        }
+    }
+    else
+    {
+        await next(context);
+    }
+}
+```
+
+The middleware:
+
+1. Resolves the tenant via `ITenantConfigurationProvider.GetAsync(saveResolveResult: true)`.
+2. If resolution failed, dispatches the error through `AbpAspNetCoreMultiTenancyOptions.MultiTenancyMiddlewareErrorPageBuilder` (which may write the standard `Views/Error.cshtml` page from `framework/src/Volo.Abp.AspNetCore.MultiTenancy/Volo/Abp/AspNetCore/MultiTenancy/Views/`).
+3. If the resolved tenant differs from the ambient one, `_currentTenant.Change(...)` swaps it and the rest of the pipeline runs in that scope.
+4. If the tenant was selected via query string (`AppliedResolvers.Contains("QueryString")`), persists it as a cookie using `AbpMultiTenancyCookieHelper.SetTenantCookie`. This is how "tenant switcher" UX works without a hidden form.
+5. Restores the previous culture and tenant on the way out of the `using`.
+
+### `AbpAspNetCoreMultiTenancyOptions`
+
+`AbpAspNetCoreMultiTenancyOptions.cs` carries:
+
+| Property                                  | Default                            | Role                                                                          |
+| ----------------------------------------- | ---------------------------------- | ----------------------------------------------------------------------------- |
+| `TenantKey`                               | `TenantResolverConsts.DefaultTenantKey` = `"__tenant"` | Header/query/cookie/route key name.                          |
+| `MultiTenancyMiddlewareErrorPageBuilder`  | Writes JSON or HTML error page     | `Func<HttpContext, Exception, Task<bool>>` — return `true` to short-circuit.   |
+
+### Cookie helper
+
+`AbpMultiTenancyCookieHelper.cs`:
+
+```csharp
+public static void SetTenantCookie(HttpContext context, Guid? tenantId, string tenantKey)
+{
+    if (tenantId != null)
+    {
+        context.Response.Cookies.Append(tenantKey, tenantId.ToString()!,
+            new CookieOptions
+            {
+                Path = "/",
+                HttpOnly = false,
+                IsEssential = true,
+                Expires = DateTimeOffset.Now.AddYears(10)
+            });
+    }
+    else
+    {
+        context.Response.Cookies.Delete(tenantKey);
+    }
+}
+```
+
+`HttpOnly = false` is intentional so JavaScript can read the cookie for UI display.
+
+### Tenant resolve result accessor
+
+`HttpContextTenantResolveResultAccessor.cs` stores `TenantResolveResult` in `HttpContext.Items["__AbpTenantResolveResult"]` with `[Dependency(ReplaceServices = true)]`. This replaces the default null accessor (`NullTenantResolveResultAccessor.cs` in the core package) so that downstream code can inspect *which* contributor resolved the tenant.
+
+## Database styles
+
+`MultiTenancyDatabaseStyle.cs`:
+
+```csharp
+[Flags]
+public enum MultiTenancyDatabaseStyle
+{
+    Shared = 1,
+    PerTenant = 2,
+    Hybrid = Shared | PerTenant
+}
+```
+
+| Style       | Meaning                                                                                                                |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `Shared`    | Every tenant lives in the host's database. The data filter on `IMultiTenant.TenantId` does the isolation.              |
+| `PerTenant` | Every tenant has its own connection string (`TenantConfiguration.ConnectionStrings`). Host has no shared data.         |
+| `Hybrid`    | Default. Each tenant *may* have its own connection string; if absent the host DB is used.                              |
+
+Selection happens at runtime through `MultiTenantConnectionStringResolver.cs`. The code branches as follows (lines 28–80):
+
+1. `_currentTenant.Id == null` → host context → call base `DefaultConnectionStringResolver` (no tenant override).
+2. Look up `TenantConfiguration` via `ITenantStore`.
+3. If the tenant has no `ConnectionStrings` at all → host fallback.
+4. If a specific `connectionStringName` was requested and the tenant has it → return it.
+5. If the requested name is `null` or `Default`, return tenant default if set, else global default.
+6. If the connection name maps to an `AbpDbConnectionOptions.Databases` entry flagged `IsUsedByTenants` and the tenant has that database name configured → return it.
+7. Otherwise fall back to tenant default; otherwise base resolver.
+
+This is the heart of the hybrid model — code never decides which database to query; it only requests a logical "connection string name" and the resolver picks the right physical store.
+
+## URL templating — `MultiTenantUrlProvider`
+
+`MultiTenantUrlProvider.cs`:
+
+```csharp
+public const string TenantPlaceHolder = "{0}";
+public const string TenantIdPlaceHolder = "{{tenantId}}";
+public const string TenantNamePlaceHolder = "{{tenantName}}";
+```
+
+`GetUrlAsync(templateUrl)` calls `ReplacePlaceHoldersAsync`, which in turn calls `ReplacePlaceHolderAsync` three times — once per supported placeholder. For each placeholder, if the current tenant is available, the substitution becomes `value + "."` so `"https://{0}/api"` resolves to `"https://acme./api"`; if the placeholder is followed by a dot in the template, the helper transparently consumes it. The name resolution (`GetCurrentTenantNameAsync`) falls back to a `ITenantStore.FindAsync(currentTenant.Id.Value)` when only the id is known.
+
+## Settings layered on tenants
+
+`TenantSettingValueProvider.cs`:
+
+```csharp
+public class TenantSettingValueProvider : SettingValueProvider
+{
+    public const string ProviderName = "T";
+    public override string Name => ProviderName;
+
+    protected ICurrentTenant CurrentTenant { get; }
+
+    public TenantSettingValueProvider(ISettingStore settingStore, ICurrentTenant currentTenant)
+        : base(settingStore)
+    {
+        CurrentTenant = currentTenant;
+    }
+
+    public async override Task<string?> GetOrNullAsync(SettingDefinition setting)
+        => await SettingStore.GetOrNullAsync(setting.Name, Name, CurrentTenant.Id?.ToString());
+
+    public override async Task<List<SettingValue>> GetAllAsync(SettingDefinition[] settings)
+        => await SettingStore.GetAllAsync(settings.Select(x => x.Name).ToArray(), Name, CurrentTenant.Id?.ToString());
+}
+```
+
+`AbpMultiTenancyModule.ConfigureServices` inserts this provider *after* `GlobalSettingValueProvider` in `AbpSettingOptions.ValueProviders`, so the lookup order is "global → tenant → user", and a tenant value overrides the global default.
+
+## Where things get registered (host module)
+
+A standard ASP.NET host (`MyProjectNameHttpApiHostModule.OnApplicationInitialization`) calls:
+
+```csharp
+app.UseAuthentication();
+app.UseAbpClaimsMap();
+app.UseMultiTenancy();     // wires MultiTenancyMiddleware
+app.UseAuthorization();
+app.UseEndpoints(...);
+```
+
+Order matters: tenant resolution must run *after* authentication, because `CurrentUserTenantResolveContributor` reads `ICurrentUser`. It must run *before* authorization so the authorization handlers see the correct ambient tenant.
+
+## End-to-end resolution sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client
+    participant MW as MultiTenancyMiddleware
+    participant Prov as TenantConfigurationProvider
+    participant Res as TenantResolver
+    participant C as Contributors (CurrentUser/QS/Route/Header/Cookie)
+    participant Store as ITenantStore
+    participant Cur as CurrentTenant (AsyncLocal)
+    participant Next as next(RequestDelegate)
+
+    Client->>MW: GET /api/app/foo (Cookie __tenant=acme-guid, Header X-Auth)
+    MW->>Prov: GetAsync(saveResolveResult: true)
+    Prov->>Res: ResolveTenantIdOrNameAsync()
+    Res->>C: CurrentUser → Handled=true if authed
+    alt User authenticated
+        C-->>Res: TenantIdOrName = user.TenantId
+    else Anonymous
+        Res->>C: QueryString → empty
+        Res->>C: Route → empty
+        Res->>C: Header → empty
+        Res->>C: Cookie → "acme-guid"
+        C-->>Res: TenantIdOrName = acme-guid
+    end
+    Res-->>Prov: TenantResolveResult { TenantIdOrName, AppliedResolvers }
+    Prov->>Store: FindAsync(Guid.Parse(...))
+    Store-->>Prov: TenantConfiguration { IsActive=true, ConnectionStrings }
+    alt tenant not found / not active
+        Prov-->>MW: throw BusinessException("010001"/"010002")
+        MW->>MW: MultiTenancyMiddlewareErrorPageBuilder
+    else found
+        Prov-->>MW: TenantConfiguration
+        MW->>Cur: Change(tenant.Id, tenant.Name)
+        Note over Cur: AsyncLocal<BasicTenantInfo>.Value = new(...)
+        MW->>Next: next(context)
+        Next-->>MW: response
+        MW->>Cur: dispose => restore previous
+    end
+    MW-->>Client: response
+```
+
+## Programmatic switching outside HTTP
+
+Code paths that don't have HTTP middleware (background jobs, integration events, seeders, console hosts) call `ICurrentTenant.Change` directly:
+
+```csharp
+public class MyTenantSwitchJob : IAsyncBackgroundJob<MyJobArgs>
+{
+    private readonly ICurrentTenant _currentTenant;
+    public async Task ExecuteAsync(MyJobArgs args)
+    {
+        using (_currentTenant.Change(args.TenantId))
+        {
+            // Repositories / DbContext are now scoped to TenantId.
+        }
+    }
+}
+```
+
+The same disposable-restore semantics apply because `CurrentTenant.SetCurrent` captures the previous `BasicTenantInfo` and writes it back when the returned `DisposeAction` runs.
+
+## Configuration recap
+
+<Steps>
+  <Step title="Enable multi-tenancy">
+    In your `*DomainModule.ConfigureServices` set `Configure&lt;AbpMultiTenancyOptions&gt;(o =&gt; o.IsEnabled = true);` and pick a `DatabaseStyle` if not the default `Hybrid`.
+  </Step>
+  <Step title="Pick HTTP resolvers">
+    The host module imports `AbpAspNetCoreMultiTenancyModule` which already adds `QueryString`/`Route`/`Header`/`Cookie`. Add `DomainTenantResolveContributor` only if you ship sub-domain isolation.
+  </Step>
+  <Step title="Configure the tenant key">
+    Default `__tenant` from `TenantResolverConsts.DefaultTenantKey`. Override via `Configure&lt;AbpAspNetCoreMultiTenancyOptions&gt;(o =&gt; o.TenantKey = "myCompanyTenant");`.
+  </Step>
+  <Step title="Add the middleware">
+    Call `app.UseMultiTenancy()` between `UseAuthentication()` and `UseAuthorization()`.
+  </Step>
+  <Step title="Wire the tenant store">
+    Either the in-config store (`AbpDefaultTenantStoreOptions` from `appsettings.json` — `Configure<AbpDefaultTenantStoreOptions>(configuration)` is already called inside `AbpMultiTenancyModule.ConfigureServices`) or the database-backed `Volo.Abp.TenantManagement` module from `modules/tenant-management/`.
+  </Step>
+  <Step title="Mark entities">
+    Implement `IMultiTenant` on aggregates that need isolation, or place `[IgnoreMultiTenancy]` on those you intentionally share with the host. `Entity` constructor calls `EntityHelper.TrySetTenantId(this)` to capture the ambient tenant at creation time.
+  </Step>
+</Steps>
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Architecture" icon="layer-group" href="/overview/architecture">
+    Where multi-tenancy sits relative to data and ASP.NET Core.
+  </Card>
+  <Card title="Modularity" icon="puzzle-piece" href="/overview/modularity-model">
+    `AbpMultiTenancyModule` + `AbpAspNetCoreMultiTenancyModule` `[DependsOn]` graph.
+  </Card>
+  <Card title="DDD" icon="cube" href="/overview/domain-driven-design">
+    `Entity` constructor sets `TenantId` via `EntityHelper.TrySetTenantId`.
+  </Card>
+  <Card title="Solution layout" icon="diagram-project" href="/overview/layered-solution">
+    Hosts that import `AbpAspNetCoreMultiTenancyModule` and `Volo.Abp.AspNetCore.Mvc.UI.MultiTenancy`.
+  </Card>
+</CardGroup>

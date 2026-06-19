@@ -1,0 +1,303 @@
+---
+title: "Message broker integrations"
+sidebarTitle: "Brokers"
+description: "High-level overview of ABP's distributed event-bus implementations — RabbitMQ, Kafka, Azure Service Bus, Rebus, and Dapr — what each one consumes, and where to find the in-depth pages."
+---
+
+ABP's `IDistributedEventBus` contract has **five** in-the-box implementations and one no-op default. They share the same publish/subscribe API:
+
+```csharp
+public interface IDistributedEventBus
+{
+    Task PublishAsync<TEvent>(TEvent eventData);
+    IDisposable Subscribe<TEvent, THandler>() where THandler : IDistributedEventHandler<TEvent>;
+}
+```
+
+…and they all sit on top of `AbpDistributedEventBusOptions` (handlers + outboxes + inboxes). What differs is the wire protocol, the connection options, and a few semantics (Dapr's pubsub component name vs Kafka's topic strategy, etc.).
+
+## Matrix at a glance
+
+| Provider | Module | Options | Connection class |
+| --- | --- | --- | --- |
+| Local (in-process) | `AbpEventBusModule` | `AbpLocalEventBusOptions` | none |
+| RabbitMQ | `AbpEventBusRabbitMqModule` | `AbpRabbitMqEventBusOptions` + `AbpRabbitMqOptions` | `RabbitMqConnections` |
+| Kafka | `AbpEventBusKafkaModule` | `AbpKafkaEventBusOptions` + `AbpKafkaOptions` | `KafkaConnections` |
+| Azure Service Bus | `AbpEventBusAzureModule` | `AbpAzureEventBusOptions` + `AbpAzureServiceBusOptions` | sender/receiver per topic |
+| Rebus | `AbpEventBusRebusModule` | `AbpRebusEventBusOptions` | callback-configured |
+| Dapr | `AbpEventBusDaprModule` | `AbpDaprEventBusOptions` + `AbpDaprOptions` | Dapr sidecar |
+
+Outbox/inbox is **transport-agnostic** — it lives in `AbpDistributedEventBusOptions` and is configured the same way regardless of which broker is plugged in.
+
+```mermaid
+flowchart LR
+  A["IDistributedEventBus.PublishAsync"] --> B["Outbox enabled?"]
+  B -- "yes" --> C["Outbox table"]
+  C --> D["OutboxProcessor → broker"]
+  B -- "no" --> D
+  D --> E1["RabbitMQ exchange"]
+  D --> E2["Kafka topic"]
+  D --> E3["Azure SB topic"]
+  D --> E4["Dapr pubsub component"]
+  D --> E5["Rebus transport"]
+```
+
+## RabbitMQ (`Volo.Abp.EventBus.RabbitMQ`)
+
+Built on `RabbitMQ.Client` 7.1.2 (pinned in `Directory.Packages.props`).
+
+### Options
+
+```csharp framework/src/Volo.Abp.RabbitMQ/Volo/Abp/RabbitMQ/AbpRabbitMqOptions.cs
+public class AbpRabbitMqOptions
+{
+    public RabbitMqConnections Connections { get; }
+    public AbpRabbitMqOptions() { Connections = new RabbitMqConnections(); }
+}
+```
+
+`RabbitMqConnections` is a dictionary keyed by connection name (`Default`, `Audit`, etc.). Each entry has `HostName`, `Port`, `UserName`, `Password`, `VirtualHost`, etc.
+
+`AbpRabbitMqEventBusOptions` then picks which connection to use plus exchange/queue conventions:
+
+```csharp framework/src/Volo.Abp.EventBus.RabbitMQ/.../AbpRabbitMqEventBusOptions.cs (shape)
+public class AbpRabbitMqEventBusOptions
+{
+    public string ConnectionName { get; set; } = RabbitMqConsts.DefaultConnectionName;
+    public string ClientName     { get; set; }
+    public string ExchangeName   { get; set; }
+}
+```
+
+### Binding from appsettings
+
+```json
+"RabbitMQ": {
+  "Connections": {
+    "Default": {
+      "HostName":    "rabbitmq.local",
+      "Port":        5672,
+      "UserName":    "guest",
+      "Password":    "guest",
+      "VirtualHost": "/"
+    }
+  },
+  "EventBus": { "ClientName": "MyApi", "ExchangeName": "MyApp" }
+}
+```
+
+Bind in host module:
+
+```csharp
+context.Services.AddSingleton<…>();
+context.Services.Configure<AbpRabbitMqOptions>(configuration.GetSection("RabbitMQ"));
+context.Services.Configure<AbpRabbitMqEventBusOptions>(configuration.GetSection("RabbitMQ:EventBus"));
+```
+
+ABP also ships `Volo.Abp.BackgroundJobs.RabbitMQ` — a background-job processor that pushes jobs through the same broker.
+
+→ See the framework's RabbitMQ deep-dive for header/exchange semantics, retry, and outbox/inbox specifics.
+
+## Kafka (`Volo.Abp.EventBus.Kafka`)
+
+Built on `Confluent.Kafka` 2.11.1.
+
+### Options
+
+```csharp framework/src/Volo.Abp.Kafka/Volo/Abp/Kafka/AbpKafkaOptions.cs
+public class AbpKafkaOptions
+{
+    public KafkaConnections Connections { get; }
+    public Action<ProducerConfig>?        ConfigureProducer { get; set; }
+    public Action<ConsumerConfig>?        ConfigureConsumer { get; set; }
+    public Action<TopicSpecification>?    ConfigureTopic    { get; set; }
+
+    public AbpKafkaOptions() { Connections = new KafkaConnections(); }
+}
+```
+
+The three `Action<>` hooks let consumers customise native Confluent config (acks, batching, isolation level) without bypassing ABP's abstraction.
+
+`AbpKafkaEventBusOptions` adds:
+
+```csharp framework/src/Volo.Abp.EventBus.Kafka/.../AbpKafkaEventBusOptions.cs (shape)
+public class AbpKafkaEventBusOptions
+{
+    public string ConnectionName { get; set; }
+    public string GroupId        { get; set; }
+    public string TopicName      { get; set; }
+}
+```
+
+### Sample binding
+
+```json
+"Kafka": {
+  "Connections": {
+    "Default": { "BootstrapServers": "kafka.local:9092" }
+  },
+  "EventBus": { "GroupId": "myapi", "TopicName": "MyApp" }
+}
+```
+
+```csharp
+Configure<AbpKafkaOptions>(opts =>
+{
+    configuration.GetSection("Kafka").Bind(opts);
+    opts.ConfigureProducer = p =>
+    {
+        p.Acks = Acks.All;
+        p.EnableIdempotence = true;
+    };
+});
+```
+
+→ See the Kafka deep-dive for partitioning, offsets, and dead-letter handling.
+
+## Azure Service Bus (`Volo.Abp.EventBus.Azure` + `Volo.Abp.AzureServiceBus`)
+
+Built on `Azure.Messaging.ServiceBus` 7.20.1 + `Azure.Identity` 1.14.2.
+
+### Options
+
+```csharp framework/src/Volo.Abp.AzureServiceBus/Volo/Abp/AzureServiceBus/AbpAzureServiceBusOptions.cs (shape)
+public class AbpAzureServiceBusOptions
+{
+    public AzureServiceBusConnections Connections { get; }
+    public Action<ServiceBusClientOptions>? ConfigureClient { get; set; }
+    public Action<ServiceBusSenderOptions>? ConfigureSender { get; set; }
+    public Action<ServiceBusProcessorOptions>? ConfigureProcessor { get; set; }
+}
+```
+
+`AbpAzureEventBusOptions` picks the connection + topic/subscription naming:
+
+```csharp framework/src/Volo.Abp.EventBus.Azure/.../AbpAzureEventBusOptions.cs (shape)
+public class AbpAzureEventBusOptions
+{
+    public string ConnectionName    { get; set; }
+    public string TopicName         { get; set; }
+    public string SubscriberName    { get; set; }
+}
+```
+
+Connection strings support both classic SAS (`Endpoint=sb://…;SharedAccessKeyName=…;SharedAccessKey=…`) and `DefaultAzureCredential`/Managed Identity (via the `ConfigureClient` hook).
+
+→ See the Azure Service Bus deep-dive for entity provisioning and dead-letter conventions.
+
+## Rebus (`Volo.Abp.EventBus.Rebus`)
+
+Built on `Rebus` 8.8.0 + `Rebus.ServiceProvider` 10.5.0. Rebus itself is a transport-agnostic message library — ABP's adapter lets you reuse Rebus's own transport plug-ins (MSMQ, RabbitMQ, ASB, Postgres, ...) under the ABP event-bus contract.
+
+```csharp framework/src/Volo.Abp.EventBus.Rebus/.../AbpRebusEventBusOptions.cs (shape)
+public class AbpRebusEventBusOptions
+{
+    public string                       InputQueueName { get; set; }
+    public Action<RebusConfigurer>      Configurer      { get; set; }
+    public bool                         Publish         { get; set; } = true;
+}
+```
+
+The `Configurer` callback is your hook into Rebus's fluent builder. Use it to pick the transport, the persistence, the routing — ABP gets out of the way.
+
+## Dapr (`Volo.Abp.EventBus.Dapr` + `Volo.Abp.Dapr` + `Volo.Abp.AspNetCore.Mvc.Dapr.EventBus`)
+
+Dapr is special — it's not a broker but a sidecar runtime that abstracts the broker. ABP wires three packages together:
+
+```mermaid
+flowchart LR
+  A["Your app"] --> B["Volo.Abp.EventBus.Dapr<br/>(IDistributedEventBus)"]
+  B --> C["Volo.Abp.Dapr<br/>(DaprClient, AbpDaprOptions)"]
+  C --> D["Dapr sidecar"]
+  E["Volo.Abp.AspNetCore.Mvc.Dapr.EventBus<br/>(/dapr/subscribe + /event/*)"] --> A
+  D --> E
+```
+
+### Options
+
+```csharp framework/src/Volo.Abp.Dapr/Volo/Abp/Dapr/AbpDaprOptions.cs
+public class AbpDaprOptions
+{
+    public string? HttpEndpoint { get; set; }
+    public string? GrpcEndpoint { get; set; }
+    public string? DaprApiToken { get; set; }
+    public string? AppApiToken  { get; set; }
+}
+```
+
+```csharp framework/src/Volo.Abp.EventBus.Dapr/Volo/Abp/EventBus/Dapr/AbpDaprEventBusOptions.cs
+public class AbpDaprEventBusOptions
+{
+    public string PubSubName { get; set; }
+    public AbpDaprEventBusOptions() { PubSubName = "pubsub"; }
+}
+```
+
+The defaults assume a Dapr sidecar with a `pubsub` component named `pubsub`. Configure differently via `appsettings.json`:
+
+```json
+"Dapr": {
+  "HttpEndpoint": "http://localhost:3500",
+  "GrpcEndpoint": "http://localhost:50001",
+  "DaprApiToken": "…"
+},
+"DaprEventBus": { "PubSubName": "rabbitmq" }
+```
+
+→ See [Dapr Runtime](/reference/integrations/dapr-runtime) for the full Dapr-integrated module list and the `/dapr/subscribe` endpoint generation.
+
+## Choosing a broker
+
+| If you want… | Use |
+| --- | --- |
+| In-process only | The local bus (default — no extra package). |
+| Multi-instance scale-out, AMQP, you already run RabbitMQ | RabbitMQ. |
+| High-throughput streaming, durable replay, partitioning | Kafka. |
+| Azure-native, managed service, federation | Azure Service Bus. |
+| Polyglot transport choice or you already have Rebus pipelines | Rebus. |
+| Cloud-agnostic, sidecar runtime, multiple backing brokers | Dapr. |
+
+## Outbox/Inbox
+
+Independent of which broker you pick. Configured via `AbpDistributedEventBusOptions`:
+
+```csharp Configure outbox/inbox
+Configure<AbpDistributedEventBusOptions>(options =>
+{
+    options.Outboxes.Configure(config =>
+    {
+        config.UseDbContext<MyProjectDbContext>();
+    });
+    options.Inboxes.Configure(config =>
+    {
+        config.UseDbContext<MyProjectDbContext>();
+    });
+});
+```
+
+When enabled:
+
+- **PublishAsync** writes a row into the outbox table inside the current UoW transaction. A background worker (`OutboxProcessor`) tails it and pushes to the broker.
+- **Consumer side** writes to the inbox before invoking handlers, providing idempotency.
+
+`AbpEventBusBoxesOptions` controls processor cadence (poll interval, batch size).
+
+## Cross-references to deep-dive pages
+
+This page is the high-level entry point. The ABP docs also have per-broker pages:
+
+| Broker | Deep dive page |
+| --- | --- |
+| RabbitMQ | `/framework/eventbus/rabbitmq` |
+| Kafka | `/framework/eventbus/kafka` |
+| Azure Service Bus | `/framework/eventbus/azure-service-bus` |
+| Rebus | `/framework/eventbus/rebus` |
+| Dapr | [Dapr Runtime](/reference/integrations/dapr-runtime) |
+
+## Related references
+
+- [Module Options](/reference/config/abp-module-options) — every broker's options class.
+- [Static vs Dyn stores](/reference/config/static-vs-dynamic-stores) — uses distributed events for permission/setting/feature change propagation.
+- [Conn Strings](/reference/config/connection-strings) — outbox/inbox lives in your own DbContext, so its connection string follows the same rules.
+- [Central Pkgs](/reference/config/directory-packages-and-versions) — pinned versions for every broker client.
+- [Dapr Runtime](/reference/integrations/dapr-runtime) — Dapr-specific packages list.

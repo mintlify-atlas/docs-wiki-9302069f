@@ -1,0 +1,304 @@
+---
+title: "@abp/ng.identity — Users and Roles UI"
+sidebarTitle: "NG Identity"
+description: "The @abp/ng.identity package — Users and Roles management pages, IdentityConfigOptions, extensible columns, form props, and entity actions."
+---
+
+`@abp/ng.identity` ships the **Users** and **Roles** admin pages — the two screens you reach
+through *Administration → Identity Management* in any ABP-Angular shell. Both pages are CRUD
+surfaces built on top of `<abp-extensible-table>` / `<abp-extensible-form>` from
+[`@abp/ng.components/extensible`](/frontend/angular/components), so every column, action, and form
+field is replaceable through DI contributors.
+
+Folder — [`packages/identity/src/lib/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/identity/src/lib):
+
+```text
+components/         defaults/      enums/       guards/
+identity.module.ts  identity.routes.ts          identity-routing.module.ts
+models/             resolvers/     tokens/
+```
+
+The package has two public entry points and a `/proxy` for generated types:
+
+| Entry point | Exposes |
+| --- | --- |
+| `@abp/ng.identity` | Components, `createRoutes(options)`, `provideIdentity(options)`, tokens, models. |
+| `@abp/ng.identity/config` | `provideIdentityConfig()` — registers routes / icons with `RoutesService`. |
+| `@abp/ng.identity/proxy` | Generated DTOs and service clients (`IdentityUserService`, `IdentityRoleService`, `OrganizationUnitService`, `IdentityClaimTypeService`, …). |
+
+## Routes — `createRoutes(options)`
+
+Source —
+[`identity.routes.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/identity/src/lib/identity.routes.ts):
+
+```ts identity.routes.ts
+export function provideIdentity(options: IdentityConfigOptions = {}): Provider[] {
+  return [
+    { provide: IDENTITY_ENTITY_ACTION_CONTRIBUTORS,    useValue: options.entityActionContributors },
+    { provide: IDENTITY_TOOLBAR_ACTION_CONTRIBUTORS,   useValue: options.toolbarActionContributors },
+    { provide: IDENTITY_ENTITY_PROP_CONTRIBUTORS,      useValue: options.entityPropContributors },
+    { provide: IDENTITY_CREATE_FORM_PROP_CONTRIBUTORS, useValue: options.createFormPropContributors },
+    { provide: IDENTITY_EDIT_FORM_PROP_CONTRIBUTORS,   useValue: options.editFormPropContributors },
+  ];
+}
+
+export const createRoutes = (options: IdentityConfigOptions = {}): Routes => [
+  {
+    path: '',
+    component: RouterOutletComponent,
+    canActivate: [authGuard, permissionGuard],
+    resolve: [identityExtensionsResolver],
+    providers: provideIdentity(options),
+    children: [
+      { path: '', redirectTo: 'roles', pathMatch: 'full' },
+      {
+        path: 'roles',
+        component: ReplaceableRouteContainerComponent,
+        data: {
+          requiredPolicy: 'AbpIdentity.Roles',
+          replaceableComponent: {
+            key: eIdentityComponents.Roles,
+            defaultComponent: RolesComponent,
+          } as ReplaceableComponents.RouteData<RolesComponent>,
+        },
+        title: 'AbpIdentity::Roles',
+      },
+      {
+        path: 'users',
+        component: ReplaceableRouteContainerComponent,
+        data: {
+          requiredPolicy: 'AbpIdentity.Users',
+          replaceableComponent: {
+            key: eIdentityComponents.Users,
+            defaultComponent: UsersComponent,
+          } as ReplaceableComponents.RouteData<UsersComponent>,
+        },
+        title: 'AbpIdentity::Users',
+      },
+    ],
+  },
+];
+```
+
+Notable wiring:
+
+1. `canActivate: [authGuard, permissionGuard]` — the user must be signed in **and** hold
+   `AbpIdentity.IdentityManagement` (the parent group policy).
+2. `resolve: [identityExtensionsResolver]` — runs *before* the route activates and merges the
+   default columns / actions / form props with whatever the host's contributors provide. By the
+   time `UsersComponent` constructs, `ExtensionsService` already knows what to render.
+3. Each child route still uses `requiredPolicy` so a user with `AbpIdentity.Users` but not
+   `AbpIdentity.Roles` only sees the Users link in the menu.
+
+## Routes table
+
+| Path | Component key | Required policy | Title key |
+| --- | --- | --- | --- |
+| `/identity/roles` | `eIdentityComponents.Roles` | `AbpIdentity.Roles` | `AbpIdentity::Roles` |
+| `/identity/users` | `eIdentityComponents.Users` | `AbpIdentity.Users` | `AbpIdentity::Users` |
+
+The Organization Units and Claim Types pages historically lived here too — in recent versions they
+were folded into commercial modules. The proxy clients (`OrganizationUnitService`,
+`IdentityClaimTypeService`) ship in `@abp/ng.identity/proxy` regardless, so custom UIs can
+consume them.
+
+## `UsersComponent`
+
+Source —
+[`components/users/users.component.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/identity/src/lib/components/users/users.component.ts):
+
+```ts components/users/users.component.ts (header)
+import {
+  InitDirective, ListService, LocalizationPipe, PagedResultDto, ReplaceableTemplateDirective,
+} from '@abp/ng.core';
+import {
+  GetIdentityUsersInput, IdentityRoleDto, IdentityUserDto, IdentityUserService,
+} from '@abp/ng.identity/proxy';
+import {
+  ePermissionManagementComponents, PermissionManagementComponent,
+} from '@abp/ng.permission-management';
+import {
+  ButtonComponent, Confirmation, ConfirmationService, eFormComponets,
+  FormCheckboxComponent, ModalCloseDirective, ModalComponent, ToasterService,
+} from '@abp/ng.theme.shared';
+import {
+  ExtensibleFormComponent, ExtensibleTableComponent,
+  EXTENSIONS_IDENTIFIER, FormPropData, generateFormFromProps,
+} from '@abp/ng.components/extensible';
+```
+
+That import block is the architecture in miniature:
+
+- **State** → `ListService` (paging/filter), `IdentityUserService` (HTTP).
+- **Rendering** → `ExtensibleTableComponent` + `ExtensibleFormComponent` from
+  `@abp/ng.components/extensible`.
+- **Cross-cutting modals** → `PermissionManagementComponent` ("Permissions" row action) and
+  `ModalComponent` (the create/edit dialog).
+- **UX glue** → `ConfirmationService` (delete prompt) and `ToasterService` (success/error
+  feedback).
+
+`EXTENSIONS_IDENTIFIER` is a route-data string set by `identityExtensionsResolver` — it tells the
+extensible table *which* registry slot to read from (in this case, the "users" slot).
+
+## `RolesComponent`
+
+The roles screen follows the same pattern as users — `ListService<IdentityRoleDto>`,
+`<abp-extensible-table>`, create/edit modal, delete confirmation, and a Permissions modal that
+opens with `providerName: 'R'` (role provider) instead of `'U'` (user provider).
+
+## Defaults — the contributor baseline
+
+The `defaults/` folder holds the *baseline* contributor maps that ship with the package. Host
+contributors are *merged into* these — they don't replace them outright.
+
+| File | Defines |
+| --- | --- |
+| `default-users-entity-props.ts` | Columns: User name, Email, Phone Number, Lockout. |
+| `default-users-entity-actions.ts` | Row actions: Edit, Permissions, Delete, Lock/Unlock. |
+| `default-users-form-props.ts` | Create / Edit modal fields: Username, Name, Surname, Email, Password, Roles, OUs, Lockout enabled. |
+| `default-users-toolbar-actions.ts` | Header buttons: "+ New user". |
+| `default-roles-entity-props.ts` | Columns: Role name, Default, Public. |
+| `default-roles-entity-actions.ts` | Row actions: Edit, Permissions, Delete. |
+| `default-roles-form-props.ts` | Create/Edit fields: Role name, Default, Public. |
+| `default-roles-toolbar-actions.ts` | Header buttons: "+ New role". |
+
+These are exported as constants (`DEFAULT_USERS_ENTITY_PROPS`, etc.) — and a contributor can call
+`props.dropByValue(...)` against them.
+
+## `IdentityConfigOptions`
+
+The options bag accepted by `provideIdentity` / `createRoutes`. Source —
+[`models/config-options.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/identity/src/lib/models/config-options.ts):
+
+| Field | Type | Token it wires to |
+| --- | --- | --- |
+| `entityActionContributors` | Contributor map | `IDENTITY_ENTITY_ACTION_CONTRIBUTORS` |
+| `toolbarActionContributors` | Contributor map | `IDENTITY_TOOLBAR_ACTION_CONTRIBUTORS` |
+| `entityPropContributors` | Contributor map | `IDENTITY_ENTITY_PROP_CONTRIBUTORS` |
+| `createFormPropContributors` | Contributor map | `IDENTITY_CREATE_FORM_PROP_CONTRIBUTORS` |
+| `editFormPropContributors` | Contributor map | `IDENTITY_EDIT_FORM_PROP_CONTRIBUTORS` |
+
+Each map is keyed by entity name (`'AbpIdentity.Users'`, `'AbpIdentity.Roles'`) so one
+`provideIdentity({...})` call can customise both pages.
+
+## Adding a column — worked example
+
+```ts app.config.ts
+import { provideIdentity } from '@abp/ng.identity';
+import { eIdentityComponents } from '@abp/ng.identity';
+import { EntityProp } from '@abp/ng.components/extensible';
+import type { IdentityUserDto } from '@abp/ng.identity/proxy';
+
+const customerIdProp = new EntityProp<IdentityUserDto>({
+  type: 'string',
+  name: 'extraProperties.CustomerId',
+  displayName: 'Customer ID',
+  sortable: false,
+});
+
+bootstrapApplication(AppComponent, {
+  providers: [
+    // ...
+    provideIdentity({
+      entityPropContributors: {
+        'AbpIdentity.Users': [
+          propList => propList.addByIndex(2, customerIdProp),
+        ],
+      },
+    }),
+  ],
+});
+```
+
+This is the canonical recipe — no fork, no template change, just one contributor function. Same
+shape for actions and form fields.
+
+## Permission integration
+
+Both pages embed `PermissionManagementComponent` (from
+[`@abp/ng.permission-management`](/frontend/angular/permission-management)) inside an `<abp-modal>`:
+
+```html (excerpt, users.component.html)
+<abp-modal [(visible)]="visiblePermissions">
+  <abp-permission-management
+    *abpReplaceableTemplate="..."
+    [providerName]="'U'"
+    [providerKey]="selected?.id"
+    [providerSubKey]="''"
+  ></abp-permission-management>
+</abp-modal>
+```
+
+The provider keys are the ABP server-side convention: `'U'` for user, `'R'` for role, `'C'` for
+client.
+
+## `@abp/ng.identity/config` — route registration
+
+The secondary entry point registers the Identity Management menu group so themes pick it up
+without importing the heavy components:
+
+```ts identity/config/src/providers/route.provider.ts
+routesService.add([
+  {
+    path: undefined,
+    name: eIdentityRouteNames.IdentityManagement,
+    parentName: eThemeSharedRouteNames.Administration,
+    requiredPolicy: eIdentityPolicyNames.IdentityManagement,
+    iconClass: 'fa fa-id-card-o',
+    layout: eLayoutType.application,
+    order: 1,
+  },
+  { path: '/identity/roles', name: eIdentityRouteNames.Roles, parentName: ..., order: 1 },
+  { path: '/identity/users', name: eIdentityRouteNames.Users, parentName: ..., order: 2,
+    requiredPolicy: eIdentityPolicyNames.Users },
+]);
+```
+
+Notice the **`parentName: eThemeSharedRouteNames.Administration`** — the Identity group attaches
+to the shared "Administration" menu group that `@abp/ng.theme.shared` exposes; the same group is
+where Tenant Management, Setting Management, etc. mount themselves. That's how the side menu ends
+up with a single "Administration" header that contains all admin modules.
+
+## Generated proxy — `@abp/ng.identity/proxy`
+
+| Service | Server endpoint family |
+| --- | --- |
+| `IdentityUserService` | `/api/identity/users` (CRUD, `getRoles`, `getAvailableOrganizationUnits`, `lock/unlock`). |
+| `IdentityRoleService` | `/api/identity/roles` (CRUD, `getAllList`). |
+| `OrganizationUnitService` | `/api/identity/organization-units` (tree + members). |
+| `IdentityClaimTypeService` | `/api/identity/claim-types`. |
+| `IdentitySecurityLogService` | `/api/identity/security-logs` (audit feed). |
+
+These services are generated — the schematic that produces them is described on the
+[Schematics](/frontend/angular/schematics-and-generators) page.
+
+## Wiring in a host
+
+```ts main.ts
+import { provideIdentityConfig } from '@abp/ng.identity/config';
+import { createRoutes as createIdentityRoutes, provideIdentity } from '@abp/ng.identity';
+
+const routes = [
+  { path: 'identity', children: createIdentityRoutes(/* options */) },
+];
+
+bootstrapApplication(AppComponent, {
+  providers: [
+    /* core, oauth, theme... */
+    provideIdentityConfig(),
+    provideRouter(routes),
+  ],
+});
+```
+
+The lazy variant is identical except you wrap with `loadChildren`:
+
+```ts
+{
+  path: 'identity',
+  loadChildren: () => import('@abp/ng.identity').then(m => m.createRoutes()),
+}
+```
+
+Either way, the same `identityExtensionsResolver` runs and merges the contributors before the
+component is constructed.

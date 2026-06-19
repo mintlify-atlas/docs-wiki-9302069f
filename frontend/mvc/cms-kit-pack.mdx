@@ -1,0 +1,364 @@
+---
+title: "@abp/cms-kit — CMS Kit Client Pack"
+sidebarTitle: "CMS Kit Pack"
+description: "Reference for @abp/cms-kit, @abp/cms-kit.admin and @abp/cms-kit.public: the JavaScript widgets that power CMS Kit reactions, ratings, comments, marked-items, the markdown editor and the tag picker."
+---
+
+CMS Kit ships three npm packs that together hydrate the public-facing reaction / comment /
+rating widgets and the admin-side markdown / tag / blog editors:
+
+| npm pack | NuGet counterpart | Purpose |
+| --- | --- | --- |
+| [`@abp/cms-kit`](https://github.com/abpframework/abp/tree/dev/npm/packs/cms-kit) | [`Volo.CmsKit.Web`](https://github.com/abpframework/abp/tree/dev/modules/cms-kit/src/Volo.CmsKit.Web) | Umbrella — pulls both packs below. |
+| [`@abp/cms-kit.admin`](https://github.com/abpframework/abp/tree/dev/npm/packs/cms-kit.admin) | [`Volo.CmsKit.Admin.Web`](https://github.com/abpframework/abp/tree/dev/modules/cms-kit/src/Volo.CmsKit.Admin.Web) | CodeMirror, jsTree, markdown-it, slugify, TUI editor, Uppy. |
+| [`@abp/cms-kit.public`](https://github.com/abpframework/abp/tree/dev/npm/packs/cms-kit.public) | [`Volo.CmsKit.Public.Web`](https://github.com/abpframework/abp/tree/dev/modules/cms-kit/src/Volo.CmsKit.Public.Web) | highlight.js, star-rating-svg. |
+
+## Package layout
+
+```json packs/cms-kit/package.json
+{
+  "version": "10.1.0",
+  "name": "@abp/cms-kit",
+  "dependencies": {
+    "@abp/cms-kit.admin":  "~10.1.0",
+    "@abp/cms-kit.public": "~10.1.0"
+  }
+}
+```
+
+```json packs/cms-kit.admin/package.json
+{
+  "version": "10.1.0",
+  "name": "@abp/cms-kit.admin",
+  "dependencies": {
+    "@abp/codemirror":   "~10.1.0",
+    "@abp/jstree":       "~10.1.0",
+    "@abp/markdown-it":  "~10.1.0",
+    "@abp/slugify":      "~10.1.0",
+    "@abp/tui-editor":   "~10.1.0",
+    "@abp/uppy":         "~10.1.0"
+  }
+}
+```
+
+```json packs/cms-kit.public/package.json
+{
+  "version": "10.1.0",
+  "name": "@abp/cms-kit.public",
+  "dependencies": {
+    "@abp/highlight.js":     "~10.1.0",
+    "@abp/star-rating-svg":  "~10.1.0"
+  }
+}
+```
+
+Like every other module pack in the framework, these are *meta* packages — the runtime
+JavaScript lives in the corresponding C# project's `Pages/` folder and is referenced via the
+MVC bundling pipeline (`Pages/CmsKit/...`).
+
+## Public widgets — the `abp.widgets.Cms*` family
+
+Each public-facing widget follows the same idiom: a self-registered constructor on
+`abp.widgets.Cms<X>` that the
+[Widget Manager](/frontend/mvc/theme-shared#widget-manager) instantiates per
+`<div class="abp-widget-wrapper" data-widget-name="CmsX">` block.
+
+| Widget | File | What it does |
+| --- | --- | --- |
+| `abp.widgets.CmsReactionSelection` | [`Pages/CmsKit/Shared/Components/ReactionSelection/default.js`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Public.Web/Pages/CmsKit/Shared/Components/ReactionSelection/default.js) | Bootstrap popover with reaction icons, toggles per-user reaction via `volo.cmsKit.public.reactions.reactionPublic.{create,delete}`. |
+| `abp.widgets.CmsRating` | [`Pages/CmsKit/Shared/Components/Rating/default.js`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Public.Web/Pages/CmsKit/Shared/Components/Rating/default.js) | Wraps `jquery.star-rating-svg`, posts to `ratingPublic.create`. |
+| `abp.widgets.CmsCommenting` | [`Pages/CmsKit/Shared/Components/Commenting/default.js`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Public.Web/Pages/CmsKit/Shared/Components/Commenting/default.js) | Full comments tree with edit / reply / delete and `moment`-based timestamps. |
+| `abp.widgets.CmsMarkedItemToggle` | [`Pages/CmsKit/Shared/Components/MarkedItemToggle/default.js`](https://github.com/abpframework/abp/blob/dev/modules/cms-kit/src/Volo.CmsKit.Public.Web/Pages/CmsKit/Shared/Components/MarkedItemToggle/default.js) | Star / bookmark toggle with login-modal fallback for anonymous users. |
+
+### Reaction selection
+
+```js Pages/CmsKit/Shared/Components/ReactionSelection/default.js
+$(document).ready(function () {
+    var myDefaultAllowList = $.fn.tooltip.Constructor.Default.allowList;
+    if (myDefaultAllowList.span.indexOf('data-reaction-name') < 0) {
+        myDefaultAllowList.span.push('data-reaction-name');
+    }
+});
+
+(function ($) {
+    var l = abp.localization.getResource('CmsKit');
+
+    abp.widgets.CmsReactionSelection = function ($widget) {
+        var widgetManager   = $widget.data('abp-widget-manager');
+        var $reactionArea   = $widget.find('.cms-reaction-area');
+        var $selectIcon     = $widget.find('.cms-reaction-select-icon');
+        var $popoverContent = $widget.find('.cms-reaction-selection-popover-content');
+
+        function getFilters() {
+            return {
+                entityType: $reactionArea.attr('data-entity-type'),
+                entityId:   $reactionArea.attr('data-entity-id')
+            };
+        }
+
+        function registerClickOfReactionIcons($container) {
+            $container.find('.cms-reaction-icon').each(function () {
+                if (isDoubleClicked($(this))) return;
+
+                var $icon        = $(this);
+                var reactionName = $icon.attr('data-reaction-name');
+                if ($icon.attr('data-click-action') === 'false') { return; }
+
+                $icon.click(function () {
+                    var methodName = $icon.hasClass('cms-reaction-icon-selected') ? 'delete' : 'create';
+                    volo.cmsKit.public.reactions.reactionPublic[methodName](
+                        $reactionArea.attr('data-entity-type'),
+                        $reactionArea.attr('data-entity-id'),
+                        reactionName
+                    ).then(function () {
+                        $selectIcon.popover('hide');
+                        widgetManager.refresh($widget);
+                    });
+                });
+            });
+        }
+
+        function init() {
+            $selectIcon.popover({
+                placement: 'left',
+                html:      true,
+                trigger:   'click',
+                title:     l('PickYourReaction'),
+                content:   $popoverContent.html()
+            }).on('shown.bs.popover', function () {
+                var $popover = $('#' + $selectIcon.attr('aria-describedby'));
+                registerClickOfReactionIcons($popover);
+            });
+
+            registerClickOfReactionIcons($widget);
+        }
+
+        return { init: init, getFilters: getFilters };
+    };
+})(jQuery);
+```
+
+Key patterns visible here:
+
+| Pattern | Where |
+| --- | --- |
+| Lazy popover construction | `$selectIcon.popover({...})` is created on the first click; click handlers are then bound inside `shown.bs.popover`. |
+| Double-click guard | `isDoubleClicked($icon)` debounces accidental double taps via a 500 ms `data("isclicked")` flag. |
+| Dynamic client proxy | `volo.cmsKit.public.reactions.reactionPublic.create / delete` are auto-generated JS proxies the ABP CLI produces. |
+| Optimistic + re-render | After the proxy call resolves, the widget calls `widgetManager.refresh($widget)` which re-fetches the rendered HTML and re-runs `init`. |
+| Popover allow-list patch | The very first `$(document).ready(...)` adds `data-reaction-name` to Bootstrap's tooltip allow-list so it isn't sanitised away. |
+
+### Rating
+
+The rating widget delegates rendering to the `jquery.star-rating-svg` plugin:
+
+```js Pages/CmsKit/Shared/Components/Rating/default.js
+(function () {
+    var l = abp.localization.getResource("CmsKit");
+
+    abp.widgets.CmsRating = function ($widget) {
+        var widgetManager = $widget.data("abp-widget-manager");
+        var $ratingArea   = $widget.find(".cms-rating-area");
+
+        function registerCreateOfNewRating() {
+            $widget.find(".my-rating").each(function () {
+                var authenticated  = $(this).attr("data-authenticated");
+                var readonly       = $(this).attr("data-readonly");
+                var currentRating  = parseInt($(this).attr("data-rating")) || 0;
+
+                $(this).starRating({
+                    initialRating:    currentRating,
+                    starSize:         16,
+                    emptyColor:       '#eee',
+                    hoverColor:       '#ffc107',
+                    activeColor:      '#ffc107',
+                    useGradient:      false,
+                    strokeWidth:      0,
+                    disableAfterRate: false,
+                    useFullStars:     true,
+                    readOnly:         authenticated === "True" || readonly === "True",
+
+                    callback: function (currentRating, $el) {
+                        volo.cmsKit.public.ratings.ratingPublic.create(
+                            $ratingArea.attr("data-entity-type"),
+                            $ratingArea.attr("data-entity-id"),
+                            { starCount: parseInt(currentRating) }
+                        ).then(function () { widgetManager.refresh($widget); });
+                    }
+                });
+            });
+        }
+
+        return {
+            init:       function () { registerCreateOfNewRating(); },
+            getFilters: function () { return { entityType: $ratingArea.attr("data-entity-type"), entityId: $ratingArea.attr("data-entity-id") }; }
+        };
+    };
+})(jQuery);
+```
+
+`star-rating-svg` is brought in by [`@abp/star-rating-svg`](/frontend/mvc/third-party-libraries).
+The configuration matches CMS Kit's design tokens — `#ffc107` for active, `#eee` for empty.
+
+### Comments
+
+The comment widget is the most involved — ~400 lines. It uses `moment` for timestamp formatting,
+the `abp.message.confirm` SweetAlert dialog for deletes, the dynamic proxy
+`volo.cmsKit.public.comments.commentPublic` for CRUD and a manual `$.ajax` for updates because
+of captcha integration. Key fragments:
+
+```js Pages/CmsKit/Shared/Components/Commenting/default.js (timestamp)
+function formatTime(creationTime) {
+    let now      = moment();
+    let duration = moment.duration(now.diff(creationTime));
+    if (duration.asMinutes() < 1)  { return l('JustNow'); }
+    else if (duration.asMinutes() < 60) { return `${Math.floor(duration.asMinutes())} ${l('Minute')}`; }
+    else if (duration.asHours()   < 24) { return `${Math.floor(duration.asHours())} ${l('Hour')}`; }
+    else if (duration.asDays()    <  7) { return `${Math.floor(duration.asDays())} ${l('Day')}`; }
+    else                                { return `${Math.floor(duration.asWeeks())} ${l('Week')}`; }
+}
+```
+
+```js Pages/CmsKit/Shared/Components/Commenting/default.js (delete with confirm)
+let allowDelete    = abp.auth.isGranted('CmsKitPublic.Comments.DeleteAll');
+let isCurrentUser  = abp.currentUser.id == $link.data('author-id');
+if (!allowDelete && !isCurrentUser) {
+    $link.hide();
+} else {
+    $link.on('click', '', function (e) {
+        e.preventDefault();
+        abp.message.confirm(l("MessageDeletionConfirmationMessage"), function (ok) {
+            if (ok) {
+                volo.cmsKit.public.comments.commentPublic.delete($link.data('id'))
+                    .then(function () { widgetManager.refresh($widget); });
+            }
+        });
+    });
+}
+```
+
+Note the use of `abp.auth.isGranted` (the policy check from `@abp/core`) plus `abp.currentUser.id`
+to allow self-delete even without the global `DeleteAll` policy.
+
+```js Pages/CmsKit/Shared/Components/Commenting/default.js (update)
+$form.submit(function (e) {
+    e.preventDefault();
+    abp.ui.setBusy($form.find("button[type='submit']"));
+
+    let formAsObject = $form.serializeFormToObject();
+
+    $.ajax({
+        type:        'POST',
+        url:         '/CmsKitPublicComments/Update/' + formAsObject.id,
+        contentType: 'application/json; charset=utf-8',
+        dataType:    'json',
+        data:        JSON.stringify({
+            text:             formAsObject.commentText,
+            concurrencyStamp: formAsObject.commentConcurrencyStamp,
+            captchaToken:     formAsObject.captchaId
+        }),
+        // ...
+    });
+});
+```
+
+`serializeFormToObject` is shipped by Theme Shared's jQuery extensions.
+
+### Marked-item toggle
+
+The marked-item widget illustrates the **anonymous-user redirect** pattern. If the icon's
+`data-is-authenticated="false"`, the widget pops the CMS Kit login modal instead of calling
+the API:
+
+```js Pages/CmsKit/Shared/Components/MarkedItemToggle/default.js
+abp.widgets.CmsMarkedItemToggle = function ($widget) {
+    let widgetManager   = $widget.data('abp-widget-manager');
+    let $markedItemArea = $widget.find('.cms-markedItem-area');
+    let loginModal      = new abp.ModalManager(abp.appPath + 'CmsKit/Shared/Modals/Login/LoginModal');
+
+    function handleUnauthenticated() {
+        loginModal.open({
+            message:   l("CmsKit:MarkedItem:LoginMessage"),
+            returnUrl: $markedItemArea.attr('data-return-url')
+        });
+    }
+
+    function registerClickOfMarkedItemIcon($container) {
+        var $icon = $container.find('.cms-markedItem-icon');
+        $icon.click(async function () {
+            if ($icon.attr('data-is-authenticated') === 'false') {
+                handleUnauthenticated();
+                return;
+            }
+            if ($icon.hasClass('confirm') && !$icon.hasClass('unmarked')) {
+                const confirmed = await abp.message.confirm(l('CmsKit:MarkedItem:ToggleConfirmation'));
+                if (confirmed) { toggleIcon($icon); }
+            } else {
+                toggleIcon($icon);
+            }
+        });
+    }
+    // ...
+};
+```
+
+`abp.message.confirm` is `await`-ed — the deferred returned by SweetAlert's wrapper resolves
+with the user's choice. The pattern of mixing `await` and the deferred return value is what
+lets `@abp/aspnetcore.mvc.ui.theme.shared`'s SweetAlert integration interoperate with modern
+async/await code.
+
+## Admin-side dependencies
+
+The admin pack pulls six libraries:
+
+| Pack | What it powers in CMS Kit admin |
+| --- | --- |
+| `@abp/codemirror` | Page / template source editor on `/CmsKit/Pages/update`. |
+| `@abp/jstree` | Hierarchical menu-item picker on `/CmsKit/Menus/MenuItems`. |
+| `@abp/markdown-it` | Live markdown preview pane. |
+| `@abp/slugify` | Auto-slug generation as you type a page / blog post title. |
+| `@abp/tui-editor` | Rich markdown editor used on blog post create / update. |
+| `@abp/uppy` | Image / file upload widget inside the editor. |
+
+Each is a thin wrapper around the same-named public library; see
+[Third-party libraries](/frontend/mvc/third-party-libraries) for details.
+
+A representative admin page wiring (`Pages/CmsKit/BlogPosts/create.js`) bootstraps a TUI editor
+and hooks slug generation:
+
+```js Pages/CmsKit/BlogPosts/create.js (excerpt — conceptual)
+$('#Title').on('input', function () {
+    $('#Slug').val(slugify($(this).val(), { lower: true }));
+});
+
+const editor = new toastui.Editor({
+    el:           document.querySelector('#editor'),
+    initialEditType: 'markdown',
+    previewStyle: 'vertical',
+    height:       '600px'
+});
+```
+
+## Public-side dependencies
+
+| Pack | What it powers |
+| --- | --- |
+| `@abp/highlight.js` | Syntax-highlighting of code blocks inside rendered blog / page content. |
+| `@abp/star-rating-svg` | The `$.fn.starRating` plugin the rating widget uses. |
+
+## Bundling contract
+
+The CMS Kit C# projects emit script bundles that *reference* the vendored libs by their
+`/libs/<pack>/...` path. Installing `@abp/cms-kit` triggers the resource-mapping pipeline to
+copy each vendored library's distributables into `wwwroot/libs/<package>/`. The Razor partial
+that hosts a widget then writes `<script src="/libs/jquery/jquery.js">`, `<script src="/libs/abp/core/abp.js">`,
+the Theme Shared scripts, and finally the widget's own `default.js`.
+
+## See also
+
+- [Theme Shared Pack](/frontend/mvc/theme-shared) — for `abp.WidgetManager`,
+  `abp.ModalManager`, `abp.message.confirm` and `serializeFormToObject`.
+- [Blogging Pack](/frontend/mvc/blogging-pack) — a sibling module pack that reuses many of
+  these libraries (Prism, TUI editor).
+- [3rd Party Libs](/frontend/mvc/third-party-libraries) — full descriptions of every vendored
+  dependency in this pack's transitive graph.

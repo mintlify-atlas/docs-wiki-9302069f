@@ -1,0 +1,366 @@
+---
+title: "Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared building blocks"
+sidebarTitle: "Theme Shared"
+description: "Shared building blocks for ABP MVC themes — IToolbarManager, IPageToolbarManager, IBrandingProvider, the global Bootstrap-5 bundle, the error page pipeline and standard layout slots."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared` is the **theme-foundation** layer that every
+official MVC theme (Basic, LeptonX, LeptonX Lite) sits on. It owns:
+
+- The `Global` script and style bundles seeded with the standard Bootstrap-5 + jQuery + DataTables stack.
+- Two toolbar systems: the **main toolbar** (rendered once per layout) and the **page toolbar** (rendered per Razor Page).
+- The branding contract — `IBrandingProvider` — that every theme reads to render the app name and logos.
+- The `/Error` controller plus `UseErrorPage()` middleware combo that turns ASP.NET exceptions into themed error views.
+- Shared view components such as `AbpApplicationPath`, `AbpPageSearchBox`, `AbpPageToolbar`.
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreMvcUiBootstrapModule),
+    typeof(AbpAspNetCoreMvcUiPackagesModule),
+    typeof(AbpAspNetCoreMvcUiWidgetsModule)
+)]
+public class AbpAspNetCoreMvcUiThemeSharedModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpVirtualFileSystemOptions>(options =>
+            options.FileSets.AddEmbedded<AbpAspNetCoreMvcUiThemeSharedModule>(
+                "Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared"));
+
+        Configure<AbpBundlingOptions>(options =>
+        {
+            options.StyleBundles.Add(StandardBundles.Styles.Global,
+                bundle => bundle.AddContributors(typeof(SharedThemeGlobalStyleContributor)));
+
+            options.ScriptBundles.Add(StandardBundles.Scripts.Global,
+                bundle => bundle.AddContributors(typeof(SharedThemeGlobalScriptContributor)));
+        });
+    }
+}
+```
+
+The module's most important side-effect is **creating the `Global` bundles**. Downstream
+themes and feature modules `Configure(...)` against them later by name — Theme.Shared owns
+their identity.
+
+## Public surface
+
+<CardGroup cols={2}>
+  <Card title="StandardBundles" icon="boxes-packing">Constants for the `Global` bundle names.</Card>
+  <Card title="IToolbarManager" icon="bars">Resolves the main toolbar for a given name.</Card>
+  <Card title="IPageToolbarManager" icon="screwdriver-wrench">Resolves per-page toolbar items.</Card>
+  <Card title="IBrandingProvider" icon="signature">App-wide name + logo abstraction.</Card>
+</CardGroup>
+
+| Type | Kind | Lifetime | Role |
+| --- | --- | --- | --- |
+| `StandardBundles` | static constants | — | `Styles.Global`, `Scripts.Global`. |
+| `SharedThemeGlobalScriptContributor` | bundle contributor | — | Composes the JS stack. |
+| `SharedThemeGlobalStyleContributor` | bundle contributor | — | Composes the CSS stack. |
+| `Toolbar`, `ToolbarItem` | classes | — | Main-toolbar model. |
+| `IToolbarManager`, `ToolbarManager` | class | Transient | Builds a `Toolbar` from registered contributors. |
+| `IToolbarContributor`, `IToolbarConfigurationContext`, `ToolbarConfigurationContext` | interface/class | — | Contributor contract. |
+| `AbpToolbarOptions` | options | — | `Contributors` list. |
+| `StandardToolbars` | static constants | — | `Main`. |
+| `PageToolbar`, `PageToolbarItem`, `PageToolbarDictionary`, `PageToolbarContributorList`, `PageToolbarItemList` | classes | — | Per-page toolbar model. |
+| `IPageToolbarManager`, `PageToolbarManager` | class | Transient | Resolves items for a page name. |
+| `IPageToolbarContributor`, `PageToolbarContributor`, `SimplePageToolbarContributor`, `PageToolbarContributionContext` | classes | — | Contributor surface. |
+| `AbpPageToolbarOptions` | options | — | `Toolbars` dictionary + `Configure<TPage>(...)` helper. |
+| `IBrandingProvider`, `DefaultBrandingProvider` | interface/class | Transient | App name + logos. |
+| `AbpErrorPageOptions` | options | — | `ErrorViewUrls` map for per-status custom views. |
+| `AbpErrorViewModel` | view model | — | Carries the error info to the error view. |
+| `ErrorController` | controller | Per-request | Renders the themed error page from the captured exception. |
+| `AbpApplicationBuilderErrorPageExtensions` | static | — | `UseErrorPage()` middleware wiring. |
+| `AbpApplicationPathViewComponent` | view component | Transient | Emits `<script>window.abp.appPath = ...</script>` and friends. |
+| `AbpPageSearchBoxViewComponent`, `AbpPageToolbarViewComponent`, `AbpPageToolbarButtonViewComponent` | view components | Transient | Layout slots themes invoke. |
+
+## Bundles — `StandardBundles`
+
+```csharp
+public class StandardBundles
+{
+    public static class Styles  { public static string Global = "Global"; }
+    public static class Scripts { public static string Global = "Global"; }
+}
+```
+
+Both names live as runtime strings so they can be reused unchanged in
+`<abp-script-bundle name="@StandardBundles.Scripts.Global" />`.
+
+## `SharedThemeGlobalScriptContributor` & style contributor
+
+```csharp
+[DependsOn(
+    typeof(JQueryScriptContributor),
+    typeof(BootstrapScriptContributor),
+    typeof(LodashScriptContributor),
+    typeof(JQueryValidationUnobtrusiveScriptContributor),
+    typeof(JQueryFormScriptContributor),
+    typeof(Select2ScriptContributor),
+    typeof(DatatablesNetBs5ScriptContributor),
+    typeof(Sweetalert2ScriptContributor),
+    typeof(MalihuCustomScrollbarPluginScriptBundleContributor),
+    typeof(LuxonScriptContributor),
+    typeof(TimeagoScriptContributor),
+    typeof(BootstrapDatepickerScriptContributor),
+    typeof(BootstrapDaterangepickerScriptContributor)
+)]
+public class SharedThemeGlobalScriptContributor : BundleContributor
+{
+    public override void ConfigureBundle(BundleConfigurationContext context)
+    {
+        context.Files.AddRange(new BundleFile[]
+        {
+            "/libs/abp/aspnetcore-mvc-ui-theme-shared/ui-extensions.js",
+            "/libs/abp/aspnetcore-mvc-ui-theme-shared/jquery/jquery-extensions.js",
+            "/libs/abp/aspnetcore-mvc-ui-theme-shared/jquery-form/jquery-form-extensions.js",
+            "/libs/abp/aspnetcore-mvc-ui-theme-shared/jquery/widget-manager.js",
+            "/libs/abp/aspnetcore-mvc-ui-theme-shared/bootstrap/dom-event-handlers.js",
+            "/libs/abp/aspnetcore-mvc-ui-theme-shared/bootstrap/modal-manager.js",
+            "/libs/abp/aspnetcore-mvc-ui-theme-shared/datatables/datatables-extensions.js",
+            "/libs/abp/aspnetcore-mvc-ui-theme-shared/sweetalert2/abp-sweetalert2.js",
+            "/libs/abp/aspnetcore-mvc-ui-theme-shared/toast/abp-toast.js",
+            "/libs/abp/aspnetcore-mvc-ui-theme-shared/date-range-picker/date-range-picker-extensions.js",
+            "/libs/abp/aspnetcore-mvc-ui-theme-shared/authentication-state/authentication-state-listener.js"
+        });
+    }
+}
+```
+
+`[DependsOn(...)]` runs every third-party contributor first; then this contributor appends
+the **glue** scripts that wire ABP into each library (e.g. `abp-sweetalert2.js` defers
+`abp.message.confirm` calls into SweetAlert2 popups).
+
+The style contributor has the same shape with the CSS-side packages
+(`CoreStyleContributor`, `BootstrapStyleContributor`, `FontAwesomeStyleContributor`, …)
+plus three theme-side stylesheets.
+
+## Main toolbar — `IToolbarManager`
+
+```csharp
+public interface IToolbarManager
+{
+    Task<Toolbar> GetAsync(string name);
+}
+
+public class ToolbarManager : IToolbarManager, ITransientDependency
+{
+    public async Task<Toolbar> GetAsync(string name)
+    {
+        var toolbar = new Toolbar(name);
+
+        using (var scope = ServiceProvider.CreateScope())
+        using (RequirePermissionsSimpleBatchStateChecker<ToolbarItem>.Use(new RequirePermissionsSimpleBatchStateChecker<ToolbarItem>()))
+        {
+            var context = new ToolbarConfigurationContext(ThemeManager.CurrentTheme, toolbar, scope.ServiceProvider);
+            foreach (var contributor in Options.Contributors)
+                await contributor.ConfigureToolbarAsync(context);
+
+            await CheckPermissionsAsync(scope.ServiceProvider, toolbar);
+        }
+
+        return toolbar;
+    }
+}
+```
+
+| Type | Description |
+| --- | --- |
+| `Toolbar` | `Name` + `List<ToolbarItem>`. |
+| `ToolbarItem` | `ComponentType` (a view component type), `Order`, `StateCheckers`, `RequiredPermissionName` (obsolete in favor of `RequirePermissions(...)`). |
+| `IToolbarConfigurationContext` / `ToolbarConfigurationContext` | Carries `Toolbar`, `Theme`, `IServiceProvider`. |
+| `IToolbarContributor` | One method `ConfigureToolbarAsync(IToolbarConfigurationContext)`. |
+| `AbpToolbarOptions.Contributors` | The list of registered contributors. |
+| `StandardToolbars.Main` | The name themes pass to `GetAsync(...)`. |
+
+`CheckPermissionsAsync` runs the registered `ISimpleStateChecker<ToolbarItem>` chain for
+every item that has any. The list of items rendered into the toolbar is the filtered
+result — items the current user can't see are removed before the view receives them.
+
+A typical contributor adds a user menu and a tenant switcher button:
+
+```csharp
+public class MyMainToolbarContributor : IToolbarContributor
+{
+    public Task ConfigureToolbarAsync(IToolbarConfigurationContext context)
+    {
+        if (context.Toolbar.Name == StandardToolbars.Main)
+        {
+            context.Toolbar.Items.Add(new ToolbarItem(typeof(LanguageSwitchViewComponent)));
+            context.Toolbar.Items.Add(new ToolbarItem(typeof(UserMenuViewComponent)));
+        }
+
+        return Task.CompletedTask;
+    }
+}
+
+Configure<AbpToolbarOptions>(o => o.Contributors.Add(new MyMainToolbarContributor()));
+```
+
+## Page toolbar — `IPageToolbarManager`
+
+```csharp
+public interface IPageToolbarManager
+{
+    Task<PageToolbarItem[]> GetItemsAsync(string pageName);
+}
+
+public class PageToolbarManager : IPageToolbarManager, ITransientDependency
+{
+    public virtual async Task<PageToolbarItem[]> GetItemsAsync(string pageName)
+    {
+        var toolbar = Options.Toolbars.GetOrDefault(pageName);
+        if (toolbar == null || !toolbar.Contributors.Any())
+            return Array.Empty<PageToolbarItem>();
+
+        using (var scope = ServiceScopeFactory.CreateScope())
+        {
+            var context = new PageToolbarContributionContext(pageName, scope.ServiceProvider);
+            foreach (var contributor in toolbar.Contributors)
+                await contributor.ContributeAsync(context);
+
+            return context.Items.OrderBy(i => i.Order).ToArray();
+        }
+    }
+}
+```
+
+| Type | Role |
+| --- | --- |
+| `PageToolbar` | One toolbar — `PageName` + `Contributors` list. |
+| `PageToolbarItem` | A view component to render (`ComponentType`, `Arguments`, `Order`). |
+| `IPageToolbarContributor` / `PageToolbarContributor` | Async contributor that adds items. |
+| `SimplePageToolbarContributor` | One-shot contributor that pushes a single fixed item. |
+| `PageToolbarContributionContext` | `PageName` + `Items` mutable list. |
+| `AbpPageToolbarOptions.Configure<TPage>(action)` | Registers contributors for a specific Razor page type. |
+
+Registering toolbar items for `IndexModel`:
+
+```csharp
+Configure<AbpPageToolbarOptions>(options =>
+{
+    options.Configure<MyApp.Web.Pages.Reports.IndexModel>(toolbar =>
+    {
+        toolbar.AddComponent<NewReportButtonViewComponent>(order: 1);
+        toolbar.AddComponent<RefreshButtonViewComponent>(order: 2);
+    });
+});
+```
+
+The `AddComponent` extensions wrap `Contributors.Add(new SimplePageToolbarContributor(...))`.
+
+`AbpPageToolbarViewComponent` invokes `IPageToolbarManager.GetItemsAsync` with the current
+page name and renders each `PageToolbarItem.ComponentType` in `Order`.
+
+## Branding — `IBrandingProvider`
+
+```csharp
+public interface IBrandingProvider
+{
+    string AppName { get; }
+    /// <summary>Logo on white background</summary>
+    string? LogoUrl { get; }
+    /// <summary>Logo on dark background</summary>
+    string? LogoReverseUrl { get; }
+}
+
+public class DefaultBrandingProvider : IBrandingProvider, ITransientDependency
+{
+    public virtual string AppName       => "MyApplication";
+    public virtual string? LogoUrl        => null;
+    public virtual string? LogoReverseUrl => null;
+}
+```
+
+Apps replace the registration:
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class MyBrandingProvider : DefaultBrandingProvider
+{
+    public override string AppName       => "Northwind";
+    public override string? LogoUrl        => "/images/logo.png";
+    public override string? LogoReverseUrl => "/images/logo-light.png";
+}
+```
+
+Every theme's `_Layout.cshtml` and account pages read `IBrandingProvider` for the app name,
+`<title>` prefix and login splash.
+
+## Error page
+
+```csharp
+public class AbpErrorPageOptions
+{
+    public readonly IDictionary<string, string> ErrorViewUrls;
+}
+
+public static class AbpApplicationBuilderErrorPageExtensions
+{
+    public static IApplicationBuilder UseErrorPage(this IApplicationBuilder app)
+        => app
+            .UseStatusCodePagesWithRedirects("~/Error?httpStatusCode={0}")
+            .UseExceptionHandler("/Error");
+}
+```
+
+Apps register custom error views per status code:
+
+```csharp
+Configure<AbpErrorPageOptions>(options =>
+{
+    options.ErrorViewUrls["403"] = "~/Pages/Errors/AccessDenied";
+});
+```
+
+`ErrorController.Index(int httpStatusCode)` reads the exception from
+`IExceptionHandlerFeature`, runs it through `IExceptionToErrorInfoConverter`, picks the
+status code via `IHttpExceptionStatusCodeFinder`, and renders either the matching custom
+view or the default themed error view (`AbpErrorViewModel`).
+
+`IExceptionNotifier.NotifyAsync` is called before the response is shaped, so error
+subscribers (logging, telemetry) still see the exception even when it's been rewritten into a
+friendly view.
+
+## Shared view components
+
+| Component | Razor invocation | Purpose |
+| --- | --- | --- |
+| `AbpApplicationPathViewComponent` | `<vc:abp-application-path />` | Emits an inline script seeding `abp.appPath` and locale data for the browser-side ABP runtime. |
+| `AbpPageSearchBoxViewComponent` | `<vc:abp-page-search-box />` | Top-of-page search box bound to the [page search](https://docs.abp.io). |
+| `AbpPageToolbarViewComponent` | `<vc:abp-page-toolbar />` | Renders the items returned by `IPageToolbarManager` for the current page. |
+| `AbpPageToolbarButtonViewComponent` | `<vc:abp-page-toolbar-button />` | Single button slot used by `SimplePageToolbarContributor`. |
+
+All four are registered as `ITransientDependency` and invoked via the `vc:` tag prefix once
+the assembly is added as an application part by the module.
+
+## Composition order
+
+The dependencies say a lot about how a request is rendered:
+
+1. Bootstrap and the UI Packages are loaded first (`[DependsOn(AbpAspNetCoreMvcUiBootstrapModule, AbpAspNetCoreMvcUiPackagesModule)]`).
+2. Widgets module is initialized so view components can opt into being widgets (`[DependsOn(AbpAspNetCoreMvcUiWidgetsModule)]`).
+3. Theme.Shared registers the `Global` bundles and seeds them with the shared theme contributors.
+4. The concrete theme (LeptonX, Basic) depends on Theme.Shared, layers its own contributors on `Global`, and provides the actual `_Layout.cshtml`.
+5. Feature modules (CMS Kit, Identity Pro, etc.) depend on Theme.Shared and use `Configure(StandardBundles.Scripts.Global, b => b.AddContributors(...))` to bring their assets along the same path.
+
+<Tip>
+The `Global` bundle is **the** integration seam for cross-cutting JS/CSS. Adding files via
+`StandardBundles.Scripts.Global` ensures they appear on every page rendered by every theme
+without coupling to a specific layout file.
+</Tip>
+
+## Lifetime summary
+
+| Service | Lifetime |
+| --- | --- |
+| `IToolbarManager` (`ToolbarManager`) | Transient |
+| `IPageToolbarManager` (`PageToolbarManager`) | Transient |
+| `IBrandingProvider` (`DefaultBrandingProvider`) | Transient |
+| `ErrorController` | Per-request (MVC controller) |
+| View components | Transient |
+| Bundle contributors | Instantiated by `BundleContributorCollection` via `Activator.CreateInstance` |

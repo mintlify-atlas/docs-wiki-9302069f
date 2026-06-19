@@ -1,0 +1,374 @@
+---
+title: "Testing strategy & conventions"
+sidebarTitle: "Test Strategy"
+description: "How abpframework/abp structures its tests — AbpIntegratedTest / AbpAsyncIntegratedTest base classes, xUnit + Shouldly + NSubstitute, test-only modules, AbpTestBase project, and the per-module test layout under modules/*/test."
+---
+
+ABP is overwhelmingly tested as **integration tests over an in-memory ABP application**. There are unit tests too, but the canonical pattern is "spin up a real `AbpModule` graph, resolve the system under test from the container, assert real behaviour". The plumbing for that lives in `framework/src/Volo.Abp.TestBase` and `framework/src/Volo.Abp.AspNetCore.TestBase`, and is consumed by every `*.Tests` project across `framework/test/` and `modules/*/test/`.
+
+This page documents the layout, the base classes, and the conventions.
+
+## The three test bases
+
+```mermaid
+classDiagram
+  class AbpTestBaseWithServiceProvider {
+    +ServiceProvider : IServiceProvider
+    +GetService~T~()
+    +GetRequiredService~T~()
+  }
+  class AbpIntegratedTest~TStartupModule~ {
+    +Application : IAbpApplication
+    +RootServiceProvider : IServiceProvider
+    +TestServiceScope : IServiceScope
+    +Dispose()
+  }
+  class AbpAsyncIntegratedTest~TStartupModule~ {
+    +InitializeAsync()
+    +DisposeAsync()
+  }
+  class AbpAspNetCoreIntegratedTestBase~TStartupModule~ {
+    +Server : TestServer
+    +Client : HttpClient
+  }
+  AbpTestBaseWithServiceProvider <|-- AbpIntegratedTest
+  AbpTestBaseWithServiceProvider <|-- AbpAsyncIntegratedTest
+  AbpIntegratedTest <|-- AbpAspNetCoreIntegratedTestBase
+```
+
+### `AbpTestBaseWithServiceProvider`
+
+The base class every test eventually inherits from. Trivial — just resolution helpers:
+
+```csharp framework/src/Volo.Abp.TestBase/Volo/Abp/AbpTestBaseWithServiceProvider.cs
+public abstract class AbpTestBaseWithServiceProvider
+{
+    protected IServiceProvider ServiceProvider { get; set; } = default!;
+
+    protected virtual T? GetService<T>() => ServiceProvider.GetService<T>();
+    protected virtual T GetRequiredService<T>() where T : notnull
+        => ServiceProvider.GetRequiredService<T>();
+
+    protected virtual T? GetKeyedServices<T>(object? serviceKey)
+        => ServiceProvider.GetKeyedService<T>(serviceKey);
+    protected virtual T GetRequiredKeyedService<T>(object? serviceKey) where T : notnull
+        => ServiceProvider.GetRequiredKeyedService<T>(serviceKey);
+}
+```
+
+### `AbpIntegratedTest<TStartupModule>`
+
+The synchronous form. Used for tests where the application can be initialised in `ctor` and shut down in `Dispose()`:
+
+```csharp framework/src/Volo.Abp.TestBase/Volo/Abp/Testing/AbpIntegratedTest.cs
+public abstract class AbpIntegratedTest<TStartupModule> : AbpTestBaseWithServiceProvider, IDisposable
+    where TStartupModule : IAbpModule
+{
+    protected IAbpApplication Application { get; }
+    protected IServiceProvider RootServiceProvider { get; }
+    protected IServiceScope TestServiceScope { get; }
+
+    protected AbpIntegratedTest()
+    {
+        var services = CreateServiceCollection();
+        BeforeAddApplication(services);
+
+        var application = services.AddApplication<TStartupModule>(SetAbpApplicationCreationOptions);
+        Application = application;
+
+        AfterAddApplication(services);
+
+        RootServiceProvider = CreateServiceProvider(services);
+        TestServiceScope = RootServiceProvider.CreateScope();
+
+        application.Initialize(TestServiceScope.ServiceProvider);
+        ServiceProvider = Application.ServiceProvider;
+        AfterInitialize();
+    }
+
+    protected virtual IServiceCollection CreateServiceCollection() => new ServiceCollection();
+    protected virtual void BeforeAddApplication(IServiceCollection services) { }
+    protected virtual void SetAbpApplicationCreationOptions(AbpApplicationCreationOptions options) { }
+    protected virtual void AfterAddApplication(IServiceCollection services) { }
+    protected virtual IServiceProvider CreateServiceProvider(IServiceCollection services)
+        => services.BuildServiceProviderFromFactory();
+    protected virtual void AfterInitialize() { }
+
+    public virtual void Dispose()
+    {
+        Application.Shutdown();
+        TestServiceScope.Dispose();
+        if (RootServiceProvider is IDisposable disposable) disposable.Dispose();
+        Application.Dispose();
+    }
+}
+```
+
+What the ctor does:
+
+1. **Creates a fresh `ServiceCollection`** for each test instance.
+2. **Calls `AddApplication<TStartupModule>`** with the test's own startup module — this is where the dependency tree gets wired.
+3. **Builds the provider** via `BuildServiceProviderFromFactory()` so the configured factory (Autofac in most ABP tests) is honoured.
+4. **Creates a scope** so scoped services act per-test.
+5. **Initialises the application** so every `OnApplicationInitialization` hook runs (including data seeding).
+
+`Dispose` undoes all of this, including a full `ShutdownAsync` so background workers stop cleanly between tests.
+
+### `AbpAsyncIntegratedTest<TStartupModule>`
+
+Same shape, but xUnit's `IAsyncLifetime` style. Used when modules require async initialisation:
+
+```csharp framework/src/Volo.Abp.TestBase/Volo/Abp/Testing/AbpAsyncIntegratedTest.cs (excerpt)
+public class AbpAsyncIntegratedTest<TStartupModule> : AbpTestBaseWithServiceProvider
+    where TStartupModule : IAbpModule
+{
+    public virtual async Task InitializeAsync()
+    {
+        var services = await CreateServiceCollectionAsync();
+        await BeforeAddApplicationAsync(services);
+        var application = await services.AddApplicationAsync<TStartupModule>(
+            await SetAbpApplicationCreationOptionsAsync());
+        await AfterAddApplicationAsync(services);
+
+        RootServiceProvider = await CreateServiceProviderAsync(services);
+        TestServiceScope    = RootServiceProvider.CreateScope();
+        await application.InitializeAsync(TestServiceScope.ServiceProvider);
+        ServiceProvider = application.ServiceProvider;
+        Application = application;
+        await InitializeServicesAsync();
+    }
+
+    public virtual async Task DisposeAsync()
+    {
+        await Application.ShutdownAsync();
+        // …
+    }
+}
+```
+
+### `AbpAspNetCoreIntegratedTestBase<TStartupModule>`
+
+For HTTP-level integration tests (`framework/src/Volo.Abp.AspNetCore.TestBase`). Wraps `Microsoft.AspNetCore.TestHost` and exposes a `Server`/`Client` so tests can do `var html = await Client.GetStringAsync("/")`. ABP's `AbpNoopHostLifetime` (in the same project) replaces `ConsoleLifetime` so the test host doesn't block on Ctrl-C.
+
+## The per-test startup module
+
+Every integration test ships its own `AbpXxxTestModule` that:
+
+- `[DependsOn]` the production modules under test.
+- Depends on `AbpAutofacModule` so the test uses Autofac (matching production).
+- Registers test doubles via `ConfigureServices`.
+
+Real example from `framework/test/Volo.Abp.Authorization.Tests`:
+
+```csharp framework/test/Volo.Abp.Authorization.Tests/Volo/Abp/Authorization/AbpAuthorizationTestModule.cs (excerpt)
+[DependsOn(typeof(AbpAutofacModule))]
+[DependsOn(typeof(AbpAuthorizationModule))]
+[DependsOn(typeof(AbpExceptionHandlingModule))]
+public class AbpAuthorizationTestModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.OnRegistered(onServiceRegistredContext =>
+        {
+            if (typeof(IMyAuthorizedService1).IsAssignableFrom(onServiceRegistredContext.ImplementationType) &&
+                !DynamicProxyIgnoreTypes.Contains(onServiceRegistredContext.ImplementationType))
+            {
+                onServiceRegistredContext.Interceptors.TryAdd<AuthorizationInterceptor>();
+            }
+        });
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpPermissionOptions>(options =>
+        {
+            options.ValueProviders.Add<TestPermissionValueProvider1>();
+            options.ValueProviders.Add<TestPermissionValueProvider2>();
+            options.ValueProviders.Add<TestProhibitedPermissionValueProvider1>();
+            options.ValueProviders.Add<TestProhibitedPermissionValueProvider2>();
+            options.ResourceValueProviders.Add<TestResourcePermissionValueProvider1>();
+            options.ResourceValueProviders.Add<TestResourcePermissionValueProvider2>();
+        });
+        // …
+    }
+}
+```
+
+And a test base on top of it:
+
+```csharp framework/test/Volo.Abp.Authorization.Tests/Volo/Abp/Authorization/AuthorizationTestBase.cs
+public class AuthorizationTestBase : AbpIntegratedTest<AbpAuthorizationTestModule>
+{
+    protected override void SetAbpApplicationCreationOptions(AbpApplicationCreationOptions options)
+    {
+        options.UseAutofac();
+    }
+
+    protected override void AfterAddApplication(IServiceCollection services)
+    {
+        var claims = new List<Claim>
+        {
+            new(AbpClaimTypes.UserName, "Douglas"),
+            new(AbpClaimTypes.UserId,   "1fcf46b2-28c3-48d0-8bac-fa53268a2775"),
+            new(AbpClaimTypes.Role,     "MyRole")
+        };
+
+        var identity        = new ClaimsIdentity(claims);
+        var claimsPrincipal = new ClaimsPrincipal(identity);
+        var principalAccessor = Substitute.For<ICurrentPrincipalAccessor>();
+        principalAccessor.Principal.Returns(_ => claimsPrincipal);
+        Thread.CurrentPrincipal = claimsPrincipal;
+    }
+}
+```
+
+Patterns to copy:
+
+| Pattern | Why |
+| --- | --- |
+| `[DependsOn(typeof(AbpAutofacModule))]` | Mirrors production DI. Ensures interceptor wiring works (authorization, auditing, validation). |
+| `OnRegistered` interceptor hook | Allows the test module to add interceptors only to test types without touching production code. |
+| `Configure<AbpXxxOptions>` for test providers | Test-only `IPermissionValueProvider`/`ISettingValueProvider` instances let you control the resolved values. |
+| `ICurrentPrincipalAccessor` substituted with NSubstitute | Cheap way to inject claims into tests that span `Volo.Abp.Security`. |
+| `UseAutofac()` in `SetAbpApplicationCreationOptions` | Required when interceptors/dynamic-proxies are involved. |
+
+## Per-solution test layout
+
+Every solution mirrors the production `src/` tree under `test/`. Identity is the canonical example:
+
+```text modules/identity/test/
+modules/identity/test/
+├── Volo.Abp.Identity.TestBase/                # shared test infra (test module + shared fakes)
+├── Volo.Abp.Identity.Domain.Tests/            # domain-only tests
+├── Volo.Abp.Identity.Application.Tests/       # application-service tests
+├── Volo.Abp.Identity.EntityFrameworkCore.Tests/   # EF Core integration (uses in-memory or SQLite)
+├── Volo.Abp.Identity.MongoDB.Tests/           # MongoDB integration (MongoSandbox)
+└── Volo.Abp.Identity.AspNetCore.Tests/        # MVC/Razor controller tests via TestServer
+```
+
+The split is **per-layer**: `Domain.Tests` test only domain logic, `Application.Tests` test only application services, `*.AspNetCore.Tests` use `AbpAspNetCoreIntegratedTestBase` and hit the HTTP layer. The `*.TestBase` project holds the shared test module so every leaf test project can `[DependsOn]` it.
+
+## Library choices
+
+Pinned in `Directory.Packages.props`:
+
+```xml Directory.Packages.props
+<PackageVersion Include="xunit"                          Version="2.9.3" />
+<PackageVersion Include="xunit.extensibility.execution"  Version="2.9.3" />
+<PackageVersion Include="xunit.runner.visualstudio"      Version="3.1.4" />
+<PackageVersion Include="Microsoft.NET.Test.Sdk"         Version="17.14.1" />
+<PackageVersion Include="NSubstitute"                    Version="5.3.0" />
+<PackageVersion Include="Shouldly"                       Version="4.3.0" />
+<PackageVersion Include="coverlet.collector"             Version="6.0.4" />
+<PackageVersion Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.2" />
+<PackageVersion Include="Microsoft.AspNetCore.TestHost"    Version="10.0.2" />
+<PackageVersion Include="MongoSandbox.Core"              Version="2.0.0" />
+```
+
+| Library | Role |
+| --- | --- |
+| **xunit** + `Microsoft.NET.Test.Sdk` | Runner. `xunit.runner.visualstudio` lets `dotnet test` discover. |
+| **Shouldly** | Assertion library. ABP's house style is `result.ShouldNotBeNull();`, `count.ShouldBe(3);`, `act.ShouldThrow<…>()`. |
+| **NSubstitute** | Mocking. Used for `ICurrentPrincipalAccessor`, `IRepository<>` fakes, etc. |
+| **`Microsoft.AspNetCore.Mvc.Testing` + `TestHost`** | The HTTP harness behind `AbpAspNetCoreIntegratedTestBase`. |
+| **MongoSandbox.Core** | An embedded MongoDB used by `*.MongoDB.Tests`. The runtime-specific packages (`MongoSandbox8.runtime.linux-x64` / `osx-arm64` / `win-x64`) ship the matching binaries. |
+| **coverlet.collector** | Coverage. Auto-added by `Directory.Build.props`. |
+
+## `AbpTestBase` project (NuGet-style root)
+
+There's also a `framework/test/AbpTestBase` project that aggregates the test-base packages so downstream test solutions can reference one package instead of three:
+
+```xml framework/test/AbpTestBase/AbpTestBase.csproj
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\..\common.test.props" />
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>AbpTestBase</AssemblyName>
+    <PackageId>AbpTestBase</PackageId>
+    <RootNamespace />
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Volo.Abp.TestBase\Volo.Abp.TestBase.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="NSubstitute" />
+    <PackageReference Include="Shouldly" />
+    <PackageReference Include="xunit" />
+  </ItemGroup>
+</Project>
+```
+
+The empty `<RootNamespace />` is intentional — it lets `AbpTestBase` ship usings under the existing ABP namespaces without forcing a wrapper namespace on consumers.
+
+## File naming
+
+ABP names test classes with an underscore-suffix:
+
+```text framework/test/Volo.Abp.Authorization.Tests/Microsoft/AspNetCore/Authorization/
+├── AbpAuthorizationServiceExtensions_Tests.cs
+├── AuthorizationOptionsExtensions_Tests.cs
+└── AuthenticatedSimpleStateCheckerSerializerContributor_Tests.cs
+```
+
+The `Type_Tests` convention is consistent enough that test discovery and IDE filtering rely on it.
+
+## Unit vs integration split
+
+| Category | Where | What |
+| --- | --- | --- |
+| Pure unit tests | `Volo.Abp.Core.Tests`, `Volo.Abp.AutoMapper.Tests` (extension-method tests) | Test a single class with no container. Use NSubstitute for dependencies; assert with Shouldly. |
+| Integration tests (most) | Every `*.Tests` that derives `AbpIntegratedTest<…>` | Resolve the SUT from the real container; the SUT pulls real dependencies; tests assert observable behaviour. |
+| HTTP integration tests | `*.AspNetCore.Tests` that derive `AbpAspNetCoreIntegratedTestBase` | TestServer + HttpClient + assertions on response bodies. |
+| EF Core tests | `*.EntityFrameworkCore.Tests` that use the in-memory or SQLite provider | The test module overrides the DbContext registration. |
+| MongoDB tests | `*.MongoDB.Tests` that boot a `MongoSandbox` process | Used for real-driver coverage. |
+
+## Running locally
+
+```bash
+# Single test project
+cd modules/identity/test/Volo.Abp.Identity.Domain.Tests
+dotnet test
+
+# Whole module
+cd modules/identity
+dotnet test
+
+# Everything (matches CI)
+cd build
+pwsh ./test-all.ps1
+```
+
+The CI invocation adds `--no-build --no-restore --collect:"XPlat Code Coverage"`; for local dev you usually don't need those.
+
+## Practical recipe for a new test
+
+1. Add a project under your solution's `test/` tree named `MyCo.MyModule.Application.Tests`.
+2. Import `common.test.props`, target `net10.0`, depend on `xunit`/`Shouldly`/`NSubstitute`/`Microsoft.NET.Test.Sdk`.
+3. Add a `MyCo_MyModule_Application_TestModule` that `[DependsOn]` `MyCo.MyModule.Application` and `AbpAutofacModule`.
+4. Add a `MyCo_MyModule_Application_TestBase : AbpIntegratedTest<MyCo_MyModule_Application_TestModule>` and override `SetAbpApplicationCreationOptions` to call `UseAutofac()`.
+5. Inherit your tests from that base; resolve services via `GetRequiredService<T>()`.
+
+```csharp Example
+public class Order_Tests : MyCo_MyModule_Application_TestBase
+{
+    private readonly IOrderAppService _orderAppService;
+
+    public Order_Tests() { _orderAppService = GetRequiredService<IOrderAppService>(); }
+
+    [Fact]
+    public async Task Should_Create_Order()
+    {
+        var order = await _orderAppService.CreateAsync(new CreateOrderDto { Quantity = 3 });
+        order.ShouldNotBeNull();
+        order.Quantity.ShouldBe(3);
+    }
+}
+```
+
+## Related references
+
+- [Sln Layout](/reference/build/solution-and-csproj-layout) — where each `test/` lives.
+- [Build CI](/reference/build/build-pipelines) — how `test-all.ps1` runs them in CI.
+- [Module options](/reference/config/abp-module-options) — many tests `Configure<AbpXxxOptions>` to inject test doubles.
+- [Static vs Dyn stores](/reference/config/static-vs-dynamic-stores) — most permission/setting tests rely on the static store with test providers.

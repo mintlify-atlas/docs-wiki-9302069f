@@ -1,0 +1,367 @@
+---
+title: "@abp/docs — Docs Client Pack"
+sidebarTitle: "Docs Pack"
+description: "Reference for the @abp/docs npm package — the Docs module's client side: navigation tree, lazy expand, in-page search, anchor injection, copy-link, image enlarge modal and the bootstrap-toc plugin."
+---
+
+[`@abp/docs`](https://github.com/abpframework/abp/tree/dev/npm/packs/docs) is the npm pack that
+wraps the
+[`Volo.Docs.Web`](https://github.com/abpframework/abp/tree/dev/modules/docs/src/Volo.Docs.Web)
+project's client dependencies. It declares the five vendored libraries the docs UI relies on:
+
+```json packs/docs/package.json
+{
+  "version": "10.1.0",
+  "name": "@abp/docs",
+  "dependencies": {
+    "@abp/anchor-js":                       "~10.1.0",
+    "@abp/clipboard":                       "~10.1.0",
+    "@abp/malihu-custom-scrollbar-plugin":  "~10.1.0",
+    "@abp/popper.js":                       "~10.1.0",
+    "@abp/prismjs":                         "~10.1.0"
+  }
+}
+```
+
+| Dependency | Powers |
+| --- | --- |
+| `@abp/anchor-js` | `<h1>` … `<h6>` anchor-link injection — the `#` icon next to every heading. |
+| `@abp/clipboard` | "Copy" button on every code block. |
+| `@abp/malihu-custom-scrollbar-plugin` | The custom scrollbar in the left-hand documentation tree. |
+| `@abp/popper.js` | Bootstrap tooltip positioning for the version / language pickers. |
+| `@abp/prismjs` | Syntax-highlighting of code blocks across every documentation page. |
+
+The runtime page scripts ship from the C# `Volo.Docs.Web` project and assume these
+libraries are present under `wwwroot/libs/`.
+
+## Page scripts
+
+| Route | Script | Behaviour |
+| --- | --- | --- |
+| `/docs/{project}/{version}/{lang}/...` | [`Pages/Documents/Project/index.js`](https://github.com/abpframework/abp/blob/dev/modules/docs/src/Volo.Docs.Web/Pages/Documents/Project/index.js) | Sidebar tree, lazy-expand, navigation filter, search, anchor links, social share, version/format combos. |
+| (same) | [`Pages/Documents/Project/bootstrap-toc.js`](https://github.com/abpframework/abp/blob/dev/modules/docs/src/Volo.Docs.Web/Pages/Documents/Project/bootstrap-toc.js) | Aidan Feldman's bootstrap-toc plugin — builds the right-hand "On this page" TOC. |
+| (same) | [`Pages/Documents/Project/enlarge-image.js`](https://github.com/abpframework/abp/blob/dev/modules/docs/src/Volo.Docs.Web/Pages/Documents/Project/enlarge-image.js) | Click-to-enlarge modal for inline images. |
+
+## Lazy-expand navigation tree
+
+The documentation sidebar can grow to thousands of nodes. The `doc.lazyExpandableNavigation`
+object walks an in-memory tree and renders nodes on demand:
+
+```js Pages/Documents/Project/index.js
+doc.lazyExpandableNavigation = {
+    isAllLoaded: false,
+
+    findNode: function (text, href, node) {
+        if (node.text === text && node.path === href && node.isLazyExpandable) { return node; }
+        if (node.items) {
+            for (let i = 0; i < node.items.length; i++) {
+                var result = doc.lazyExpandableNavigation.findNode(text, href, node.items[i]);
+                if (result) { return result; }
+            }
+        }
+        return null;
+    },
+
+    renderNodeAsHtml: function ($lazyLiElement, node, isRootLazyNode) {
+        if (node.isEmpty) { return; }
+
+        var textCss = node.path === "javascript:;" ? "tree-toggle" : "";
+        var uiCss   = isRootLazyNode ? "" : "style='display: none;'";
+        var $ul     = $(`<ul class="nav nav-list tree" ${uiCss}></ul>`);
+        var $li     = $(`<li class="${node.hasChildItems ? 'nav-header' : 'last-link'}"></li>`);
+
+        var dataKeywords = node.keywords ? `data-keywords="${node.keywords}"` : "";
+        $li.append(`<span class="plus-icon">
+                       <i class="fa fa-${node.hasChildItems ? 'chevron-right'
+                                       : node.path === "javascript:;" ? 'has-link' : 'no-link'}"></i>
+                    </span><a href="${node.path}" ${dataKeywords} class="${textCss}">${node.text}</a>`);
+
+        if (node.isLazyExpandable)        { $li.addClass("lazy-expand"); }
+        else if (node.hasChildItems)      { node.items.forEach(item => doc.lazyExpandableNavigation.renderNodeAsHtml($li, item, false)); }
+
+        $ul.append($li);
+        $lazyLiElement.append($ul);
+    },
+
+    load: function (lazyLiElement) {
+        var $li = $(lazyLiElement);
+        if ($li.has("ul").length > 0) { return; }
+
+        var $a   = $li.find("a");
+        var text = $a.contents().filter(function () { return this.nodeType === 3; }).text();
+        var node = doc.lazyExpandableNavigation.findNode(text, $a.attr("href"), doc.project.navigation);
+        if (!node || !node.items) { return; }
+
+        node.items.forEach(item => doc.lazyExpandableNavigation.renderNodeAsHtml($li, item, true));
+    }
+};
+```
+
+Three behaviours wired up at the bottom of `index.js`:
+
+```js Pages/Documents/Project/index.js
+var initLazyExpandNavigation = function () {
+    $("li .lazy-expand").off('click');
+    $("li .lazy-expand").children("a").off('click');
+    $("li .lazy-expand").children("a").on('click', function (e) {
+        if ($(this).attr("href") !== "javascript:;") { e.stopPropagation(); }
+    });
+    $("li .lazy-expand").on('click', function () {
+        doc.lazyExpandableNavigation.load(this);
+    });
+};
+```
+
+## Navigation filter & full search
+
+The top of the sidebar has a filter input. Typing matches against node text *and* the
+`data-keywords` attribute (which is filled in from the YAML front-matter of each markdown
+file). Hitting Enter triggers a server-side full-text search.
+
+```js Pages/Documents/Project/index.js
+var initNavigationFilter = function (navigationContainerId) {
+    var $navigation        = $('#' + navigationContainerId);
+    var $searchAllDocument = $('#search-all-document');
+
+    var filterDocumentItems = function (filterText) {
+        $navigation.find('.mCSB_container .opened').removeClass('opened');
+        $navigation.find('.mCSB_container > li, .mCSB_container > li ul').hide();
+
+        if (!filterText) {
+            $navigation.find('.mCSB_container > li').show();
+            $navigation.find('.mCSB_container .selected-tree > ul').show();
+            $searchAllDocument.hide();
+            return;
+        }
+
+        doc.lazyExpandableNavigation.loadAll($navigation.find("li.lazy-expand"));
+
+        var filteredItems = $navigation.find('li > a').filter(function () {
+            var keywords = ($(this).data('keywords') || "").split(",");
+            var text     = $(this).text();
+            if (text.toUpperCase().indexOf(filterText.toUpperCase()) > -1) { return true; }
+            return keywords.some(function (keyword) {
+                return keyword.toUpperCase().indexOf(filterText.toUpperCase()) > -1;
+            });
+        });
+
+        filteredItems.each(function () { /* show ancestors, mark .opened */ });
+        $searchAllDocument.show();
+    };
+
+    function fullSearch(filterText) {
+        var url = $('#fullsearch').data('fullsearch-url');
+        if (url) {
+            window.open(url + "?keyword=" + encodeURIComponent(filterText));
+        }
+    }
+
+    $('#filter').on('input', e => filterDocumentItems(e.target.value));
+    $('#filter').keyup(function (e) { if (e.key === 'Enter') { fullSearch($('#filter').val()); } });
+    $('#fullsearch').keyup(function (e) { if (e.key === 'Enter') { fullSearch(e.target.value); } });
+    $searchAllDocument.click(function () { fullSearch($('#filter').val()); });
+};
+```
+
+The mCustomScrollbar container is set up by `malihu-custom-scrollbar-plugin` earlier in the
+page; the filter walks `.mCSB_container > li`. That is why `@abp/malihu-custom-scrollbar-plugin`
+is a direct dependency of the docs pack.
+
+## Anchor injection
+
+The `anchors` global is provided by AnchorJS — `@abp/anchor-js` ships it. The init call:
+
+```js Pages/Documents/Project/index.js
+var initAnchorTags = function (container) {
+    anchors.options = { placement: 'left' };
+
+    var anchorTags = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'];
+    anchorTags.forEach(function (tag) {
+        anchors.add(container + ' ' + tag);
+    });
+};
+```
+
+`anchors.add('.docs-page .docs-body h2')` walks every `<h2>` inside the rendered markdown body
+and prepends a `<a class="anchorjs-link" ...>#</a>` element. Combined with Prism (syntax
+highlighting) and the social-share helpers (below), this is the complete reading-page
+experience.
+
+## Document-navigation AJAX
+
+The lazy tree's payload comes from a single AJAX call at page load. Note the explicit use of
+`abp.ajax` — the framework helper that wraps `$.ajax` with the anti-forgery header injection:
+
+```js Pages/Documents/Project/index.js
+var initDocProject = function () {
+    abp.ajax({
+        type: "GET",
+        url:  '/docs/document-navigation',
+        data: {
+            projectId:     doc.project.id,
+            version:       doc.project.version,
+            routeVersion:  doc.project.routeVersion,
+            languageCode:  doc.project.languageCode,
+            projectName:   doc.project.name,
+            projectFormat: doc.project.format
+        }
+    }).done(data => {
+        doc.project.navigation = data;
+    });
+};
+```
+
+## Version / language / format combos
+
+The docs reader has up to three combo-boxes (project version, language, document format). The
+sticky-preference cookie is named `AbpDocsPreferences` and serialised as
+`key1=val1|key2=val2|...`:
+
+```js Pages/Documents/Project/index.js (sections)
+var setCookies = function () {
+    var cookie = abp.utils.getCookieValue('AbpDocsPreferences') || '';
+    var keyValues = cookie.split('|');
+    var comboboxes = $('.doc-section-combobox');
+    for (var i = 0; i < comboboxes.length; i++) { /* upsert per key */ }
+};
+
+$('.doc-section-combobox').change(function () {
+    setCookies();
+    clearQueryString();
+    location.reload();
+});
+```
+
+`abp.utils.getCookieValue` / `setCookieValue` are imported from `@abp/core` — the docs reader
+doesn't roll its own cookie code.
+
+## Breadcrumb from selected tree
+
+After the sidebar tree marks the currently active node, the breadcrumb is built by walking
+back up `li.selected-tree`:
+
+```js Pages/Documents/Project/index.js
+var initDocumentNodeBreadcrumb = function () {
+    var selectedTreeRoot = $("li.nav-header.selected-tree")[0];
+    if (selectedTreeRoot) {
+        var $selectedTreeRoot   = $(selectedTreeRoot);
+        var firstAnchor         = $selectedTreeRoot.find("a");
+        var documentNodeNames   = $("#document-node-wrapper");
+
+        documentNodeNames.append(
+            '<li class="breadcrumb-item"><a href="' + firstAnchor.attr("href") + '">' + firstAnchor.html() + '</a></li>');
+
+        var selectedTreeItems = $selectedTreeRoot.find("ul.nav-list > li.selected-tree");
+        for (let i = 0; i < selectedTreeItems.length; i++) {
+            var anchorItem = $(selectedTreeItems[i]).find("a");
+            documentNodeNames.append(
+                '<li class="breadcrumb-item ' + (i === selectedTreeItems.length - 1 ? "active" : "") + '">' +
+                '<a href="' + anchorItem.attr("href") + '">' + anchorItem.html() + '</a></li>');
+        }
+    }
+};
+```
+
+## Image enlarge modal
+
+A second small script wires click-to-enlarge for every image inside an `<article>`:
+
+```js Pages/Documents/Project/enlarge-image.js
+$(function () {
+    var $enlargeImage = $("article img");
+    if (!$enlargeImage.length) { return; }
+
+    $enlargeImage.addClass("docs-enlarge-image");
+
+    var $modal = $("#image-modal");
+    if (!$modal.length) {
+        $modal = $("<div class='docs-image-modal'>" +
+                       "<span class='close'>&times;</span>" +
+                       "<img class='docs-image-modal-content'/>" +
+                   "</div>");
+        $("body").append($modal);
+    }
+
+    var modalImg = $modal.find("img");
+    $enlargeImage.click(function () {
+        var width  = $(this).width();
+        var height = $(this).height();
+        modalImg.attr("src", $(this).findWithSelf("img").attr("src"));
+        modalImg.css("min-width",  width + "px");
+        modalImg.css("min-height", height + "px");
+        $modal.addClass("show");
+    });
+});
+```
+
+`findWithSelf` is the helper from Theme Shared's `jquery-extensions.js`, included transitively
+via the docs project's resource mapping pipeline.
+
+## bootstrap-toc
+
+The right-hand "On this page" TOC is the standalone
+[bootstrap-toc plugin](http://afeld.github.io/bootstrap-toc/) by Aidan Feldman — vendored
+verbatim into `Pages/Documents/Project/bootstrap-toc.js`:
+
+```js Pages/Documents/Project/bootstrap-toc.js (top)
+/*!
+ * Bootstrap Table of Contents v1.0.0 (http://afeld.github.io/bootstrap-toc/)
+ * Copyright 2015 Aidan Feldman
+ * Licensed under MIT
+ */
+(function ($) {
+    'use strict';
+
+    window.Toc = {
+        helpers: {
+            findOrFilter: function ($el, selector) {
+                var $descendants = $el.find(selector);
+                return $el.filter(selector).add($descendants).filter(':not([data-toc-skip])');
+            },
+            generateUniqueIdBase: function (el) {
+                var text = $(el).text();
+                var anchor = text.trim().toLowerCase().replace(/[^A-Za-z0-9]+/g, '-');
+                return anchor || el.tagName.toLowerCase();
+            },
+            ...
+```
+
+The Razor partial calls `Toc.init({ $nav: $('#toc'), $scope: $('.docs-body') })` once the
+page is rendered. The TOC mirrors the AnchorJS-injected ids exactly, so clicking a TOC entry
+deep-links to the same anchor a "right-click → copy link" would produce.
+
+## "Copy link" via clipboard.js
+
+The docs reader puts a small "Copy" affordance on every code block. The wiring uses the
+[clipboard.js](https://clipboardjs.com/) library that `@abp/clipboard` vendors. Although the
+glue is in the Razor partial, not the page script, the dependency on `@abp/clipboard` is what
+guarantees the library is materialised at `/libs/clipboard/clipboard.min.js`.
+
+## Bootstrap order
+
+```text
+1. /libs/jquery/jquery.js
+2. /libs/abp/core/abp.js
+3. /libs/abp/jquery/abp.jquery.js
+4. /libs/abp/aspnetcore-mvc-ui-theme-shared/*.js   (jquery-extensions, modal-manager, etc.)
+5. /libs/jquery.mCustomScrollbar/jquery.mCustomScrollbar.concat.min.js
+6. /libs/popper.js/popper.js
+7. /libs/anchor-js/anchor.js
+8. /libs/clipboard/clipboard.min.js
+9. /libs/prismjs/prism.js
+10. /Pages/Documents/Project/bootstrap-toc.js
+11. /Pages/Documents/Project/enlarge-image.js
+12. /Pages/Documents/Project/index.js              ← the orchestrator
+```
+
+`index.js` is loaded last and assumes every preceding library is present. The order is
+enforced by the `DocsBundleContributor` on the C# side.
+
+## See also
+
+- [Theme Shared Pack](/frontend/mvc/theme-shared) — for `findWithSelf`, `abp.ajax`,
+  `abp.WidgetManager` and the modal manager.
+- [@abp/core](/frontend/mvc/core-pack) — for `abp.utils.getCookieValue`,
+  `abp.utils.setCookieValue`.
+- [3rd Party Libs](/frontend/mvc/third-party-libraries) — AnchorJS, clipboard.js, Malihu
+  scrollbar, Popper, Prism descriptions.

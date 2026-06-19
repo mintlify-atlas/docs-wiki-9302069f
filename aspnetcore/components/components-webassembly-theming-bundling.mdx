@@ -1,0 +1,209 @@
+---
+title: "WASM Bundling — BlazorWebAssembly.Global Bundle Definitions"
+sidebarTitle: "WASM Bundling"
+description: "Volo.Abp.AspNetCore.Components.WebAssembly.Theming.Bundling defines the BlazorWebAssembly.Global style and script bundles, contributors that enumerate Bootstrap, FontAwesome, Blazorise, flag-icon and the ABP CSS/JS files, and the GlobalAssets pipeline used at publish time."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Components.WebAssembly.Theming.Bundling` is the **publish-time bundling**
+layer for Blazor WebAssembly. It:
+
+- Enables the `GlobalAssets` flag of `AbpBundlingOptions`, telling the bundle pipeline to merge
+  every contributor into a single CSS and a single JS file in `wwwroot/`.
+- Registers the standard `BlazorWebAssembly.Global` style and script bundles (one bundle, two
+  contributors).
+- Marks the WebAssembly `AuthenticationService.js` as **non-minifiable** because it contains code
+  that the OIDC client expects byte-for-byte from the upstream NuGet package.
+
+Source:
+[`framework/src/Volo.Abp.AspNetCore.Components.WebAssembly.Theming.Bundling/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Components.WebAssembly.Theming.Bundling).
+
+## Module
+
+```csharp
+[DependsOn(typeof(AbpAspNetCoreMvcUiBundlingAbstractionsModule))]
+public class AbpAspNetCoreComponentsWebAssemblyThemingBundlingModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpBundlingOptions>(options =>
+        {
+            options.GlobalAssets.Enabled = true;
+            options.GlobalAssets.GlobalStyleBundleName  = BlazorWebAssemblyStandardBundles.Styles.Global;
+            options.GlobalAssets.GlobalScriptBundleName = BlazorWebAssemblyStandardBundles.Scripts.Global;
+
+            options.StyleBundles.Add(BlazorWebAssemblyStandardBundles.Styles.Global, bundle =>
+            {
+                bundle.AddContributors(typeof(BlazorWebAssemblyStyleContributor));
+            });
+
+            options.ScriptBundles.Add(BlazorWebAssemblyStandardBundles.Scripts.Global, bundle =>
+            {
+                bundle.AddContributors(typeof(BlazorWebAssemblyScriptContributor));
+            });
+
+            options.MinificationIgnoredFiles
+                .Add("_content/Microsoft.AspNetCore.Components.WebAssembly.Authentication/AuthenticationService.js");
+        });
+    }
+}
+```
+
+## Bundle names
+
+```csharp
+public class BlazorWebAssemblyStandardBundles
+{
+    public static class Styles
+    {
+        public static string Global = "BlazorWebAssembly.Global";
+    }
+
+    public static class Scripts
+    {
+        public static string Global = "BlazorWebAssembly.Global";
+    }
+}
+```
+
+These constants are used both by `GlobalAssets` (which tells the pipeline *which* bundle to flush
+into the merged files) and by any tag-helper rendering that needs to refer to the bundle by name.
+
+## `GlobalAssets`
+
+`AbpBundlingOptions.GlobalAssets` is the property that turns a fragment-per-component bundling
+strategy into the **single CSS file + single JS file** required for static-hosted WASM apps:
+
+| Property | Default | Effect |
+| --- | --- | --- |
+| `Enabled` | `false` | When `true`, the bundle pipeline materialises one CSS and one JS file into `wwwroot/`. |
+| `GlobalStyleBundleName` | `null` | Bundle name to flush into the CSS file. |
+| `GlobalScriptBundleName` | `null` | Bundle name to flush into the JS file. |
+| `CssFileName` | `"global.css"` | Output CSS file. |
+| `JavaScriptFileName` | `"global.js"` | Output JS file. |
+
+In `wwwroot/index.html` the project then references those two files exactly once:
+
+```html
+<link href="global.css" rel="stylesheet" />
+<script src="_framework/blazor.webassembly.js"></script>
+<script src="global.js"></script>
+```
+
+## Style contributor
+
+```csharp
+public class BlazorWebAssemblyStyleContributor : BundleContributor
+{
+    public override void ConfigureBundle(BundleConfigurationContext context)
+    {
+        context.Files.AddIfNotContains("_content/Volo.Abp.AspNetCore.Components.WebAssembly.Theming/libs/bootstrap/css/bootstrap.min.css");
+        context.Files.AddIfNotContains("_content/Volo.Abp.AspNetCore.Components.WebAssembly.Theming/libs/fontawesome/css/all.css");
+        context.Files.AddIfNotContains("_content/Volo.Abp.AspNetCore.Components.Web/libs/abp/css/abp.css");
+        context.Files.AddIfNotContains("_content/Volo.Abp.AspNetCore.Components.WebAssembly.Theming/libs/flag-icon/css/flag-icon.css");
+        context.Files.AddIfNotContains("_content/Blazorise/blazorise.css");
+        context.Files.AddIfNotContains("_content/Blazorise.Bootstrap5/blazorise.bootstrap5.css");
+        context.Files.AddIfNotContains("_content/Blazorise.Snackbar/blazorise.snackbar.css");
+        context.Files.AddIfNotContains("_content/Volo.Abp.BlazoriseUI/volo.abp.blazoriseui.css");
+    }
+}
+```
+
+| File | Origin |
+| --- | --- |
+| `bootstrap.min.css` | Shipped inside `*.WebAssembly.Theming` as a static asset. |
+| `fontawesome/css/all.css` | Same. |
+| `abp.css` | Cross-cutting ABP CSS (utility classes, RTL fixes). |
+| `flag-icon/css/flag-icon.css` | Country flag icons for the language switcher. |
+| `blazorise.css` + `blazorise.bootstrap5.css` | Blazorise component library. |
+| `blazorise.snackbar.css` | Snackbar toasts used by `BlazoriseUiNotificationService`. |
+| `volo.abp.blazoriseui.css` | ABP-specific overrides for Blazorise. |
+
+## Script contributor
+
+```csharp
+public class BlazorWebAssemblyScriptContributor : BundleContributor
+{
+    public override void ConfigureBundle(BundleConfigurationContext context)
+    {
+        context.Files.AddIfNotContains("_content/Microsoft.AspNetCore.Components.WebAssembly.Authentication/AuthenticationService.js");
+        context.Files.AddIfNotContains("_content/Volo.Abp.AspNetCore.Components.Web/libs/abp/js/abp.js");
+        context.Files.AddIfNotContains("_content/Volo.Abp.AspNetCore.Components.Web/libs/abp/js/lang-utils.js");
+        context.Files.AddIfNotContains("_content/Volo.Abp.AspNetCore.Components.Web/libs/abp/js/authentication-state-listener.js");
+    }
+}
+```
+
+| Script | Why it ships |
+| --- | --- |
+| `AuthenticationService.js` | Microsoft's OIDC client used by `RemoteAuthenticationService`. **Added to `MinificationIgnoredFiles`** because it contains string tokens the OIDC client compares verbatim. |
+| `abp.js` | Core ABP JS helpers (cookies, JS interop targets). |
+| `lang-utils.js` | Stores selected language to `localStorage` and broadcasts changes. |
+| `authentication-state-listener.js` | Cross-tab login/logout listener used by `AbpAuthenticationState`. |
+
+## Composition
+
+```mermaid
+flowchart TB
+    A[App Theme module] -->|DependsOn| T[*.WebAssembly.Theming]
+    T -->|DependsOn| B[*.WebAssembly.Theming.Bundling]
+    B -->|Configure&lt;AbpBundlingOptions&gt;| BP[Bundle Pipeline]
+    BP -->|Style contributor| Css[global.css]
+    BP -->|Script contributor| Js[global.js]
+    Css -->|Referenced by| Idx[wwwroot/index.html]
+    Js  -->|Referenced by| Idx
+```
+
+## Customizing the bundle
+
+A host project (or a custom theme) can append files to either bundle:
+
+```csharp
+Configure<AbpBundlingOptions>(options =>
+{
+    options.StyleBundles.Configure(
+        BlazorWebAssemblyStandardBundles.Styles.Global,
+        bundle => bundle.AddFiles("/css/site.css"));
+
+    options.ScriptBundles.Configure(
+        BlazorWebAssemblyStandardBundles.Scripts.Global,
+        bundle => bundle.AddFiles("/js/site.js"));
+});
+```
+
+Or it can opt to **disable** the global-assets pipeline and render bundles per-page with the usual
+`<abp-style-bundle name="..." />` tag helper — useful when an existing host serves multiple SPAs
+and you don't want a single merged file.
+
+## Minification opt-outs
+
+`AbpBundlingOptions.MinificationIgnoredFiles` is a `HashSet<string>` of files that should be copied
+into the bundle **verbatim** — never minified. The default entries are:
+
+| Entry | Reason |
+| --- | --- |
+| `_content/Microsoft.AspNetCore.Components.WebAssembly.Authentication/AuthenticationService.js` | Contains literal `"oidc"` string tokens compared by the OIDC client. |
+
+You can append your own:
+
+```csharp
+options.MinificationIgnoredFiles.Add("/libs/quill/quill.min.js");
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+<Card title="WASM Theming" icon="palette" href="/aspnetcore/components/components-webassembly-theming">
+The chain module that pulls this one in along with the WASM host module.
+</Card>
+<Card title="WebAssembly Module" icon="cube" href="/aspnetcore/components/components-webassembly">
+The host bootstrap, auth state provider, cached configuration client.
+</Card>
+<Card title="Server Theming" icon="server" href="/aspnetcore/components/components-server-theming">
+Server-side bundle definitions (`Blazor.Global`).
+</Card>
+<Card title="MAUI Bundling" icon="mobile" href="/aspnetcore/components/components-mauiblazor-bundling">
+The MAUI equivalent that copies bundle files into the device's AppData.
+</Card>
+</CardGroup>

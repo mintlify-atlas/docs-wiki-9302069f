@@ -1,0 +1,266 @@
+---
+title: "@abp/ng.account.core — Shared Account Logic"
+sidebarTitle: "Account Core"
+description: "@abp/ng.account.core — UI-agnostic account services (AuthWrapperService, TenantBoxService) shared by @abp/ng.account, @abp/ng.theme.basic, and LeptonX."
+---
+
+`@abp/ng.account.core` is the small, UI-agnostic package that holds the logic both the bundled
+[`@abp/ng.account`](/frontend/angular/account) module and the commercial/LeptonX themes need to
+share. It contains *no components and no routes* — only two stateful services and the proxy clients
+they sit on top of.
+
+Folder — [`packages/account-core/src/lib/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/account-core/src/lib):
+
+```text
+auth-wrapper.service.ts
+tenant-box.service.ts
+```
+
+The public API barrel ([`public-api.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/account-core/src/public-api.ts))
+re-exports just those two files:
+
+```ts public-api.ts
+/*
+ * Public API Surface of account-core
+ */
+
+export * from './lib/auth-wrapper.service';
+export * from './lib/tenant-box.service';
+```
+
+A separate `proxy/` folder at the package root holds the generated `AccountAppService`,
+`ProfileAppService` and DTO types, published under `@abp/ng.account.core/proxy`. That's the
+secondary entry point that the account components actually call to talk to the server.
+
+## Why split these out of `@abp/ng.account`?
+
+The default account UI (`@abp/ng.account`) is one possible front end. ABP Commercial has its own
+("LeptonX Account"), and many adopters write a custom one. All three need:
+
+- The same answer to "is multi-tenancy on?".
+- The same answer to "is local login enabled?".
+- The same way to switch tenants from the login screen.
+
+Pulling that logic into `@abp/ng.account.core` lets every theme own its own markup while sharing
+the state machine. That's also why this package is a dependency of `@abp/ng.theme.basic` (which
+displays the tenant box in its account layout) but does *not* depend on `@abp/ng.account`.
+
+## `AuthWrapperService`
+
+The orchestrator for the login/register layout — figures out *what to show* around the
+authentication form, based on the route data and server configuration.
+
+Source —
+[`auth-wrapper.service.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/account-core/src/lib/auth-wrapper.service.ts):
+
+```ts auth-wrapper.service.ts
+@Injectable()
+export class AuthWrapperService {
+  readonly multiTenancy = inject(MultiTenancyService);
+  private configState = inject(ConfigStateService);
+
+  isMultiTenancyEnabled$ = this.configState.getDeep$('multiTenancy.isEnabled');
+
+  get enableLocalLogin$(): Observable<boolean> {
+    return this.configState
+      .getSetting$('Abp.Account.EnableLocalLogin')
+      .pipe(map(value => value?.toLowerCase() !== 'false'));
+  }
+
+  tenantBoxKey = 'Account.TenantBoxComponent';
+  route: ActivatedRoute;
+
+  get isTenantBoxVisibleForCurrentRoute() {
+    return this.getMostInnerChild().data.tenantBoxVisible ?? true;
+  }
+
+  get isTenantBoxVisible() {
+    return this.isTenantBoxVisibleForCurrentRoute && this.multiTenancy.isTenantBoxVisible;
+  }
+
+  constructor() {
+    const injector = inject(Injector);
+    this.route = injector.get(ActivatedRoute);
+  }
+
+  private getMostInnerChild() {
+    let child = this.route.snapshot;
+    let depth = 0;
+    const depthLimit = 10;
+    // walks child routes up to depthLimit to find the leaf
+  }
+}
+```
+
+### Public surface
+
+| Member | Type | Purpose |
+| --- | --- | --- |
+| `multiTenancy` | `MultiTenancyService` (from `@abp/ng.core`) | The same singleton everything else uses. |
+| `isMultiTenancyEnabled$` | `Observable<boolean>` | Slice of `ApplicationConfigurationDto.multiTenancy.isEnabled`. |
+| `enableLocalLogin$` | `Observable<boolean>` | Slice of `Abp.Account.EnableLocalLogin` setting, parsed as boolean. |
+| `tenantBoxKey` | `string` (`'Account.TenantBoxComponent'`) | The `ReplaceableComponentsService` key for swapping out the tenant switcher UI. |
+| `isTenantBoxVisibleForCurrentRoute` | `boolean` | Reads `route.data.tenantBoxVisible` (set to `false` on the reset-password route in `@abp/ng.account`). |
+| `isTenantBoxVisible` | `boolean` | Combined — the box is shown only when both the route allows it and the user hasn't dismissed it via `MultiTenancyService.isTenantBoxVisible`. |
+
+### `tenantBoxKey`
+
+The string `'Account.TenantBoxComponent'` is what
+[`AuthWrapperComponent`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/theme-basic/src/lib/components) in
+`@abp/ng.theme.basic` uses with `ReplaceableComponentsService` to look up the tenant box renderer.
+This is how LeptonX can replace just the tenant box without redefining the surrounding wrapper.
+
+### Route-data conventions
+
+The `tenantBoxVisible` flag on a route is the contract that lets feature pages opt out of the
+tenant switcher:
+
+```ts
+// @abp/ng.account/src/lib/account.routes.ts
+{
+  path: 'reset-password',
+  data: {
+    tenantBoxVisible: false, // ← read by AuthWrapperService.isTenantBoxVisibleForCurrentRoute
+    replaceableComponent: { /* ... */ },
+  },
+}
+```
+
+`getMostInnerChild()` walks down the activated-route tree (with a depth-10 safety) so even nested
+routes can set the flag.
+
+## `TenantBoxService`
+
+The action handler for "click → choose tenant → submit". UI-agnostic — it doesn't dictate whether
+the tenant box is a modal, a dropdown, or a sidebar; only that the same state transitions happen.
+
+Source —
+[`tenant-box.service.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/account-core/src/lib/tenant-box.service.ts):
+
+```ts tenant-box.service.ts
+@Injectable()
+export class TenantBoxService {
+  private toasterService = inject(ToasterService);
+  private tenantService = inject(AbpTenantService);
+  private sessionState = inject(SessionStateService);
+  private configState = inject(ConfigStateService);
+
+  currentTenant$ = this.sessionState.getTenant$();
+
+  name?: string;
+
+  isModalVisible!: boolean;
+  modalBusy!: boolean;
+
+  onSwitch() {
+    const tenant = this.sessionState.getTenant();
+    this.name = tenant?.name || '';
+    this.isModalVisible = true;
+  }
+
+  save() {
+    if (!this.name) {
+      this.setTenant(null);
+      this.isModalVisible = false;
+      return;
+    }
+
+    this.modalBusy = true;
+    this.tenantService.findTenantByName(this.name)
+      .pipe(finalize(() => (this.modalBusy = false)))
+      .subscribe(/* ... */);
+  }
+}
+```
+
+### Public surface
+
+| Member | Type | Notes |
+| --- | --- | --- |
+| `currentTenant$` | `Observable<CurrentTenantDto>` | Tracks `SessionStateService.getTenant$()` directly. |
+| `name` | `string \| undefined` | Two-way-bound input model for the tenant name field. |
+| `isModalVisible` | `boolean` | Whether the (theme-provided) tenant-box modal is open. |
+| `modalBusy` | `boolean` | Spinner flag during `findTenantByName`. |
+| `onSwitch()` | method | Prefills `name` from the current session, opens the modal. |
+| `save()` | method | Empty name → clears the tenant (host mode); otherwise calls `AbpTenantService.findTenantByName` and on success refreshes the application configuration. |
+
+### Server interaction
+
+`AbpTenantService` is the proxy client for the server-side `AbpTenantAppService` — published from
+`@abp/ng.core/proxy`. The two relevant methods:
+
+| Method | Returns | Used by |
+| --- | --- | --- |
+| `findTenantByName(name)` | `FindTenantResultDto` | `TenantBoxService.save()`, `MultiTenancyService.setTenantByName()`. |
+| `findTenantById(id)` | `FindTenantResultDto` | `MultiTenancyService.setTenantById()`. |
+
+When the lookup succeeds, the service writes the result into `SessionStateService` (so every other
+view sees the new tenant) and triggers `ConfigStateService.refreshAppState()` — that re-pulls
+permissions, features, and settings for the chosen tenant.
+
+### Error handling
+
+The service surfaces tenant errors through `ToasterService` from `@abp/ng.theme.shared`. A
+"tenant not found" response shows an error toast and leaves the modal open; a network failure
+falls through to the global `HttpErrorReporterService` chain.
+
+## How the two services collaborate
+
+```mermaid
+sequenceDiagram
+  participant User
+  participant View as Theme view<br/>(account layout)
+  participant Wrap as AuthWrapperService
+  participant Box as TenantBoxService
+  participant Core as ConfigStateService
+
+  View->>Wrap: isTenantBoxVisible?
+  Wrap->>View: true / false
+  User->>View: click "Switch tenant"
+  View->>Box: onSwitch()
+  Box-->>View: isModalVisible = true
+  User->>View: types name, click "Save"
+  View->>Box: save()
+  Box->>Box: findTenantByName(name)
+  Box->>Core: refreshAppState()
+  Core-->>View: stream emits → UI updates
+```
+
+## Wiring
+
+Neither service is `providedIn: 'root'` — they're `@Injectable()` without scope, so the theme that
+hosts them owns the instance. `@abp/ng.theme.basic` provides them on its `AuthWrapperComponent` and
+`TenantBoxComponent` respectively; LeptonX does the same thing in its own components.
+
+No `provideAbpAccountCore()` is exported. The package is a library of types and class
+implementations — pick the pieces you need and provide them at the right level of your component
+tree. The proxy clients (`AbpTenantService`, account/profile services) are `providedIn: 'root'`
+already because they come from the generated `proxy/` subtree.
+
+## Dependency footprint
+
+```mermaid
+graph LR
+  ACCORE["@abp/ng.account.core"]
+  CORE["@abp/ng.core"]
+  TS["@abp/ng.theme.shared"]
+
+  ACCORE --> CORE
+  ACCORE --> TS
+```
+
+Only two ABP dependencies — `@abp/ng.core` for `ConfigStateService` / `SessionStateService` /
+`MultiTenancyService` / `AbpTenantService`, and `@abp/ng.theme.shared` for `ToasterService`. No
+component imports, no theme assumptions, no route table.
+
+## When you would import `@abp/ng.account.core` directly
+
+- You're building a custom account UI from scratch (not extending `@abp/ng.account`) and want the
+  same tenant box behaviour as the built-in screens.
+- You're authoring a third theme (alongside Basic and LeptonX) and need to render an authentication
+  layout consistent with the framework defaults.
+- You're writing tests for `AuthWrapperComponent` / `TenantBoxComponent` and need to mock
+  `AuthWrapperService` / `TenantBoxService`.
+
+For "I just want the standard login page", use [`@abp/ng.account`](/frontend/angular/account)
+directly — it pulls `@abp/ng.account.core` in transitively.

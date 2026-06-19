@@ -1,0 +1,314 @@
+---
+title: "Volo.Abp.Serialization"
+sidebarTitle: "Serialization"
+description: "A tiny IObjectSerializer abstraction over byte-level serialization — with an automatic per-type override mechanism and a System.Text.Json fallback."
+---
+
+## Purpose
+
+`Volo.Abp.Serialization` is one of the smallest packages in the framework. It exists for a
+specific reason: ABP modules need to **persist or transport arbitrary CLR objects as
+`byte[]`** — distributed cache payloads, background-job arguments, dynamic-claims cache items,
+local-event payloads in some integrations — and these scenarios benefit from a single,
+**replaceable**, **per-type** serializer indirection.
+
+The whole package contains three files:
+
+| File | Role |
+| --- | --- |
+| `IObjectSerializer` and `IObjectSerializer<T>` | The two interfaces. |
+| `DefaultObjectSerializer` | The implementation — dispatches to a registered `IObjectSerializer<T>` if any, otherwise uses System.Text.Json. |
+| `AbpSerializationModule` | A module that wires up `OnExposing` so generic `IObjectSerializer<T>` types are auto-exposed as services. |
+
+There is intentionally **no** `BinaryObjectSerializer` or `Utf8JsonObjectSerializer` shipped in
+this package — those names sometimes appear in older designs, but the current ABP source
+has a single `DefaultObjectSerializer` that internally uses `JsonSerializer` from
+System.Text.Json.
+
+## Contracts
+
+```csharp framework/src/Volo.Abp.Serialization/Volo/Abp/Serialization/IObjectSerializer.cs
+public interface IObjectSerializer
+{
+    byte[]? Serialize<T>(T? obj);
+    T? Deserialize<T>(byte[] bytes);
+}
+
+public interface IObjectSerializer<T>
+{
+    byte[]? Serialize(T? obj);
+    T? Deserialize(byte[]? bytes);
+}
+```
+
+| Interface | Resolved by | Purpose |
+| --- | --- | --- |
+| `IObjectSerializer` | DI as a singleton service | The "global" entry point. Application code injects this when it does not care about the concrete representation. |
+| `IObjectSerializer<T>` | DI when a specific `T`-shaped serializer is registered | Lets one type opt out of the JSON default — e.g. a `byte[]` payload (already binary, should not be base64-encoded) or a `string` (skip JSON escaping). |
+
+## `DefaultObjectSerializer`
+
+```csharp framework/src/Volo.Abp.Serialization/Volo/Abp/Serialization/DefaultObjectSerializer.cs
+public class DefaultObjectSerializer : IObjectSerializer, ITransientDependency
+{
+    private readonly IServiceProvider _serviceProvider;
+
+    public DefaultObjectSerializer(IServiceProvider serviceProvider)
+    {
+        _serviceProvider = serviceProvider;
+    }
+
+    public virtual byte[]? Serialize<T>(T? obj)
+    {
+        if (obj == null) return null;
+
+        // Check if a specific serializer is registered
+        using (var scope = _serviceProvider.CreateScope())
+        {
+            var specificSerializer = scope.ServiceProvider.GetService<IObjectSerializer<T>>();
+            if (specificSerializer != null)
+            {
+                return specificSerializer.Serialize(obj);
+            }
+        }
+        return AutoSerialize(obj);
+    }
+
+    public virtual T? Deserialize<T>(byte[]? bytes)
+    {
+        if (bytes == null) return default;
+
+        using (var scope = _serviceProvider.CreateScope())
+        {
+            var specificSerializer = scope.ServiceProvider.GetService<IObjectSerializer<T>>();
+            if (specificSerializer != null)
+            {
+                return specificSerializer.Deserialize(bytes);
+            }
+        }
+        return AutoDeserialize<T>(bytes);
+    }
+
+    protected virtual byte[] AutoSerialize<T>(T obj)
+        => JsonSerializer.SerializeToUtf8Bytes(obj);
+
+    protected virtual T? AutoDeserialize<T>(byte[] bytes)
+        => JsonSerializer.Deserialize<T>(bytes);
+}
+```
+
+Step by step:
+
+1. **`null` is `null`.** Both `Serialize(null)` and `Deserialize(null)` short-circuit.
+2. **Per-type dispatch.** A new DI scope is created and `IObjectSerializer<T>` is requested. If
+   a registration exists, control hands off to it.
+3. **Fallback path.** `JsonSerializer.SerializeToUtf8Bytes` (System.Text.Json with default
+   options) handles the bytes. No `IJsonSerializer` indirection — this is deliberately the
+   *low* level, free of contributor chains and DI gymnastics.
+
+<Info>
+`DefaultObjectSerializer` is registered as `ITransientDependency`. Reusing it across many
+serializations does not avoid a DI scope per call — each call still opens its own scope to
+look up the type-specific serializer. That overhead is intentional: the lookup must work in
+hosts where the per-type override is *scoped* itself (e.g. registered through a
+ConventionalRegistrar). For hot paths that don't need overrides, inject `IJsonSerializer`
+directly (see [`framework/cross/json`](./json)) or cache the serializer reference.
+</Info>
+
+## `AbpSerializationModule`
+
+```csharp framework/src/Volo.Abp.Serialization/Volo/Abp/Serialization/AbpSerializationModule.cs
+public class AbpSerializationModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.OnExposing(onServiceExposingContext =>
+        {
+            // Register types for IObjectSerializer<T> if implements
+            onServiceExposingContext.ExposedTypes.AddRange(
+                ReflectionHelper.GetImplementedGenericTypes(
+                    onServiceExposingContext.ImplementationType,
+                    typeof(IObjectSerializer<>)
+                ).ConvertAll(t => new ServiceIdentifier(t))
+            );
+        });
+    }
+}
+```
+
+The module plugs into ABP's `OnExposing` hook — fired each time a class is about to be
+registered as a service. For every implementation that closes the `IObjectSerializer<>` generic,
+that closed generic is auto-added to the list of services this class will be exposed as.
+
+This means a concrete type like:
+
+```csharp
+public class BookSerializer : IObjectSerializer<Book>, ITransientDependency
+{
+    public byte[]? Serialize(Book? obj) => …;
+    public Book? Deserialize(byte[]? bytes) => …;
+}
+```
+
+is automatically registered against `IObjectSerializer<Book>` without any
+`[ExposeServices(typeof(IObjectSerializer<Book>))]` boilerplate.
+
+```mermaid
+flowchart LR
+    Code["IObjectSerializer.Serialize(book)"] --> Default[DefaultObjectSerializer]
+    Default -->|"GetService&lt;IObjectSerializer&lt;Book&gt;&gt;"| Scope[DI scope]
+    Scope --> Override[BookSerializer]
+    Scope -->|null| Json["JsonSerializer.SerializeToUtf8Bytes"]
+    Override --> Bytes
+    Json --> Bytes[byte&#91;&#93;]
+```
+
+## When to register a per-type serializer
+
+Each of the following scenarios benefits from `IObjectSerializer<T>`:
+
+| Scenario | Why |
+| --- | --- |
+| `T = byte[]` | The default round-trips bytes through JSON base64, doubling size. A trivial serializer that returns the same `byte[]` is dramatically smaller. |
+| `T = string` | The default JSON-encodes the string (`"hello"` becomes `\"hello\"`). For caches that store strings, UTF-8 is enough. |
+| Polymorphic types | System.Text.Json struggles with polymorphism without `JsonPolymorphic` / discriminator setup. A specialized serializer can use type info. |
+| Heavy DTOs in distributed cache | A purpose-built serializer (e.g. MessagePack) is smaller and faster than JSON. |
+| Backward compatibility | When you migrate from a legacy format (e.g. .NET binary formatter), register an `IObjectSerializer<LegacyType>` that recognizes both formats and writes only the new one. |
+
+Example for raw bytes:
+
+```csharp
+public class ByteArrayObjectSerializer : IObjectSerializer<byte[]>, ISingletonDependency
+{
+    public byte[]? Serialize(byte[]? obj) => obj;
+    public byte[]? Deserialize(byte[]? bytes) => bytes;
+}
+```
+
+After `AbpSerializationModule` runs, `IObjectSerializer.Serialize(myBytes)` will dispatch here
+because `IObjectSerializer<byte[]>` resolves to this class.
+
+## Where ABP itself uses `IObjectSerializer`
+
+While the abstraction is general purpose, the most visible consumers inside the framework are:
+
+- **`Volo.Abp.BackgroundJobs`** — every persisted background job's `JobArgs` is serialized via
+  `IObjectSerializer`, and deserialized on the worker side using `T` recovered from the job's
+  type name.
+- **`Volo.Abp.PermissionManagement`** / **`Volo.Abp.SettingManagement`** — some grant/value
+  stores persist serialized state through this contract so the storage layer is free to be
+  Mongo / EF / file.
+- **`Volo.Abp.LocalEventBus`** in tests — a deterministic serialization round-trip step to
+  prove an event is wire-stable even when handlers run in-process.
+
+For the **distributed cache** payload path the indirection is different — that uses
+`IDistributedCacheSerializer` (see [`framework/cross/caching`](./caching)), whose default
+`Utf8JsonDistributedCacheSerializer` calls `IJsonSerializer`, not `IObjectSerializer`. The two
+contracts are deliberately separate: `IObjectSerializer` is "byte-level, per-type" while
+`IDistributedCacheSerializer` is "byte-level, type-erased through generics".
+
+## Customizing the default
+
+To replace the JSON fallback wholesale — e.g. with MessagePack — register a new
+`IObjectSerializer`:
+
+```csharp
+[Dependency(ReplaceServices = true)]
+[ExposeServices(typeof(IObjectSerializer))]
+public class MessagePackObjectSerializer : IObjectSerializer, ITransientDependency
+{
+    private readonly IServiceProvider _services;
+    public MessagePackObjectSerializer(IServiceProvider services) => _services = services;
+
+    public byte[]? Serialize<T>(T? obj)
+    {
+        if (obj == null) return null;
+        using var scope = _services.CreateScope();
+        var specific = scope.ServiceProvider.GetService<IObjectSerializer<T>>();
+        if (specific != null) return specific.Serialize(obj);
+        return MessagePackSerializer.Serialize(obj);
+    }
+
+    public T? Deserialize<T>(byte[] bytes)
+    {
+        if (bytes == null) return default;
+        using var scope = _services.CreateScope();
+        var specific = scope.ServiceProvider.GetService<IObjectSerializer<T>>();
+        if (specific != null) return specific.Deserialize(bytes);
+        return MessagePackSerializer.Deserialize<T>(bytes);
+    }
+}
+```
+
+The `IObjectSerializer<T>` override mechanism still works — replacing the default does not
+disable per-type customization.
+
+## Summary
+
+| Class / interface | Lifetime | Role |
+| --- | --- | --- |
+| `IObjectSerializer` | Transient (default) | The injectable entry point — `Serialize<T>` / `Deserialize<T>`. |
+| `IObjectSerializer<T>` | Whatever you register | Optional per-type override. |
+| `DefaultObjectSerializer` | Transient | The default implementation — looks up the per-type override, otherwise uses System.Text.Json. |
+| `AbpSerializationModule` | n/a | Auto-exposes `IObjectSerializer<T>` services through `OnExposing`. |
+
+For human-readable serialization with full converter/options support, prefer
+`IJsonSerializer` from `Volo.Abp.Json.Abstractions` (see [`framework/cross/json`](./json)).
+For binary "I just need a byte[]" persistence, `IObjectSerializer` is the right contract.
+
+## Choosing between `IObjectSerializer`, `IJsonSerializer`, and `IDistributedCacheSerializer`
+
+ABP exposes three serialization-shaped contracts. They look similar but solve different
+problems, and picking the right one keeps your code aligned with the rest of the framework:
+
+| Contract | Input/output | Replacement granularity | Used by |
+| --- | --- | --- | --- |
+| `IObjectSerializer` | `object` ⇔ `byte[]` | Whole serializer, plus per-`T` override. | Background jobs, settings, generic byte-level persistence. |
+| `IObjectSerializer<T>` | `T` ⇔ `byte[]` | Per-type only. | Special cases — raw bytes, polymorphism, performance. |
+| `IJsonSerializer` | `object` ⇔ `string` | Whole serializer (default: System.Text.Json; replaceable with Newtonsoft). | HTTP DTOs, MVC formatters, audit log argument serialization, distributed cache via `Utf8JsonDistributedCacheSerializer`. |
+| `IDistributedCacheSerializer` | `T` ⇔ `byte[]` (no per-T dispatch) | Whole serializer only. | The typed `DistributedCache<TCacheItem, TCacheKey>` body. |
+
+A mental rule of thumb:
+
+- **Need to swap implementations per type?** `IObjectSerializer` is the only contract with
+  that dispatch.
+- **Need readable JSON with date/enum/bool tolerance?** Use `IJsonSerializer`.
+- **Writing a custom cache backend?** Implement `IDistributedCacheSerializer` (or let the
+  default delegate to your `IJsonSerializer`).
+
+## Edge case — generic dispatch from `IObjectSerializer`
+
+The per-`T` dispatch is **erased** by the C# generic system at runtime — the JIT sees the
+closed call `Serialize<Book>(book)` and asks for `IObjectSerializer<Book>` from DI. If you
+call `IObjectSerializer.Serialize<object>(book)` instead, DI is asked for
+`IObjectSerializer<object>`, not for the runtime type of `book`. In that scenario the
+JSON fallback runs, ignoring any `BookSerializer` you registered.
+
+```csharp
+public class MyJob : IBackgroundJob<object>            // erased to object
+{
+    private readonly IObjectSerializer _serializer;
+    public byte[]? Encode(object args) => _serializer.Serialize(args);
+    //                                            ^ T = object → JSON fallback
+}
+```
+
+For dispatch by *runtime* type, either pass the typed shape through, or implement a small
+runtime-typed wrapper:
+
+```csharp
+public byte[]? EncodeRuntime(object args)
+{
+    var serializerType = typeof(IObjectSerializer<>).MakeGenericType(args.GetType());
+    var concrete = _services.GetService(serializerType);
+    if (concrete is not null)
+    {
+        // call concrete's Serialize(args) by reflection or a cached delegate
+    }
+    // fallback
+    return _serializer.Serialize(args);
+}
+```
+
+This is exactly what `DefaultObjectSerializer.Serialize<T>` does internally when `T` is the
+concrete type at the call site.

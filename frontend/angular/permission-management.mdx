@@ -1,0 +1,243 @@
+---
+title: "@abp/ng.permission-management — Permissions Modal"
+sidebarTitle: "NG Permissions"
+description: "The @abp/ng.permission-management library — the <abp-permission-management> modal used by every Identity / Tenant / Client management screen."
+---
+
+`@abp/ng.permission-management` exists for one purpose: render the **Permissions** modal that
+opens when an admin clicks "Permissions" on a user, role, tenant, or client row. The same
+component is reused by `@abp/ng.identity`, `@abp/ng.tenant-management`, and the commercial
+client-management module.
+
+Folder — [`packages/permission-management/src/lib/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/permission-management/src/lib):
+
+```text
+components/                  defaults/   enums/    models/
+permission-management.module.ts          services/  tokens/
+```
+
+Public surface ([`public-api.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/permission-management/src/public-api.ts)):
+
+```ts public-api.ts
+export * from './lib/components';
+export * from './lib/enums/components';
+export * from './lib/models';
+export * from './lib/permission-management.module';
+```
+
+And the generated proxy clients in `@abp/ng.permission-management/proxy`
+(`PermissionsService`, `GetPermissionListResultDto`, `PermissionGroupDto`,
+`PermissionGrantInfoDto`, `UpdatePermissionDto`, …).
+
+## Module
+
+The NgModule is a one-liner that re-exports the standalone component:
+
+```ts permission-management.module.ts
+@NgModule({
+  declarations: [],
+  imports: [PermissionManagementComponent],
+  exports: [PermissionManagementComponent],
+})
+export class PermissionManagementModule {}
+```
+
+There is no `forRoot()` and no `provideXyz()` — the component is `providedIn` standalone and the
+`PermissionsService` proxy client is `providedIn: 'root'`. You just import the component where you
+need it.
+
+## `PermissionManagementComponent`
+
+The main modal. Source —
+[`components/permission-management.component.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/permission-management/src/lib/components/permission-management.component.ts):
+
+```ts components/permission-management.component.ts (excerpt)
+import { ConfigStateService, CurrentUserDto, LocalizationPipe } from '@abp/ng.core';
+import {
+  ButtonComponent, LocaleDirection, ModalCloseDirective, ModalComponent, ToasterService,
+} from '@abp/ng.theme.shared';
+import {
+  GetPermissionListResultDto, PermissionGrantInfoDto, PermissionGroupDto,
+  PermissionsService, ProviderInfoDto, UpdatePermissionDto,
+} from '@abp/ng.permission-management/proxy';
+
+@Component({
+  selector: 'abp-permission-management',
+  templateUrl: './permission-management.component.html',
+  exportAs: 'abpPermissionManagement',
+  styles: [`
+    .scroll-in-modal {
+      overflow: auto;
+      max-height: calc(100vh - 23.1rem);
+    }
+  `],
+})
+export class PermissionManagementComponent {
+  @Input() providerName!: string;       // 'U' | 'R' | 'C' | 'T' | ...
+  @Input() providerKey!: string;        // the user id / role name / etc.
+  @Input() providerSubKey = '';         // tenant id when scoping
+
+  @Input() entityDisplayName?: string;
+
+  @Output() readonly visibleChange = new EventEmitter<boolean>();
+  // ...
+}
+```
+
+### Inputs
+
+| Input | Type | What it identifies |
+| --- | --- | --- |
+| `providerName` | `string` | The server-side provider key. `'U'` = user, `'R'` = role, `'C'` = client, `'T'` = tenant. |
+| `providerKey` | `string` | The identifier of *the* user / role / client. |
+| `providerSubKey` | `string` | An additional scope (e.g. tenant id when granting per-tenant). Defaults to `''`. |
+| `entityDisplayName` | `string` | Optional override for the modal header. |
+| `visible` | `boolean` | Two-way bound — drives `<abp-modal>`. |
+| `hideBadges` | `boolean` | Hides "Granted via Role" hints next to each row. |
+
+### Outputs
+
+| Output | Emits when |
+| --- | --- |
+| `visibleChange` | The modal opens or closes. Forms the `[(visible)]` two-way binding. |
+
+### Behaviour
+
+The component:
+
+1. Calls `PermissionsService.get(providerName, providerKey, providerSubKey)` when it opens.
+2. Builds a tabbed UI from the returned `PermissionGroupDto[]`. Each tab is a permission *group*
+   like "Identity Management" or "Tenant Management".
+3. Tracks pending changes in a signal-based diff. The modal's footer **Save** button is enabled
+   only when the diff is non-empty.
+4. On Save, sends a single `UpdatePermissionDto[]` to `PermissionsService.update(...)`, shows a
+   success toast via `ToasterService`, then refreshes the application's `ConfigStateService` if
+   the change affected the current user.
+
+### Provider key reference
+
+| `providerName` | Meaning | Used by |
+| --- | --- | --- |
+| `'U'` | User | `@abp/ng.identity` (UsersComponent) |
+| `'R'` | Role | `@abp/ng.identity` (RolesComponent) |
+| `'C'` | OpenIddict application client | Commercial: OpenIddict module |
+| `'T'` | Tenant (host-side override) | `@abp/ng.tenant-management` |
+
+## Worked example — opening from a row action
+
+This is exactly what `UsersComponent` does. The modal is colocated inside the host template so the
+host owns its visibility state:
+
+```html
+<abp-modal [(visible)]="visiblePermissions">
+  <abp-permission-management
+    *abpReplaceableTemplate="{
+      inputs: { providerName: { value: 'U' }, providerKey: { value: selected?.id } },
+      outputs: { visibleChange: onPermissionsClosed },
+      componentKey: permissionManagementKey
+    }"
+    [(visible)]="visiblePermissions"
+    [providerName]="'U'"
+    [providerKey]="selected?.id"
+  ></abp-permission-management>
+</abp-modal>
+```
+
+`*abpReplaceableTemplate` is the swap-this-component directive from `@abp/ng.core`. The component
+key is `ePermissionManagementComponents.PermissionManagement` — overriding it lets the host
+substitute a custom permission picker without forking the surrounding page.
+
+## `<abp-resource-permission-management>` — the resource variant
+
+There's a second component, `ResourcePermissionManagementComponent`, in
+[`components/resource-permission-management/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/permission-management/src/lib/components/resource-permission-management).
+It is the *grid* view used on the "Resource Permissions" page that lists every (subject ×
+permission) combination in one extensible table.
+
+Sub-components beneath it:
+
+| Component | Role |
+| --- | --- |
+| `<abp-resource-permission-list>` | The outer `<abp-extensible-table>` with subjects (users/roles/clients/orgs) as rows. |
+| `<abp-resource-permission-form>` | The right-side panel where you toggle individual policies. |
+| `<abp-permission-checkbox-list>` | Recursive checkbox tree honouring parent/child policy relationships. |
+| `<abp-provider-key-search>` | Typeahead that resolves a "User name" or "Role name" string to a provider key. |
+
+The contributor pattern here uses `ExtensionsService` from `@abp/ng.components/extensible` via
+[`services/extensions.service.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/permission-management/src/lib/services/extensions.service.ts):
+
+```ts services/extensions.service.ts
+export function configureResourcePermissionExtensions() {
+    const extensions = inject(ExtensionsService);
+    const config = { optional: true };
+    const propContributors = inject(RESOURCE_PERMISSION_ENTITY_PROP_CONTRIBUTORS, config) || {};
+
+    mergeWithDefaultProps(
+        extensions.entityProps,
+        DEFAULT_RESOURCE_PERMISSION_ENTITY_PROPS_MAP,
+        propContributors,
+    );
+}
+```
+
+That's the same pattern Identity / Tenant Management use — register a contributor map keyed by
+entity name, the table renders the merged result.
+
+## `ResourcePermissionStateService`
+
+The companion stateful service in
+[`services/resource-permission-state.service.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/permission-management/src/lib/services).
+It holds the currently selected subject, the in-flight diff of grants/revokes, and the
+`saving$` flag the form panel binds to. The resource page uses it to coordinate the list and the
+form (clicking a row in the list updates the form; saving the form refreshes the row).
+
+## Tokens
+
+[`src/lib/tokens/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/permission-management/src/lib/tokens):
+
+| Token | Purpose |
+| --- | --- |
+| `RESOURCE_PERMISSION_ENTITY_PROP_CONTRIBUTORS` | Map of `entityName → contributor` for the resource list columns. |
+| `DEFAULT_RESOURCE_PERMISSION_ENTITY_PROPS_MAP` | Built-in resource columns. |
+
+## Models
+
+Exported from `@abp/ng.permission-management/proxy`:
+
+| DTO | Shape |
+| --- | --- |
+| `GetPermissionListResultDto` | `{ entityDisplayName, groups: PermissionGroupDto[] }` |
+| `PermissionGroupDto` | `{ name, displayName, permissions: PermissionGrantInfoDto[] }` |
+| `PermissionGrantInfoDto` | `{ name, displayName, parentName, isGranted, allowedProviders, grantedProviders }` |
+| `ProviderInfoDto` | `{ providerName, providerKey }` |
+| `UpdatePermissionDto` | `{ name, isGranted }` — the payload sent on Save. |
+
+The `parentName` field is what drives the indented checkbox tree: a child policy
+(`AbpIdentity.Users.Update`) can't be granted unless its parent (`AbpIdentity.Users`) is.
+
+## Wiring
+
+Because the component is standalone and self-contained, "wiring" usually means:
+
+1. The host page (UsersComponent, RolesComponent, …) declares a boolean `visiblePermissions` and
+   imports `PermissionManagementComponent`.
+2. A row action calls `openPermissionsModal(record)` which sets `selected = record;
+   visiblePermissions = true;`.
+3. The template binds `[(visible)]`, `[providerName]`, and `[providerKey]`.
+
+That's the entire integration — no module wiring, no providers, no routes. The same pattern is used
+verbatim in every screen across the framework.
+
+## When to import directly
+
+- Building a custom CRUD page that has its own permissioned subject (e.g. a custom *Department*
+  entity) — render `<abp-permission-management providerName="DEPT" [providerKey]="dept.id">` inside
+  your own modal.
+- Building a settings dashboard that needs to grant permissions in-place (use
+  `<abp-resource-permission-management>` and provide your own subject lookup).
+- Customising the way granted permissions are visualised — replace the component via
+  `ReplaceableComponentsService` with the key
+  `ePermissionManagementComponents.PermissionManagement`.
+
+The library never needs to be lazy-loaded as a route on its own; it lives inside other
+feature modules' templates.

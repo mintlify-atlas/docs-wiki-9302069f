@@ -1,0 +1,220 @@
+---
+title: "Tencent Cloud SMS Provider — TencentCloudSmsSender"
+sidebarTitle: "SMS Tencent"
+description: "How Volo.Abp.Sms.TencentCloud adapts ABP's ISmsSender to Tencent Cloud's SMS V20210111 SDK, including SmsSdkAppId, signature, template parameters and regional endpoints."
+---
+
+## Overview
+
+`Volo.Abp.Sms.TencentCloud` plugs Tencent Cloud's [SMS V20210111](https://cloud.tencent.com/document/product/382/52071)
+SDK into ABP's provider-neutral [`ISmsSender`](/framework/comms/sms-module#ismssender)
+contract. Like the [Aliyun provider](/framework/comms/sms-aliyun), it is a thin
+adapter: configuration → options → SDK request.
+
+| File | Role |
+| --- | --- |
+| `AbpTencentCloudSmsOptions.cs` | POCO bound to the `AbpTencentCloudSms` configuration section. |
+| `AbpSmsTencentCloudModule.cs` | `AbpModule` that depends on `AbpSmsModule` and binds the options. |
+| `TencentCloudSmsProperties.cs` | Static constants for the `SmsMessage.Properties` keys. |
+| `TencentCloudSmsSender.cs` | `ITransientDependency` that maps `SmsMessage` → `SendSmsRequest`. |
+
+## `AbpTencentCloudSmsOptions`
+
+```csharp
+public class AbpTencentCloudSmsOptions
+{
+    public string SmsSdkAppId { get; set; } = default!;
+    public string SecretKey   { get; set; } = default!;
+    public string SecretId    { get; set; } = default!;
+    public string Endpoint    { get; set; } = "sms.tencentcloudapi.com";
+    public string Region      { get; set; } = "ap-guangzhou";
+}
+```
+
+| Property | Purpose | Default |
+| --- | --- | --- |
+| `SmsSdkAppId` | The SMS application ID created in the Tencent Cloud console. | *required* |
+| `SecretId` | CAM access key ID (a.k.a. `SecretId`). | *required* |
+| `SecretKey` | CAM access key secret. | *required* |
+| `Endpoint` | Tencent Cloud API endpoint hostname. | `sms.tencentcloudapi.com` |
+| `Region` | Regional zone where the SMS service is enabled. | `ap-guangzhou` |
+
+Unlike Aliyun's options, **two values ship with sensible defaults** — the global
+endpoint and the Guangzhou region. You only need to set `SmsSdkAppId`,
+`SecretId` and `SecretKey` for a basic configuration.
+
+## `AbpSmsTencentCloudModule`
+
+```csharp
+[DependsOn(typeof(AbpSmsModule))]
+public class AbpSmsTencentCloudModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+
+        Configure<AbpTencentCloudSmsOptions>(configuration.GetSection("AbpTencentCloudSms"));
+    }
+}
+```
+
+The section name (`AbpTencentCloudSms`) drives a standard `IConfiguration`
+binding. Typical `appsettings.json`:
+
+```json
+{
+  "AbpTencentCloudSms": {
+    "SmsSdkAppId": "1400123456",
+    "SecretId":    "AKID...",
+    "SecretKey":   "your-secret",
+    "Region":      "ap-singapore"
+  }
+}
+```
+
+Leave `Endpoint` out unless you need to target a non-default Tencent Cloud
+gateway (for example a region-specific endpoint such as
+`sms.ap-singapore.tencentcloudapi.com`).
+
+## `TencentCloudSmsProperties`
+
+Tencent Cloud cannot send free-form SMS — every message must reference a
+pre-approved template plus a registered signature. The two extension points are
+exposed as constants:
+
+```csharp
+public static class TencentCloudSmsProperties
+{
+    public const string SignName   = "SignName";
+    public const string TemplateId = "TemplateId";
+}
+```
+
+Use them whenever you populate `SmsMessage.Properties`:
+
+```csharp
+var message = new SmsMessage(phoneNumber, "1234,5");
+message.Properties[TencentCloudSmsProperties.SignName]   = "MyCompany";
+message.Properties[TencentCloudSmsProperties.TemplateId] = "1110235";
+```
+
+This is a marginal upgrade over Aliyun's bare-string keys — typos surface at
+compile time.
+
+## `TencentCloudSmsSender`
+
+```csharp
+public class TencentCloudSmsSender : ISmsSender, ITransientDependency
+{
+    protected AbpTencentCloudSmsOptions Options { get; }
+
+    public TencentCloudSmsSender(IOptionsMonitor<AbpTencentCloudSmsOptions> options)
+    {
+        Options = options.CurrentValue;
+    }
+
+    public virtual async Task SendAsync(SmsMessage smsMessage)
+    {
+        var client = CreateClient();
+
+        await client.SendSms(new SendSmsRequest()
+        {
+            SmsSdkAppId      = Options.SmsSdkAppId,
+            SignName         = smsMessage.Properties.GetOrDefault(TencentCloudSmsProperties.SignName)   as string,
+            TemplateId       = smsMessage.Properties.GetOrDefault(TencentCloudSmsProperties.TemplateId) as string,
+            TemplateParamSet = smsMessage.Text.Split(','),
+            PhoneNumberSet   = [smsMessage.PhoneNumber]
+        });
+    }
+
+    protected virtual SmsClient CreateClient()
+    {
+        var credential = new Credential
+        {
+            SecretId  = Options.SecretId,
+            SecretKey = Options.SecretKey
+        };
+        var clientProfile = new ClientProfile
+        {
+            HttpProfile = new HttpProfile
+            {
+                Endpoint = Options.Endpoint
+            }
+        };
+        return new SmsClient(credential, Options.Region, clientProfile);
+    }
+}
+```
+
+### How the message is mapped
+
+| `SmsMessage` field | Tencent `SendSmsRequest` field |
+| --- | --- |
+| `PhoneNumber` | `PhoneNumberSet` (array containing the single number) |
+| `Text` | `TemplateParamSet` (split on `,` into an array) |
+| `Properties["SignName"]` | `SignName` (registered signature, e.g. `MyCompany`) |
+| `Properties["TemplateId"]` | `TemplateId` (registered template, e.g. `1110235`) |
+| `Options.SmsSdkAppId` | `SmsSdkAppId` (your SMS application ID) |
+
+### Important: `Text` is comma-split
+
+```csharp
+TemplateParamSet = smsMessage.Text.Split(','),
+```
+
+Tencent's SDK expects an **array of strings** for template substitution; the
+sender derives that array from `SmsMessage.Text` by splitting on `,`. So:
+
+* For a template `Your code is {1}` send `Text = "1234"`.
+* For a template `Welcome {1}, your code expires in {2} minutes` send
+  `Text = "Alice,5"` (no spaces around the comma).
+
+If your template parameters legitimately contain commas you must replace them
+upstream, otherwise the SDK will split them and complain about parameter count.
+
+### Designed for subclassing
+
+Both `SendAsync` and `CreateClient` are `virtual`. Override `CreateClient` to
+plug in:
+
+* A non-default `HttpProfile` (timeout, proxy, signature algorithm).
+* Per-tenant credentials.
+* Custom retry handlers.
+
+Override `SendAsync` to log the response object, capture the cost field, or
+augment `Properties` with global defaults before delegating to `base.SendAsync`.
+
+## Wiring it up
+
+```csharp
+[DependsOn(
+    typeof(AbpSmsModule),
+    typeof(AbpSmsTencentCloudModule))]
+public class MyModule : AbpModule
+{
+}
+```
+
+Together with the `AbpTencentCloudSms` configuration section, this is the
+entire integration. `TencentCloudSmsSender` is `[Dependency(TryRegister = false)]`
+by convention (`ITransientDependency`) and the `NullSmsSender`'s
+`TryRegister = true` policy steps aside automatically.
+
+## Side-by-side with Aliyun
+
+| Concern | Aliyun | Tencent Cloud |
+| --- | --- | --- |
+| SDK package | `AlibabaCloud.SDK.Dysmsapi20170525` | `TencentCloud.Common`, `TencentCloud.Sms.V20210111` |
+| App identifier | (none — credentials alone) | `SmsSdkAppId` |
+| Template field | `TemplateCode` | `TemplateId` |
+| Template params | `TemplateParam` (JSON string) | `TemplateParamSet` (`string[]`) |
+| `SmsMessage.Text` semantics | JSON parameter blob | Comma-separated parameter list |
+| Property constants | none — literal `"SignName"`, `"TemplateCode"` | `TencentCloudSmsProperties.SignName`, `.TemplateId` |
+| Region | encoded into `EndPoint` | explicit `Region` property + `Endpoint` |
+
+## Related packages
+
+* [`Volo.Abp.Sms`](/framework/comms/sms-module) — the `ISmsSender` contract.
+* [`Volo.Abp.Sms.Aliyun`](/framework/comms/sms-aliyun) — the Alibaba Cloud
+  sibling provider.
+* External: `TencentCloud.Sms.V20210111` — the official Tencent Cloud SMS SDK.

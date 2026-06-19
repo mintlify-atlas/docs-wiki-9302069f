@@ -1,0 +1,322 @@
+---
+title: "Account.HttpApi — REST Controllers"
+sidebarTitle: "Account.HttpApi"
+description: "Reference for Volo.Abp.Account.HttpApi — the AccountController, ProfileController, and DynamicClaimsController that expose Volo.Abp.Account.Application as REST endpoints under /api/account."
+---
+
+## Purpose
+
+`Volo.Abp.Account.HttpApi` is the **REST surface** of the Account module. It contains
+three thin MVC controllers that mirror the three app-service interfaces from the
+Application.Contracts assembly:
+
+| Controller | Route | App-service interface implemented |
+| --- | --- | --- |
+| `AccountController` | `api/account` | `IAccountAppService` |
+| `ProfileController` | `/api/account/my-profile` | `IProfileAppService` |
+| `DynamicClaimsController` | `/api/account/dynamic-claims` | `IDynamicClaimsAppService` |
+
+All three are marked `[RemoteService(Name = AccountRemoteServiceConsts.RemoteServiceName)]`
+and `[Area(AccountRemoteServiceConsts.ModuleName)]` ("account") so the API explorer groups
+them together and `RemoteServices.AbpAccount` configuration applies independently of
+other modules.
+
+Source: [`modules/account/src/Volo.Abp.Account.HttpApi/`](https://github.com/abpframework/abp/tree/dev/modules/account/src/Volo.Abp.Account.HttpApi).
+
+## Public surface
+
+| Type | File | Role |
+| --- | --- | --- |
+| `AbpAccountHttpApiModule` | `AbpAccountHttpApiModule.cs` | Module bootstrap; loads the controller assembly into MVC's application parts. |
+| `AccountController` | `AccountController.cs` | `register`, `send-password-reset-code`, `verify-password-reset-token`, `reset-password`. |
+| `ProfileController` | `ProfileController.cs` | `GET /my-profile`, `PUT /my-profile`, `POST /my-profile/change-password`. |
+| `DynamicClaimsController` | `DynamicClaimsController.cs` | `POST /dynamic-claims/refresh`. |
+
+## Module bootstrap
+
+```csharp modules/account/src/Volo.Abp.Account.HttpApi/Volo/Abp/Account/AbpAccountHttpApiModule.cs
+[DependsOn(
+    typeof(AbpAccountApplicationContractsModule),
+    typeof(AbpIdentityHttpApiModule),
+    typeof(AbpAspNetCoreMvcModule))]
+public class AbpAccountHttpApiModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<IMvcBuilder>(mvcBuilder =>
+        {
+            mvcBuilder.AddApplicationPartIfNotExists(typeof(AbpAccountHttpApiModule).Assembly);
+        });
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Resources
+                .Get<AccountResource>()
+                .AddBaseTypes(typeof(AbpUiResource));
+        });
+    }
+}
+```
+
+- **`AddApplicationPartIfNotExists`** ensures the host MVC pipeline discovers the
+  controllers even when this assembly is loaded as a NuGet reference of a plug-in module.
+- **`AccountResource.AddBaseTypes(typeof(AbpUiResource))`** lets the API response messages
+  fall back to the shared UI resource for strings like *Save*, *Cancel*, etc.
+- Note the dependency on `AbpAccountApplicationContractsModule` only — the
+  *implementation* is contributed elsewhere. The controllers thus work both when the
+  Application module is in-proc and when the API is implemented through HTTP client proxies.
+
+## `AccountController`
+
+```csharp modules/account/src/Volo.Abp.Account.HttpApi/Volo/Abp/Account/AccountController.cs
+[RemoteService(Name = AccountRemoteServiceConsts.RemoteServiceName)]
+[Area(AccountRemoteServiceConsts.ModuleName)]
+[Route("api/account")]
+public class AccountController : AbpControllerBase, IAccountAppService
+{
+    protected IAccountAppService AccountAppService { get; }
+
+    public AccountController(IAccountAppService accountAppService)
+    {
+        AccountAppService = accountAppService;
+    }
+
+    [HttpPost]
+    [Route("register")]
+    public virtual Task<IdentityUserDto> RegisterAsync(RegisterDto input)
+    {
+        return AccountAppService.RegisterAsync(input);
+    }
+
+    [HttpPost]
+    [Route("send-password-reset-code")]
+    public virtual Task SendPasswordResetCodeAsync(SendPasswordResetCodeDto input)
+    {
+        return AccountAppService.SendPasswordResetCodeAsync(input);
+    }
+
+    [HttpPost]
+    [Route("verify-password-reset-token")]
+    public virtual Task<bool> VerifyPasswordResetTokenAsync(VerifyPasswordResetTokenInput input)
+    {
+        return AccountAppService.VerifyPasswordResetTokenAsync(input);
+    }
+
+    [HttpPost]
+    [Route("reset-password")]
+    public virtual Task ResetPasswordAsync(ResetPasswordDto input)
+    {
+        return AccountAppService.ResetPasswordAsync(input);
+    }
+}
+```
+
+### Endpoint catalog
+
+| Verb | Route | Body | Returns |
+| --- | --- | --- | --- |
+| `POST` | `/api/account/register` | `RegisterDto` | `IdentityUserDto` |
+| `POST` | `/api/account/send-password-reset-code` | `SendPasswordResetCodeDto` | 204 No Content |
+| `POST` | `/api/account/verify-password-reset-token` | `VerifyPasswordResetTokenInput` | `bool` |
+| `POST` | `/api/account/reset-password` | `ResetPasswordDto` | 204 No Content |
+
+### Anonymous vs authenticated
+
+None of these endpoints carry `[Authorize]` — they are designed to be hit anonymously by
+the registration / forgot-password flow. The Application module performs additional
+checks (`Abp.Account.IsSelfRegistrationEnabled`) before mutating data.
+
+## `ProfileController`
+
+```csharp modules/account/src/Volo.Abp.Account.HttpApi/Volo/Abp/Account/ProfileController.cs
+[RemoteService(Name = AccountRemoteServiceConsts.RemoteServiceName)]
+[Area(AccountRemoteServiceConsts.ModuleName)]
+[ControllerName("Profile")]
+[Route("/api/account/my-profile")]
+public class ProfileController : AbpControllerBase, IProfileAppService
+{
+    protected IProfileAppService ProfileAppService { get; }
+
+    public ProfileController(IProfileAppService profileAppService)
+    {
+        ProfileAppService = profileAppService;
+    }
+
+    [HttpGet]
+    public virtual Task<ProfileDto> GetAsync()
+    {
+        return ProfileAppService.GetAsync();
+    }
+
+    [HttpPut]
+    public virtual Task<ProfileDto> UpdateAsync(UpdateProfileDto input)
+    {
+        return ProfileAppService.UpdateAsync(input);
+    }
+
+    [HttpPost]
+    [Route("change-password")]
+    public virtual Task ChangePasswordAsync(ChangePasswordInput input)
+    {
+        return ProfileAppService.ChangePasswordAsync(input);
+    }
+}
+```
+
+### Endpoint catalog
+
+| Verb | Route | Body | Returns |
+| --- | --- | --- | --- |
+| `GET` | `/api/account/my-profile` | — | `ProfileDto` |
+| `PUT` | `/api/account/my-profile` | `UpdateProfileDto` | `ProfileDto` |
+| `POST` | `/api/account/my-profile/change-password` | `ChangePasswordInput` | 204 No Content |
+
+### Authorization
+
+`IProfileAppService` is decorated with `[Authorize]` at the implementation level
+(`ProfileAppService`), so an unauthenticated request to `/api/account/my-profile` returns
+401 before the action method runs.
+
+### `[ControllerName]`
+
+`[ControllerName("Profile")]` overrides the *controller* segment used by the
+auto-generated client proxies (`ProfileClientProxy`, `profileProxy.js`, …) so the proxy
+name is `profile` rather than `MyProfile` — keeping the JS client tidy.
+
+## `DynamicClaimsController`
+
+```csharp modules/account/src/Volo.Abp.Account.HttpApi/Volo/Abp/Account/DynamicClaimsController.cs
+[RemoteService(Name = AccountRemoteServiceConsts.RemoteServiceName)]
+[Area(AccountRemoteServiceConsts.ModuleName)]
+[ControllerName("DynamicClaims")]
+[Route("/api/account/dynamic-claims")]
+public class DynamicClaimsController : AbpControllerBase, IDynamicClaimsAppService
+{
+    protected IDynamicClaimsAppService DynamicClaimsAppService { get; }
+
+    public DynamicClaimsController(IDynamicClaimsAppService dynamicClaimsAppService)
+    {
+        DynamicClaimsAppService = dynamicClaimsAppService;
+    }
+
+    [HttpPost]
+    [Route("refresh")]
+    public virtual Task RefreshAsync()
+    {
+        return DynamicClaimsAppService.RefreshAsync();
+    }
+}
+```
+
+### Endpoint catalog
+
+| Verb | Route | Body | Returns |
+| --- | --- | --- | --- |
+| `POST` | `/api/account/dynamic-claims/refresh` | — | 204 No Content |
+
+A typical *Refresh permissions* button in the UI calls this endpoint after an admin
+changes the user's role or assigns new permissions. The Application layer invalidates the
+`IdentityDynamicClaimsPrincipalContributorCache` entry for the current user and rebuilds
+the in-flight `ClaimsPrincipal`.
+
+## Why the controllers implement the app-service interfaces
+
+Every controller in this assembly *implements* the matching interface
+(`AccountController : IAccountAppService`, `ProfileController : IProfileAppService`,
+`DynamicClaimsController : IDynamicClaimsAppService`). That has three side-effects:
+
+1. **Client-proxy code generators** in `Volo.Abp.Account.HttpApi.Client` produce static
+   proxies from these interfaces. The generated `Volo.Abp.Account.AccountClientProxy`
+   targets `IAccountAppService`, not `AccountController`.
+2. **The dynamic API description provider** can advertise the same shape for both the
+   server-side interface and the controller route.
+3. **Swagger / NSwag** groups operations by interface, so the generated OpenAPI document
+   reads more naturally than if the controllers were standalone types.
+
+## Localization
+
+Because of `Get<AccountResource>().AddBaseTypes(typeof(AbpUiResource))`, error responses
+returned by `UserFriendlyException(L["..."])` upstream resolve through the combined
+`AccountResource` + `AbpUiResource` chain, so generic messages like "Save" or "Cancel"
+look identical to those used by the rest of the framework.
+
+## Remote service identity
+
+Every controller uses:
+
+```csharp
+[RemoteService(Name = AccountRemoteServiceConsts.RemoteServiceName)] // "AbpAccount"
+[Area(AccountRemoteServiceConsts.ModuleName)]                        // "account"
+```
+
+So:
+
+- `appsettings.json → RemoteServices.AbpAccount.BaseUrl` can override the URL the client
+  proxies hit.
+- The API explorer lists *Account* as a separate group.
+- `ModuleName = "account"` is used by `DynamicJavaScriptProxyOptions.DisableModule(...)`
+  in `AbpAccountWebModule` to suppress the auto-generated JS proxy (the Web module ships
+  a hand-crafted `account-proxy.js` instead).
+
+## Versioning
+
+All routes are unversioned — the Account module pre-dates ABP's API-versioning
+infrastructure and chose to keep the public registration / login / profile endpoints
+URL-stable. If you need versioning for your own derivations, sub-class the controller and
+add an `[ApiVersion]`-aware route.
+
+## Testing the endpoints
+
+```http
+POST /api/account/register HTTP/1.1
+Content-Type: application/json
+
+{
+  "userName": "jane.doe",
+  "emailAddress": "jane@example.com",
+  "password": "1q2w3E*",
+  "appName": "MVC"
+}
+```
+
+```http
+GET /api/account/my-profile HTTP/1.1
+Authorization: Bearer eyJhbGciOi…
+```
+
+```http
+POST /api/account/my-profile/change-password HTTP/1.1
+Authorization: Bearer eyJhbGciOi…
+Content-Type: application/json
+
+{
+  "currentPassword": "1q2w3E*",
+  "newPassword": "Str0ng!Pass"
+}
+```
+
+```http
+POST /api/account/dynamic-claims/refresh HTTP/1.1
+Authorization: Bearer eyJhbGciOi…
+```
+
+## Co-existence with the Razor Pages login endpoint
+
+The `Volo.Abp.Account.Web` module ships an additional MVC controller —
+`Areas/Account/Controllers/AccountController` — that exposes `/api/account/login`. That
+endpoint is *not* part of `Volo.Abp.Account.HttpApi`: it lives in the Web module because
+it depends on `SignInManager<IdentityUser>` (an ASP.NET Core cookie-auth concept). REST
+clients that don't need cookie sign-in should authenticate via OpenIddict's token endpoint
+instead.
+
+## Takeaways
+
+<Card title="Three controllers, three responsibilities" icon="route">
+`Volo.Abp.Account.HttpApi` ships three thin controllers — `Account`, `Profile`,
+`DynamicClaims` — that delegate to the matching app-service interface. They are
+deliberately minimal so they can be regenerated as static client proxies and so they
+work identically whether the implementation runs in-proc or behind another HTTP service.
+</Card>

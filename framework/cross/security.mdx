@@ -1,0 +1,468 @@
+---
+title: "Volo.Abp.Security"
+sidebarTitle: "Security"
+description: "Foundational security types — ICurrentPrincipalAccessor for ambient identity, AbpClaimsPrincipalFactory and its contributor chain, AbpClaimTypes, and IStringEncryptionService."
+---
+
+## Purpose
+
+`Volo.Abp.Security` is the substrate that every other security-aware module in ABP sits on. It
+deliberately does **not** know about ASP.NET Core, OpenIddict, or Identity. Its responsibilities
+are:
+
+- **Ambient identity** — `ICurrentPrincipalAccessor` exposes the *effective* `ClaimsPrincipal`
+  for the current async context, with a `Change(...)` API that supports impersonation, system
+  identity, and background jobs.
+- **Claim conventions** — `AbpClaimTypes` defines the canonical claim names ABP uses across
+  packages (`AbpClaimTypes.UserId`, `Role`, `TenantId`, `ImpersonatorUserId`, …).
+- **Claims principal construction** — `IAbpClaimsPrincipalFactory` and its contributor chain
+  (`IAbpClaimsPrincipalContributor`, `IAbpDynamicClaimsPrincipalContributor`) build a
+  `ClaimsPrincipal` from registered contributors. Identity uses this to add user/role claims;
+  feature/settings modules can plug in their own.
+- **String encryption** — `IStringEncryptionService` provides a small AES-CBC + PBKDF2 helper
+  so application code can encrypt connection-string fragments, tokens, or secrets without
+  pulling in a heavier cryptographic stack.
+
+## Module composition
+
+```csharp framework/src/Volo.Abp.Security/Volo/Abp/Security/AbpSecurityModule.cs
+public class AbpSecurityModule : AbpModule
+{
+    public override void PostConfigureServices(ServiceConfigurationContext context)
+    {
+        AutoAddClaimsPrincipalContributors(context.Services);
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var applicationName = context.Services.GetApplicationName();
+        if (!applicationName.IsNullOrEmpty())
+        {
+            Configure<AbpSecurityLogOptions>(options =>
+            {
+                options.ApplicationName = applicationName!;
+            });
+        }
+
+        var configuration = context.Services.GetConfiguration();
+        context.Services.Configure<AbpStringEncryptionOptions>(options =>
+        {
+            // Reads StringEncryption:KeySize / DefaultPassPhrase /
+            //   InitVectorBytes / DefaultSalt from IConfiguration
+            ...
+        });
+    }
+
+    private static void AutoAddClaimsPrincipalContributors(IServiceCollection services)
+    {
+        var contributorTypes = new List<Type>();
+        var dynamicContributorTypes = new List<Type>();
+
+        services.OnRegistered(context =>
+        {
+            if (typeof(IAbpClaimsPrincipalContributor).IsAssignableFrom(context.ImplementationType))
+                contributorTypes.Add(context.ImplementationType);
+
+            if (typeof(IAbpDynamicClaimsPrincipalContributor).IsAssignableFrom(context.ImplementationType))
+                dynamicContributorTypes.Add(context.ImplementationType);
+        });
+
+        services.Configure<AbpClaimsPrincipalFactoryOptions>(options =>
+        {
+            options.Contributors.AddIfNotContains(contributorTypes);
+            options.DynamicContributors.AddIfNotContains(dynamicContributorTypes);
+        });
+    }
+}
+```
+
+Two patterns to note:
+
+- **`StringEncryption:` configuration is read out of `IConfiguration`** at startup — letting
+  you override the default passphrase, salt and IV via `appsettings.json` or environment
+  variables without rebuilding the assembly.
+- **`AutoAddClaimsPrincipalContributors`** walks every registered service and auto-adds any
+  `IAbpClaimsPrincipalContributor` / `IAbpDynamicClaimsPrincipalContributor` to the factory's
+  options. No manual `Contributors.Add<…>` needed.
+
+## Ambient principal — `ICurrentPrincipalAccessor`
+
+```csharp framework/src/Volo.Abp.Security/Volo/Abp/Security/Claims/ICurrentPrincipalAccessor.cs
+public interface ICurrentPrincipalAccessor
+{
+    ClaimsPrincipal Principal { get; }
+    IDisposable Change(ClaimsPrincipal principal);
+}
+```
+
+The base class wires up the `AsyncLocal<ClaimsPrincipal>` mechanics:
+
+```csharp framework/src/Volo.Abp.Security/Volo/Abp/Security/Claims/CurrentPrincipalAccessorBase.cs
+public abstract class CurrentPrincipalAccessorBase : ICurrentPrincipalAccessor
+{
+    public ClaimsPrincipal Principal => _currentPrincipal.Value ?? GetClaimsPrincipal();
+
+    private readonly AsyncLocal<ClaimsPrincipal> _currentPrincipal = new AsyncLocal<ClaimsPrincipal>();
+
+    protected abstract ClaimsPrincipal GetClaimsPrincipal();
+
+    public virtual IDisposable Change(ClaimsPrincipal principal)
+    {
+        return SetCurrent(principal);
+    }
+
+    private IDisposable SetCurrent(ClaimsPrincipal principal)
+    {
+        var parent = Principal;
+        _currentPrincipal.Value = principal;
+
+        return new DisposeAction<ValueTuple<AsyncLocal<ClaimsPrincipal>, ClaimsPrincipal>>(
+            static (state) =>
+            {
+                var (currentPrincipal, parent) = state;
+                currentPrincipal.Value = parent;
+            }, (_currentPrincipal, parent));
+    }
+}
+```
+
+| Semantic | Detail |
+| --- | --- |
+| **Ambient** | The principal flows across `await`s because of `AsyncLocal<T>`. |
+| **Override-friendly** | `Change(principal)` returns an `IDisposable` that restores the previous principal on dispose — perfect for `using (…) { … }` impersonation. |
+| **Pluggable fallback** | When no scope has overridden the principal, `GetClaimsPrincipal()` provides the default. |
+
+### `ThreadCurrentPrincipalAccessor`
+
+```csharp framework/src/Volo.Abp.Security/Volo/Abp/Security/Claims/ThreadCurrentPrincipalAccessor.cs
+public class ThreadCurrentPrincipalAccessor : CurrentPrincipalAccessorBase, ISingletonDependency
+{
+    protected override ClaimsPrincipal GetClaimsPrincipal()
+    {
+        return (Thread.CurrentPrincipal as ClaimsPrincipal)!;
+    }
+}
+```
+
+This is the default accessor — it falls back to `Thread.CurrentPrincipal`. The ASP.NET Core
+integration replaces it with `HttpContextCurrentPrincipalAccessor` (in
+`Volo.Abp.AspNetCore.Security`), which falls back to `HttpContext.User`. In both cases the
+`Change(...)` override behavior is identical because the override is stored in the same
+`AsyncLocal<T>` from the base class.
+
+### Typical use — system identity / background jobs
+
+```csharp
+public class TenantSweepJob : IAsyncBackgroundJob<SweepArgs>, ITransientDependency
+{
+    private readonly ICurrentPrincipalAccessor _principalAccessor;
+    private readonly IUserRepository _users;
+
+    public async Task ExecuteAsync(SweepArgs args)
+    {
+        var sysIdentity = new ClaimsIdentity(new[]
+        {
+            new Claim(AbpClaimTypes.UserName, "system"),
+            new Claim(AbpClaimTypes.UserId,   Guid.Empty.ToString()),
+            new Claim(AbpClaimTypes.TenantId, args.TenantId.ToString())
+        });
+
+        using (_principalAccessor.Change(new ClaimsPrincipal(sysIdentity)))
+        {
+            // ICurrentUser, ICurrentTenant, IAbpAuthorizationService, IPermissionChecker
+            // all now read from this principal until the using block ends.
+            await SomeApplicationServiceCall();
+        }
+    }
+}
+```
+
+`Volo.Abp.Authorization`'s `AbpAuthorizationService.CurrentPrincipal` returns
+`_currentPrincipalAccessor.Principal`, so authorization decisions naturally follow the override.
+
+## Claim name conventions — `AbpClaimTypes`
+
+```csharp framework/src/Volo.Abp.Security/Volo/Abp/Security/Claims/AbpClaimTypes.cs
+public static class AbpClaimTypes
+{
+    public static string UserName { get; set; } = ClaimTypes.Name;
+    public static string Name     { get; set; } = ClaimTypes.GivenName;
+    public static string SurName  { get; set; } = ClaimTypes.Surname;
+    public static string UserId   { get; set; } = ClaimTypes.NameIdentifier;
+    public static string Role     { get; set; } = ClaimTypes.Role;
+    public static string Email    { get; set; } = ClaimTypes.Email;
+    public static string EmailVerified         { get; set; } = "email_verified";
+    public static string PhoneNumber           { get; set; } = "phone_number";
+    public static string PhoneNumberVerified   { get; set; } = "phone_number_verified";
+    public static string TenantId              { get; set; } = "tenantid";
+    public static string EditionId             { get; set; } = "editionid";
+    public static string ClientId              { get; set; } = "client_id";
+    public static string ImpersonatorTenantId  { get; set; } = "impersonator_tenantid";
+    public static string ImpersonatorUserId    { get; set; } = "impersonator_userid";
+    public static string ImpersonatorTenantName { get; set; } = "impersonator_tenantname";
+    public static string ImpersonatorUserName  { get; set; } = "impersonator_username";
+    public static string Picture               { get; set; } = "picture";
+    public static string RememberMe            { get; set; } = "remember_me";
+    public static string SessionId             { get; set; } = "session_id";
+}
+```
+
+The fields are **mutable statics**, allowing tenants who already issue tokens with non-default
+claim names (e.g. a legacy OpenID Connect provider that uses `sub` instead of
+`ClaimTypes.NameIdentifier`) to overwrite the convention at startup:
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    AbpClaimTypes.UserId = "sub";
+    AbpClaimTypes.UserName = "preferred_username";
+}
+```
+
+After that, `ICurrentUser.Id`, `UserPermissionValueProvider`, etc., transparently look at the
+new claim names.
+
+## Claims principal construction
+
+### Contributors
+
+```csharp framework/src/Volo.Abp.Security/Volo/Abp/Security/Claims/IAbpClaimsPrincipalContributor.cs
+public interface IAbpClaimsPrincipalContributor
+{
+    Task ContributeAsync(AbpClaimsPrincipalContributorContext context);
+}
+```
+
+A contributor receives the *partial* `ClaimsPrincipal` and is expected to add (or modify)
+identities/claims:
+
+```csharp
+public class FeatureFlagsClaimsContributor : IAbpClaimsPrincipalContributor, ITransientDependency
+{
+    private readonly IFeatureChecker _features;
+    public FeatureFlagsClaimsContributor(IFeatureChecker features) => _features = features;
+
+    public async Task ContributeAsync(AbpClaimsPrincipalContributorContext context)
+    {
+        var identity = context.ClaimsPrincipal.Identities.First();
+        if (await _features.IsEnabledAsync("Premium"))
+        {
+            identity.AddClaim(new Claim("plan", "premium"));
+        }
+    }
+}
+```
+
+Because of `AutoAddClaimsPrincipalContributors`, this class is added to the factory's options
+automatically by registration.
+
+### Factory
+
+```csharp framework/src/Volo.Abp.Security/Volo/Abp/Security/Claims/AbpClaimsPrincipalFactory.cs
+public class AbpClaimsPrincipalFactory : IAbpClaimsPrincipalFactory, ITransientDependency
+{
+    public static string AuthenticationType => "Abp.Application";
+
+    public virtual async Task<ClaimsPrincipal> CreateAsync(
+        ClaimsPrincipal? existsClaimsPrincipal = null)
+        => await InternalCreateAsync(Options, existsClaimsPrincipal, false);
+
+    public virtual async Task<ClaimsPrincipal> CreateDynamicAsync(
+        ClaimsPrincipal? existsClaimsPrincipal = null)
+        => await InternalCreateAsync(Options, existsClaimsPrincipal, true);
+
+    public virtual async Task<ClaimsPrincipal> InternalCreateAsync(
+        AbpClaimsPrincipalFactoryOptions options,
+        ClaimsPrincipal? existsClaimsPrincipal = null, bool isDynamic = false)
+    {
+        var claimsPrincipal = existsClaimsPrincipal ?? new ClaimsPrincipal(new ClaimsIdentity(
+            AuthenticationType,
+            AbpClaimTypes.UserName,
+            AbpClaimTypes.Role));
+
+        var context = new AbpClaimsPrincipalContributorContext(claimsPrincipal, ServiceProvider);
+
+        if (!isDynamic)
+        {
+            foreach (var contributorType in options.Contributors)
+            {
+                var contributor = (IAbpClaimsPrincipalContributor)
+                    ServiceProvider.GetRequiredService(contributorType);
+                await contributor.ContributeAsync(context);
+            }
+        }
+        else
+        {
+            foreach (var contributorType in options.DynamicContributors)
+            {
+                var contributor = (IAbpDynamicClaimsPrincipalContributor)
+                    ServiceProvider.GetRequiredService(contributorType);
+                await contributor.ContributeAsync(context);
+            }
+        }
+        return context.ClaimsPrincipal;
+    }
+}
+```
+
+| API | Purpose |
+| --- | --- |
+| `CreateAsync(existing)` | Used on login. Runs **static** contributors — user info, roles, default tenant claims. |
+| `CreateDynamicAsync(existing)` | Used to *refresh* a long-lived principal mid-session. Runs **dynamic** contributors, which can re-read settings/features. |
+| `AuthenticationType = "Abp.Application"` | The identity's `AuthenticationType` — set so `ClaimsIdentity.IsAuthenticated` returns `true` even when only a name claim is present. |
+
+### Factory options
+
+```csharp framework/src/Volo.Abp.Security/Volo/Abp/Security/Claims/AbpClaimsPrincipalFactoryOptions.cs
+public class AbpClaimsPrincipalFactoryOptions
+{
+    public ITypeList<IAbpClaimsPrincipalContributor> Contributors { get; }
+    public ITypeList<IAbpDynamicClaimsPrincipalContributor> DynamicContributors { get; }
+    public List<string> DynamicClaims { get; }
+    public bool IsRemoteRefreshEnabled { get; set; }
+    public string RemoteRefreshUrl { get; set; }
+    public Dictionary<string, List<string>> ClaimsMap { get; set; }
+    public bool IsDynamicClaimsEnabled { get; set; }
+
+    public AbpClaimsPrincipalFactoryOptions()
+    {
+        Contributors = new TypeList<IAbpClaimsPrincipalContributor>();
+        DynamicContributors = new TypeList<IAbpDynamicClaimsPrincipalContributor>();
+        DynamicClaims = new List<string> {
+            AbpClaimTypes.UserName, AbpClaimTypes.Name, AbpClaimTypes.SurName,
+            AbpClaimTypes.Role, AbpClaimTypes.Email, AbpClaimTypes.EmailVerified,
+            AbpClaimTypes.PhoneNumber, AbpClaimTypes.PhoneNumberVerified
+        };
+        RemoteRefreshUrl = "/api/account/dynamic-claims/refresh";
+        IsRemoteRefreshEnabled = true;
+        ClaimsMap = new Dictionary<string, List<string>>()
+        {
+            { AbpClaimTypes.UserName, new List<string> { "preferred_username", "unique_name", ClaimTypes.Name }},
+            { AbpClaimTypes.Name,     new List<string> { "given_name", ClaimTypes.GivenName }},
+            { AbpClaimTypes.SurName,  new List<string> { "family_name", ClaimTypes.Surname }},
+            { AbpClaimTypes.Role,     new List<string> { "role", "roles", ClaimTypes.Role }},
+            { AbpClaimTypes.Email,    new List<string> { "email", ClaimTypes.Email }},
+        };
+        IsDynamicClaimsEnabled = false;
+    }
+}
+```
+
+| Option | Purpose |
+| --- | --- |
+| `Contributors` / `DynamicContributors` | The static and dynamic contributor lists — auto-populated. |
+| `DynamicClaims` | Claim names eligible for the refresh flow — i.e. the ones a dynamic contributor is expected to replace. |
+| `IsRemoteRefreshEnabled` / `RemoteRefreshUrl` | When `true`, the ASP.NET integration calls back to the configured URL to refresh dynamic claims. |
+| `ClaimsMap` | Aliasing — when a token from an external IdP uses `preferred_username` instead of ABP's `UserName`, the integration looks up this map and copies the value into the canonical claim. |
+| `IsDynamicClaimsEnabled` | Master switch for the dynamic refresh path; off by default. |
+
+## String encryption
+
+### Service
+
+```csharp framework/src/Volo.Abp.Security/Volo/Abp/Security/Encryption/IStringEncryptionService.cs
+public interface IStringEncryptionService
+{
+    string? Encrypt(string? plainText, string? passPhrase = null, byte[]? salt = null);
+    string? Decrypt(string? cipherText, string? passPhrase = null, byte[]? salt = null);
+}
+```
+
+```csharp framework/src/Volo.Abp.Security/Volo/Abp/Security/Encryption/StringEncryptionService.cs
+public class StringEncryptionService : IStringEncryptionService, ITransientDependency
+{
+    public virtual string? Encrypt(string? plainText, string? passPhrase = null, byte[]? salt = null)
+    {
+        if (plainText == null) return null;
+        passPhrase ??= Options.DefaultPassPhrase;
+        salt       ??= Options.DefaultSalt;
+
+        var plainTextBytes = Encoding.UTF8.GetBytes(plainText);
+        using var password = new Rfc2898DeriveBytes(passPhrase, salt);
+        var keyBytes = password.GetBytes(Options.Keysize / 8);
+        using var symmetricKey = Aes.Create();
+        symmetricKey.Mode = CipherMode.CBC;
+        using var encryptor = symmetricKey.CreateEncryptor(keyBytes, Options.InitVectorBytes);
+        using var memoryStream = new MemoryStream();
+        using var cryptoStream = new CryptoStream(memoryStream, encryptor, CryptoStreamMode.Write);
+        cryptoStream.Write(plainTextBytes, 0, plainTextBytes.Length);
+        cryptoStream.FlushFinalBlock();
+        return Convert.ToBase64String(memoryStream.ToArray());
+    }
+
+    public virtual string? Decrypt(string? cipherText, string? passPhrase = null, byte[]? salt = null)
+    {
+        if (string.IsNullOrEmpty(cipherText)) return null;
+        passPhrase ??= Options.DefaultPassPhrase;
+        salt       ??= Options.DefaultSalt;
+        // … mirror image of Encrypt with CryptoStreamMode.Read …
+    }
+}
+```
+
+Properties:
+
+- **Algorithm** — AES (default 256-bit key) in CBC mode, with a per-call IV taken from
+  `Options.InitVectorBytes` (16 bytes). Output is base64.
+- **Key derivation** — `Rfc2898DeriveBytes` (PBKDF2). Default iteration count is the
+  `Rfc2898DeriveBytes` default (1000 in older .NET; check your runtime).
+- **No authentication** — this is CBC, not GCM, so the ciphertext is **not** tamper-evident.
+  Use it for non-security-critical reversible obfuscation, **not** for confidentiality against
+  active attackers.
+
+### Options
+
+```csharp framework/src/Volo.Abp.Security/Volo/Abp/Security/Encryption/AbpStringEncryptionOptions.cs
+public class AbpStringEncryptionOptions
+{
+    public int Keysize { get; set; }                   // default 256
+    public string DefaultPassPhrase { get; set; }      // default "gsKnGZ041HLL4IM8"
+    public byte[] InitVectorBytes { get; set; }        // default Encoding.ASCII.GetBytes("jkE49230Tf093b42")
+    public byte[] DefaultSalt { get; set; }            // default Encoding.ASCII.GetBytes("hgt!16kl")
+
+    public AbpStringEncryptionOptions()
+    {
+        Keysize = 256;
+        DefaultPassPhrase = "gsKnGZ041HLL4IM8";
+        InitVectorBytes = Encoding.ASCII.GetBytes("jkE49230Tf093b42");
+        DefaultSalt = Encoding.ASCII.GetBytes("hgt!16kl");
+    }
+}
+```
+
+<Info>
+The shipped defaults — `gsKnGZ041HLL4IM8`, `jkE49230Tf093b42`, `hgt!16kl` — are well-known.
+**Always override them** in production via `StringEncryption:DefaultPassPhrase`,
+`StringEncryption:InitVectorBytes`, `StringEncryption:DefaultSalt`, and (optionally)
+`StringEncryption:KeySize` in your configuration. The module reads those keys during
+`ConfigureServices`.
+</Info>
+
+```jsonc
+// appsettings.Production.json — values pulled from a secret manager at deploy time
+{
+  "StringEncryption": {
+    "KeySize": 256,
+    "DefaultPassPhrase": "${ABP_ENCRYPTION_PASSPHRASE}",
+    "InitVectorBytes":   "${ABP_ENCRYPTION_IV_16CHAR}",
+    "DefaultSalt":       "${ABP_ENCRYPTION_SALT_8CHAR}"
+  }
+}
+```
+
+## Summary diagram
+
+```mermaid
+flowchart LR
+    Caller["ICurrentUser, IPermissionChecker, IAbpAuthorizationService"] --> Acc[ICurrentPrincipalAccessor]
+    Acc -->|"AsyncLocal override"| Override[Change(...) scope]
+    Acc -->|"fallback"| Thread[ThreadCurrentPrincipalAccessor.GetClaimsPrincipal]
+    Login[Login / Token validation] --> Factory[AbpClaimsPrincipalFactory]
+    Factory --> Static[IAbpClaimsPrincipalContributor &times; N]
+    Factory --> Dynamic[IAbpDynamicClaimsPrincipalContributor &times; N]
+    Static & Dynamic --> Cp[ClaimsPrincipal]
+```
+
+`Volo.Abp.Auditing` reads `ICurrentUser` / `ICurrentTenant`, which themselves read
+`ICurrentPrincipalAccessor.Principal` — meaning all three concerns (security, audit, authorization)
+agree on "who the caller is" by construction.

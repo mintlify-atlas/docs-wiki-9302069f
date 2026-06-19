@@ -1,0 +1,489 @@
+---
+title: "Account.Application — App Services, Emailer, and Mapping"
+sidebarTitle: "Account.Application"
+description: "Reference for Volo.Abp.Account.Application — AccountAppService, ProfileAppService, DynamicClaimsAppService, AccountEmailer, email templates, settings registration, and the IdentityUser→ProfileDto Mapperly mapper."
+---
+
+## Purpose
+
+`Volo.Abp.Account.Application` is the **server-side implementation** of the Account
+contracts. It owns three app-service classes, an email-sending pipeline, the
+`AccountSettingDefinitionProvider`, the `AccountUrlNames` registration with
+`IAppUrlProvider`, and a Mapperly mapper between `IdentityUser` and `ProfileDto`.
+
+Every interaction with user data goes through `IdentityUserManager` from
+`Volo.Abp.Identity.Domain` — this module never touches `IIdentityUserRepository` directly.
+
+Source: [`modules/account/src/Volo.Abp.Account.Application/`](https://github.com/abpframework/abp/tree/dev/modules/account/src/Volo.Abp.Account.Application).
+
+## Public surface
+
+| Type | File | Role |
+| --- | --- | --- |
+| `AbpAccountApplicationModule` | `AbpAccountApplicationModule.cs` | Module bootstrap. |
+| `AccountAppService` | `AccountAppService.cs` | Register / password-reset implementation. |
+| `ProfileAppService` | `ProfileAppService.cs` | Get / update profile, change password. |
+| `DynamicClaimsAppService` | `DynamicClaimsAppService.cs` | Refresh the current user's dynamic claims. |
+| `IAccountEmailer` | `Emailing/IAccountEmailer.cs` | Abstraction over the password-reset email. |
+| `AccountEmailer` | `Emailing/AccountEmailer.cs` | Default implementation: template + URL provider + email sender. |
+| `AppUrlProviderAccountExtensions` | `Emailing/AppUrlProviderAccountExtensions.cs` | `GetResetPasswordUrlAsync(...)` extension on `IAppUrlProvider`. |
+| `AccountEmailTemplates` | `Emailing/Templates/AccountEmailTemplates.cs` | Template-name constant. |
+| `AccountEmailTemplateDefinitionProvider` | `Emailing/Templates/AccountEmailTemplateDefinitionProvider.cs` | Registers the template with the `TemplateDefinitionManager`. |
+| `AccountSettingDefinitionProvider` | `Settings/AccountSettingDefinitionProvider.cs` | Defines `IsSelfRegistrationEnabled` / `EnableLocalLogin`. |
+| `IdentityUserToProfileDtoMapper` | `AbpAccountApplicationMappers.cs` | Mapperly mapper used by `ProfileAppService`. |
+
+## Module bootstrap
+
+```csharp modules/account/src/Volo.Abp.Account.Application/Volo/Abp/Account/AbpAccountApplicationModule.cs
+[DependsOn(
+    typeof(AbpAccountApplicationContractsModule),
+    typeof(AbpIdentityApplicationModule),
+    typeof(AbpUiNavigationModule),
+    typeof(AbpEmailingModule),
+    typeof(AbpMapperlyModule)
+)]
+public class AbpAccountApplicationModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.AddEmbedded<AbpAccountApplicationModule>();
+        });
+
+        Configure<AppUrlOptions>(options =>
+        {
+            options.Applications["MVC"].Urls[AccountUrlNames.PasswordReset] = "Account/ResetPassword";
+        });
+
+        context.Services.AddMapperlyObjectMapper<AbpAccountApplicationModule>();
+    }
+}
+```
+
+Three side-effects:
+
+1. **Embedded VFS** — the Razor email template lives under
+   `/Volo/Abp/Account/Emailing/Templates/PasswordResetLink.tpl` and is read through the
+   virtual file system.
+2. **App-URL wiring** — the *MVC* application now knows where `Abp.Account.PasswordReset`
+   resolves to. Add more entries for *Angular*, *Blazor*, *MAUI* by extending
+   `AppUrlOptions` in your host module.
+3. **Mapperly registration** — `AddMapperlyObjectMapper<...>()` picks up
+   `IdentityUserToProfileDtoMapper` and registers it with `IObjectMapper`.
+
+## `AccountAppService`
+
+```csharp modules/account/src/Volo.Abp.Account.Application/Volo/Abp/Account/AccountAppService.cs
+public class AccountAppService : ApplicationService, IAccountAppService
+{
+    protected IIdentityRoleRepository RoleRepository { get; }
+    protected IdentityUserManager     UserManager    { get; }
+    protected IAccountEmailer         AccountEmailer { get; }
+    protected IdentitySecurityLogManager IdentitySecurityLogManager { get; }
+    protected IOptions<IdentityOptions>  IdentityOptions { get; }
+
+    public AccountAppService(
+        IdentityUserManager userManager,
+        IIdentityRoleRepository roleRepository,
+        IAccountEmailer accountEmailer,
+        IdentitySecurityLogManager identitySecurityLogManager,
+        IOptions<IdentityOptions> identityOptions)
+    {
+        RoleRepository = roleRepository;
+        AccountEmailer = accountEmailer;
+        IdentitySecurityLogManager = identitySecurityLogManager;
+        UserManager = userManager;
+        IdentityOptions = identityOptions;
+
+        LocalizationResource = typeof(AccountResource);
+        ObjectMapperContext = typeof(AbpAccountApplicationModule);
+    }
+    …
+}
+```
+
+### `RegisterAsync`
+
+```csharp
+public virtual async Task<IdentityUserDto> RegisterAsync(RegisterDto input)
+{
+    await CheckSelfRegistrationAsync();
+    await IdentityOptions.SetAsync();
+
+    var user = new IdentityUser(GuidGenerator.Create(), input.UserName, input.EmailAddress, CurrentTenant.Id);
+    input.MapExtraPropertiesTo(user);
+
+    (await UserManager.CreateAsync(user, input.Password)).CheckErrors();
+
+    await UserManager.SetEmailAsync(user, input.EmailAddress);
+    await UserManager.AddDefaultRolesAsync(user);
+
+    return ObjectMapper.Map<IdentityUser, IdentityUserDto>(user);
+}
+```
+
+- `CheckSelfRegistrationAsync` throws `UserFriendlyException(L["SelfRegistrationDisabledMessage"])`
+  when the `Abp.Account.IsSelfRegistrationEnabled` setting is `false`.
+- `IdentityOptions.SetAsync()` re-binds Microsoft Identity's static options against the
+  current setting values (password policy, lockout, sign-in) before calling
+  `UserManager.CreateAsync`.
+- `input.MapExtraPropertiesTo(user)` copies *extra properties* declared via
+  `ObjectExtensionManager.ConfigureIdentity(...)` from the `RegisterDto` onto the new user.
+
+### Password reset
+
+```csharp
+public virtual async Task SendPasswordResetCodeAsync(SendPasswordResetCodeDto input)
+{
+    var user = await GetUserByEmailAsync(input.Email);
+    var resetToken = await UserManager.GeneratePasswordResetTokenAsync(user);
+    await AccountEmailer.SendPasswordResetLinkAsync(user, resetToken,
+        input.AppName, input.ReturnUrl, input.ReturnUrlHash);
+}
+
+public virtual async Task<bool> VerifyPasswordResetTokenAsync(VerifyPasswordResetTokenInput input)
+{
+    var user = await UserManager.GetByIdAsync(input.UserId);
+    return await UserManager.VerifyUserTokenAsync(
+        user,
+        UserManager.Options.Tokens.PasswordResetTokenProvider,
+        UserManager<IdentityUser>.ResetPasswordTokenPurpose,
+        input.ResetToken);
+}
+
+public virtual async Task ResetPasswordAsync(ResetPasswordDto input)
+{
+    await IdentityOptions.SetAsync();
+
+    var user = await UserManager.GetByIdAsync(input.UserId);
+    (await UserManager.ResetPasswordAsync(user, input.ResetToken, input.Password)).CheckErrors();
+
+    await IdentitySecurityLogManager.SaveAsync(new IdentitySecurityLogContext
+    {
+        Identity = IdentitySecurityLogIdentityConsts.Identity,
+        Action   = IdentitySecurityLogActionConsts.ChangePassword
+    });
+}
+```
+
+Three observations:
+
+1. **`VerifyPasswordResetTokenAsync` is a pre-flight** — the UI calls it as soon as the
+   user clicks the email link to surface "this link is expired" without dragging the
+   password form on screen first.
+2. **`IdentitySecurityLog`** captures every successful reset with
+   `Action = "ChangePassword"`.
+3. **`IdentityOptions.SetAsync()`** is called again so password-policy changes since the
+   email was sent still apply at the moment of redemption.
+
+### Protected helpers
+
+```csharp
+protected virtual async Task<IdentityUser> GetUserByEmailAsync(string email)
+{
+    var user = await UserManager.FindByEmailAsync(email);
+    if (user == null)
+        throw new UserFriendlyException(L["Volo.Account:InvalidEmailAddress", email]);
+    return user;
+}
+
+protected virtual async Task CheckSelfRegistrationAsync()
+{
+    if (!await SettingProvider.IsTrueAsync(AccountSettingNames.IsSelfRegistrationEnabled))
+        throw new UserFriendlyException(L["SelfRegistrationDisabledMessage"]);
+}
+```
+
+## `ProfileAppService`
+
+```csharp modules/account/src/Volo.Abp.Account.Application/Volo/Abp/Account/ProfileAppService.cs
+[Authorize]
+public class ProfileAppService : IdentityAppServiceBase, IProfileAppService
+{
+    protected IdentityUserManager UserManager { get; }
+    protected IOptions<IdentityOptions> IdentityOptions { get; }
+
+    public ProfileAppService(IdentityUserManager userManager, IOptions<IdentityOptions> identityOptions)
+    {
+        UserManager = userManager;
+        IdentityOptions = identityOptions;
+    }
+
+    public virtual async Task<ProfileDto> GetAsync()
+    {
+        var currentUser = await UserManager.GetByIdAsync(CurrentUser.GetId());
+        return ObjectMapper.Map<IdentityUser, ProfileDto>(currentUser);
+    }
+}
+```
+
+### `UpdateAsync`
+
+```csharp
+public virtual async Task<ProfileDto> UpdateAsync(UpdateProfileDto input)
+{
+    await IdentityOptions.SetAsync();
+
+    var user = await UserManager.GetByIdAsync(CurrentUser.GetId());
+    user.SetConcurrencyStampIfNotNull(input.ConcurrencyStamp);
+
+    if (!string.Equals(user.UserName, input.UserName, StringComparison.InvariantCultureIgnoreCase))
+    {
+        if (await SettingProvider.IsTrueAsync(IdentitySettingNames.User.IsUserNameUpdateEnabled))
+            (await UserManager.SetUserNameAsync(user, input.UserName)).CheckErrors();
+    }
+
+    if (!string.Equals(user.Email, input.Email, StringComparison.InvariantCultureIgnoreCase))
+    {
+        if (await SettingProvider.IsTrueAsync(IdentitySettingNames.User.IsEmailUpdateEnabled))
+            (await UserManager.SetEmailAsync(user, input.Email)).CheckErrors();
+    }
+
+    if (user.PhoneNumber.IsNullOrWhiteSpace() && input.PhoneNumber.IsNullOrWhiteSpace())
+        input.PhoneNumber = user.PhoneNumber;
+
+    if (!string.Equals(user.PhoneNumber, input.PhoneNumber, StringComparison.InvariantCultureIgnoreCase))
+        (await UserManager.SetPhoneNumberAsync(user, input.PhoneNumber)).CheckErrors();
+
+    user.Name    = input.Name?.Trim();
+    user.Surname = input.Surname?.Trim();
+    input.MapExtraPropertiesTo(user);
+
+    (await UserManager.UpdateAsync(user)).CheckErrors();
+    await CurrentUnitOfWork.SaveChangesAsync();
+
+    return ObjectMapper.Map<IdentityUser, ProfileDto>(user);
+}
+```
+
+Key behaviours:
+
+- Username / email mutations are gated by their respective `Abp.Identity.User.*Enabled`
+  settings.
+- The optimistic-concurrency stamp from the DTO is applied via
+  `SetConcurrencyStampIfNotNull` so two concurrent edits collide cleanly.
+- `MapExtraPropertiesTo(user)` copies any custom property registered with
+  `ObjectExtensionManager`.
+
+### `ChangePasswordAsync`
+
+```csharp
+public virtual async Task ChangePasswordAsync(ChangePasswordInput input)
+{
+    await IdentityOptions.SetAsync();
+    var currentUser = await UserManager.GetByIdAsync(CurrentUser.GetId());
+
+    if (currentUser.IsExternal)
+        throw new BusinessException(code: IdentityErrorCodes.ExternalUserPasswordChange);
+
+    if (currentUser.PasswordHash == null)
+    {
+        (await UserManager.AddPasswordAsync(currentUser, input.NewPassword)).CheckErrors();
+        return;
+    }
+
+    (await UserManager.ChangePasswordAsync(currentUser, input.CurrentPassword, input.NewPassword)).CheckErrors();
+}
+```
+
+Three branches: federated user (refuse), no password yet (`AddPasswordAsync`), normal
+case (`ChangePasswordAsync`).
+
+## `DynamicClaimsAppService`
+
+```csharp modules/account/src/Volo.Abp.Account.Application/Volo/Abp/Account/DynamicClaimsAppService.cs
+[Authorize]
+public class DynamicClaimsAppService : IdentityAppServiceBase, IDynamicClaimsAppService
+{
+    protected IdentityDynamicClaimsPrincipalContributorCache IdentityDynamicClaimsPrincipalContributorCache { get; }
+    protected IAbpClaimsPrincipalFactory AbpClaimsPrincipalFactory { get; }
+    protected ICurrentPrincipalAccessor PrincipalAccessor { get; }
+
+    public virtual async Task RefreshAsync()
+    {
+        await IdentityDynamicClaimsPrincipalContributorCache.ClearAsync(CurrentUser.GetId(), CurrentUser.TenantId);
+        await AbpClaimsPrincipalFactory.CreateDynamicAsync(PrincipalAccessor.Principal);
+    }
+}
+```
+
+The cache invalidation makes the next request fall through to a fresh database read; the
+`CreateDynamicAsync` call rebuilds the in-process principal so the caller's *current*
+request also sees the new claim set.
+
+## Email pipeline
+
+### `IAccountEmailer`
+
+```csharp modules/account/src/Volo.Abp.Account.Application/Volo/Abp/Account/Emailing/IAccountEmailer.cs
+public interface IAccountEmailer
+{
+    Task SendPasswordResetLinkAsync(
+        IdentityUser user,
+        string resetToken,
+        string appName,
+        string returnUrl = null,
+        string returnUrlHash = null
+    );
+}
+```
+
+### `AccountEmailer`
+
+```csharp modules/account/src/Volo.Abp.Account.Application/Volo/Abp/Account/Emailing/AccountEmailer.cs
+public virtual async Task SendPasswordResetLinkAsync(
+    IdentityUser user, string resetToken,
+    string appName, string returnUrl = null, string returnUrlHash = null)
+{
+    Debug.Assert(CurrentTenant.Id == user.TenantId, "This method can only work for current tenant!");
+
+    var url = await AppUrlProvider.GetResetPasswordUrlAsync(appName);
+
+    var link = $"{url}?userId={user.Id}&{TenantResolverConsts.DefaultTenantKey}={user.TenantId}" +
+               $"&resetToken={UrlEncoder.Default.Encode(resetToken)}";
+
+    if (!returnUrl.IsNullOrEmpty())     link += "&returnUrl="     + NormalizeReturnUrl(returnUrl);
+    if (!returnUrlHash.IsNullOrEmpty()) link += "&returnUrlHash=" + returnUrlHash;
+
+    var emailContent = await TemplateRenderer.RenderAsync(
+        AccountEmailTemplates.PasswordResetLink,
+        new { link = link }
+    );
+
+    await EmailSender.SendAsync(
+        user.Email,
+        StringLocalizer["PasswordReset"],
+        emailContent
+    );
+}
+```
+
+### Template registration
+
+```csharp modules/account/src/Volo.Abp.Account.Application/Volo/Abp/Account/Emailing/Templates/AccountEmailTemplateDefinitionProvider.cs
+public class AccountEmailTemplateDefinitionProvider : TemplateDefinitionProvider
+{
+    public override void Define(ITemplateDefinitionContext context)
+    {
+        context.Add(
+            new TemplateDefinition(
+                AccountEmailTemplates.PasswordResetLink,
+                displayName: LocalizableString.Create<AccountResource>($"TextTemplate:{AccountEmailTemplates.PasswordResetLink}"),
+                layout: StandardEmailTemplates.Layout,
+                localizationResource: typeof(AccountResource)
+            ).WithVirtualFilePath("/Volo/Abp/Account/Emailing/Templates/PasswordResetLink.tpl", true)
+        );
+    }
+}
+```
+
+The `.tpl` is read from the embedded VFS file set the module registers in its
+`ConfigureServices`. Override the template by registering your own
+`TemplateDefinitionProvider` that re-defines `AccountEmailTemplates.PasswordResetLink`
+with a different `WithVirtualFilePath`.
+
+### App-URL extension
+
+```csharp modules/account/src/Volo.Abp.Account.Application/Volo/Abp/Account/Emailing/AppUrlProviderAccountExtensions.cs
+public static class AppUrlProviderAccountExtensions
+{
+    public static Task<string> GetResetPasswordUrlAsync(this IAppUrlProvider appUrlProvider, string appName)
+    {
+        return appUrlProvider.GetUrlAsync(appName, AccountUrlNames.PasswordReset);
+    }
+}
+```
+
+## Settings
+
+```csharp modules/account/src/Volo.Abp.Account.Application/Volo/Abp/Account/Settings/AccountSettingDefinitionProvider.cs
+public class AccountSettingDefinitionProvider : SettingDefinitionProvider
+{
+    public override void Define(ISettingDefinitionContext context)
+    {
+        context.Add(
+            new SettingDefinition(
+                AccountSettingNames.IsSelfRegistrationEnabled,
+                "true",
+                L("DisplayName:Abp.Account.IsSelfRegistrationEnabled"),
+                L("Description:Abp.Account.IsSelfRegistrationEnabled"), isVisibleToClients: true)
+        );
+
+        context.Add(
+            new SettingDefinition(
+                AccountSettingNames.EnableLocalLogin,
+                "true",
+                L("DisplayName:Abp.Account.EnableLocalLogin"),
+                L("Description:Abp.Account.EnableLocalLogin"), isVisibleToClients: true)
+        );
+    }
+}
+```
+
+Both `isVisibleToClients` so a SPA / Blazor host can read them via
+`ISettingProvider` *without* an `[Authorize]` check.
+
+## Object mapping
+
+```csharp modules/account/src/Volo.Abp.Account.Application/Volo/Abp/Account/AbpAccountApplicationMappers.cs
+[Mapper(RequiredMappingStrategy = RequiredMappingStrategy.Target)]
+[MapExtraProperties]
+public partial class IdentityUserToProfileDtoMapper : MapperBase<IdentityUser, ProfileDto>
+{
+    [MapperIgnoreTarget(nameof(ProfileDto.HasPassword))]
+    public override partial ProfileDto Map(IdentityUser source);
+
+    [MapperIgnoreTarget(nameof(ProfileDto.HasPassword))]
+    public override partial void Map(IdentityUser source, ProfileDto destination);
+
+    public override void AfterMap(IdentityUser source, ProfileDto destination)
+    {
+        destination.HasPassword = source.PasswordHash != null;
+    }
+}
+```
+
+`[MapExtraProperties]` propagates the `ExtraProperties` dictionary so any custom field
+shows up on `ProfileDto`. `HasPassword` is computed in `AfterMap` because the source
+doesn't expose a Boolean directly.
+
+## Localized resources & exception codes
+
+- Exceptions thrown with `code: "Volo.Account:..."` are localized through `AccountResource`.
+- All exception messages reference keys from
+  `Localization/Resources/*.json` shipped by the contracts assembly.
+- `LocalizationResource = typeof(AccountResource)` on `AccountAppService` makes the `L[…]`
+  indexer pick those JSON files automatically.
+
+## Behaviour summary
+
+<AccordionGroup>
+  <Accordion title="Why each app-service inherits IdentityAppServiceBase vs ApplicationService">
+    `ProfileAppService` and `DynamicClaimsAppService` derive from `IdentityAppServiceBase`
+    so they share the Identity localization resource and the Identity object-mapper
+    context. `AccountAppService` derives from `ApplicationService` and sets the resource
+    + mapper context explicitly in its constructor — that gives the `Register` flow access
+    to `AccountResource` for the `SelfRegistrationDisabledMessage` localization key.
+  </Accordion>
+  <Accordion title="When is IdentityOptions.SetAsync called?">
+    Every mutation that consults password policy / lockout / sign-in options
+    (`RegisterAsync`, `ResetPasswordAsync`, `UpdateAsync`, `ChangePasswordAsync`) calls
+    `IdentityOptions.SetAsync()` first so the policies match the current setting values.
+  </Accordion>
+  <Accordion title="Where do extra properties come from?">
+    Both DTOs (`RegisterDto`, `UpdateProfileDto`) inherit `ExtensibleObject`. The
+    contracts module's `PostConfigureServices` calls
+    `ApplyEntityConfigurationToApi(...)` to surface the metadata for OpenAPI. The
+    application module's mappers copy the values through `[MapExtraProperties]`.
+  </Accordion>
+</AccordionGroup>
+
+## Takeaways
+
+<Card title="A delegation layer in front of Identity" icon="arrow-right-arrow-left">
+The Application module's job is to *translate* end-user actions (Register, ForgotPassword,
+EditProfile, ChangePassword) into Identity domain calls and to add the bits Identity
+doesn't care about — settings checks, email rendering, security-log entries, and
+extra-property propagation.
+</Card>

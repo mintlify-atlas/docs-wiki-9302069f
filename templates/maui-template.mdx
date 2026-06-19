@@ -1,0 +1,345 @@
+---
+title: "Cross-platform MAUI client template"
+sidebarTitle: "MAUI Tmpl"
+description: "Walk through templates/maui/: the .NET MAUI single-project that wires Autofac, ABP modularity and an embedded appsettings.json into a cross-platform Android / iOS / Mac / Windows app."
+---
+
+`templates/maui/` is the .NET MAUI starter shipped with ABP. It produces a single-project MAUI app (`<SingleProject>true</SingleProject>`) that targets Android, iOS, Mac Catalyst and Windows, while wiring the ABP module system through `MauiProgram.cs`. The CLI selects it via `abp new Acme.BookStoreMobile -t maui` (`MauiTemplate` inside `Volo.Abp.Cli.ProjectBuilding`).
+
+## When to use it
+
+| Profile | Why MAUI |
+| --- | --- |
+| Mobile or desktop client of an ABP backend | Cross-platform from one codebase |
+| Teams already using `Volo.Abp.*` patterns | Same DI, modularity and logging conventions |
+| Apps that need access to native APIs (camera, biometrics) | MAUI's per-platform partials |
+
+The template is a **client** — it does not stand on its own. You typically pair it with the [layered](/templates/app-aspnet-core) or [single-project](/templates/app-nolayers-aspnet-core) backend.
+
+## Folder layout
+
+```
+templates/maui/
+├── MyCompanyName.MyProjectName.slnx
+├── common.props
+└── src/
+    └── MyCompanyName.MyProjectName/
+        ├── App.xaml
+        ├── App.xaml.cs
+        ├── AppShell.xaml
+        ├── AppShell.xaml.cs
+        ├── HelloWorldService.cs
+        ├── MainPage.xaml
+        ├── MainPage.xaml.cs
+        ├── MauiProgram.cs
+        ├── MyCompanyName.MyProjectName.csproj
+        ├── MyProjectNameModule.cs
+        ├── Platforms/
+        │   ├── Android/
+        │   ├── iOS/
+        │   ├── MacCatalyst/
+        │   ├── Tizen/        (commented out by default)
+        │   └── Windows/
+        ├── Properties/launchSettings.json
+        ├── Resources/
+        │   ├── AppIcon/
+        │   ├── Fonts/
+        │   ├── Images/
+        │   ├── Raw/
+        │   ├── Splash/
+        │   └── Styles/
+        └── appsettings.json
+```
+
+The `slnx` file lists the single project with a `Deploy />` block so Visual Studio enables MAUI deploy targets:
+
+```xml
+<!-- templates/maui/MyCompanyName.MyProjectName.slnx -->
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/MyCompanyName.MyProjectName/MyCompanyName.MyProjectName.csproj">
+      <Deploy />
+    </Project>
+  </Folder>
+</Solution>
+```
+
+## csproj
+
+The MAUI csproj uses the `Microsoft.NET.Sdk` SDK with `UseMaui=true` and multi-targets every supported runtime. Windows is added only when building on Windows itself:
+
+```xml
+<!-- templates/maui/src/MyCompanyName.MyProjectName/MyCompanyName.MyProjectName.csproj -->
+<Project Sdk="Microsoft.NET.Sdk">
+    <Import Project="..\..\common.props" />
+
+    <PropertyGroup>
+        <TargetFrameworks>net10.0;net10.0-android;net10.0-ios;net10.0-maccatalyst</TargetFrameworks>
+        <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('windows'))">
+            $(TargetFrameworks);net10.0-windows10.0.19041.0
+        </TargetFrameworks>
+        <!-- <TargetFrameworks>$(TargetFrameworks);net10.0-tizen</TargetFrameworks> -->
+        <Nullable>enable</Nullable>
+        <OutputType>Exe</OutputType>
+        <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+        <UseMaui>true</UseMaui>
+        <SingleProject>true</SingleProject>
+        <ImplicitUsings>enable</ImplicitUsings>
+
+        <ApplicationTitle>MyCompanyName.MyProjectName</ApplicationTitle>
+        <ApplicationId>com.mycompanyname.myprojectname</ApplicationId>
+        <ApplicationIdGuid>27317750-B571-4690-B433-B358B2480E01</ApplicationIdGuid>
+        <ApplicationDisplayVersion>1.0</ApplicationDisplayVersion>
+        <ApplicationVersion>1</ApplicationVersion>
+
+        <SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'ios'">15.0</SupportedOSPlatformVersion>
+        <SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'maccatalyst'">15.0</SupportedOSPlatformVersion>
+        <SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">24.0</SupportedOSPlatformVersion>
+        <SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">10.0.17763.0</SupportedOSPlatformVersion>
+        <TargetPlatformMinVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">10.0.17763.0</TargetPlatformMinVersion>
+        <SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'tizen'">6.5</SupportedOSPlatformVersion>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\..\..\framework\src\Volo.Abp.Autofac\Volo.Abp.Autofac.csproj" />
+        <PackageReference Include="Microsoft.Extensions.FileProviders.Embedded" Version="10.0.2" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <MauiIcon Include="Resources\AppIcon\appicon.svg" ForegroundFile="Resources\AppIcon\appiconfg.svg" Color="#512BD4" />
+        <MauiSplashScreen Include="Resources\Splash\splash.svg" Color="#512BD4" BaseSize="128,128" />
+        <MauiImage Include="Resources\Images\*" />
+        <MauiImage Update="Resources\Images\dotnet_bot.svg" BaseSize="168,208" />
+        <MauiFont Include="Resources\Fonts\*" />
+        <MauiAsset Include="Resources\Raw\**"
+                   LogicalName="%(RecursiveDir)%(Filename)%(Extension)" />
+    </ItemGroup>
+
+    <ItemGroup>
+      <None Remove="appsettings.json" />
+      <EmbeddedResource Include="appsettings.json" />
+    </ItemGroup>
+</Project>
+```
+
+Two things worth highlighting:
+
+| Decision | Why |
+| --- | --- |
+| `Volo.Abp.Autofac` is the only ABP reference | The MAUI client is minimal — add `Volo.Abp.Http.Client` or `Volo.Abp.Settings` etc. only when you need them. |
+| `appsettings.json` is `EmbeddedResource` | On mobile, the file system isn't where you'd expect — embedding the file makes it work the same on every target. |
+
+## MAUI target / platform table
+
+| TFM | Platform | Required to build on |
+| --- | --- | --- |
+| `net10.0` | netstandard baseline | any |
+| `net10.0-android` | Android | Windows / macOS / Linux |
+| `net10.0-ios` | iOS | macOS only (Xcode) |
+| `net10.0-maccatalyst` | macOS Catalyst | macOS only |
+| `net10.0-windows10.0.19041.0` | Windows | Windows only (auto-added) |
+| `net10.0-tizen` | Samsung Tizen | Optional, off by default |
+
+## MauiProgram.cs — Abp + MAUI wiring
+
+`MauiProgram` is the MAUI equivalent of `Program.Main` and is where ABP is bootstrapped. The trick is `ConfigureContainer(new AbpAutofacServiceProviderFactory(...))` plus `AddApplication` instead of `AddApplicationAsync` — MAUI's builder is synchronous:
+
+```csharp
+// templates/maui/src/MyCompanyName.MyProjectName/MauiProgram.cs
+public static class MauiProgram
+{
+    public static MauiApp CreateMauiApp()
+    {
+        var builder = MauiApp.CreateBuilder();
+        builder
+            .UseMauiApp<App>()
+            .ConfigureFonts(fonts =>
+            {
+                fonts.AddFont("OpenSans-Regular.ttf", "OpenSansRegular");
+                fonts.AddFont("OpenSans-Semibold.ttf", "OpenSansSemibold");
+            })
+            .ConfigureContainer(new AbpAutofacServiceProviderFactory(new Autofac.ContainerBuilder()));
+
+        ConfigureConfiguration(builder);
+
+        builder.Services.AddApplication<MyProjectNameModule>(options =>
+        {
+            options.Services.ReplaceConfiguration(builder.Configuration);
+        });
+
+        var app = builder.Build();
+
+        app.Services
+            .GetRequiredService<IAbpApplicationWithExternalServiceProvider>()
+            .Initialize(app.Services);
+
+        return app;
+    }
+
+    private static void ConfigureConfiguration(MauiAppBuilder builder)
+    {
+        var assembly = typeof(App).GetTypeInfo().Assembly;
+        builder.Configuration.AddJsonFile(
+            new EmbeddedFileProvider(assembly),
+            "appsettings.json",
+            optional: false,
+            reloadOnChange: false);
+    }
+}
+```
+
+| Line | What it does |
+| --- | --- |
+| `ConfigureContainer(new AbpAutofacServiceProviderFactory(...))` | Replaces the default Microsoft DI with Autofac so ABP property injection / interception works. |
+| `AddApplication<MyProjectNameModule>` | Synchronous variant that builds the module graph. The async variant doesn't fit MAUI's builder. |
+| `options.Services.ReplaceConfiguration(builder.Configuration)` | Forces ABP's `IConfiguration` to the MAUI one (which has the embedded JSON file). |
+| `IAbpApplicationWithExternalServiceProvider.Initialize` | Equivalent of `InitializeApplicationAsync` — runs each module's `OnApplicationInitialization`. |
+| `EmbeddedFileProvider("appsettings.json")` | Reads the JSON straight from the assembly — works identically on every platform. |
+
+## The module
+
+`MyProjectNameModule` depends only on `AbpAutofacModule`. You add `[DependsOn]` entries here when you start consuming ABP modules (`Volo.Abp.Http.Client`, `Volo.Abp.Localization`, …).
+
+```csharp
+// templates/maui/src/MyCompanyName.MyProjectName/MyProjectNameModule.cs
+[DependsOn(typeof(AbpAutofacModule))]
+public class MyProjectNameModule : AbpModule
+{
+}
+```
+
+## App and AppShell
+
+`App.xaml.cs` simply sets the shell as the main page:
+
+```csharp
+// templates/maui/src/MyCompanyName.MyProjectName/App.xaml.cs
+public partial class App : Application
+{
+    public App()
+    {
+        InitializeComponent();
+        MainPage = new AppShell();
+    }
+}
+```
+
+```csharp
+// templates/maui/src/MyCompanyName.MyProjectName/AppShell.xaml.cs
+public partial class AppShell : Shell
+{
+    public AppShell()
+    {
+        InitializeComponent();
+    }
+}
+```
+
+## Using ABP DI in pages
+
+The `MainPage` constructor takes an `ITransientDependency` injected through the Autofac container — exactly like in any other ABP app. The page itself is marked `ISingletonDependency` so MAUI can resolve it from the container:
+
+```csharp
+// templates/maui/src/MyCompanyName.MyProjectName/MainPage.xaml.cs
+public partial class MainPage : ContentPage, ISingletonDependency
+{
+    private readonly HelloWorldService _helloWorldService;
+    int count = 0;
+
+    public MainPage(HelloWorldService helloWorldService)
+    {
+        _helloWorldService = helloWorldService;
+        InitializeComponent();
+        SetHelloLabText();
+    }
+
+    private void SetHelloLabText()
+    {
+        HelloLab.Text = _helloWorldService.SayHello();
+    }
+
+    private void OnCounterClicked(object sender, EventArgs e)
+    {
+        count++;
+        CounterBtn.Text = count == 1
+            ? $"Clicked {count} time"
+            : $"Clicked {count} times";
+        SemanticScreenReader.Announce(CounterBtn.Text);
+    }
+}
+```
+
+```csharp
+// templates/maui/src/MyCompanyName.MyProjectName/HelloWorldService.cs
+public class HelloWorldService : ITransientDependency
+{
+    public string SayHello() => "Hello, World!";
+}
+```
+
+## appsettings.json
+
+Embedded; intentionally tiny:
+
+```json
+{
+  "AppName": "MyProjectName"
+}
+```
+
+You can add OAuth / API URL keys here and read them via the standard `IConfiguration`. Reading is `assembly.GetManifestResourceStream(...)` under the hood, but `MauiProgram.ConfigureConfiguration` takes care of that.
+
+## Resources
+
+```
+Resources/
+├── AppIcon/        # appicon.svg + appiconfg.svg → tinted to #512BD4
+├── Fonts/          # OpenSans-Regular.ttf, OpenSans-Semibold.ttf
+├── Images/         # dotnet_bot.svg (sample)
+├── Raw/            # MauiAsset files (anything you want raw on disk)
+├── Splash/         # splash.svg @ 128x128
+└── Styles/         # XAML resource dictionaries
+```
+
+These are referenced from the csproj with `MauiIcon`, `MauiSplashScreen`, `MauiImage`, `MauiFont`, `MauiAsset` items. The MAUI build pipeline renders each into the platform-specific assets at build time.
+
+## Platforms folder
+
+```
+Platforms/
+├── Android/       MainActivity.cs, MainApplication.cs, AndroidManifest.xml, Resources/
+├── iOS/           AppDelegate.cs, Info.plist, Resources/
+├── MacCatalyst/   AppDelegate.cs, Info.plist
+├── Tizen/         Main.cs (commented out)
+└── Windows/       App.xaml, App.xaml.cs, Package.appxmanifest
+```
+
+Each contains the per-platform entry point. ABP wiring runs inside `MauiProgram.CreateMauiApp` regardless, so most of this stays untouched. Add native-API code (Android `Activity`, iOS `AppDelegate` overrides) here.
+
+## Bootstrap diagram
+
+```mermaid
+sequenceDiagram
+    participant Platform as Android / iOS / Windows entry
+    participant Maui as MauiProgram.CreateMauiApp
+    participant Autofac as Autofac container
+    participant Abp as MyProjectNameModule
+    participant Page as MainPage
+
+    Platform->>Maui: invoke
+    Maui->>Maui: ConfigureFonts, embedded appsettings.json
+    Maui->>Autofac: AbpAutofacServiceProviderFactory
+    Maui->>Abp: AddApplication<MyProjectNameModule>
+    Abp-->>Autofac: register [DependsOn] modules + ITransientDependency scan
+    Maui->>Abp: IAbpApplicationWithExternalServiceProvider.Initialize
+    Platform->>Page: resolve MainPage from DI
+    Page->>Page: HelloWorldService.SayHello()
+```
+
+## See also
+
+- [`abp new`](/tooling/cli/new-command) — the `-t maui` and `-m maui` flags.
+- [WPF template](/templates/wpf-template) — Windows-only desktop equivalent.
+- [Console template](/templates/console-template) — server-side single-project sibling.
+- [Modularity model](/overview/modularity-model) — how `[DependsOn]` resolves at runtime.
+- [Layered ASP.NET Core](/templates/app-aspnet-core) — the backend a MAUI client typically consumes.

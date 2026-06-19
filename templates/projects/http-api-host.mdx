@@ -1,0 +1,408 @@
+---
+title: "HttpApi.Host Project"
+description: "The HttpApi.Host project is the ASP.NET Core executable that hosts the REST API, Swagger UI, JWT authentication, CORS, data protection, Redis cache, and distributed locking for the ABP application template."
+seoTitle: "ABP HttpApi.Host — Program.cs, JWT Auth, Swagger, CORS, Redis"
+seoDescription: "Inside MyCompanyName.MyProjectName.HttpApi.Host: Program.cs Serilog bootstrap, MyProjectNameHttpApiHostModule with JWT, Swagger OAuth, Redis cache, data protection, distributed locking, virtual file mapping, multi‑tenancy pipeline."
+---
+
+## Purpose
+
+`MyCompanyName.MyProjectName.HttpApi.Host` is the **runnable web application** that serves the REST API. It is the only project in the API column that produces an executable; everything else is a library it composes.
+
+It hosts:
+
+- The MVC pipeline with conventional controllers from `Application`.
+- JWT Bearer authentication against a separate AuthServer (OpenIddict).
+- Swagger UI with OAuth integration for interactive testing.
+- Redis‑backed distributed cache, data protection, and distributed locking.
+- Multi‑tenancy middleware.
+- Serilog logging.
+
+<Info>
+In a tiered topology, this process runs separately from the UI host(s) and the AuthServer. In an integrated topology the same composition often lives inside the Web/Blazor host.
+</Info>
+
+## Project file layout
+
+| Path                                          | Purpose                                                         |
+| --------------------------------------------- | --------------------------------------------------------------- |
+| `Program.cs`                                  | Serilog bootstrap + `WebApplication` builder + module load.     |
+| `MyProjectNameHttpApiHostModule.cs`           | The ABP module wiring the entire API pipeline.                  |
+| `Controllers/HomeController.cs`               | Redirects `/` to `/swagger`.                                    |
+| `appsettings.json`                            | Connection strings, AuthServer URL, Redis, CORS, encryption.    |
+| `appsettings.Development.json`                | Development overrides.                                          |
+| `Properties/launchSettings.json`              | Local debug profiles.                                           |
+| `web.config`                                  | IIS/Windows hosting config.                                     |
+
+## csproj — package references
+
+```xml MyCompanyName.MyProjectName.HttpApi.Host.csproj
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+    <PreserveCompilationReferences>true</PreserveCompilationReferences>
+    <UserSecretsId>MyCompanyName.MyProjectName-4681b4fd-151f-4221-84a4-929d86723e4c</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Serilog.AspNetCore" Version="9.0.0" />
+    <PackageReference Include="Serilog.Sinks.Async" Version="2.1.0" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.2" />
+    <PackageReference Include="Microsoft.AspNetCore.DataProtection.StackExchangeRedis" Version="10.0.2" />
+    <PackageReference Include="DistributedLock.Redis" Version="1.1.0" />
+    <PackageReference Include="Volo.Abp.AspNetCore.Authentication.JwtBearer" />
+    <PackageReference Include="Volo.Abp.AspNetCore.Mvc.UI.MultiTenancy" />
+    <PackageReference Include="Volo.Abp.Autofac" />
+    <PackageReference Include="Volo.Abp.Caching.StackExchangeRedis" />
+    <PackageReference Include="Volo.Abp.DistributedLocking" />
+    <PackageReference Include="Volo.Abp.AspNetCore.Serilog" />
+    <PackageReference Include="Volo.Abp.Swashbuckle" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Application\MyCompanyName.MyProjectName.Application.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.EntityFrameworkCore\MyCompanyName.MyProjectName.EntityFrameworkCore.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.HttpApi\MyCompanyName.MyProjectName.HttpApi.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Remove="Logs\**" />
+    <Content Remove="Logs\**" />
+    <EmbeddedResource Remove="Logs\**" />
+    <None Remove="Logs\**" />
+  </ItemGroup>
+
+</Project>
+```
+
+| Reference                                                | Why                                                                  |
+| -------------------------------------------------------- | -------------------------------------------------------------------- |
+| `Microsoft.NET.Sdk.Web`                                  | Web app SDK — provides ASP.NET Core hosting model.                   |
+| `Serilog.AspNetCore` + `Serilog.Sinks.Async`             | Structured logging with async file + console sinks.                  |
+| `Microsoft.AspNetCore.Authentication.JwtBearer`          | JWT token validation pipeline.                                       |
+| `Microsoft.AspNetCore.DataProtection.StackExchangeRedis` | Shares antiforgery / encryption keys across instances via Redis.     |
+| `DistributedLock.Redis`                                  | `IDistributedLockProvider` over Redis (used for DbMigrator races).   |
+| `Volo.Abp.AspNetCore.Authentication.JwtBearer`           | `AddAbpJwtBearer` — multi‑tenant‑aware JWT.                          |
+| `Volo.Abp.AspNetCore.Mvc.UI.MultiTenancy`                | UI middleware for tenant resolution.                                 |
+| `Volo.Abp.Autofac`                                       | Replaces the default DI container with Autofac (needed for ABP).    |
+| `Volo.Abp.Caching.StackExchangeRedis`                    | `AddStackExchangeRedisCache` integration.                            |
+| `Volo.Abp.DistributedLocking`                            | ABP wrapper around `IDistributedLockProvider`.                       |
+| `Volo.Abp.AspNetCore.Serilog`                            | Pushes ABP correlation IDs / current user into Serilog context.      |
+| `Volo.Abp.Swashbuckle`                                   | `AddAbpSwaggerGenWithOAuth` and `UseAbpSwaggerUI`.                   |
+| `MyProjectName.Application`                              | The concrete application services to expose as auto controllers.    |
+| `MyProjectName.EntityFrameworkCore`                      | Persistence backend.                                                 |
+| `MyProjectName.HttpApi`                                  | Base controller + dependent modules' HTTP API endpoints.            |
+
+The `<UserSecretsId>` gives the project a stable user‑secrets identifier so `dotnet user-secrets set "ConnectionStrings:Default" "..."` works during development.
+
+## `Program.cs`
+
+```csharp Program.cs
+public class Program
+{
+    public async static Task<int> Main(string[] args)
+    {
+        Log.Logger = new LoggerConfiguration()
+#if DEBUG
+            .MinimumLevel.Debug()
+#else
+            .MinimumLevel.Information()
+#endif
+            .MinimumLevel.Override("Microsoft", LogEventLevel.Information)
+            .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
+            .Enrich.FromLogContext()
+            .WriteTo.Async(c => c.File("Logs/logs.txt"))
+            .WriteTo.Async(c => c.Console())
+            .CreateLogger();
+
+        try
+        {
+            Log.Information("Starting MyCompanyName.MyProjectName.HttpApi.Host.");
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Host.AddAppSettingsSecretsJson()
+                .UseAutofac()
+                .UseSerilog();
+            await builder.AddApplicationAsync<MyProjectNameHttpApiHostModule>();
+            var app = builder.Build();
+            await app.InitializeApplicationAsync();
+            await app.RunAsync();
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            if (ex is HostAbortedException) throw;
+            Log.Fatal(ex, "Host terminated unexpectedly!");
+            return 1;
+        }
+        finally
+        {
+            Log.CloseAndFlush();
+        }
+    }
+}
+```
+
+Three ABP‑specific lines:
+
+- `AddAppSettingsSecretsJson()` — loads `appsettings.secrets.json` (gitignored) in addition to the regular appsettings chain.
+- `UseAutofac()` — Autofac is mandatory for ABP (it powers property injection and module composition).
+- `builder.AddApplicationAsync<TStartupModule>()` + `app.InitializeApplicationAsync()` — bootstraps the ABP application: loads modules, runs `PreConfigureServices`/`ConfigureServices`, then on initialization triggers `OnApplicationInitialization` on every module.
+
+## `MyProjectNameHttpApiHostModule`
+
+The startup module pulls together infrastructure, EF Core, application services, and the HTTP API surface:
+
+```csharp MyProjectNameHttpApiHostModule.cs (header)
+[DependsOn(
+    typeof(MyProjectNameHttpApiModule),
+    typeof(AbpAutofacModule),
+    typeof(AbpCachingStackExchangeRedisModule),
+    typeof(AbpDistributedLockingModule),
+    typeof(AbpAspNetCoreMvcUiMultiTenancyModule),
+    typeof(AbpAspNetCoreAuthenticationJwtBearerModule),
+    typeof(MyProjectNameApplicationModule),
+    typeof(MyProjectNameEntityFrameworkCoreModule),
+    typeof(AbpAspNetCoreSerilogModule),
+    typeof(AbpSwashbuckleModule)
+)]
+public class MyProjectNameHttpApiHostModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+        var hostingEnvironment = context.Services.GetHostingEnvironment();
+
+        ConfigureConventionalControllers();
+        ConfigureAuthentication(context, configuration);
+        ConfigureCache(configuration);
+        ConfigureVirtualFileSystem(context);
+        ConfigureDataProtection(context, configuration, hostingEnvironment);
+        ConfigureDistributedLocking(context, configuration);
+        ConfigureCors(context, configuration);
+        ConfigureSwaggerServices(context, configuration);
+    }
+}
+```
+
+### `ConfigureCache`
+
+```csharp
+Configure<AbpDistributedCacheOptions>(options => { options.KeyPrefix = "MyProjectName:"; });
+```
+
+Every cache key written by `IDistributedCache` (and by ABP's `IDistributedCache<T>` wrapper) is prefixed so multiple ABP apps can safely share a Redis instance.
+
+### `ConfigureVirtualFileSystem`
+
+In development, replaces embedded resources with the physical project folders so editing a localization JSON or a Razor file is hot.
+
+```csharp
+options.FileSets.ReplaceEmbeddedByPhysical<MyProjectNameDomainSharedModule>(
+    Path.Combine(hostingEnvironment.ContentRootPath,
+        $"..{Path.DirectorySeparatorChar}MyCompanyName.MyProjectName.Domain.Shared"));
+// + the same for Domain, Application.Contracts, Application
+```
+
+### `ConfigureConventionalControllers`
+
+```csharp
+Configure<AbpAspNetCoreMvcOptions>(options =>
+{
+    options.ConventionalControllers.Create(typeof(MyProjectNameApplicationModule).Assembly);
+});
+```
+
+This is the line that turns every `IApplicationService` in `MyProjectName.Application` into a REST controller.
+
+### `ConfigureAuthentication`
+
+```csharp
+context.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddAbpJwtBearer(options =>
+    {
+        options.Authority = configuration["AuthServer:Authority"];
+        options.RequireHttpsMetadata = configuration.GetValue<bool>("AuthServer:RequireHttpsMetadata");
+        options.Audience = "MyProjectName";
+    });
+
+context.Services.Configure<AbpClaimsPrincipalFactoryOptions>(options =>
+{
+    options.IsDynamicClaimsEnabled = true;
+});
+```
+
+`AddAbpJwtBearer` is the multi‑tenant‑aware variant: it honors the tenant header / domain and uses tenant‑specific signing keys when present. `IsDynamicClaimsEnabled = true` lets the claims principal refresh asynchronously when permissions/roles change.
+
+### `ConfigureSwaggerServices`
+
+```csharp
+context.Services.AddAbpSwaggerGenWithOAuth(
+    configuration["AuthServer:Authority"]!,
+    new Dictionary<string, string> { { "MyProjectName", "MyProjectName API" } },
+    options =>
+    {
+        options.SwaggerDoc("v1", new OpenApiInfo { Title = "MyProjectName API", Version = "v1" });
+        options.DocInclusionPredicate((docName, description) => true);
+        options.CustomSchemaIds(type => type.FullName);
+    });
+```
+
+`AddAbpSwaggerGenWithOAuth` configures Swagger to fetch tokens from the OpenIddict AuthServer using the `authorization_code` + PKCE flow. The dictionary maps the API scope to its display name.
+
+### `ConfigureDataProtection`
+
+```csharp
+var dataProtectionBuilder = context.Services.AddDataProtection().SetApplicationName("MyProjectName");
+if (!hostingEnvironment.IsDevelopment())
+{
+    var redis = ConnectionMultiplexer.Connect(configuration["Redis:Configuration"]!);
+    dataProtectionBuilder.PersistKeysToStackExchangeRedis(redis, "MyProjectName-Protection-Keys");
+}
+```
+
+In dev, keys are kept on the local file system. In production they are persisted to Redis so multiple instances share the encryption material (essential for cookies, antiforgery tokens, and any encrypted setting).
+
+### `ConfigureDistributedLocking`
+
+```csharp
+context.Services.AddSingleton<IDistributedLockProvider>(sp =>
+{
+    var connection = ConnectionMultiplexer.Connect(configuration["Redis:Configuration"]!);
+    return new RedisDistributedSynchronizationProvider(connection.GetDatabase());
+});
+```
+
+ABP uses `IDistributedLockProvider` to coordinate one‑off operations across instances — most notably, the DbMigrator host uses it to prevent concurrent migration attempts.
+
+### `ConfigureCors`
+
+```csharp
+context.Services.AddCors(options =>
+{
+    options.AddDefaultPolicy(builder =>
+    {
+        builder
+            .WithOrigins(configuration["App:CorsOrigins"]?
+                .Split(",", StringSplitOptions.RemoveEmptyEntries)
+                .Select(o => o.RemovePostFix("/"))
+                .ToArray() ?? Array.Empty<string>())
+            .WithAbpExposedHeaders()
+            .SetIsOriginAllowedToAllowWildcardSubdomains()
+            .AllowAnyHeader()
+            .AllowAnyMethod()
+            .AllowCredentials();
+    });
+});
+```
+
+`WithAbpExposedHeaders()` exposes the headers ABP needs over CORS (`Abp-Tenant-Id`, `__tenant`, correlation IDs). `SetIsOriginAllowedToAllowWildcardSubdomains` honors the `*.MyProjectName.com` style in `App:CorsOrigins`.
+
+## The middleware pipeline
+
+```csharp OnApplicationInitialization
+public override void OnApplicationInitialization(ApplicationInitializationContext context)
+{
+    var app = context.GetApplicationBuilder();
+    var env = context.GetEnvironment();
+
+    if (env.IsDevelopment()) app.UseDeveloperExceptionPage();
+
+    app.UseAbpRequestLocalization();
+    app.UseCorrelationId();
+    app.MapAbpStaticAssets();
+    app.UseRouting();
+    app.UseCors();
+    app.UseAuthentication();
+
+    if (MultiTenancyConsts.IsEnabled) app.UseMultiTenancy();
+
+    app.UseUnitOfWork();
+    app.UseDynamicClaims();
+    app.UseAuthorization();
+
+    app.UseSwagger();
+    app.UseAbpSwaggerUI(options =>
+    {
+        options.SwaggerEndpoint("/swagger/v1/swagger.json", "MyProjectName API");
+        var configuration = context.GetConfiguration();
+        options.OAuthClientId(configuration["AuthServer:SwaggerClientId"]);
+        options.OAuthScopes("MyProjectName");
+    });
+
+    app.UseAuditing();
+    app.UseAbpSerilogEnrichers();
+    app.UseConfiguredEndpoints();
+}
+```
+
+Order matters: `UseAuthentication` → `UseMultiTenancy` (resolves tenant from claims/headers) → `UseUnitOfWork` (the UoW must wrap the controller body) → `UseDynamicClaims` → `UseAuthorization`. `UseConfiguredEndpoints` maps both the conventional controllers and the OpenAPI route.
+
+## `HomeController`
+
+```csharp Controllers/HomeController.cs
+public class HomeController : AbpController
+{
+    public ActionResult Index() => Redirect("~/swagger");
+}
+```
+
+Visiting `/` redirects to `/swagger` — a small DX touch so the API host is "self‑documenting" out of the box.
+
+## `appsettings.json`
+
+```json
+{
+  "App": {
+    "CorsOrigins": "https://*.MyProjectName.com,http://localhost:4200,https://localhost:44307,https://localhost:44309"
+  },
+  "ConnectionStrings": {
+    "Default": "Server=(LocalDb)\\MSSQLLocalDB;Database=MyProjectName;Trusted_Connection=True;TrustServerCertificate=True"
+  },
+  "Redis": {
+    "Configuration": "127.0.0.1"
+  },
+  "AuthServer": {
+    "Authority": "https://localhost:44301",
+    "RequireHttpsMetadata": true,
+    "SwaggerClientId": "MyProjectName_Swagger"
+  },
+  "StringEncryption": {
+    "DefaultPassPhrase": "gsKnGZ041HLL4IM8"
+  }
+}
+```
+
+| Key                          | Purpose                                                          |
+| ---------------------------- | ---------------------------------------------------------------- |
+| `App:CorsOrigins`            | Allowed origins (comma‑separated, wildcards via subdomain).      |
+| `ConnectionStrings:Default`  | DBMS connection (SQL Server LocalDb by default).                 |
+| `Redis:Configuration`        | Redis endpoint for cache, data protection, distributed locking.  |
+| `AuthServer:Authority`       | OpenIddict AuthServer base URL.                                  |
+| `AuthServer:SwaggerClientId` | OpenIddict client used by Swagger UI to obtain tokens.           |
+| `StringEncryption:DefaultPassPhrase` | Symmetric key for the string‑encryption service. **Rotate per environment.** |
+
+<Warning>
+The shipped `DefaultPassPhrase` is a placeholder. Replace it in every environment before going to production — leaving it as‑is means anyone who reads the source can decrypt your encrypted settings.
+</Warning>
+
+## Conventions
+
+<CardGroup cols={2}>
+  <Card title="One process, many modules" icon="box">
+    The host is a thin shell; configuration code lives in `MyProjectNameHttpApiHostModule`, not `Program.cs`.
+  </Card>
+  <Card title="Authenticate against the AuthServer" icon="key">
+    JWT validation only — issuance happens in the AuthServer project.
+  </Card>
+  <Card title="Redis for stateful infra" icon="server">
+    Cache, data‑protection keys, distributed locks — one Redis to bind them.
+  </Card>
+  <Card title="Swagger as the API browser" icon="book-open">
+    `/` redirects to `/swagger`; consumers can explore and try endpoints with real OAuth tokens.
+  </Card>
+</CardGroup>

@@ -1,0 +1,376 @@
+---
+title: "Volo.Abp.Features — Tenant & Edition Feature Toggles"
+sidebarTitle: "Features"
+description: "Per-tenant feature definitions resolved through a layered provider chain (default → tenant → edition → configuration) with declarative gates via [RequiresFeature]."
+---
+
+## Purpose
+
+`Volo.Abp.Features` is the framework's **per-tenant capability switch** module. While `IPermissionChecker`
+answers "is this user allowed?", `IFeatureChecker` answers "is this tenant / edition allowed to use
+this capability at all?". A feature is a string-typed boolean (or any other [IStringValueType](../validation/validation.mdx))
+keyed by name and grouped under feature groups for UI rendering.
+
+The pipeline mirrors `Volo.Abp.Settings`:
+
+- A **typed definition catalogue** built from `FeatureDefinitionProvider` implementations
+  (static) and from any `IDynamicFeatureDefinitionStore` plug-in (e.g. database).
+- A **layered value provider chain** — *DefaultValue → Edition → Tenant → Configuration* (last
+  registered wins because the checker reverses the list).
+- An optional **interception layer** that enforces `[RequiresFeature]` automatically on every
+  registered service method, switchable via `[DisableFeatureCheck]`.
+
+<Info>
+The module ships in the `Volo.Abp.Features` NuGet package. The dynamic store + UI live in the
+*Feature Management* application module (separate). Use this module if you only need the runtime
+checker.
+</Info>
+
+## Module Registration
+
+`AbpFeaturesModule` is the entry point. It depends on the localization, virtual file system and
+authorization abstractions modules, and pre-registers the built-in value providers in priority
+order via `OnRegistered(FeatureInterceptorRegistrar.RegisterIfNeeded)`.
+
+```csharp
+[DependsOn(typeof(AbpLocalizationModule),
+           typeof(AbpVirtualFileSystemModule),
+           typeof(AbpAuthorizationAbstractionsModule))]
+public class AbpFeaturesModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.OnRegistered(FeatureInterceptorRegistrar.RegisterIfNeeded);
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpFeatureOptions>(options =>
+        {
+            options.ValueProviders.Add<DefaultValueFeatureValueProvider>();
+            options.ValueProviders.Add<ConfigurationFeatureValueProvider>();
+            options.ValueProviders.Add<EditionFeatureValueProvider>();
+            options.ValueProviders.Add<TenantFeatureValueProvider>();
+        });
+    }
+}
+```
+
+## Defining Features
+
+### `FeatureDefinition`
+
+Every feature is described once by a `FeatureDefinition`. Properties (from
+`Volo/Abp/Features/FeatureDefinition.cs`):
+
+| Property            | Type                          | Notes                                                                                  |
+| ------------------- | ----------------------------- | -------------------------------------------------------------------------------------- |
+| `Name`              | `string`                      | Unique key. Used as the dictionary key for storage and as the `RequiresFeatureAttribute` argument. |
+| `DisplayName`       | `ILocalizableString`          | Required, used in management UIs.                                                      |
+| `Description`       | `ILocalizableString?`         | Optional long description.                                                             |
+| `Parent`            | `FeatureDefinition?`          | Set via `CreateChild`. Child cannot be enabled when parent is disabled.                |
+| `Children`          | `IReadOnlyList<FeatureDefinition>` | Materialised tree.                                                                |
+| `DefaultValue`      | `string?`                     | Used by `DefaultValueFeatureValueProvider`.                                            |
+| `IsVisibleToClients`| `bool` (default `true`)       | Controls whether the value appears in `ApplicationConfigurationDto.Features`.          |
+| `IsAvailableToHost` | `bool` (default `true`)       | If `false`, host (`TenantId == null`) is not allowed to see the value.                 |
+| `AllowedProviders`  | `List<string>`                | Restrict resolution to a subset of value provider names. Empty list = all providers.   |
+| `ValueType`         | `IStringValueType`            | The strongly-typed validator (e.g. `ToggleStringValueType` for booleans).              |
+| `Properties`        | `Dictionary<string, object?>` | Arbitrary metadata.                                                                    |
+
+### `FeatureGroupDefinition`
+
+Groups exist purely for UI grouping. Each group exposes `Features`, an indexer over a
+`Properties` dictionary, and an `AddFeature(...)` builder. Groups are unique by `Name`.
+
+### `FeatureDefinitionProvider`
+
+```csharp
+public abstract class FeatureDefinitionProvider : IFeatureDefinitionProvider, ITransientDependency
+{
+    public abstract void Define(IFeatureDefinitionContext context);
+}
+```
+
+Inherit it and call `context.AddGroup(...).AddFeature(...)`:
+
+```csharp
+public class MyFeatureDefinitionProvider : FeatureDefinitionProvider
+{
+    public override void Define(IFeatureDefinitionContext context)
+    {
+        var grp = context.AddGroup("MyApp", L("Features:MyApp"));
+
+        grp.AddFeature(
+            name: "MyApp.Reporting",
+            defaultValue: "false",
+            displayName: L("Features:Reporting"),
+            description: L("Features:Reporting:Desc"),
+            valueType: new ToggleStringValueType());
+    }
+
+    private static ILocalizableString L(string n) => LocalizableString.Create<MyResource>(n);
+}
+```
+
+Providers are discovered by ABP via the `AbpFeatureOptions.DefinitionProviders` `ITypeList`.
+
+### `FeatureDefinitionManager`
+
+Acts as the merged read model:
+
+```csharp
+public class FeatureDefinitionManager : IFeatureDefinitionManager, ISingletonDependency
+{
+    public virtual async Task<FeatureDefinition?> GetOrNullAsync(string name)
+        => await StaticStore.GetOrNullAsync(name)
+        ?? await DynamicStore.GetOrNullAsync(name);
+
+    public virtual async Task<IReadOnlyList<FeatureDefinition>> GetAllAsync()
+    {
+        var staticFeatures = await StaticStore.GetFeaturesAsync();
+        var staticFeatureNames = staticFeatures.Select(p => p.Name).ToImmutableHashSet();
+        var dynamicFeatures = await DynamicStore.GetFeaturesAsync();
+        return staticFeatures
+            .Concat(dynamicFeatures.Where(d => !staticFeatureNames.Contains(d.Name)))
+            .ToImmutableList();
+    }
+}
+```
+
+Static definitions always win over dynamic duplicates.
+
+#### Static vs Dynamic stores
+
+| Interface                          | Default implementation                 | Source                                                            |
+| ---------------------------------- | -------------------------------------- | ----------------------------------------------------------------- |
+| `IStaticFeatureDefinitionStore`    | `StaticFeatureDefinitionStore`         | Materialises every registered `FeatureDefinitionProvider` once.   |
+| `IDynamicFeatureDefinitionStore`   | `NullDynamicFeatureDefinitionStore`    | Replaced by *Feature Management* module to read from the database. |
+
+`StaticFeatureDefinitionChangedEvent` is published over the local event bus whenever a provider
+is re-evaluated so caches can be invalidated.
+
+## Checking Feature Values
+
+### `IFeatureChecker`
+
+```csharp
+public interface IFeatureChecker
+{
+    Task<string?> GetOrNullAsync([NotNull] string name);
+    Task<bool> IsEnabledAsync(string name);
+}
+```
+
+### `FeatureCheckerBase`
+
+The base parses the resolved string into a boolean and raises a helpful exception when the value
+is not parseable:
+
+```csharp
+public virtual async Task<bool> IsEnabledAsync(string name)
+{
+    var value = await GetOrNullAsync(name);
+    if (value.IsNullOrEmpty()) return false;
+    try { return bool.Parse(value!); }
+    catch (Exception ex)
+    {
+        throw new AbpException(
+            $"The value '{value}' for the feature '{name}' should be a boolean, but was not!", ex);
+    }
+}
+```
+
+### `FeatureChecker` (the registered implementation)
+
+```csharp
+public override async Task<string?> GetOrNullAsync(string name)
+{
+    var featureDefinition = await FeatureDefinitionManager.GetOrNullAsync(name);
+    if (featureDefinition == null) return null;
+
+    var providers = FeatureValueProviderManager.ValueProviders.Reverse();
+    if (featureDefinition.AllowedProviders.Any())
+        providers = providers.Where(p => featureDefinition.AllowedProviders.Contains(p.Name));
+
+    return await GetOrNullValueFromProvidersAsync(providers, featureDefinition);
+}
+```
+
+The `Reverse()` is intentional — providers are registered low → high priority and the checker
+walks them high → low until a non-null is returned.
+
+### Extension helpers
+
+`FeatureCheckerExtensions` adds the synchronous-friendly overloads:
+
+- `RequireEnabledAsync(name)` — throws `AbpAuthorizationException` when disabled.
+- `IsEnabledAsync(this IFeatureChecker, params string[] names)` — *all-of* / *any-of* combinations.
+
+`FeatureSimpleStateCheckerExtensions` integrates with `Volo.Abp.SimpleStateChecking` so that
+permission/setting state checkers can transparently demand a feature.
+
+## Value Providers
+
+`IFeatureValueProvider` defines a contract over a name and a `GetOrNullAsync(FeatureDefinition)`
+method. The base class `FeatureValueProvider` injects the shared `IFeatureStore` and exposes
+`Name` as an abstract one-letter discriminator used as the storage key prefix.
+
+| Provider                            | `Name` | Source of value                                                                                        |
+| ----------------------------------- | ------ | ------------------------------------------------------------------------------------------------------ |
+| `DefaultValueFeatureValueProvider`  | `D`    | `FeatureDefinition.DefaultValue`. Always last-resort.                                                   |
+| `ConfigurationFeatureValueProvider` | `C`    | `IConfiguration["Features:<name>"]` — handy for environment overrides in `appsettings.json`.           |
+| `EditionFeatureValueProvider`       | `E`    | `IFeatureStore.GetOrNullAsync(featureName, "E", editionId)` — edition resolved from the current claim or `ITenantStore`. |
+| `TenantFeatureValueProvider`        | `T`    | `IFeatureStore.GetOrNullAsync(featureName, "T", tenantId)`.                                            |
+
+```csharp
+public class TenantFeatureValueProvider : FeatureValueProvider
+{
+    public const string ProviderName = "T";
+    public override string Name => ProviderName;
+    protected ICurrentTenant CurrentTenant { get; }
+
+    public override async Task<string?> GetOrNullAsync(FeatureDefinition feature)
+        => await FeatureStore.GetOrNullAsync(feature.Name, Name, CurrentTenant.Id?.ToString());
+}
+```
+
+`IFeatureStore` is the storage abstraction. The default implementation is `NullFeatureStore` —
+the *Feature Management* module replaces it with one that reads from the database.
+
+### `FeatureValueProviderManager`
+
+Materialises and caches the provider list at first use, throwing on duplicate names:
+
+```csharp
+var multipleProviders = providers.GroupBy(p => p.Name).FirstOrDefault(x => x.Count() > 1);
+if (multipleProviders != null)
+{
+    throw new AbpException($"Duplicate feature value provider name detected: {multipleProviders.Key}...");
+}
+```
+
+## Declarative Enforcement
+
+### `RequiresFeatureAttribute`
+
+```csharp
+[AttributeUsage(AttributeTargets.Class | AttributeTargets.Method)]
+public class RequiresFeatureAttribute : Attribute
+{
+    public string[] Features { get; }
+    public bool RequiresAll { get; set; } // false = at least one
+    public RequiresFeatureAttribute(params string[] features) => Features = features ?? Array.Empty<string>();
+}
+```
+
+Apply it to a class or method:
+
+```csharp
+[RequiresFeature("MyApp.Reporting")]
+public class ReportingAppService : IApplicationService
+{
+    [RequiresFeature("MyApp.Reporting", "MyApp.AdvancedReporting", RequiresAll = true)]
+    public Task<ReportDto> GetAdvancedAsync(...) { ... }
+}
+```
+
+### `DisableFeatureCheckAttribute`
+
+Method-level opt-out for a single action even though the controller/service is annotated:
+
+```csharp
+[AttributeUsage(AttributeTargets.Method)]
+public class DisableFeatureCheckAttribute : Attribute { }
+```
+
+### `FeatureInterceptor`
+
+The DDD interceptor pipeline registers `FeatureInterceptor` for every conventionally-registered
+service. It cooperates with `AbpCrossCuttingConcerns.FeatureChecking` so that an outer
+interceptor (e.g. the MVC `AbpFeatureActionFilter`) can mark a call as "already checked":
+
+```csharp
+public override async Task InterceptAsync(IAbpMethodInvocation invocation)
+{
+    if (AbpCrossCuttingConcerns.IsApplied(invocation.TargetObject, AbpCrossCuttingConcerns.FeatureChecking))
+    {
+        await invocation.ProceedAsync();
+        return;
+    }
+
+    await CheckFeaturesAsync(invocation);
+    await invocation.ProceedAsync();
+}
+```
+
+The actual check is delegated to `IMethodInvocationFeatureCheckerService`, which inspects both
+the declaring type and the method for `[RequiresFeature]` / `[DisableFeatureCheck]`.
+
+`FeatureInterceptorRegistrar.RegisterIfNeeded` only attaches the interceptor when the type
+actually has a feature attribute somewhere in its hierarchy — so untouched services pay no
+runtime cost.
+
+## Options — `AbpFeatureOptions`
+
+```csharp
+public class AbpFeatureOptions
+{
+    public ITypeList<IFeatureDefinitionProvider> DefinitionProviders { get; }
+    public ITypeList<IFeatureValueProvider>      ValueProviders { get; }
+    public HashSet<string> DeletedFeatures { get; }
+    public HashSet<string> DeletedFeatureGroups { get; }
+}
+```
+
+| Property               | Use                                                                                                                            |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `DefinitionProviders`  | Add custom providers (or remove built-ins). Static feature catalogue is rebuilt from this list at startup.                      |
+| `ValueProviders`       | Replace/extend the provider chain. Order is significant — last registered is highest priority.                                  |
+| `DeletedFeatures`      | Names of features to *erase* from the merged catalogue at runtime. Useful for module overrides.                                |
+| `DeletedFeatureGroups` | Same, for entire groups.                                                                                                       |
+
+Typical extension:
+
+```csharp
+Configure<AbpFeatureOptions>(options =>
+{
+    options.DefinitionProviders.Add<MyFeatureDefinitionProvider>();
+    options.ValueProviders.Add<MyDepartmentFeatureValueProvider>();   // placed after Tenant => higher priority
+    options.DeletedFeatures.Add("UnusedThirdPartyFeature");
+});
+```
+
+## Cross-cutting Hooks
+
+### Simple state checker
+
+`RequireFeaturesSimpleStateChecker<TState>` lets any object that participates in the
+`ISimpleStateCheckable` system require one or more features:
+
+```csharp
+mySetting.RequireFeature("MyApp.Reporting");
+```
+
+Internally it stacks onto `ISimpleStateCheckerManager` and is serialised across the wire via
+`FeaturesSimpleStateCheckerSerializerContributor` so that JavaScript / Angular clients receive
+the same gates.
+
+### Application Configuration
+
+When the MVC client requests `/api/abp/application-configuration`, the
+`AbpApplicationConfigurationAppService` calls `IFeatureDefinitionManager.GetAllAsync()` and
+`IFeatureChecker.GetOrNullAsync` for every feature where `IsVisibleToClients = true`, returning
+the values inside `ApplicationConfigurationDto.Features.Values`.
+
+## Error Codes
+
+`AbpFeatureErrorCodes` lists the codes thrown by the module. They are mapped to localized
+messages through `AbpExceptionLocalizationOptions` under the `Volo.Abp.Features` namespace, so
+front-ends get translated user-facing strings automatically.
+
+## Related
+
+- [Settings](settings-module.mdx) — same architecture for user/global key-value config.
+- [Global Features](global-features.mdx) — process-wide on/off switches (decided at startup).
+- [Application Configuration DTO](../../aspnetcore/core/aspnetcore-mvc-contracts.mdx) — how
+  feature values are shipped to JS / Angular clients.

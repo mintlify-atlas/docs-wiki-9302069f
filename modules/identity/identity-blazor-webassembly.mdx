@@ -1,0 +1,343 @@
+---
+title: "Identity Blazor WebAssembly — Client-Side Module Wiring"
+sidebarTitle: "Identity.Blazor.WebAssembly"
+description: "Reference for Volo.Abp.Identity.Blazor.WebAssembly — the thin shim that composes the shared Blazor UI, HTTP-API client proxies, and PermissionManagement WebAssembly module for browser-hosted identity management."
+---
+
+## Purpose
+
+`Volo.Abp.Identity.Blazor.WebAssembly` is the **WebAssembly composition layer** for the
+Identity module's Blazor UI. It is intentionally one of the smallest modules in the ABP
+solution: its entire job is to pull together three independent pieces — the shared
+`Volo.Abp.Identity.Blazor` UI assembly (razor pages, view models, menu contributor, object
+mapping), the WebAssembly variant of `Volo.Abp.PermissionManagement.Blazor`, and the
+`Volo.Abp.Identity.HttpApi.Client` static client proxies — so that the User and Role
+management screens work end-to-end when hosted in a `Microsoft.AspNetCore.Components.WebAssembly`
+application.
+
+There are no controllers, repositories, or razor components in this project. Everything
+the user sees on the page comes from `Volo.Abp.Identity.Blazor`; everything they save to
+the server goes through HTTP via the client proxies pulled in by `AbpIdentityHttpApiClientModule`.
+The WebAssembly module is the **glue**.
+
+Source: [`modules/identity/src/Volo.Abp.Identity.Blazor.WebAssembly/`](https://github.com/abpframework/abp/tree/dev/modules/identity/src/Volo.Abp.Identity.Blazor.WebAssembly).
+
+## Package shape
+
+<Card title="One module, three references" icon="cube">
+The csproj declares exactly three project references and a single C# file
+(`AbpIdentityBlazorWebAssemblyModule`). Everything else is inherited from the referenced
+projects through the `[DependsOn(...)]` graph.
+</Card>
+
+```xml modules/identity/src/Volo.Abp.Identity.Blazor.WebAssembly/Volo.Abp.Identity.Blazor.WebAssembly.csproj
+<Project Sdk="Microsoft.NET.Sdk.Razor">
+
+    <Import Project="..\..\..\..\configureawait.props" />
+    <Import Project="..\..\..\..\common.props" />
+
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\Volo.Abp.Identity.HttpApi.Client\Volo.Abp.Identity.HttpApi.Client.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\Volo.Abp.Identity.Blazor\Volo.Abp.Identity.Blazor.csproj" />
+        <ProjectReference Include="..\..\..\..\permission-management\src\Volo.Abp.PermissionManagement.Blazor.WebAssembly\Volo.Abp.PermissionManagement.Blazor.WebAssembly.csproj" />
+    </ItemGroup>
+
+</Project>
+```
+
+The SDK is `Microsoft.NET.Sdk.Razor` — even though the project ships no `.razor` files
+itself, the Razor SDK is required so that the embedded files from the referenced
+`Volo.Abp.Identity.Blazor` package are surfaced into the consuming WebAssembly host with
+the correct static web asset semantics.
+
+## Public surface
+
+| Type | File | Role |
+| --- | --- | --- |
+| `AbpIdentityBlazorWebAssemblyModule` | `AbpIdentityBlazorWebAssemblyModule.cs` | The only public type. Depends on `AbpIdentityBlazorModule`, `AbpPermissionManagementBlazorWebAssemblyModule`, and `AbpIdentityHttpApiClientModule`. Contains no `ConfigureServices` body. |
+
+That is the entire public API. Every behaviour described below comes from one of the three
+modules brought in via `[DependsOn]`.
+
+## The module
+
+```csharp modules/identity/src/Volo.Abp.Identity.Blazor.WebAssembly/AbpIdentityBlazorWebAssemblyModule.cs
+using Volo.Abp.AspNetCore.Components.WebAssembly.Theming;
+using Volo.Abp.Modularity;
+using Volo.Abp.PermissionManagement.Blazor.WebAssembly;
+
+namespace Volo.Abp.Identity.Blazor.WebAssembly;
+
+[DependsOn(
+    typeof(AbpIdentityBlazorModule),
+    typeof(AbpPermissionManagementBlazorWebAssemblyModule),
+    typeof(AbpIdentityHttpApiClientModule)
+)]
+public class AbpIdentityBlazorWebAssemblyModule : AbpModule
+{
+}
+```
+
+Three observations:
+
+1. **No body, no overrides.** The module deliberately overrides nothing. That means
+   it does not contribute to `AbpRouterOptions`, `AbpNavigationOptions`, or
+   `AbpLocalizationOptions` directly — every contribution comes from
+   `AbpIdentityBlazorModule` which it depends on.
+2. **The dependency on `AbpIdentityHttpApiClientModule`** is what wires up the static
+   client proxies for `IIdentityUserAppService`, `IIdentityRoleAppService`, and friends.
+   In a typical Blazor.Server host the proxies are direct in-proc calls; here, every
+   `await UserAppService.GetListAsync(...)` becomes an HTTP call.
+3. **The `using` for `Volo.Abp.AspNetCore.Components.WebAssembly.Theming`** is a holdover
+   from the project's history and does not declare a `[DependsOn]` on it (that comes
+   transitively through the application's startup module, typically a Blazor host theme
+   module).
+
+## What you actually get
+
+Once your Blazor WebAssembly host declares `[DependsOn(typeof(AbpIdentityBlazorWebAssemblyModule))]`,
+you transitively inherit everything from `AbpIdentityBlazorModule`. The shared Blazor
+module configures the following in its own `ConfigureServices`:
+
+```csharp modules/identity/src/Volo.Abp.Identity.Blazor/AbpIdentityBlazorModule.cs
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    context.Services.AddMapperlyObjectMapper<AbpIdentityBlazorModule>();
+
+    Configure<AbpNavigationOptions>(options =>
+    {
+        options.MenuContributors.Add(new AbpIdentityWebMainMenuContributor());
+    });
+
+    Configure<AbpRouterOptions>(options =>
+    {
+        options.AdditionalAssemblies.Add(typeof(AbpIdentityBlazorModule).Assembly);
+    });
+
+    Configure<AbpLocalizationOptions>(options =>
+    {
+        options.Resources
+            .Get<IdentityResource>()
+            .AddBaseTypes(
+                typeof(AbpUiResource)
+            );
+    });
+}
+```
+
+Key effects in a WebAssembly host:
+
+- **Router discovery.** `AbpRouterOptions.AdditionalAssemblies.Add(...)` tells the
+  ABP-themed `Router` component to scan `Volo.Abp.Identity.Blazor.dll` for `@page`
+  directives. Without that, your `/identity/users` and `/identity/roles` routes would
+  return *Sorry, there's nothing at this address*.
+- **Main menu wiring.** `AbpIdentityWebMainMenuContributor` adds the *Administration ➜
+  Identity Management* group with two items keyed by `IdentityMenuNames.Users` and
+  `IdentityMenuNames.Roles`.
+- **Object mapping.** `AddMapperlyObjectMapper<AbpIdentityBlazorModule>()` registers the
+  Mapperly-generated mappers between `IdentityUserDto`/`IdentityRoleDto` and the local
+  edit-form view models used by `UserManagement.razor` and `RoleManagement.razor`.
+
+## Menu names
+
+Use these constants when you need to remove, reorder, or hide a node:
+
+```csharp modules/identity/src/Volo.Abp.Identity.Blazor/IdentityMenuNames.cs
+namespace Volo.Abp.Identity.Blazor;
+
+public class IdentityMenuNames
+{
+    public const string GroupName = "AbpIdentity";
+
+    public const string Roles = GroupName + ".Roles";
+    public const string Users = GroupName + ".Users";
+}
+```
+
+```csharp
+public class HideUsersMenuContributor : IMenuContributor
+{
+    public Task ConfigureMenuAsync(MenuConfigurationContext context)
+    {
+        if (context.Menu.Name == StandardMenus.Main)
+        {
+            context.Menu.GetAdministration()
+                .GetMenuItemOrNull(IdentityMenuNames.GroupName)
+                ?.RemoveMenuItem(IdentityMenuNames.Users);
+        }
+        return Task.CompletedTask;
+    }
+}
+```
+
+## Razor pages inherited from `Volo.Abp.Identity.Blazor`
+
+| Route | Razor file | Code-behind | Authorization |
+| --- | --- | --- | --- |
+| `/identity/users` | `Pages/Identity/UserManagement.razor` | `UserManagement.razor.cs` | `IdentityPermissions.Users.Default` |
+| `/identity/roles` | `Pages/Identity/RoleManagement.razor` | `RoleManagement.razor.cs` | `IdentityPermissions.Roles.Default` |
+
+A small reusable component, `RoleNameComponent`, renders the bold/colored role pill used in
+the User edit form and the Role grid:
+
+| Component | File |
+| --- | --- |
+| `RoleNameComponent` | `Pages/Identity/RoleNameComponent.razor` |
+
+All three components inherit from `AbpCrudPageBase<...>` so the standard
+*search ➜ paginate ➜ open dialog ➜ submit ➜ refresh* flow is reused without any extra code
+in this WebAssembly module.
+
+## Lifecycle inside a Blazor WebAssembly host
+
+<Steps>
+  <Step title="App.razor declares the host module">
+    Your Blazor WebAssembly `Program.cs` calls `builder.AddApplicationAsync<MyBlazorAppModule>()`
+    and your `MyBlazorAppModule` adds `[DependsOn(typeof(AbpIdentityBlazorWebAssemblyModule))]`.
+  </Step>
+  <Step title="Module loader walks DependsOn">
+    `ModuleLoader` discovers `AbpIdentityBlazorModule`,
+    `AbpPermissionManagementBlazorWebAssemblyModule`, and `AbpIdentityHttpApiClientModule`
+    and resolves their transitive dependencies (theming, BlazoriseUI, HTTP client, etc.).
+  </Step>
+  <Step title="ConfigureServices runs in topological order">
+    `AbpIdentityHttpApiClientModule` registers the static client proxies, then
+    `AbpIdentityBlazorModule` registers the Mapperly mapper, the router options, the
+    navigation menu contributor, and the localization base type.
+  </Step>
+  <Step title="PostConfigureServices applies UI extensions">
+    `AbpIdentityBlazorModule.PostConfigureServices` calls
+    `ModuleExtensionConfigurationHelper.ApplyEntityConfigurationToUi` for both the `User`
+    and `Role` entities, passing the create/update form DTOs that drive
+    `<ExtensiblePropertyForm>`.
+  </Step>
+  <Step title="Routing kicks in">
+    The themed `Router` discovers `UserManagement` and `RoleManagement` from the
+    additional assembly and renders them under `/identity/users` and `/identity/roles`.
+  </Step>
+</Steps>
+
+## Extensible properties on the WebAssembly UI
+
+The shared Blazor module also wires extra-properties so any custom field you add via
+`ObjectExtensionManager` to `IdentityRoleCreateDto` / `IdentityRoleUpdateDto` /
+`IdentityUserCreateDto` / `IdentityUserUpdateDto` is automatically rendered in the
+WebAssembly modal forms:
+
+```csharp modules/identity/src/Volo.Abp.Identity.Blazor/AbpIdentityBlazorModule.cs
+public override void PostConfigureServices(ServiceConfigurationContext context)
+{
+    OneTimeRunner.Run(() =>
+    {
+        ModuleExtensionConfigurationHelper
+            .ApplyEntityConfigurationToUi(
+                IdentityModuleExtensionConsts.ModuleName,
+                IdentityModuleExtensionConsts.EntityNames.Role,
+                createFormTypes: new[] { typeof(IdentityRoleCreateDto) },
+                editFormTypes: new[] { typeof(IdentityRoleUpdateDto) }
+            );
+
+        ModuleExtensionConfigurationHelper
+            .ApplyEntityConfigurationToUi(
+                IdentityModuleExtensionConsts.ModuleName,
+                IdentityModuleExtensionConsts.EntityNames.User,
+                createFormTypes: new[] { typeof(IdentityUserCreateDto) },
+                editFormTypes: new[] { typeof(IdentityUserUpdateDto) }
+            );
+    });
+}
+```
+
+Because the WebAssembly module just re-exports this configuration, any
+`ObjectExtensionManager.Instance.Modules().ConfigureIdentity(...)` call you make in your
+shared `*.Domain.Shared` project applies equally to the WebAssembly UI, the Blazor Server
+UI, and the MVC UI.
+
+## Permission management integration
+
+The `AbpPermissionManagementBlazorWebAssemblyModule` dependency brings in:
+
+- Static client proxies for `IPermissionAppService`.
+- The `<PermissionManagementModal>` razor component used by *Permissions* buttons in the
+  user and role grids.
+- HTTP-based providers for `IPermissionStore` so client-side checks (`AuthorizeView`)
+  resolve against the server's permission API instead of trying to read from an
+  in-process store.
+
+## HTTP client proxies
+
+`AbpIdentityHttpApiClientModule` registers the static proxies for:
+
+- `IIdentityUserAppService` → `POST /api/identity/users`, `GET /api/identity/users`, …
+- `IIdentityRoleAppService` → `POST /api/identity/roles`, …
+- `IIdentityClaimTypeAppService`, `IOrganizationUnitAppService`, and others.
+
+The WebAssembly UI never sees a database — it always speaks HTTP to your API host.
+
+## Multi-host topology
+
+<AccordionGroup>
+  <Accordion title="Standalone WebAssembly + separate API host">
+    Your WebAssembly project depends on
+    `AbpIdentityBlazorWebAssemblyModule`; your API host depends on
+    `AbpIdentityHttpApiModule` + `AbpIdentityEntityFrameworkCoreModule`. The client proxies
+    call `IdentityRemoteServiceConsts.RemoteServiceName` which you configure in
+    `appsettings.json → RemoteServices`.
+  </Accordion>
+  <Accordion title="Blazor Server host (sibling project)">
+    For server-side hosting you would depend on `AbpIdentityBlazorServerModule` instead.
+    Both modules share `AbpIdentityBlazorModule`, so all razor pages, menu contributions,
+    and DTO extensions are identical — only the transport layer differs.
+  </Accordion>
+  <Accordion title="MAUI Blazor hybrid">
+    A MAUI Blazor hybrid client depends on the same
+    `AbpIdentityBlazorWebAssemblyModule` (because it also fetches data over HTTP), or on a
+    MAUI-flavoured shim that follows the same composition rules.
+  </Accordion>
+</AccordionGroup>
+
+## Localization
+
+Because the dependency chain pulls in `AbpIdentityBlazorModule`, the `IdentityResource`
+localization resource is registered and inherits from `AbpUiResource` (for shared UI
+strings like *Save*, *Cancel*, *Are you sure?*). The WebAssembly host loads JSON
+localization files from the embedded virtual file system on startup.
+
+## Customizing the WebAssembly UI
+
+Three common extension hooks:
+
+1. **Replace a razor component.** Define your own component, then call
+   `context.Services.Replace(ServiceDescriptor.Transient<UserManagement, MyUserManagement>())`
+   in your host module — or use the static `IComponentReplacer` helper from
+   `Volo.Abp.AspNetCore.Components.Web.Theming`.
+2. **Add menu items.** Implement `IMenuContributor` and register it via
+   `Configure<AbpNavigationOptions>(options => options.MenuContributors.Add(...))` in your
+   host module's `ConfigureServices`.
+3. **Add a column.** Use `ObjectExtensionManager.Instance.Modules().ConfigureIdentity(...)`
+   in your `*.Domain.Shared` project — the form mapping established in
+   `PostConfigureServices` ensures it surfaces in the WebAssembly grid and modal.
+
+## Related types & namespaces
+
+- `Volo.Abp.Identity.Blazor` — the shared UI (Blazorise-based pages and components).
+- `Volo.Abp.Identity.HttpApi.Client` — static client proxies for all Identity app services.
+- `Volo.Abp.PermissionManagement.Blazor.WebAssembly` — permission modal + client proxies.
+- `Volo.Abp.AspNetCore.Components.WebAssembly.Theming` — themed `Router` and layout.
+
+## Takeaways
+
+<Card title="A pure composition module" icon="puzzle-piece">
+`AbpIdentityBlazorWebAssemblyModule` adds **zero** new types beyond itself. It exists
+solely so a WebAssembly host can depend on a single module and get the full Identity UI
+backed by HTTP client proxies and permission management. Customisations belong upstream —
+in `Volo.Abp.Identity.Blazor` for UI changes or in your `Domain.Shared` project for entity
+extensions.
+</Card>

@@ -1,0 +1,515 @@
+---
+title: "Volo.Abp.TextTemplating — Renderers, Razor & Scriban"
+sidebarTitle: "Text Templating"
+description: "Pluggable template renderer pipeline with TemplateDefinition, content contributors, virtual-file readers, and Razor/Scriban engines."
+---
+
+## Purpose
+
+`Volo.Abp.TextTemplating` is the framework's text-template rendering pipeline. Modules use it
+for emails, SMS, push notifications, and any other place where a parametrised text body has to
+be produced from a stored definition, a culture, and a model. The architecture intentionally
+separates four concerns:
+
+1. **Definition** — `TemplateDefinition` describes a template (name, layout, localization
+   resource, render engine, default culture).
+2. **Content** — `ITemplateContentProvider` resolves the raw template body, walking a chain of
+   `ITemplateContentContributor`s (virtual files by default) for the requested culture and
+   falling back through base culture and default culture as needed.
+3. **Rendering** — `ITemplateRenderingEngine` (Razor or Scriban) parses the body and executes
+   it against the model and global context.
+4. **Orchestration** — `AbpTemplateRenderer` (the `ITemplateRenderer` implementation) is the
+   public entry point that ties the three together using `AbpTextTemplatingOptions`.
+
+There are four assemblies that ship the surface and the two reference engines:
+
+- `Volo.Abp.TextTemplating` — the meta module / convenience entry point.
+- `Volo.Abp.TextTemplating.Core` — the contract and orchestration types described below.
+- `Volo.Abp.TextTemplating.Razor` — the Razor engine backed by the ASP.NET Core compilation
+  stack.
+- `Volo.Abp.TextTemplating.Scriban` — the Scriban-based engine.
+
+## Options — `AbpTextTemplatingOptions`
+
+```csharp framework/src/Volo.Abp.TextTemplating.Core/Volo/Abp/TextTemplating/AbpTextTemplatingOptions.cs
+public class AbpTextTemplatingOptions
+{
+    public ITypeList<ITemplateDefinitionProvider> DefinitionProviders { get; }
+    public ITypeList<ITemplateContentContributor> ContentContributors { get; }
+    public IDictionary<string, Type> RenderingEngines { get; }
+
+    public string? DefaultRenderingEngine { get; set; }
+
+    public HashSet<string> DeletedTemplates { get; }
+    // ...
+}
+```
+
+| Member | Purpose |
+| --- | --- |
+| `DefinitionProviders` | The collection of `ITemplateDefinitionProvider` types that build the static catalogue. ABP auto-discovers every registered provider, so usually you just inherit from `TemplateDefinitionProvider`. |
+| `ContentContributors` | Ordered list of `ITemplateContentContributor`s used by `TemplateContentProvider`. The default Razor and Scriban modules add `VirtualFileTemplateContentContributor`. |
+| `RenderingEngines` | Name → engine type. `Razor` and `Scriban` are added by their respective modules. |
+| `DefaultRenderingEngine` | Name used when a `TemplateDefinition.RenderEngine` is unspecified. |
+| `DeletedTemplates` | Names to mask out of dynamic stores — used when a downstream module wants to suppress a base-module template. |
+
+## Defining templates
+
+`ITemplateDefinitionProvider` is the static-definition pattern. The framework picks up every
+type that implements it and calls `Define` (with `PreDefine` / `PostDefine` hooks) to populate
+the catalogue.
+
+```csharp framework/src/Volo.Abp.TextTemplating.Core/Volo/Abp/TextTemplating/ITemplateDefinitionProvider.cs
+public interface ITemplateDefinitionProvider
+{
+    void PreDefine(ITemplateDefinitionContext context);
+    void Define(ITemplateDefinitionContext context);
+    void PostDefine(ITemplateDefinitionContext context);
+}
+```
+
+```csharp framework/src/Volo.Abp.TextTemplating.Core/Volo/Abp/TextTemplating/TemplateDefinitionProvider.cs
+public abstract class TemplateDefinitionProvider : ITemplateDefinitionProvider, ITransientDependency
+{
+    public virtual void PreDefine(ITemplateDefinitionContext context) { }
+    public abstract void Define(ITemplateDefinitionContext context);
+    public virtual void PostDefine(ITemplateDefinitionContext context) { }
+}
+```
+
+A typical implementation:
+
+```csharp
+public class DemoTemplateDefinitionProvider : TemplateDefinitionProvider
+{
+    public override void Define(ITemplateDefinitionContext context)
+    {
+        context.Add(
+            new TemplateDefinition("WelcomeEmail", typeof(DemoResource))
+                .WithVirtualFilePath("/Templates/WelcomeEmail.tpl", isInlineLocalized: true)
+                .WithScribanEngine()
+        );
+    }
+}
+```
+
+`WithVirtualFilePath` / `WithScribanEngine` / `WithRazorEngine` are extension methods that
+write into `TemplateDefinition.Properties` and set `RenderEngine`. They make the engine
+selection explicit and discoverable.
+
+### `TemplateDefinition`
+
+```csharp framework/src/Volo.Abp.TextTemplating.Core/Volo/Abp/TextTemplating/TemplateDefinition.cs
+public class TemplateDefinition : IHasNameWithLocalizableDisplayName
+{
+    public const int MaxNameLength = 128;
+    [NotNull] public string Name { get; }
+    [NotNull] public ILocalizableString DisplayName { get; set; }
+    public bool IsLayout { get; }
+    public string? Layout { get; set; }
+    public string? LocalizationResourceName { get; set; }
+    public bool IsInlineLocalized { get; set; }
+    public string? DefaultCultureName { get; }
+    public string? RenderEngine { get; set; }
+    [NotNull] public Dictionary<string, object?> Properties { get; }
+    // ...
+}
+```
+
+| Property | Effect at runtime |
+| --- | --- |
+| `Name` | Unique key resolved by `ITemplateDefinitionManager.GetAsync(name)`. |
+| `IsLayout` / `Layout` | When `Layout` is set, the engine renders the body first, then renders the layout template with the body injected (`{{ content }}` in Scriban, `@Body` in Razor). |
+| `LocalizationResourceName` | Resource the engine should use when constructing the in-template localizer (`L["Key"]`). |
+| `IsInlineLocalized` | When `true`, `TemplateContentProvider` will look for a culture-agnostic body when culture-specific lookups miss; useful for templates that contain `{{ L "Hello" }}` calls. |
+| `DefaultCultureName` | Last-chance fallback culture for content resolution. |
+| `RenderEngine` | Engine name; if `null`, `AbpTextTemplatingOptions.DefaultRenderingEngine` is used. |
+| `Properties` | Free-form bag — virtual-file path, custom metadata, etc. |
+
+### `TemplateDefinitionContext` and the manager
+
+`TemplateDefinitionManager` follows the same static/dynamic store pattern as Settings and
+Features: a `IStaticTemplateDefinitionStore` driven by the definition providers and an
+optional `IDynamicTemplateDefinitionStore` for runtime registrations.
+
+```csharp framework/src/Volo.Abp.TextTemplating.Core/Volo/Abp/TextTemplating/TemplateDefinitionManager.cs
+public virtual async Task<TemplateDefinition?> GetOrNullAsync(string name)
+{
+    Check.NotNull(name, nameof(name));
+    return await StaticStore.GetOrNullAsync(name) ?? await DynamicStore.GetOrNullAsync(name);
+}
+
+public virtual async Task<IReadOnlyList<TemplateDefinition>> GetAllAsync()
+{
+    var staticTemplates = await StaticStore.GetAllAsync();
+    var staticTemplateNames = staticTemplates.Select(p => p.Name).ToImmutableHashSet();
+    var dynamicTemplates = await DynamicStore.GetAllAsync();
+    /* We prefer static Templates over dynamics */
+    return staticTemplates.Concat(
+        dynamicTemplates.Where(d => !staticTemplateNames.Contains(d.Name))
+    ).ToImmutableList();
+}
+```
+
+`ITemplateDefinitionContext` is the surface providers manipulate:
+
+```csharp framework/src/Volo.Abp.TextTemplating.Core/Volo/Abp/TextTemplating/ITemplateDefinitionContext.cs
+public interface ITemplateDefinitionContext
+{
+    IReadOnlyList<TemplateDefinition> GetAll();
+    TemplateDefinition? GetOrNull(string name);
+    void Add(params TemplateDefinition[] definitions);
+}
+```
+
+## Content pipeline
+
+`ITemplateContentProvider` is engine-agnostic. It resolves the *raw body* (Razor or Scriban
+source code) by culture, with explicit fallback rules.
+
+```csharp framework/src/Volo.Abp.TextTemplating.Core/Volo/Abp/TextTemplating/ITemplateContentProvider.cs
+public interface ITemplateContentProvider
+{
+    Task<string?> GetContentOrNullAsync(
+        [NotNull] string templateName,
+        string? cultureName = null,
+        bool tryDefaults = true,
+        bool useCurrentCultureIfCultureNameIsNull = true);
+
+    Task<string?> GetContentOrNullAsync(
+        [NotNull] TemplateDefinition templateDefinition,
+        string? cultureName = null,
+        bool tryDefaults = true,
+        bool useCurrentCultureIfCultureNameIsNull = true);
+}
+```
+
+The implementation in `TemplateContentProvider` walks the contributors in the *reverse* order
+of registration (so later modules win), and applies the following fallback strategy:
+
+```csharp framework/src/Volo.Abp.TextTemplating.Core/Volo/Abp/TextTemplating/TemplateContentProvider.cs
+//Try to get from the requested culture
+templateString = await GetContentOrNullAsync(contributors, new TemplateContentContributorContext(
+    templateDefinition, scope.ServiceProvider, cultureName));
+if (templateString != null) return templateString;
+
+if (!tryDefaults) return null;
+
+//Try to get from same culture without country code
+if (cultureName != null && cultureName.Contains("-")) //Example: "tr-TR"
+{
+    templateString = await GetContentOrNullAsync(contributors, new TemplateContentContributorContext(
+        templateDefinition, scope.ServiceProvider, CultureHelper.GetBaseCultureName(cultureName)));
+    if (templateString != null) return templateString;
+}
+
+if (templateDefinition.IsInlineLocalized)
+{
+    //Try to get culture independent content
+    templateString = await GetContentOrNullAsync(contributors, new TemplateContentContributorContext(
+        templateDefinition, scope.ServiceProvider, null));
+    if (templateString != null) return templateString;
+}
+else
+{
+    //Try to get from default culture
+    if (templateDefinition.DefaultCultureName != null)
+    {
+        templateString = await GetContentOrNullAsync(contributors, new TemplateContentContributorContext(
+            templateDefinition, scope.ServiceProvider, templateDefinition.DefaultCultureName));
+        if (templateString != null) return templateString;
+    }
+}
+```
+
+### Content resolution flow
+
+```mermaid
+flowchart TD
+  A[GetContentOrNullAsync template culture] --> B[Run contributors for culture]
+  B -- found --> Z[Return content]
+  B -- null --> C{tryDefaults}
+  C -- no --> Y[Return null]
+  C -- yes --> D{culture has hyphen}
+  D -- yes --> E[Run contributors for base culture]
+  E -- found --> Z
+  E -- null --> F{IsInlineLocalized}
+  D -- no --> F
+  F -- yes --> G[Run contributors with null culture]
+  G -- found --> Z
+  G -- null --> Y
+  F -- no --> H{DefaultCultureName set}
+  H -- yes --> I[Run contributors for default culture]
+  I -- found --> Z
+  I -- null --> Y
+  H -- no --> Y
+```
+
+### `ITemplateContentContributor`
+
+```csharp framework/src/Volo.Abp.TextTemplating.Core/Volo/Abp/TextTemplating/ITemplateContentContributor.cs
+public interface ITemplateContentContributor
+{
+    Task<string?> GetOrNullAsync(TemplateContentContributorContext context);
+}
+```
+
+```csharp framework/src/Volo.Abp.TextTemplating.Core/Volo/Abp/TextTemplating/TemplateContentContributorContext.cs
+public class TemplateContentContributorContext
+{
+    [NotNull] public TemplateDefinition TemplateDefinition { get; }
+    [NotNull] public IServiceProvider ServiceProvider { get; }
+    public string? Culture { get; }
+    // ...
+}
+```
+
+The default contributor is `VirtualFileTemplateContentContributor`, which looks up a
+`VirtualPath` property on the definition and reads the corresponding embedded file:
+
+```csharp framework/src/Volo.Abp.TextTemplating.Core/Volo/Abp/TextTemplating/VirtualFiles/VirtualFileTemplateContentContributor.cs
+public virtual async Task<string?> GetOrNullAsync(TemplateContentContributorContext context)
+{
+    var localizedReader = await _localizedTemplateContentReaderFactory
+        .CreateAsync(context.TemplateDefinition);
+
+    return localizedReader.GetContentOrNull(context.Culture);
+}
+```
+
+The reader factory builds an `ILocalizedTemplateContentReader` per definition once, then
+serves subsequent calls from a per-template cache.
+
+## Rendering engines
+
+### `ITemplateRenderingEngine`
+
+```csharp framework/src/Volo.Abp.TextTemplating.Core/Volo/Abp/TextTemplating/ITemplateRenderingEngine.cs
+public interface ITemplateRenderingEngine
+{
+    string Name { get; }
+
+    Task<string> RenderAsync(
+        [NotNull] string templateName,
+        object? model = null,
+        string? cultureName = null,
+        Dictionary<string, object>? globalContext = null);
+}
+```
+
+`TemplateRenderingEngineBase` factors out the shared dependencies and the localizer lookup:
+
+```csharp framework/src/Volo.Abp.TextTemplating.Core/Volo/Abp/TextTemplating/TemplateRenderingEngineBase.cs
+protected virtual IStringLocalizer? GetLocalizerOrNull(TemplateDefinition templateDefinition)
+{
+    if (templateDefinition.LocalizationResourceName != null)
+        return StringLocalizerFactory.CreateByResourceName(templateDefinition.LocalizationResourceName);
+
+    return StringLocalizerFactory.CreateDefaultOrNull();
+}
+```
+
+| Engine | Module | Strengths | Weaknesses |
+| --- | --- | --- | --- |
+| **Razor** (`RazorTemplateRenderingEngine`) | `Volo.Abp.TextTemplating.Razor` | Full C#, strong typing via `IRazorTemplatePage<TModel>`, DI inside the template, layouts. | Requires Razor compilation pipeline; heavier startup. |
+| **Scriban** (`ScribanTemplateRenderingEngine`) | `Volo.Abp.TextTemplating.Scriban` | Lightweight, safe, no compilation, ideal for tenant-supplied templates. | Limited expressiveness; no C# code. |
+
+### Razor
+
+```csharp framework/src/Volo.Abp.TextTemplating.Razor/Volo/Abp/TextTemplating/Razor/RazorTemplateRenderingEngine.cs
+public const string EngineName = "Razor";
+
+protected virtual async Task<string> RenderTemplateContentWithRazorAsync(
+    TemplateDefinition templateDefinition, string? body,
+    Dictionary<string, object> globalContext, object? model = null)
+{
+    using (var scope = ServiceScopeFactory.CreateScope())
+    {
+        var compiledViewProvider = scope.ServiceProvider.GetRequiredService<IAbpCompiledViewProvider>();
+        var assembly = await compiledViewProvider.GetAssemblyAsync(templateDefinition);
+        var templateType = assembly.GetType(AbpRazorTemplateConsts.TypeName)!;
+        var template = (IRazorTemplatePage)Activator.CreateInstance(templateType)!;
+
+        // ... set model via reflection on IRazorTemplatePage<TModel>
+        template.ServiceProvider = scope.ServiceProvider;
+        template.Localizer = GetLocalizerOrNull(templateDefinition);
+        template.HtmlEncoder = scope.ServiceProvider.GetService<HtmlEncoder>();
+        template.Body = body;
+        template.GlobalContext = globalContext;
+
+        await template.ExecuteAsync();
+        return await template.GetOutputAsync();
+    }
+}
+```
+
+Layouts are resolved by *re-entering* `RenderInternalAsync` with the layout name and the
+already-rendered body:
+
+```csharp
+if (templateDefinition.Layout != null)
+{
+    renderedContent = await RenderInternalAsync(
+        templateDefinition.Layout, renderedContent, globalContext);
+}
+```
+
+Tag a definition with `WithRazorEngine()`:
+
+```csharp framework/src/Volo.Abp.TextTemplating.Razor/Volo/Abp/TextTemplating/Razor/RazorTemplateDefinitionExtensions.cs
+public static TemplateDefinition WithRazorEngine([NotNull] this TemplateDefinition templateDefinition)
+{
+    return templateDefinition.WithRenderEngine(RazorTemplateRenderingEngine.EngineName);
+}
+```
+
+### Scriban
+
+```csharp framework/src/Volo.Abp.TextTemplating.Scriban/Volo/Abp/TextTemplating/Scriban/ScribanTemplateRenderingEngine.cs
+public const string EngineName = "Scriban";
+
+protected virtual TemplateContext CreateScribanTemplateContext(
+    TemplateDefinition templateDefinition,
+    Dictionary<string, object> globalContext, object? model = null)
+{
+    var context = new TemplateContext();
+    var scriptObject = new ScriptObject();
+    scriptObject.Import(globalContext);
+
+    if (model != null) scriptObject["model"] = model;
+
+    var localizer = GetLocalizerOrNull(templateDefinition);
+    if (localizer != null)
+        scriptObject.SetValue("L", new ScribanTemplateLocalizer(localizer), true);
+
+    context.PushGlobal(scriptObject);
+    context.PushCulture(System.Globalization.CultureInfo.CurrentCulture);
+
+    return context;
+}
+```
+
+The Scriban engine renders the body, then — if a layout is configured — injects the result
+into the layout's `content` global before re-rendering:
+
+```csharp
+if (templateDefinition.Layout != null)
+{
+    globalContext["content"] = renderedContent;
+    renderedContent = await RenderInternalAsync(templateDefinition.Layout, globalContext);
+}
+```
+
+Tag with `WithScribanEngine()`:
+
+```csharp framework/src/Volo.Abp.TextTemplating.Scriban/Volo/Abp/TextTemplating/Scriban/ScribanTemplateDefinitionExtensions.cs
+public static TemplateDefinition WithScribanEngine([NotNull] this TemplateDefinition templateDefinition)
+{
+    return templateDefinition.WithRenderEngine(ScribanTemplateRenderingEngine.EngineName);
+}
+```
+
+## Orchestrator — `AbpTemplateRenderer`
+
+`AbpTemplateRenderer` is what consumers actually inject. It loads the definition, decides
+which engine to use, and resolves the engine from a child `IServiceScope`.
+
+```csharp framework/src/Volo.Abp.TextTemplating.Core/Volo/Abp/TextTemplating/AbpTemplateRenderer.cs
+public virtual async Task<string> RenderAsync(
+    string templateName, object? model = null,
+    string? cultureName = null, Dictionary<string, object>? globalContext = null)
+{
+    var templateDefinition = await TemplateDefinitionManager.GetAsync(templateName);
+
+    var renderEngine = templateDefinition.RenderEngine;
+    if (renderEngine.IsNullOrWhiteSpace())
+        renderEngine = Options.DefaultRenderingEngine;
+
+    var providerType = Options.RenderingEngines.GetOrDefault(renderEngine!);
+
+    if (providerType != null && typeof(ITemplateRenderingEngine).IsAssignableFrom(providerType))
+    {
+        using (var scope = ServiceScopeFactory.CreateScope())
+        {
+            var templateRenderingEngine = (ITemplateRenderingEngine)
+                scope.ServiceProvider.GetRequiredService(providerType);
+            return await templateRenderingEngine.RenderAsync(
+                templateName, model, cultureName, globalContext);
+        }
+    }
+
+    throw new AbpException("There is no rendering engine found with template name: " + templateName);
+}
+```
+
+The lookup uses `RenderingEngines.GetOrDefault(renderEngine!)` to map a string name (e.g.
+`"Scriban"`) to the implementation type. A custom engine is registered by adding to
+`RenderingEngines["MyEngine"] = typeof(MyEngine)` from a `ConfigureServices` override.
+
+## End-to-end flow
+
+```mermaid
+sequenceDiagram
+  participant App
+  participant R as AbpTemplateRenderer
+  participant M as ITemplateDefinitionManager
+  participant E as ITemplateRenderingEngine
+  participant C as ITemplateContentProvider
+  participant V as VirtualFile contributor
+  App->>R: RenderAsync name model culture
+  R->>M: GetAsync name
+  M-->>R: TemplateDefinition
+  R->>E: Resolve engine by RenderEngine
+  E->>C: GetContentOrNullAsync definition culture
+  C->>V: GetOrNullAsync context
+  V-->>C: raw template body or null
+  C-->>E: body
+  E->>E: Parse render with model and globalContext
+  E-->>R: output
+  R-->>App: output
+```
+
+## Putting it together
+
+<Steps>
+<Step title="Add the module">
+Depend on `AbpTextTemplatingScribanModule` *or* `AbpTextTemplatingRazorModule` (you can add
+both; the engine is per-template).
+</Step>
+<Step title="Embed your template">
+Add `WelcomeEmail.tpl` (Scriban) or `WelcomeEmail.cshtml` (Razor) as an *embedded resource*
+in a virtual-file project.
+</Step>
+<Step title="Define it">
+```csharp
+context.Add(new TemplateDefinition("WelcomeEmail", typeof(DemoResource))
+    .WithVirtualFilePath("/Templates/WelcomeEmail.tpl", isInlineLocalized: true)
+    .WithScribanEngine());
+```
+</Step>
+<Step title="Render">
+```csharp
+var html = await _templateRenderer.RenderAsync(
+    templateName: "WelcomeEmail",
+    model: new { UserName = "Alice" },
+    cultureName: "tr-TR");
+```
+</Step>
+</Steps>
+
+## Related reading
+
+<CardGroup cols={2}>
+<Card title="Localization" href="/framework/localization/localization" icon="globe">
+Templates pull localizers via `LocalizationResourceName` on the definition.
+</Card>
+<Card title="Settings" href="/framework/localization/settings-module" icon="sliders">
+Same static/dynamic store pattern as `ITemplateDefinitionManager`.
+</Card>
+<Card title="Features" href="/framework/localization/features-module" icon="toggle-on">
+Same provider/value-provider pattern.
+</Card>
+<Card title="Multilingual" href="/framework/localization/multilingual-objects" icon="language">
+Translate entity content for templates that render per-tenant data.
+</Card>
+</CardGroup>

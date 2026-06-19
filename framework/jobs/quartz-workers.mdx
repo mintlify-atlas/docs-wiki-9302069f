@@ -1,0 +1,433 @@
+---
+title: "Quartz Workers — Scheduling ABP Background Workers via Quartz.NET"
+sidebarTitle: "Quartz Workers"
+description: "Reference for Volo.Abp.BackgroundWorkers.Quartz: IQuartzBackgroundWorker, QuartzBackgroundWorkerBase, QuartzBackgroundWorkerManager, QuartzPeriodicBackgroundWorkerAdapter<TWorker>, AbpQuartzConventionalRegistrar, AbpBackgroundWorkerQuartzOptions."
+---
+
+## Purpose
+
+`Volo.Abp.BackgroundWorkers.Quartz` replaces ABP's in-process `BackgroundWorkerManager` with one backed by a Quartz `IScheduler`. The same `[BackgroundWorkerName]`-marked `AsyncPeriodicBackgroundWorkerBase` you would have run on `AbpAsyncTimer` is now driven by a Quartz `ITrigger` (cron or simple), gains optional persistence + clustering, and shares concurrency budgets with all other Quartz jobs. You can also write Quartz-native workers (`IQuartzBackgroundWorker`) that bring their own `IJobDetail` and `ITrigger`.
+
+Source:
+[`framework/src/Volo.Abp.BackgroundWorkers.Quartz/Volo/Abp/BackgroundWorkers/Quartz/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.BackgroundWorkers.Quartz/Volo/Abp/BackgroundWorkers/Quartz).
+
+## Key types
+
+| Type | File | Role |
+| --- | --- | --- |
+| `IQuartzBackgroundWorker` | `IQuartzBackgroundWorker.cs` | `: IBackgroundWorker, IJob` + `Trigger`, `JobDetail`, `AutoRegister`, optional `ScheduleJob` delegate. |
+| `IQuartzBackgroundWorkerAdapter` | `IQuartzBackgroundWorkerAdapter.cs` | Marker for an adapter that wraps a periodic worker — adds `BuildWorker(IBackgroundWorker)`. |
+| `QuartzBackgroundWorkerBase` | `QuartzBackgroundWorkerBase.cs` | Abstract base that implements `IQuartzBackgroundWorker` + `BackgroundWorkerBase`. |
+| `QuartzBackgroundWorkerManager` | `QuartzBackgroundWorkerManager.cs` | Replacement `IBackgroundWorkerManager`. |
+| `QuartzPeriodicBackgroundWorkerAdapter<TWorker>` | `QuartzPeriodicBackgroundWorkerAdapter.cs` | Adapter for `Async/PeriodicBackgroundWorkerBase`. |
+| `AbpQuartzConventionalRegistrar` | `AbpQuartzConventionalRegistrar.cs` | Adds `IQuartzBackgroundWorker` to ABP's conventional registration. |
+| `AbpBackgroundWorkerQuartzOptions` | `AbpBackgroundWorkerQuartzOptions.cs` | Single `IsAutoRegisterEnabled` switch. |
+| `AbpBackgroundWorkersQuartzModule` | `AbpBackgroundWorkersQuartzModule.cs` | Wires the pieces; auto-registers `IQuartzBackgroundWorker` implementations. |
+
+## `IQuartzBackgroundWorker`
+
+```csharp
+public interface IQuartzBackgroundWorker : IBackgroundWorker, IJob
+{
+    ITrigger Trigger { get; set; }
+    IJobDetail JobDetail { get; set; }
+    bool AutoRegister { get; set; }
+    Func<IScheduler, Task>? ScheduleJob { get; set; }
+}
+```
+
+Recommended base:
+
+```csharp
+public abstract class QuartzBackgroundWorkerBase : BackgroundWorkerBase, IQuartzBackgroundWorker
+{
+    public ITrigger Trigger { get; set; } = default!;
+    public IJobDetail JobDetail { get; set; } = default!;
+    public bool AutoRegister { get; set; } = true;
+    public Func<IScheduler, Task>? ScheduleJob { get; set; }
+    public abstract Task Execute(IJobExecutionContext context);
+}
+```
+
+Authoring a worker is then a single class:
+
+```csharp
+[BackgroundWorkerName("Inventory/StockReconciler")]
+public class StockReconcilerWorker : QuartzBackgroundWorkerBase
+{
+    public StockReconcilerWorker()
+    {
+        JobDetail = JobBuilder.Create<StockReconcilerWorker>()
+            .WithIdentity(nameof(StockReconcilerWorker))
+            .Build();
+
+        Trigger = TriggerBuilder.Create()
+            .WithIdentity(nameof(StockReconcilerWorker))
+            .WithCronSchedule("0 */10 * * * ?")
+            .Build();
+    }
+
+    public override async Task Execute(IJobExecutionContext context)
+    {
+        var inventory = ServiceProvider.GetRequiredService<IInventoryAppService>();
+        await inventory.ReconcileAsync(context.CancellationToken);
+    }
+}
+```
+
+`AutoRegister = true` (default) lets `AbpBackgroundWorkersQuartzModule.OnApplicationInitializationAsync` enrol the worker without an explicit `AddBackgroundWorkerAsync<...>` call — see below.
+
+## `QuartzBackgroundWorkerManager`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class QuartzBackgroundWorkerManager : BackgroundWorkerManager, ISingletonDependency
+{
+    public async override Task StartAsync(CancellationToken ct = default)
+    {
+        if (Scheduler.IsStarted && Scheduler.InStandbyMode) await Scheduler.Start(ct);
+        await base.StartAsync(ct);
+    }
+
+    public async override Task StopAsync(CancellationToken ct = default)
+    {
+        if (Scheduler.IsStarted && !Scheduler.InStandbyMode) await Scheduler.Standby(ct);
+        await base.StopAsync(ct);
+    }
+
+    public async override Task AddAsync(IBackgroundWorker worker, CancellationToken ct = default)
+        => await ReScheduleJobAsync(worker, ct);
+
+    protected virtual async Task ReScheduleJobAsync(IBackgroundWorker worker, CancellationToken ct = default)
+    {
+        switch (worker)
+        {
+            case IQuartzBackgroundWorker quartzWork:
+            {
+                Check.NotNull(quartzWork.Trigger,   nameof(quartzWork.Trigger));
+                Check.NotNull(quartzWork.JobDetail, nameof(quartzWork.JobDetail));
+
+                if (quartzWork.ScheduleJob != null)
+                    await quartzWork.ScheduleJob.Invoke(Scheduler);
+                else
+                    await DefaultScheduleJobAsync(quartzWork, ct);
+                break;
+            }
+            case AsyncPeriodicBackgroundWorkerBase or PeriodicBackgroundWorkerBase:
+            {
+                var adapterType = typeof(QuartzPeriodicBackgroundWorkerAdapter<>)
+                    .MakeGenericType(ProxyHelper.GetUnProxiedType(worker));
+
+                var workerAdapter = Activator.CreateInstance(adapterType) as IQuartzBackgroundWorkerAdapter;
+                workerAdapter?.BuildWorker(worker);
+
+                if (workerAdapter?.Trigger != null)
+                    await DefaultScheduleJobAsync(workerAdapter, ct);
+                break;
+            }
+            default:
+                await base.AddAsync(worker, ct);
+                break;
+        }
+    }
+
+    protected virtual async Task DefaultScheduleJobAsync(IQuartzBackgroundWorker quartzWork, CancellationToken ct = default)
+    {
+        if (await Scheduler.CheckExists(quartzWork.JobDetail.Key, ct))
+        {
+            await Scheduler.AddJob(quartzWork.JobDetail, true, true, ct);
+            await Scheduler.ResumeJob(quartzWork.JobDetail.Key, ct);
+            await Scheduler.RescheduleJob(quartzWork.Trigger.Key, quartzWork.Trigger, ct);
+        }
+        else
+        {
+            await Scheduler.ScheduleJob(quartzWork.JobDetail, quartzWork.Trigger, ct);
+        }
+    }
+}
+```
+
+Highlights:
+
+* `StartAsync` brings the scheduler out of standby (useful when ABP starts after a remote control panel paused the scheduler).
+* `StopAsync` returns the scheduler to standby instead of disposing it — Quartz can later be resumed without recreating the `IScheduler`.
+* `DefaultScheduleJobAsync` is idempotent: re-running the host updates the job + trigger instead of throwing `ObjectAlreadyExistsException`.
+* `ScheduleJob` is an escape hatch for workers that need custom scheduling logic (e.g. matrix triggers).
+
+## `QuartzPeriodicBackgroundWorkerAdapter<TWorker>`
+
+```csharp
+[DisallowConcurrentExecution]
+public class QuartzPeriodicBackgroundWorkerAdapter<TWorker> : QuartzBackgroundWorkerBase, IQuartzBackgroundWorkerAdapter
+    where TWorker : IBackgroundWorker
+{
+    public QuartzPeriodicBackgroundWorkerAdapter()
+    {
+        AutoRegister = false;
+        _doWorkAsyncMethod = typeof(TWorker).GetMethod("DoWorkAsync", BindingFlags.Instance | BindingFlags.NonPublic);
+        _doWorkMethod      = typeof(TWorker).GetMethod("DoWork",      BindingFlags.Instance | BindingFlags.NonPublic);
+    }
+
+    public virtual void BuildWorker(IBackgroundWorker worker)
+    {
+        int? period = null;
+        string? cron = null;
+
+        if (worker is AsyncPeriodicBackgroundWorkerBase a) { period = a.Period; cron = a.CronExpression; }
+        else if (worker is PeriodicBackgroundWorkerBase p) { period = p.Period; cron = p.CronExpression; }
+
+        if (period == null && cron.IsNullOrWhiteSpace()) return;
+
+        JobDetail = JobBuilder
+            .Create<QuartzPeriodicBackgroundWorkerAdapter<TWorker>>()
+            .WithIdentity(BackgroundWorkerNameAttribute.GetName<TWorker>())
+            .Build();
+
+        var triggerBuilder = TriggerBuilder.Create()
+            .ForJob(JobDetail)
+            .WithIdentity(BackgroundWorkerNameAttribute.GetName<TWorker>());
+
+        if (!cron.IsNullOrWhiteSpace())
+            triggerBuilder.WithCronSchedule(cron);
+        else
+            triggerBuilder.WithSimpleSchedule(b => b.WithInterval(TimeSpan.FromMilliseconds(period!.Value)).RepeatForever());
+
+        Trigger = triggerBuilder.Build();
+    }
+
+    public async override Task Execute(IJobExecutionContext context)
+    {
+        var worker = (IBackgroundWorker)ServiceProvider.GetRequiredService(typeof(TWorker));
+        var workerContext = new PeriodicBackgroundWorkerContext(ServiceProvider, context.CancellationToken);
+
+        switch (worker)
+        {
+            case AsyncPeriodicBackgroundWorkerBase async when _doWorkAsyncMethod != null:
+                await (Task)(_doWorkAsyncMethod.Invoke(async, new object[] { workerContext })!);
+                break;
+            case PeriodicBackgroundWorkerBase sync:
+                _doWorkMethod?.Invoke(sync, new object[] { workerContext });
+                break;
+        }
+    }
+}
+```
+
+Important behaviours:
+
+* `[DisallowConcurrentExecution]` ensures Quartz never fires two instances of the same adapter in parallel — matching the in-process semantic where the timer awaits before the next tick.
+* `JobKey` / `TriggerKey` come straight from `BackgroundWorkerNameAttribute.GetName<TWorker>()`, giving you a stable identifier across restarts. Without `[BackgroundWorkerName]` the worker class' `FullName` is used.
+* The adapter resolves the worker from DI **inside `Execute`**, so each fire gets a fresh request-scoped graph (Quartz's `MicrosoftDependencyInjectionJobFactory` handles this).
+* `DoWorkAsync` / `DoWork` are `protected`, so the adapter calls them through reflection.
+
+## `AbpQuartzConventionalRegistrar`
+
+```csharp
+public class AbpQuartzConventionalRegistrar : DefaultConventionalRegistrar
+{
+    protected override bool IsConventionalRegistrationDisabled(Type type)
+        => !typeof(IQuartzBackgroundWorker).IsAssignableFrom(type) || base.IsConventionalRegistrationDisabled(type);
+
+    protected override List<Type> GetExposedServiceTypes(Type type)
+        => new() { typeof(IQuartzBackgroundWorker) };
+}
+```
+
+The custom registrar exposes every `IQuartzBackgroundWorker` implementation under that single interface so the module's auto-register loop can use `GetServices<IQuartzBackgroundWorker>()` to find them all.
+
+## `AbpBackgroundWorkerQuartzOptions`
+
+```csharp
+public class AbpBackgroundWorkerQuartzOptions
+{
+    public bool IsAutoRegisterEnabled { get; set; } = true;
+}
+```
+
+| Property | Default | Effect |
+| --- | --- | --- |
+| `IsAutoRegisterEnabled` | `true` | When `true`, every `IQuartzBackgroundWorker` whose `AutoRegister` is also `true` is registered automatically. Disable it if you want to register workers manually via `AddBackgroundWorkerAsync`. |
+
+## `AbpBackgroundWorkersQuartzModule`
+
+```csharp
+[DependsOn(
+    typeof(AbpBackgroundWorkersModule),
+    typeof(AbpQuartzModule))]
+public class AbpBackgroundWorkersQuartzModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddConventionalRegistrar(new AbpQuartzConventionalRegistrar());
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddSingleton(typeof(QuartzPeriodicBackgroundWorkerAdapter<>));
+    }
+
+    public override void OnPreApplicationInitialization(ApplicationInitializationContext context)
+    {
+        var options = context.ServiceProvider.GetRequiredService<IOptions<AbpBackgroundWorkerOptions>>().Value;
+        if (!options.IsEnabled)
+        {
+            var quartzOptions = context.ServiceProvider.GetRequiredService<IOptions<AbpQuartzOptions>>().Value;
+            quartzOptions.StartSchedulerFactory = _ => Task.CompletedTask;
+        }
+    }
+
+    public async override Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+    {
+        var quartzBackgroundWorkerOptions = context.ServiceProvider.GetRequiredService<IOptions<AbpBackgroundWorkerQuartzOptions>>().Value;
+        if (quartzBackgroundWorkerOptions.IsAutoRegisterEnabled)
+        {
+            var manager = context.ServiceProvider.GetRequiredService<IBackgroundWorkerManager>();
+            var works = context.ServiceProvider.GetServices<IQuartzBackgroundWorker>().Where(x => x.AutoRegister);
+
+            foreach (var work in works)
+            {
+                await manager.AddAsync(work);
+            }
+        }
+    }
+}
+```
+
+Two coordinated behaviours:
+
+* The conventional registrar + auto-register loop make sure native Quartz workers are discovered without manual `AddBackgroundWorkerAsync<...>` calls.
+* `AsyncPeriodicBackgroundWorkerBase` workers are still added via `AddBackgroundWorkerAsync<...>` in your module — the manager's `AddAsync` then notices the periodic shape and wraps it in `QuartzPeriodicBackgroundWorkerAdapter<TWorker>`.
+
+## Worker registrations table
+
+| Worker shape | What `QuartzBackgroundWorkerManager.AddAsync` does | Identity |
+| --- | --- | --- |
+| `IQuartzBackgroundWorker` with `JobDetail` + `Trigger` set | `Scheduler.ScheduleJob(JobDetail, Trigger)` (or update via `DefaultScheduleJobAsync`) | Whatever `JobDetail.Key` / `Trigger.Key` you set |
+| `IQuartzBackgroundWorker` with `ScheduleJob` delegate | `ScheduleJob.Invoke(Scheduler)` | You choose |
+| `AsyncPeriodicBackgroundWorkerBase` with `CronExpression` set | Adapter trigger uses `WithCronSchedule(...)` | `BackgroundWorkerNameAttribute.GetName<TWorker>()` |
+| `AsyncPeriodicBackgroundWorkerBase` with `Period` set | Adapter trigger uses `WithSimpleSchedule(...)` repeating forever | Same as above |
+| `AsyncPeriodicBackgroundWorkerBase` with both null | `BuildWorker` returns early; nothing is scheduled | — |
+| `PeriodicBackgroundWorkerBase` | Same as the async variant | Same |
+| Plain `IBackgroundWorker` | Falls through to `BackgroundWorkerManager.AddAsync` (in-process) | Not scheduled by Quartz |
+
+## End-to-end example
+
+```csharp
+[DependsOn(
+    typeof(AbpBackgroundWorkersQuartzModule),
+    typeof(AbpAspNetCoreModule))]
+public class MyWebModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpBackgroundWorkerQuartzOptions>(o => o.IsAutoRegisterEnabled = true);
+
+        Configure<AbpQuartzOptions>(options =>
+        {
+            options.Configurator = builder =>
+            {
+                builder.UsePersistentStore(s =>
+                {
+                    s.UseProperties = true;
+                    s.UseJsonSerializer();
+                    s.UseSqlServer(_configuration.GetConnectionString("Quartz")!);
+                    s.UseClustering();
+                });
+            };
+        });
+    }
+
+    public override async Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+    {
+        await context.AddBackgroundWorkerAsync<StockReconcilerWorker>(); // periodic → adapter
+        // Native IQuartzBackgroundWorker classes are picked up automatically by the module loop.
+    }
+}
+```
+
+```csharp
+[BackgroundWorkerName("Reports/Nightly")]
+public class NightlyReportsWorker : QuartzBackgroundWorkerBase
+{
+    public NightlyReportsWorker()
+    {
+        JobDetail = JobBuilder.Create<NightlyReportsWorker>()
+            .WithIdentity(nameof(NightlyReportsWorker))
+            .Build();
+
+        Trigger = TriggerBuilder.Create()
+            .WithIdentity(nameof(NightlyReportsWorker))
+            .WithCronSchedule("0 0 2 * * ?")
+            .Build();
+    }
+
+    public override async Task Execute(IJobExecutionContext context)
+    {
+        var reports = ServiceProvider.GetRequiredService<IReportingService>();
+        await reports.RunNightlyAsync(context.CancellationToken);
+    }
+}
+```
+
+## Cookbook
+
+<AccordionGroup>
+<Accordion title="Disable workers on a host">
+
+```csharp
+Configure<AbpBackgroundWorkerOptions>(o => o.IsEnabled = false);
+```
+
+The module sets `AbpQuartzOptions.StartSchedulerFactory = _ => Task.CompletedTask`, so this host registers nothing and the scheduler stays put.
+
+</Accordion>
+<Accordion title="Manual registration only">
+
+```csharp
+Configure<AbpBackgroundWorkerQuartzOptions>(o => o.IsAutoRegisterEnabled = false);
+
+// in OnApplicationInitializationAsync:
+await context.AddBackgroundWorkerAsync<NightlyReportsWorker>();
+```
+
+</Accordion>
+<Accordion title="Custom schedule for a periodic worker">
+
+Set both `Timer.Period` (legacy fallback) and `CronExpression`. The adapter picks `CronExpression` first.
+
+```csharp
+public StockReconcilerWorker(AbpAsyncTimer timer, IServiceScopeFactory ssf) : base(timer, ssf)
+{
+    Timer.Period = 600_000;
+    CronExpression = "0 */10 * * * ?";
+}
+```
+
+</Accordion>
+<Accordion title="Take over scheduling completely">
+
+```csharp
+public class MyWorker : QuartzBackgroundWorkerBase
+{
+    public MyWorker()
+    {
+        AutoRegister = false; // we will register manually
+        JobDetail   = JobBuilder.Create<MyWorker>().Build();
+        ScheduleJob = async scheduler =>
+        {
+            var trigger = TriggerBuilder.Create().WithDailyTimeIntervalSchedule(...).Build();
+            await scheduler.ScheduleJob(JobDetail, trigger);
+        };
+    }
+}
+```
+
+</Accordion>
+</AccordionGroup>
+
+## Related pages
+
+* [Background Workers](./background-workers) — the abstractions Quartz overrides.
+* [Quartz Jobs](./quartz-jobs) — Quartz as a job manager.
+* [Hangfire Workers](./hangfire-workers) — alternative scheduler.
+* [TickerQ Workers](./tickerq-workers) — alternative scheduler with EF storage.

@@ -1,0 +1,524 @@
+---
+title: "Performance Test Harness — AbpPerfTest and DistEvents"
+sidebarTitle: "Perf Test"
+description: "Layout of test/AbpPerfTest (WithAbp vs WithoutAbp baseline apps), the JMeter test plans under _jmeter/, the persisted results format, and the test/DistEvents demo solution for measuring distributed-event throughput across EF Core + RabbitMQ, MongoDB + Kafka, and MongoDB + Rebus."
+---
+
+## Purpose
+
+ABP ships two perf-related solutions under [`test/`](https://github.com/abpframework/abp/tree/dev/test):
+
+- **`AbpPerfTest`** — a pair of identical CRUD APIs, one built on ABP and one on bare
+  ASP.NET Core, hammered with JMeter to quantify the framework's overhead.
+- **`DistEvents`** — three host applications that exercise the **distributed event bus**
+  through different transport+persistence combinations so changes to the outbox/inbox or
+  ETO mapping can be regression-tested under realistic load.
+
+Neither uses BenchmarkDotNet — they're full-stack HTTP / message-bus harnesses. If you're
+looking for micro-benchmarks of core ABP primitives, none exist in `test/` today; this is
+the macro-perf rig.
+
+<Info>
+  Top-level layout:
+  [`test/AbpPerfTest/AbpPerfTest.slnx`](https://github.com/abpframework/abp/blob/dev/test/AbpPerfTest/AbpPerfTest.slnx) and
+  [`test/DistEvents/DistEventsDemo.slnx`](https://github.com/abpframework/abp/blob/dev/test/DistEvents/DistEventsDemo.slnx).
+  Both use the new `.slnx` solution format.
+</Info>
+
+## `test/AbpPerfTest` — the WithAbp / WithoutAbp baseline
+
+```
+test/AbpPerfTest/
+├── AbpPerfTest.WithAbp/         # Same CRUD, on top of ABP
+├── AbpPerfTest.WithoutAbp/      # Same CRUD, on bare ASP.NET Core + EF Core
+├── _jmeter/                     # JMeter test plans
+│   ├── SimpleTestPlan.jmx
+│   └── SimpleTestPlanWithoutAbp.jmx
+├── _results/                    # Persisted JMeter HTML reports
+│   ├── WithAbp/
+│   └── WithoutAbp/
+└── AbpPerfTest.slnx
+```
+
+The two API projects expose the **exact same** routes, request shapes, response shapes,
+and SQL Server schema. Only the host wiring differs. That's the whole point: any
+performance delta you see is attributable to the framework, not to the workload.
+
+### The WithoutAbp baseline
+
+A minimal-API style program with EF Core direct:
+
+```csharp test/AbpPerfTest/AbpPerfTest.WithoutAbp/Program.cs
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddMvc();
+
+builder.Services.AddDbContext<BookDbContext>(options =>
+{
+    options.UseSqlServer(builder.Configuration.GetConnectionString("Default"));
+});
+
+var app = builder.Build();
+
+if (builder.Environment.IsDevelopment())
+{
+    app.UseDeveloperExceptionPage();
+}
+
+app.UseRouting();
+
+app.UseEndpoints(endpoints =>
+{
+    endpoints.MapControllers();
+});
+
+app.Run();
+```
+
+The csproj has no ABP references at all — just `Microsoft.EntityFrameworkCore.SqlServer`:
+
+```xml test/AbpPerfTest/AbpPerfTest.WithoutAbp/AbpPerfTest.WithoutAbp.csproj
+<Project Sdk="Microsoft.NET.Sdk.Web">
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+    </PropertyGroup>
+    <ItemGroup>
+        <PackageReference Include="Microsoft.EntityFrameworkCore.Design">
+            <PrivateAssets>all</PrivateAssets>
+            <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+        </PackageReference>
+        <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" />
+    </ItemGroup>
+</Project>
+```
+
+### The WithAbp counterpart
+
+Same `Program.cs` shape but with the ABP module composition:
+
+```csharp test/AbpPerfTest/AbpPerfTest.WithAbp/Program.cs
+var builder = WebApplication.CreateBuilder(args);
+builder.Host.UseAutofac();
+await builder.AddApplicationAsync<AppModule>();
+var app = builder.Build();
+await app.InitializeApplicationAsync();
+await app.RunAsync();
+```
+
+```csharp test/AbpPerfTest/AbpPerfTest.WithAbp/AppModule.cs
+[DependsOn(
+    typeof(AbpAspNetCoreMvcModule),
+    typeof(AbpAutofacModule),
+    typeof(AbpEntityFrameworkCoreSqlServerModule)
+)]
+public class AppModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<BookDbContext>(options =>
+        {
+            options.AddDefaultRepositories();
+        });
+
+        Configure<AbpDbContextOptions>(options =>
+        {
+            options.UseSqlServer();
+        });
+
+        Configure<AbpUnitOfWorkDefaultOptions>(options =>
+        {
+            // ...
+        });
+    }
+}
+```
+
+The csproj references three framework projects directly — no `Volo.Abp.*` NuGets — so the
+harness always runs against the head of the source tree:
+
+```xml
+<ProjectReference Include="..\..\..\framework\src\Volo.Abp.AspNetCore.Mvc\Volo.Abp.AspNetCore.Mvc.csproj" />
+<ProjectReference Include="..\..\..\framework\src\Volo.Abp.Autofac\Volo.Abp.Autofac.csproj" />
+<ProjectReference Include="..\..\..\framework\src\Volo.Abp.EntityFrameworkCore.SqlServer\Volo.Abp.EntityFrameworkCore.SqlServer.csproj" />
+```
+
+### The CRUD controller (identical contract)
+
+```csharp test/AbpPerfTest/AbpPerfTest.WithAbp/Controllers/BookController.cs
+[Route("api/books")]
+public class BookController : Controller
+{
+    private readonly IRepository<Book, Guid> _bookRepository;
+
+    public BookController(IRepository<Book, Guid> bookRepository)
+        => _bookRepository = bookRepository;
+
+    [HttpGet]
+    public async Task<List<BookDto>> GetListAsync()
+    {
+        var books = await _bookRepository.GetPagedListAsync(0, 10, "Id");
+        return books.Select(b => new BookDto { Id = b.Id, Name = b.Name,
+                                               Price = b.Price, IsAvailable = b.IsAvailable }).ToList();
+    }
+
+    [HttpGet("{id}")] public async Task<BookDto> GetAsync(Guid id) { /* ... */ }
+    [HttpPost]       public async Task<Guid> CreateAsync([FromBody] CreateUpdateBookDto input) { /* ... */ }
+    [HttpPut("{id}")] public async Task UpdateAsync(Guid id, [FromBody] CreateUpdateBookDto input) { /* ... */ }
+    [HttpDelete("{id}")] public async Task DeleteAsync(Guid id) { /* ... */ }
+}
+```
+
+The WithoutAbp version is a near-clone but injects `BookDbContext` directly instead of
+`IRepository<Book, Guid>` — capturing one of the framework's largest perceived costs (the
+generic repository + unit-of-work interception path).
+
+## Running the harness
+
+### 1. Start SQL Server and apply migrations
+
+Both projects ship EF Core migrations under `Migrations/`. From each project folder:
+
+```bash
+dotnet ef database update
+```
+
+Connection string lives in `appsettings.json` → `ConnectionStrings:Default`. Override
+locally; SQL Server LocalDB or a Docker container works.
+
+### 2. Run both apps
+
+```bash
+# Terminal 1
+cd test/AbpPerfTest/AbpPerfTest.WithAbp
+dotnet run -c Release
+
+# Terminal 2
+cd test/AbpPerfTest/AbpPerfTest.WithoutAbp
+dotnet run -c Release
+```
+
+The launch profiles bind to `https://localhost:5001` (WithAbp) and a sibling port for
+WithoutAbp — check each project's `Properties/launchSettings.json`.
+
+### 3. Drive the load with JMeter
+
+The plans under `_jmeter/` are JMeter 5.4.1 documents. Open `SimpleTestPlan.jmx` against
+the WithAbp app and `SimpleTestPlanWithoutAbp.jmx` against the bare baseline.
+
+The thread-group profile is identical between the two plans:
+
+```xml test/AbpPerfTest/_jmeter/SimpleTestPlan.jmx (excerpt)
+<ThreadGroup ...>
+  <stringProp name="ThreadGroup.on_sample_error">continue</stringProp>
+  <LoopController ...>
+    <boolProp name="LoopController.continue_forever">false</boolProp>
+    <stringProp name="LoopController.loops">40</stringProp>
+  </LoopController>
+  <stringProp name="ThreadGroup.num_threads">2000</stringProp>
+  <stringProp name="ThreadGroup.ramp_time">20</stringProp>
+</ThreadGroup>
+```
+
+That's **2,000 virtual users**, ramped up over 20 seconds, each running the scenario 40
+times. The scenario itself chains four HTTP samplers per iteration:
+
+1. **`Create a book`** — `POST /api/books/` with a random name and price.
+2. **`Get book id`** — a JSON post-processor pulls the returned Guid into the `BookId`
+   variable.
+3. **`Get book by id`** — `GET /api/books/${BookId}`.
+4. (And the corresponding update / delete in the full plan.)
+
+CLI run:
+
+```bash
+jmeter -n -t _jmeter/SimpleTestPlan.jmx \
+       -l _results/WithAbp/WithAbp.jtl \
+       -e -o _results/WithAbp/
+```
+
+The `-e -o` flags emit the HTML dashboard you can already see committed under
+`_results/WithAbp/index.html`.
+
+### 4. Compare reports
+
+The persisted output of a previous run lives at:
+
+```
+test/AbpPerfTest/_results/WithAbp/
+├── WithAbp.jtl                # Raw sample log
+├── index.html                 # Dashboard entry
+├── statistics.json            # Per-sampler aggregate KPIs
+├── content/                   # Generated charts and JS
+└── sbadmin2-1.0.7/            # Dashboard theme
+```
+
+`statistics.json` is the headline document — it's a JSON map keyed by sampler name with
+`{ "sampleCount", "errorCount", "errorPct", "meanResTime", "median", "pct90", "pct95",
+"pct99", "throughput", "receivedKBytesPerSec" }`. CI scripts can diff two `statistics.json`
+files between branches.
+
+<Warning>
+  The committed reports are a historical snapshot — don't rely on the numbers in
+  `_results/` for regression decisions. Always rerun both plans on the same hardware before
+  drawing conclusions.
+</Warning>
+
+## `test/DistEvents` — distributed event throughput
+
+A separate solution that exercises ABP's distributed event bus across three transport /
+persistence combinations. Layout:
+
+```
+test/DistEvents/
+├── DistDemoApp.Shared/           # Domain, ETO, handler, hosted service
+├── DistDemoApp.EfCoreRabbitMq/   # Host: EF Core + RabbitMQ + outbox/inbox
+├── DistDemoApp.MongoDbKafka/     # Host: MongoDB + Kafka + outbox/inbox
+├── DistDemoApp.MongoDbRebus/     # Host: MongoDB + Rebus
+└── DistEventsDemo.slnx
+```
+
+### Shared module
+
+`DistDemoApp.Shared` carries everything that's identical between the three hosts:
+the `TodoItem` aggregate, its `TodoItemEto` (event transfer object), an
+`IDistributedEventHandler<EntityCreatedEto<TodoItemEto>>` implementation, and a
+`HostedService` that creates a TodoItem on startup.
+
+```csharp test/DistEvents/DistDemoApp.Shared/DistDemoAppSharedModule.cs
+[DependsOn(
+    typeof(AbpAutofacModule),
+    typeof(AbpDddDomainModule),
+    typeof(AbpEventBusModule)
+)]
+public class DistDemoAppSharedModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+
+        context.Services.AddHostedService<DistDemoAppHostedService>();
+
+        Configure<AbpDistributedEntityEventOptions>(options =>
+        {
+            options.EtoMappings.Add<TodoItem, TodoItemEto>();
+            options.AutoEventSelectors.Add<TodoItem>();
+        });
+
+        context.Services.AddSingleton<IDistributedLockProvider>(sp =>
+        {
+            var connection = ConnectionMultiplexer.Connect(configuration["Redis:Configuration"]);
+            return new RedisDistributedSynchronizationProvider(connection.GetDatabase());
+        });
+    }
+}
+```
+
+Two things to note:
+
+1. **`AutoEventSelectors.Add<TodoItem>()`** flips on ABP's auto-event publishing — every
+   insert/update/delete on `TodoItem` produces a distributed event.
+2. **Redis-backed distributed lock.** All three hosts share a Redis distributed lock so
+   the **outbox processor** doesn't double-dispatch.
+
+### The event handler
+
+```csharp test/DistEvents/DistDemoApp.Shared/TodoEventHandler.cs
+public class TodoEventHandler :
+    IDistributedEventHandler<EntityCreatedEto<TodoItemEto>>,
+    IDistributedEventHandler<EntityDeletedEto<TodoItemEto>>,
+    ITransientDependency
+{
+    private readonly IRepository<TodoSummary, int> _todoSummaryRepository;
+
+    [UnitOfWork]
+    public virtual async Task HandleEventAsync(EntityCreatedEto<TodoItemEto> eventData)
+    {
+        var dateTime = eventData.Entity.CreationTime;
+        var todoSummary = await _todoSummaryRepository.FindAsync(
+            x => x.Year == dateTime.Year &&
+                 x.Month == dateTime.Month &&
+                 x.Day == dateTime.Day);
+
+        if (todoSummary == null)
+        {
+            todoSummary = await _todoSummaryRepository.InsertAsync(new TodoSummary(dateTime));
+        }
+        else
+        {
+            todoSummary.Increase();
+            await _todoSummaryRepository.UpdateAsync(todoSummary);
+        }
+
+        Console.WriteLine("Increased total count: " + todoSummary);
+    }
+    // EntityDeletedEto handler is symmetric.
+}
+```
+
+That's the workload: each emitted event triggers a `FindAsync` + (`InsertAsync` or
+`UpdateAsync`) inside a unit of work — a realistic per-event cost.
+
+### Host A — EF Core + RabbitMQ
+
+```csharp test/DistEvents/DistDemoApp.EfCoreRabbitMq/DistDemoAppEfCoreRabbitMqModule.cs
+[DependsOn(
+    typeof(AbpEntityFrameworkCoreSqlServerModule),
+    typeof(AbpEventBusRabbitMqModule),
+    typeof(DistDemoAppSharedModule)
+)]
+public class DistDemoAppEfCoreRabbitMqModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<TodoDbContext>(options =>
+        {
+            options.AddDefaultRepositories();
+        });
+
+        Configure<AbpDbContextOptions>(options => options.UseSqlServer());
+
+        Configure<AbpDistributedEventBusOptions>(options =>
+        {
+            options.Outboxes.Configure(config =>
+            {
+                config.UseDbContext<TodoDbContext>();
+            });
+            options.Inboxes.Configure(config =>
+            {
+                config.UseDbContext<TodoDbContext>();
+            });
+        });
+    }
+}
+```
+
+Both **outbox and inbox** are stored in the same SQL Server DbContext, so message
+durability participates in the same transaction as business writes — the canonical
+production setup.
+
+### Host B — MongoDB + Kafka
+
+```csharp test/DistEvents/DistDemoApp.MongoDbKafka/DistDemoAppMongoDbKafkaModule.cs
+[DependsOn(
+    typeof(AbpMongoDbModule),
+    typeof(AbpEventBusKafkaModule),
+    typeof(DistDemoAppSharedModule)
+)]
+public class DistDemoAppMongoDbKafkaModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMongoDbContext<TodoMongoDbContext>(options =>
+        {
+            options.AddDefaultRepositories();
+        });
+
+        Configure<AbpDistributedEventBusOptions>(options =>
+        {
+            options.Outboxes.Configure(c => c.UseMongoDbContext<TodoMongoDbContext>());
+            options.Inboxes.Configure(c => c.UseMongoDbContext<TodoMongoDbContext>());
+        });
+    }
+}
+```
+
+### Host C — MongoDB + Rebus
+
+Same shape but `[DependsOn(typeof(AbpEventBusRebusModule), ...)]` — useful when you want
+to verify the Rebus integration handles the same workload as the native RabbitMQ /
+Kafka ones.
+
+### Host bootstrap
+
+All three `Program.cs` files use the same shape — a Serilog logger plus a generic-host
+console runner:
+
+```csharp test/DistEvents/DistDemoApp.EfCoreRabbitMq/Program.cs
+public static async Task<int> Main(string[] args)
+{
+    Log.Logger = new LoggerConfiguration()
+#if DEBUG
+        .MinimumLevel.Debug()
+#else
+        .MinimumLevel.Information()
+#endif
+        .MinimumLevel.Override("Microsoft", LogEventLevel.Warning)
+        .Enrich.FromLogContext()
+        .WriteTo.Async(c => c.File("Logs/logs.txt"))
+        .WriteTo.Async(c => c.Console())
+        .CreateLogger();
+
+    try
+    {
+        Log.Information("Starting console host.");
+        await CreateHostBuilder(args).RunConsoleAsync();
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Log.Fatal(ex, "Host terminated unexpectedly!");
+        return 1;
+    }
+    finally
+    {
+        Log.CloseAndFlush();
+    }
+}
+
+internal static IHostBuilder CreateHostBuilder(string[] args) =>
+    Host.CreateDefaultBuilder(args)
+        .UseAutofac()
+        .UseSerilog()
+        .ConfigureServices((hostContext, services) =>
+        {
+            services.AddApplication<DistDemoAppEfCoreRabbitMqModule>();
+        });
+```
+
+`DistDemoAppHostedService` is the one piece that drives traffic on startup:
+
+```csharp test/DistEvents/DistDemoApp.Shared/DistDemoAppHostedService.cs
+public class DistDemoAppHostedService : IHostedService
+{
+    private readonly IAbpApplicationWithExternalServiceProvider _application;
+    private readonly IServiceProvider _serviceProvider;
+    private readonly DemoService _demoService;
+
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        _application.Initialize(_serviceProvider);
+        await _demoService.CreateTodoItemAsync();
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        _application.Shutdown();
+        return Task.CompletedTask;
+    }
+}
+```
+
+Run two instances per host with different `appsettings.json` to make publish/subscribe
+asymmetric (one producer, one consumer), and you can measure end-to-end event latency
+across the three transport combinations.
+
+## Running the perf rigs in CI
+
+There's no first-party CI job that runs the JMeter plans — the rigs are designed for
+manual perf investigations on a controlled box. If you adopt them in your own pipeline:
+
+- Pin JMeter version to **5.4.1** (matches the `.jmx` files).
+- Always run **WithAbp and WithoutAbp on the same host, in the same Release mode**, with
+  the same SQL Server.
+- Discard the first 30 seconds of warm-up data; the dashboard's "Throughput Over Time"
+  chart shows when steady state is reached.
+- Persist `statistics.json` per run and compare programmatically — don't eyeball PDFs.
+
+## Related
+
+- [Distributed Event Bus](/framework/eventbus/distributed-event-bus) — the API the
+  `DistEvents` solution exercises.
+- [Outbox & Inbox Pattern](/flows/distributed-event-publishing) — what `Outboxes.Configure`
+  and `Inboxes.Configure` actually wire.
+- [Volo.Abp.TestBase](/tooling/tests/testbase) — for in-process correctness tests, not
+  perf.

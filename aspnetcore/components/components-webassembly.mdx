@@ -1,0 +1,350 @@
+---
+title: "WebAssembly Components — AddApplicationAsync, Auth, Cached Config Client"
+sidebarTitle: "WASM Components"
+description: "Volo.Abp.AspNetCore.Components.WebAssembly: bootstraps an ABP application from WebAssemblyHostBuilder, replaces RemoteAuthenticationService with the WebAssemblyAuthenticationStateProvider, ships the cached application configuration client, the cookie/persistent-state access token providers, and the Blazor Web App service helpers."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Components.WebAssembly` is the **Blazor WebAssembly host module**. It
+provides:
+
+- The `WebAssemblyHostBuilder.AddApplicationAsync<TStartupModule>` extension that wires an
+  ABP application into a WASM host with one call.
+- A custom `AuthenticationStateProvider` (`WebAssemblyAuthenticationStateProvider`) that revokes
+  obsolete access tokens — every WASM session would otherwise leak silent-renew tokens forever.
+- `WebAssemblyCachedApplicationConfigurationClient` that bootstraps the client with the
+  application configuration + dynamic localization resources up-front and refreshes them on
+  `ApplicationConfigurationChangedService` events.
+- Two access-token providers — `CookieBased…` and `PersistentComponentState…` — used by Blazor
+  Web App projects to bridge cookie auth between the server prerender and the WASM continuation.
+- Various replacements for `ICurrentTenantAccessor`, `ICurrentTimezoneProvider`,
+  `ICurrentPrincipalAccessor`, `ITenantStore`, `IServerUrlProvider`, … that all read from the
+  cached application configuration rather than from `HttpContext` (which doesn't exist in WASM).
+
+Source:
+[`framework/src/Volo.Abp.AspNetCore.Components.WebAssembly/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Components.WebAssembly).
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreMvcClientCommonModule),
+    typeof(AbpUiModule),
+    typeof(AbpAspNetCoreComponentsWebModule)
+)]
+public class AbpAspNetCoreComponentsWebAssemblyModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        var abpHostEnvironment = context.Services.GetSingletonInstance<IAbpHostEnvironment>();
+        if (abpHostEnvironment.EnvironmentName.IsNullOrWhiteSpace())
+        {
+            abpHostEnvironment.EnvironmentName = context.Services.GetWebAssemblyHostEnvironment().Environment;
+        }
+
+        PreConfigure<AbpHttpClientBuilderOptions>(options =>
+        {
+            options.ProxyClientBuildActions.Add((_, builder) =>
+            {
+                builder.AddHttpMessageHandler<AbpBlazorClientHttpMessageHandler>();
+            });
+        });
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddHttpClient();
+        context.Services.GetHostBuilder().Logging.AddProvider(new AbpExceptionHandlingLoggerProvider(context.Services));
+
+        if (!context.Services.ExecutePreConfiguredActions<AbpAspNetCoreComponentsWebOptions>().IsBlazorWebApp)
+        {
+            Configure<AbpAuthenticationOptions>(options =>
+            {
+                options.LoginUrl = "authentication/login";
+                options.LogoutUrl = "authentication/logout";
+            });
+        }
+    }
+
+    public override void PostConfigureServices(ServiceConfigurationContext context)
+    {
+        var msAuthenticationStateProvider = context.Services.FirstOrDefault(x =>
+            x.ServiceType == typeof(AuthenticationStateProvider));
+
+        if (msAuthenticationStateProvider is { ImplementationType: not null } &&
+            msAuthenticationStateProvider.ImplementationType.IsGenericType &&
+            msAuthenticationStateProvider.ImplementationType.GetGenericTypeDefinition() == typeof(RemoteAuthenticationService<,,>))
+        {
+            var t = typeof(WebAssemblyAuthenticationStateProvider<,,>).MakeGenericType(
+                msAuthenticationStateProvider.ImplementationType.GenericTypeArguments[0],
+                msAuthenticationStateProvider.ImplementationType.GenericTypeArguments[1],
+                msAuthenticationStateProvider.ImplementationType.GenericTypeArguments[2]);
+
+            context.Services.Replace(ServiceDescriptor.Scoped(typeof(AuthenticationStateProvider), t));
+        }
+    }
+
+    public override async Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+    {
+        await context.ServiceProvider.GetRequiredService<IClientScopeServiceProviderAccessor>().ServiceProvider
+            .GetRequiredService<WebAssemblyCachedApplicationConfigurationClient>().InitializeAsync();
+        await context.ServiceProvider.GetRequiredService<IClientScopeServiceProviderAccessor>().ServiceProvider
+            .GetRequiredService<AbpComponentsClaimsCache>().InitializeAsync();
+        await SetCurrentLanguageAsync(context.ServiceProvider);
+    }
+}
+```
+
+| Phase | What happens |
+| --- | --- |
+| `PreConfigureServices` | Sets `IAbpHostEnvironment.EnvironmentName` from the WASM host so config sections like `appsettings.Development.json` flow correctly. Adds `AbpBlazorClientHttpMessageHandler` to every ABP client proxy. |
+| `ConfigureServices` | Registers `HttpClient`, hooks the global `ILoggerProvider` for user-facing exception handling, and overrides login/logout URLs (`authentication/login`, `authentication/logout`) when not running inside a Blazor Web App. |
+| `PostConfigureServices` | If Microsoft registered the standard `RemoteAuthenticationService<,,>` (the OIDC client), replace it with the same generic but our subclass `WebAssemblyAuthenticationStateProvider<,,>`. |
+| `OnApplicationInitializationAsync` | Initializes the cached config + claims cache **before** the first render, sets `CultureInfo.DefaultThreadCurrentCulture`, and applies the `rtl` body class. |
+
+## `AbpWebAssemblyHostBuilderExtensions`
+
+The host bootstrap API:
+
+```csharp
+public static class AbpWebAssemblyHostBuilderExtensions
+{
+    public static async Task<IAbpApplicationWithExternalServiceProvider> AddApplicationAsync<TStartupModule>(
+        [NotNull] this WebAssemblyHostBuilder builder,
+        Action<AbpWebAssemblyApplicationCreationOptions> options)
+        where TStartupModule : IAbpModule
+    {
+        Castle.DynamicProxy.Generators.AttributesToAvoidReplicating.Add<AsyncStateMachineAttribute>();
+        builder.Services.AddSingleton<IConfiguration>(builder.Configuration);
+        builder.Services.AddSingleton(builder);
+
+        var application = await builder.Services.AddApplicationAsync<TStartupModule>(opts =>
+        {
+            options?.Invoke(new AbpWebAssemblyApplicationCreationOptions(builder, opts));
+            if (opts.Environment.IsNullOrWhiteSpace())
+                opts.Environment = builder.HostEnvironment.Environment;
+        });
+
+        return application;
+    }
+
+    public static IAbpApplicationWithExternalServiceProvider AddApplication<TStartupModule>(
+        [NotNull] this WebAssemblyHostBuilder builder,
+        Action<AbpWebAssemblyApplicationCreationOptions> options)
+        where TStartupModule : IAbpModule { /* sync variant */ }
+
+    public static async Task InitializeApplicationAsync(
+        [NotNull] this IAbpApplicationWithExternalServiceProvider application,
+        [NotNull] IServiceProvider serviceProvider)
+    {
+        ((ComponentsClientScopeServiceProviderAccessor)serviceProvider
+            .GetRequiredService<IClientScopeServiceProviderAccessor>()).ServiceProvider = serviceProvider;
+
+        await application.InitializeAsync(serviceProvider);
+    }
+}
+```
+
+A typical `Program.cs`:
+
+```csharp
+var builder = WebAssemblyHostBuilder.CreateDefault(args);
+builder.RootComponents.Add<App>("#app");
+
+var application = await builder.AddApplicationAsync<MyBlazorClientModule>(options =>
+{
+    options.UseAutofac();
+});
+
+var host = builder.Build();
+await application.InitializeApplicationAsync(host.Services);
+await host.RunAsync();
+```
+
+The `AttributesToAvoidReplicating.Add<AsyncStateMachineAttribute>()` call is a long-standing
+Castle.DynamicProxy workaround dating back to .NET 5 — without it, proxies of `async` methods fail
+to compile on WASM.
+
+### Options carrier
+
+```csharp
+public class AbpWebAssemblyApplicationCreationOptions
+{
+    public WebAssemblyHostBuilder HostBuilder { get; }
+    public AbpApplicationCreationOptions ApplicationCreationOptions { get; }
+}
+```
+
+`HostBuilder` is exposed so module authors can call `builder.Services.AddSingleton(...)` directly
+during `options =>` configuration if they need to bypass the ABP module pipeline.
+
+## Authentication state provider
+
+`WebAssemblyAuthenticationStateProvider<,,>` extends Microsoft's `RemoteAuthenticationService<,,>`:
+
+```csharp
+public class WebAssemblyAuthenticationStateProvider<TRemoteAuthenticationState, TAccount, TProviderOptions>
+    : RemoteAuthenticationService<TRemoteAuthenticationState, TAccount, TProviderOptions>
+    where TRemoteAuthenticationState : RemoteAuthenticationState
+    where TProviderOptions : new()
+    where TAccount : RemoteUserAccount
+{
+    protected readonly static ConcurrentDictionary<string, string> AccessTokens = new();
+
+    // On AuthenticationStateChanged: stash the current access token; revoke the previous one
+    // by calling /connect/revocation on the auth server.
+}
+```
+
+Blazor requests a fresh access token each time the WASM app reloads / silent-renews. Without
+revocation, every refresh leaves a still-valid token behind. This subclass tracks the live token
+in a static dictionary and calls the revocation endpoint when it changes.
+
+## Authentication state provider options
+
+```csharp
+public class WebAssemblyAuthenticationStateProviderOptions
+{
+    public string Authority { get; set; } = default!;
+    public string ClientId  { get; set; } = default!;
+}
+```
+
+`Authority` and `ClientId` are read by the provider to call `/connect/revocation` correctly. They
+default to the same OIDC values configured in `appsettings.json` so the host project rarely sets
+them explicitly.
+
+## Cached application configuration client
+
+`WebAssemblyCachedApplicationConfigurationClient` implements
+`ICachedApplicationConfigurationClient`. Its `InitializeAsync` fetches the user's permissions,
+features, settings, current tenant and (delta) localization resources in **two** parallel client
+proxy calls and stuffs them into the `ApplicationConfigurationCache` singleton:
+
+```csharp
+public virtual async Task InitializeAsync()
+{
+    var configurationDto = await ApplicationConfigurationClientProxy.GetAsync(
+        new ApplicationConfigurationRequestOptions { IncludeLocalizationResources = false });
+
+    var localizationDto = await ApplicationLocalizationClientProxy.GetAsync(
+        new ApplicationLocalizationRequestDto {
+            CultureName = configurationDto.Localization.CurrentCulture.Name,
+            OnlyDynamics = true
+        });
+
+    configurationDto.Localization.Resources = localizationDto.Resources;
+    Cache.Set(configurationDto);
+    // ... subscribe to ApplicationConfigurationChangedService for invalidation
+}
+```
+
+This is what makes ABP's familiar `CurrentUser.IsInRole("admin")`, `await SettingProvider.GetAsync(...)`,
+`await PermissionChecker.IsGrantedAsync(...)` all work synchronously after the first page renders.
+
+## Blazor Web App service helpers
+
+```csharp
+public static class AbpBlazorWebAppServiceCollectionExtensions
+{
+    public static IServiceCollection AddBlazorWebAppServices(this IServiceCollection services)
+    {
+        services.AddSingleton<AuthenticationStateProvider, RemoteAuthenticationStateProvider>();
+        services.Replace(ServiceDescriptor.Transient<IAbpAccessTokenProvider, CookieBasedWebAssemblyAbpAccessTokenProvider>());
+        return services;
+    }
+
+    [Obsolete("Use AddBlazorWebAppServices instead.")]
+    public static IServiceCollection AddBlazorWebAppTieredServices(this IServiceCollection services) { /* legacy */ }
+}
+```
+
+| Type | Role |
+| --- | --- |
+| `RemoteAuthenticationStateProvider` | Reads the authentication state from `localStorage`, written by the server during prerender. |
+| `RemoteAuthenticationStateProviderCompatible` | Backwards-compatible variant for migration. |
+| `CookieBasedWebAssemblyAbpAccessTokenProvider` | Fetches the access token through a same-origin cookie-protected endpoint (the standard Blazor Web App auth handler). |
+| `PersistentComponentStateAbpAccessTokenProvider` | Reads the access token from `PersistentComponentState` set during server prerender — for short-lived bearer tokens. |
+| `PersistentAccessToken` | DTO serialized into `PersistentComponentState`. |
+| `WebAppAdditionalAssembliesHelper` | Helper for registering additional assemblies with the Blazor Web App router. |
+
+## Replacements for context accessors
+
+| Type | Replaces | Notes |
+| --- | --- | --- |
+| `WebAssemblyCurrentTenantAccessor` | `ICurrentTenantAccessor` | Reads from `ApplicationConfigurationCache.CurrentTenant`. |
+| `WebAssemblyCurrentTimezoneProvider` | `ICurrentTimezoneProvider` | Reads from the cached `Timing.TimeZone`. |
+| `WebAssemblyRemoteCurrentPrincipalAccessor` | `ICurrentPrincipalAccessor` | Wraps a `ClaimsPrincipal` reconstituted from `ApplicationConfigurationCache.CurrentUser`. |
+| `WebAssemblyServerUrlProvider` | `IServerUrlProvider` | Reads `RemoteServiceConfigurationDictionary` so tiered WASM apps know where the API lives. |
+| `WebAssemblyMultiTenantUrlProvider` | `IMultiTenantUrlProvider` | Resolves subdomain-style multi-tenant URLs in the client. |
+
+## Lookup API request service
+
+```csharp
+public class WebAssemblyLookupApiRequestService : ILookupApiRequestService, ITransientDependency
+{
+    public Task<string> SendAsync(string url) { /* HttpClient via DI + bearer auth */ }
+}
+```
+
+The WASM counterpart of `BlazorServerLookupApiRequestService`. It uses the standard ABP HTTP
+client (which already attaches the access token via `AbpAccessTokenAuthenticationHandler`).
+
+## Exception forwarding
+
+`ClientProxyExceptionEventHandler` listens for `ICurrentPrincipalAccessor` 401/403 errors raised by
+client proxies and dispatches them through `IUserExceptionInformer` so the user sees a friendly
+modal instead of a stack trace.
+
+## Configuration cache reset
+
+`BlazorWebAssemblyCurrentApplicationConfigurationCacheResetService` (in
+`Configuration/`) reloads `WebAssemblyCachedApplicationConfigurationClient` when called — used by
+the user-management page right after granting a permission so the local UI updates immediately.
+
+## Multi-tenancy URL options
+
+```csharp
+public class WebAssemblyMultiTenantUrlOptions
+{
+    public string? TenantUrlPattern { get; set; }
+}
+```
+
+Allows a subdomain-style URL such as `https://{0}.myapp.com` where `{0}` is substituted with the
+resolved tenant name. `WebAssemblyMultiTenantUrlProvider` reads this when the user switches tenants
+via the standard ABP tenant-switch UI.
+
+## Module dependency graph
+
+```mermaid
+flowchart LR
+    Core[Volo.Abp.AspNetCore.Components]
+    Web[Volo.Abp.AspNetCore.Components.Web]
+    MvcClient[Volo.Abp.AspNetCore.Mvc.Client.Common]
+    Ui[Volo.Abp.UI]
+    Wasm[Volo.Abp.AspNetCore.Components.WebAssembly]
+    WasmTheming[Volo.Abp.AspNetCore.Components.WebAssembly.Theming]
+    Core --> Web --> Wasm
+    MvcClient --> Wasm
+    Ui --> Wasm
+    Wasm --> WasmTheming
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+<Card title="WASM Theming" icon="palette" href="/aspnetcore/components/components-webassembly-theming">
+The Blazor WebAssembly global bundle and themed services.
+</Card>
+<Card title="WASM Bundling" icon="package" href="/aspnetcore/components/components-webassembly-theming-bundling">
+The bundle abstractions module without the full theming chain.
+</Card>
+<Card title="Components Web" icon="globe" href="/aspnetcore/components/components-web">
+Shared services used by both Server and WebAssembly.
+</Card>
+<Card title="Components Core" icon="layer-group" href="/aspnetcore/components/components-core">
+The base class and contract layer.
+</Card>
+</CardGroup>

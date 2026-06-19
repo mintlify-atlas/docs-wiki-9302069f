@@ -1,0 +1,264 @@
+---
+title: "Dapr runtime integration"
+sidebarTitle: "Dapr Runtime"
+description: "Every ABP Dapr-integrated package — Volo.Abp.Dapr core, EventBus.Dapr, DistributedLocking.Dapr, AspNetCore.Mvc.Dapr and its EventBus variant, Http.Client.Dapr — with their module dependency graph and configuration."
+---
+
+ABP integrates with [Dapr](https://dapr.io/) at five distinct surfaces. Each is a thin module that delegates to the Dapr SDK (`Dapr.AspNetCore` 1.16.0, `Dapr.Client` 1.16.0) and reuses ABP's `IDistributedEventBus`, `IAbpDistributedLock`, and HTTP-client conventions.
+
+## Module matrix
+
+| Module | Package | Depends on | What it adds |
+| --- | --- | --- | --- |
+| `AbpDaprModule` | `Volo.Abp.Dapr` | `AbpJsonModule`, `AbpMultiTenancyAbstractionsModule`, `AbpHttpClientModule` | Binds `AbpDaprOptions`, registers `DaprClient`. |
+| `AbpEventBusDaprModule` | `Volo.Abp.EventBus.Dapr` | `AbpEventBusModule`, `AbpDaprModule` | `IDistributedEventBus` via Dapr pub/sub component. |
+| `AbpDistributedLockingDaprModule` | `Volo.Abp.DistributedLocking.Dapr` | `AbpDistributedLockingAbstractionsModule`, `AbpDaprModule` | `IAbpDistributedLock` via Dapr lock building block. |
+| `AbpAspNetCoreMvcDaprModule` | `Volo.Abp.AspNetCore.Mvc.Dapr` | `AbpAspNetCoreMvcModule`, `AbpDaprModule` | MVC bits — `[Topic]` attribute handling for sidecar callbacks. |
+| `AbpAspNetCoreMvcDaprEventBusModule` | `Volo.Abp.AspNetCore.Mvc.Dapr.EventBus` | `AbpAspNetCoreMvcDaprModule`, `AbpEventBusDaprModule` | Generates the `/dapr/subscribe` + per-event endpoints. |
+| `AbpHttpClientDaprModule` | `Volo.Abp.Http.Client.Dapr` | `AbpHttpClientModule`, `AbpDaprModule` | Adds `AbpInvocationHandler` to every dynamic HTTP-API proxy so outbound calls go via Dapr service invocation. |
+
+```mermaid
+flowchart TD
+  Core[AbpDaprModule]
+  Core --> EB[AbpEventBusDaprModule]
+  Core --> DL[AbpDistributedLockingDaprModule]
+  Core --> HC[AbpHttpClientDaprModule]
+  Core --> MVC[AbpAspNetCoreMvcDaprModule]
+  EB --> EBMVC[AbpAspNetCoreMvcDaprEventBusModule]
+  MVC --> EBMVC
+```
+
+## `Volo.Abp.Dapr` — the core
+
+```csharp framework/src/Volo.Abp.Dapr/Volo/Abp/Dapr/AbpDaprModule.cs (excerpt)
+[DependsOn(
+    typeof(AbpJsonModule),
+    typeof(AbpMultiTenancyAbstractionsModule),
+    typeof(AbpHttpClientModule)
+)]
+public class AbpDaprModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+        ConfigureDaprOptions(configuration);
+    }
+
+    private void ConfigureDaprOptions(IConfiguration configuration)
+    {
+        Configure<AbpDaprOptions>(configuration.GetSection("Dapr"));
+        Configure<AbpDaprOptions>(options =>
+        {
+            if (options.DaprApiToken.IsNullOrWhiteSpace())
+            {
+                var confEnv = configuration["DAPR_API_TOKEN"];
+                if (!confEnv.IsNullOrWhiteSpace()) { options.DaprApiToken = confEnv!; }
+                else
+                {
+                    var env = Environment.GetEnvironmentVariable("DAPR_API_TOKEN");
+                    if (!env.IsNullOrWhiteSpace()) { options.DaprApiToken = env!; }
+                }
+            }
+
+            if (options.AppApiToken.IsNullOrWhiteSpace())
+            {
+                // … same pattern for APP_API_TOKEN
+            }
+        });
+    }
+}
+```
+
+What this buys you:
+
+- `AbpDaprOptions` is bound from the `Dapr` config section.
+- Two tokens (`DAPR_API_TOKEN`, `APP_API_TOKEN`) fall back to environment variables if not in config — matching standard Dapr conventions.
+
+### `AbpDaprOptions`
+
+```csharp framework/src/Volo.Abp.Dapr/Volo/Abp/Dapr/AbpDaprOptions.cs
+public class AbpDaprOptions
+{
+    public string? HttpEndpoint { get; set; }
+    public string? GrpcEndpoint { get; set; }
+    public string? DaprApiToken { get; set; }
+    public string? AppApiToken  { get; set; }
+}
+```
+
+Typical config:
+
+```json appsettings.json
+"Dapr": {
+  "HttpEndpoint": "http://localhost:3500",
+  "GrpcEndpoint": "http://localhost:50001"
+}
+```
+
+## `Volo.Abp.EventBus.Dapr` — pub/sub
+
+Implements `IDistributedEventBus` over Dapr's pub/sub component:
+
+```csharp framework/src/Volo.Abp.EventBus.Dapr/Volo/Abp/EventBus/Dapr/AbpDaprEventBusOptions.cs
+public class AbpDaprEventBusOptions
+{
+    public string PubSubName { get; set; }
+    public AbpDaprEventBusOptions() { PubSubName = "pubsub"; }
+}
+```
+
+Defaults to the Dapr convention `pubsub` as the component name. Override:
+
+```json appsettings.json
+"DaprEventBus": { "PubSubName": "rabbitmq" }
+```
+
+(matching the `component.yaml` you've set up in your Dapr sidecar).
+
+`PublishAsync(event)` calls `DaprClient.PublishEventAsync(PubSubName, topic, event)`. The **topic** comes from the event's `[EventName]` attribute (the same one used by RabbitMQ / Kafka).
+
+## `Volo.Abp.AspNetCore.Mvc.Dapr.EventBus` — subscriber endpoints
+
+The MVC layer is what turns subscriptions into HTTP endpoints. Dapr sidecar discovers subscriptions by calling `GET /dapr/subscribe`; ABP's `AbpAspNetCoreMvcDaprEventBusModule` builds that response:
+
+```csharp framework/src/Volo.Abp.AspNetCore.Mvc.Dapr.EventBus/Volo/Abp/AspNetCore/Mvc/Dapr/EventBus/AbpAspNetCoreMvcDaprEventBusModule.cs (excerpt)
+[DependsOn(
+    typeof(AbpAspNetCoreMvcDaprModule),
+    typeof(AbpEventBusDaprModule)
+)]
+public class AbpAspNetCoreMvcDaprEventBusModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        PostConfigure<AbpEndpointRouterOptions>(options =>
+        {
+            // contributes endpoints:
+            //   GET  /dapr/subscribe          -> [{ topic, route, pubsubname }, ...]
+            //   POST /event/{topic}           -> dispatched to IDistributedEventBus handler
+            // …
+        });
+    }
+}
+```
+
+In the app's middleware pipeline you then need:
+
+```csharp Program.cs
+app.UseCloudEvents();    // from Dapr.AspNetCore
+app.UseRouting();
+app.UseConfiguredEndpoints(); // ABP — calls ABP-supplied MapSubscribeHandler/MapPost endpoints
+```
+
+`UseCloudEvents` is the Dapr SDK middleware that unwraps CloudEvents envelopes; `UseConfiguredEndpoints` is ABP's endpoint mapper that, when the Dapr EventBus module is present, contributes the routes shown above.
+
+## `Volo.Abp.DistributedLocking.Dapr` — locks
+
+Lightweight wrapper that registers `DaprDistributedLock` (implementing `IAbpDistributedLock`):
+
+```csharp framework/src/Volo.Abp.DistributedLocking.Dapr/Volo/Abp/DistributedLocking/Dapr/AbpDistributedLockingDaprModule.cs
+[DependsOn(
+    typeof(AbpDistributedLockingAbstractionsModule),
+    typeof(AbpDaprModule))]
+public class AbpDistributedLockingDaprModule : AbpModule { }
+```
+
+The lock-specific options:
+
+```csharp framework/src/Volo.Abp.DistributedLocking.Dapr/Volo/Abp/DistributedLocking/Dapr/AbpDistributedLockDaprOptions.cs
+public class AbpDistributedLockDaprOptions
+{
+    public string StoreName { get; set; } = default!;
+    public string? Owner    { get; set; }
+    public TimeSpan DefaultExpirationTimeout { get; set; }
+
+    public AbpDistributedLockDaprOptions() { DefaultExpirationTimeout = TimeSpan.FromMinutes(2); }
+}
+```
+
+| Property | Meaning |
+| --- | --- |
+| `StoreName` | The name of the Dapr lock store component in `component.yaml`. **Required.** |
+| `Owner` | Optional owner identifier (defaults to the app id). |
+| `DefaultExpirationTimeout` | Default lock TTL — 2 minutes. |
+
+Use as you would any other ABP distributed lock:
+
+```csharp
+await using var handle = await DistributedLock.TryAcquireAsync("my-key", timeout: TimeSpan.FromMinutes(1));
+if (handle != null)
+{
+    // critical section
+}
+```
+
+The same code switches between Redis-, Postgres-, or Dapr-backed locking by swapping the module.
+
+## `Volo.Abp.Http.Client.Dapr` — service invocation
+
+ABP's dynamic HTTP-API client (`Volo.Abp.Http.Client`) generates strongly-typed proxies for remote application services. The Dapr variant adds an `AbpInvocationHandler` that re-shapes the outbound URL so the call goes via the Dapr sidecar's service-invocation API:
+
+```csharp framework/src/Volo.Abp.Http.Client.Dapr/Volo/Abp/Http/Client/Dapr/AbpHttpClientDaprModule.cs
+[DependsOn(
+    typeof(AbpHttpClientModule),
+    typeof(AbpDaprModule)
+)]
+public class AbpHttpClientDaprModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<AbpHttpClientBuilderOptions>(options =>
+        {
+            options.ProxyClientBuildActions.Add((_, clientBuilder) =>
+            {
+                clientBuilder.AddHttpMessageHandler<AbpInvocationHandler>();
+            });
+        });
+    }
+}
+```
+
+What changes for the caller: **nothing**. The same `_remoteService.SomeMethodAsync()` call now routes through Dapr's `http://localhost:3500/v1.0/invoke/<appid>/method/...` instead of a direct HTTP request. mTLS, retry policies, and observability are now owned by the sidecar.
+
+```mermaid
+sequenceDiagram
+  participant App as ABP App
+  participant Proxy as Dynamic proxy<br/>(AbpInvocationHandler)
+  participant Sidecar as Dapr sidecar
+  participant Target as Other ABP app
+
+  App->>Proxy: _userService.GetAsync(id)
+  Proxy->>Sidecar: POST /v1.0/invoke/users/method/api/.../users/{id}
+  Sidecar->>Target: mTLS HTTP request
+  Target-->>Sidecar: 200 OK { user }
+  Sidecar-->>Proxy: 200 OK { user }
+  Proxy-->>App: UserDto
+```
+
+## When to use what
+
+| You want… | Add this module |
+| --- | --- |
+| Publish/subscribe via Dapr | `AbpEventBusDaprModule` + (in MVC hosts) `AbpAspNetCoreMvcDaprEventBusModule` |
+| Distributed locks via Dapr | `AbpDistributedLockingDaprModule` |
+| Outbound HTTP API calls through the sidecar | `AbpHttpClientDaprModule` |
+| Just `DaprClient` injection without other Dapr building blocks | `AbpDaprModule` |
+| Receive `[Topic]` callbacks but without ABP's event bus | `AbpAspNetCoreMvcDaprModule` |
+
+## Sidecar configuration (outside ABP)
+
+ABP does not manage the sidecar config. You'll still author:
+
+| File | Purpose |
+| --- | --- |
+| `components/pubsub.yaml` | Defines the pub/sub component named `pubsub` (or whatever `AbpDaprEventBusOptions.PubSubName` points to). |
+| `components/lockstore.yaml` | Defines the lock component named in `AbpDistributedLockDaprOptions.StoreName`. |
+| `app/dapr.yaml` (or sidecar launch flags) | Provides the `app-id`, `app-port`, `dapr-http-port`, etc. |
+
+ABP's options (`HttpEndpoint`, `GrpcEndpoint`) are the connection to that sidecar from the application process.
+
+## Related references
+
+- [Module Options](/reference/config/abp-module-options) — every option class above.
+- [Brokers](/reference/integrations/message-brokers) — Dapr placed in the broader pub/sub picture.
+- [Central Pkgs](/reference/config/directory-packages-and-versions) — `Dapr.Client` / `Dapr.AspNetCore` 1.16.0.
+- [Conn Strings](/reference/config/connection-strings) — Dapr modules don't need connection strings, but state/lock components do (configured in the sidecar).

@@ -1,0 +1,233 @@
+---
+title: "CMS Kit Public Domain Surface Reference"
+sidebarTitle: "CMS Public Dom"
+description: "How the CMS Kit public layer reuses Volo.CmsKit.Domain aggregates, managers, and definition stores to power read paths and end-user interactions."
+---
+
+Unlike most ABP modules, the CMS Kit **does not ship a separate `Volo.CmsKit.Public.Domain` assembly**. Both the [admin application layer](./cms-kit-application.mdx) and the [public application layer](./cms-kit-public-application.mdx) consume the same aggregates, repository interfaces and domain services declared in [`Volo.CmsKit.Domain`](./cms-kit-domain.mdx).
+
+This page documents that *contract* — the subset of the domain surface that the public-side app services rely on, the read-optimized projections they call, and the **definition stores** they consult to authorize end-user actions on a per-entity-type basis.
+
+<Info>
+If you are looking for the package that *implements* the public HTTP endpoints, see [`Volo.CmsKit.Public.Application`](./cms-kit-public-application.mdx). If you are looking for the storefront Razor Pages and view components, see [`Volo.CmsKit.Public.Web`](./cms-kit-public-web.mdx).
+</Info>
+
+## Why no separate public domain?
+
+CMS Kit aggregates are content (`Page`, `Blog`, `BlogPost`), not workflow. There is no distinction between a "draft page in admin" and a "published page in public" at the data layer — both views read the same `Page` row, filtered by `Status`. Sharing the domain prevents drift between admin writes and public reads, and lets a single `IDistributedCache<PageCacheItem>` serve both surfaces.
+
+The split lives instead at the application boundary:
+
+* `CmsKitAdminPermissions` gate writes and admin queries.
+* Public app services either allow `[AllowAnonymous]` or check only `[Authorize]` (an authenticated *end user*, not an *administrator*).
+
+## Read-side aggregates the public layer touches
+
+| Aggregate | Public read paths | Public write paths |
+| --- | --- | --- |
+| `Page` | `PagePublicAppService.FindBySlugAsync`, `FindDefaultHomePageAsync`, `DoesSlugExistAsync` | — |
+| `Blog`, `BlogPost` | `BlogPostPublicAppService.GetAsync(blogSlug, blogPostSlug)`, `GetListAsync(blogSlug, filter)`, `GetAuthorsHasBlogPostsAsync` | `BlogPostPublicAppService.DeleteAsync` (author can delete own posts) |
+| `Comment` | `CommentPublicAppService.GetListAsync(entityType, entityId)` | `CreateAsync`, `UpdateAsync`, `DeleteAsync` |
+| `Tag` | `TagPublicAppService.GetPopularAsync(entityType)`, `GetAllRelatedTagsAsync(entityType, entityId)` | — |
+| `Rating` | `RatingPublicAppService.GetAsync(entityType, entityId)` | `CreateAsync`, `DeleteAsync` |
+| `UserReaction` | `ReactionPublicAppService.GetForSelectionAsync(entityType, entityId)` | `CreateAsync`, `DeleteAsync` |
+| `UserMarkedItem` | `MarkedItemPublicAppService.GetForUserAsync(entityType, entityId)` | `ToggleAsync` |
+| `MenuItem` | `MenuItemPublicAppService.GetListAsync()` | — |
+| `GlobalResource` | `GlobalResourcePublicAppService.GetGlobalScriptAsync`, `GetGlobalStyleAsync` | — |
+| `MediaDescriptor` | `MediaDescriptorPublicAppService.DownloadAsync` (streams BLOB) | — |
+| `CmsUser` | `ICmsUserLookupService.GetByIdAsync` — author projections | — |
+
+The public services therefore depend on the same `I*Repository` contracts as the admin services. The `Volo.CmsKit.Public.Application` module declaration makes this explicit:
+
+```csharp
+[DependsOn(
+    typeof(CmsKitDomainModule),
+    typeof(CmsKitCommonApplicationModule),
+    typeof(CmsKitPublicApplicationContractsModule),
+    typeof(AbpDddApplicationModule))]
+public class CmsKitPublicApplicationModule : AbpModule { … }
+```
+
+## Managers the public layer uses
+
+Public app services delegate to the same domain services as the admin side, but typically call **only** the methods that match an end-user action.
+
+| Manager | Public-side use |
+| --- | --- |
+| `PageManager` | `GetHomePageAsync()` — resolves the single home page for the default route. |
+| `BlogPostManager` | (read-only) — author look-ups via `IBlogPostRepository.GetAuthorHasBlogPostAsync`. |
+| `CommentManager` | `CreateAsync(user, entityType, entityId, text, repliedCommentId, idempotencyToken)` — validates `EntityType` against `ICommentEntityTypeDefinitionStore` and enforces reply chains. |
+| `RatingManager` | `SetStarAsync(user, entityType, entityId, starCount)` — upserts one rating per user; throws `EntityCantHaveRatingException` for unregistered entity types. |
+| `ReactionManager` | `GetOrCreateAsync(userId, entityType, entityId, reactionName)` — validates the reaction against `IReactionDefinitionStore`. |
+| `MarkedItemManager` | `ToggleAsync(userId, entityType, entityId)` — atomic toggle of bookmarks/favorites. |
+| `GlobalResourceManager` | `GetGlobalScriptAsync()`, `GetGlobalStyleAsync()` — used by layout view components. |
+
+`RatingPublicAppService` shows the pattern: it injects the repository, the manager and `ICmsUserLookupService`, then calls only what an authenticated end user needs:
+
+```csharp
+[Authorize]
+public virtual async Task<RatingDto> CreateAsync(string entityType, string entityId,
+    CreateUpdateRatingInput input)
+{
+    var userId = CurrentUser.GetId();
+    var user   = await CmsUserLookupService.GetByIdAsync(userId);
+
+    var rating = await RatingManager.SetStarAsync(user, entityType, entityId, input.StarCount);
+
+    return ObjectMapper.Map<Rating, RatingDto>(rating);
+}
+```
+
+## Definition stores (the public allow-list)
+
+Public actions are only valid for `EntityType`s the host has *registered* during module initialization. CMS Kit ships a paired pattern: an `Options<T>` configured by the host and a definition store the public services query at runtime.
+
+| Options | Store | Public consumer |
+| --- | --- | --- |
+| `CmsKitCommentOptions` | `ICommentEntityTypeDefinitionStore` | `CommentManager` rejects comments on unknown entity types with `EntityNotCommentableException`. |
+| `CmsKitRatingOptions` | `IRatingEntityTypeDefinitionStore` | `RatingManager` rejects with `EntityCantHaveRatingException`. |
+| `CmsKitReactionOptions` | `IReactionDefinitionStore` | `ReactionManager` validates that `reactionName` is in the entity type's allow-list (raises `EntityCantHaveReactionException`). |
+| `CmsKitTagOptions` | `ITagDefinitionStore` | `TagPublicAppService.GetPopularAsync` returns `EntityNotTaggableException` for unknown types. |
+| `CmsKitMarkedItemOptions` | `IMarkedItemDefinitionStore` | `MarkedItemPublicAppService.GetForUserAsync` looks up the definition before toggling. |
+| `CmsKitMediaOptions` | `IMediaDescriptorDefinitionStore` | `MediaDescriptorPublicAppService.DownloadAsync` checks the definition. |
+
+A host registers a content entity once:
+
+```csharp
+Configure<CmsKitCommentOptions>(options =>
+{
+    options.EntityTypes.Add(new CommentEntityTypeDefinition("Product"));
+});
+
+Configure<CmsKitRatingOptions>(options =>
+{
+    options.EntityTypes.Add(new RatingEntityTypeDefinition("Product"));
+});
+
+Configure<CmsKitReactionOptions>(options =>
+{
+    options.EntityTypes.Add(
+        new ReactionEntityTypeDefinition("Product",
+            reactions: new[] {
+                new ReactionDefinition(StandardReactions.ThumbsUp),
+                new ReactionDefinition(StandardReactions.ThumbsDown)
+            }));
+});
+```
+
+…and from that point on the public app services accept `entityType: "Product"` for comments, ratings and the configured reactions while still rejecting any other entity type.
+
+## Read-optimized projections
+
+Public list endpoints return DTOs joined with author / counter data. The repository contracts expose dedicated projection types so the joins happen in SQL/Mongo, not in memory:
+
+| Projection | Returned by | Used by |
+| --- | --- | --- |
+| `CommentWithAuthorQueryResultItem` | `ICommentRepository.GetListWithAuthorsAsync` | `CommentPublicAppService` builds nested reply trees. |
+| `BlogWithBlogPostCount` | `IBlogRepository.GetListWithBlogPostCountAsync` | Blog index pages. |
+| `ReactionSummaryQueryResultItem` | `IUserReactionRepository.GetSummariesAsync` | `ReactionPublicAppService.GetForSelectionAsync` |
+| `RatingWithStarCountQueryResultItem` | `IRatingRepository.GetGroupedStarCountsAsync` | `RatingPublicAppService.GetAsync` returns the per-star histogram. |
+| `PopularTag` | `ITagRepository.GetPopularTagsAsync` | "Popular tags" widget. |
+
+Each projection is a plain DTO living in `Volo.CmsKit.Domain` next to its repository — *not* in the public application contracts — so both the EF Core ([`EfCoreCommentRepository`](./cms-kit-ef-core.mdx)) and MongoDB ([`MongoCommentRepository`](./cms-kit-mongodb.mdx)) implementations can return the same shape.
+
+## Why share the domain (in practice)
+
+A worked example helps. Consider a single comment on a blog post:
+
+1. **Editor side** — an admin moderates the comment via `CommentAdminAppService.ApproveAsync(id)`. This calls `Comment.Approve()` (which flips `IsApproved = true`), then `ICommentRepository.UpdateAsync` — invalidating any cached list keyed by the post.
+2. **Public side** — the visitor's browser hits `/blogs/x/y` which renders `CmsCommentingViewComponent` → `CommentPublicAppService.GetListAsync(BlogPostConsts.EntityType, postId)` → `ICommentRepository.GetListWithAuthorsAsync(..., CommentApproveState.Approved)`.
+
+Both services touched **the same row, the same repository, the same projection** (`CommentWithAuthorQueryResultItem`). If the public layer had its own domain assembly, the moderation flag would have to be propagated via events; sharing the domain makes it a single transactional read.
+
+The trade-off is that the public layer accidentally has access to *every* aggregate method (including unsafe ones like `Page.SetIsHomePage` or `Comment.Reject`). Discipline at the application boundary — encapsulating mutations behind `*Manager` calls and exposing only what end users can invoke — is what keeps that surface safe.
+
+## CmsUser lookup
+
+Every place a public action requires the *creator* to be persisted (comments, ratings, reactions, marked items, blog posts) the service calls `ICmsUserLookupService.GetByIdAsync(CurrentUser.GetId())`. That call uses the [Users module](./users-module.mdx) base class `UserLookupService<CmsUser, ICmsUserRepository>` which:
+
+1. Returns the local `CmsUser` row if it exists.
+2. Otherwise asks the configured `IExternalUserLookupServiceProvider` (in a typical ABP solution this is the Identity module) for the source user.
+3. Materializes a new `CmsUser` row in the CMS Kit database and returns it.
+
+This is what keeps comment/blog-author display names consistent without forcing the CMS Kit to share a database with Identity.
+
+## Repository contracts the public side relies on
+
+The public app services consume the same `I*Repository` interfaces declared in [`Volo.CmsKit.Domain`](./cms-kit-domain.mdx#repository-contracts) — they do not get their own contracts. The most frequently-used methods on the read path are:
+
+| Repository | Public-side method | Purpose |
+| --- | --- | --- |
+| `IPageRepository` | `FindBySlugAsync(slug)` | Storefront page render. `Find*` (not `Get*`) so 404 → `null`. |
+| `IPageRepository` | `GetListOfHomePagesAsync()` | Resolves the home page via `PageManager.GetHomePageAsync`. |
+| `IBlogRepository` | `GetBySlugAsync(slug)` | Resolves the blog before any blog post lookup. |
+| `IBlogPostRepository` | `GetBySlugAsync(blogId, postSlug)` | Single post fetch. |
+| `IBlogPostRepository` | `GetListAsync(... statusFilter: Published, ...)` | List endpoint hard-codes Published. |
+| `ICommentRepository` | `GetListWithAuthorsAsync(entityType, entityId, approveState)` | Threaded reads joined to `CmsUser`. |
+| `ITagRepository` | `GetPopularTagsAsync(entityType, maxCount)` | Tag cloud. |
+| `ITagRepository` | `GetAllRelatedTagsAsync(entityType, entityId)` | Per-entity tag list. |
+| `IUserReactionRepository` | `GetSummariesAsync(entityType, entityId)` | Aggregate counts. |
+| `IUserReactionRepository` | `GetListForUserAsync(userId, entityType, entityId)` | Per-user selection state. |
+| `IRatingRepository` | `GetGroupedStarCountsAsync(entityType, entityId)` | Histogram (1★…5★). |
+| `IUserMarkedItemRepository` | `FindAsync(userId, entityType, entityId)` | Returns `null` for non-marked. |
+| `IMenuItemRepository` | `GetOrderedListAsync()` | Cached by `MenuItemPublicAppService`. |
+| `IGlobalResourceRepository` | `FindByNameAsync(name)` | Used by `GlobalResourceManager.GetGlobalScript/StyleAsync`. |
+
+## Caching
+
+Public reads are aggressively cached so the storefront does not put load on the database:
+
+* `IDistributedCache<PageCacheItem>` — by slug; populated by `PagePublicAppService.FindAndCacheBySlugAsync` and the home page key `PageConsts.DefaultHomePageCacheKey`. Invalidated by every admin write.
+* `IDistributedCache<List<MenuItemDto>>` — single key `MenuApplicationConsts.MainMenuCacheKey`, refreshed when an admin saves a menu item.
+* `IDistributedCache<DocumentResource>` — used by the [Docs module](./docs-module.mdx), included here for completeness.
+
+## Authorization split — admin vs public
+
+The same aggregate is read by completely different permission stacks depending on which app service you go through:
+
+| Concern | Admin side | Public side |
+| --- | --- | --- |
+| Authorization | `[Authorize(CmsKitAdminPermissions.X)]` per endpoint | `[Authorize]` (any signed-in user) or `[AllowAnonymous]` |
+| Feature gate | `[RequiresFeature(CmsKitFeatures.XEnable)]` — per-tenant | Same — sharing the feature with admin keeps "trial" tenants consistent |
+| Global feature gate | `[RequiresGlobalFeature(typeof(XFeature))]` | Same — sharing means a host can disable an entire pillar everywhere |
+| Cache invalidation | Mutating writes invalidate caches | Public reads warm them |
+| DTO surface | `PageDto` includes `Status`, `Script`, `Style`, audit fields | `PageDto` projection from `PageCacheItem` omits audit fields |
+
+A page that is `PageStatus.Draft` is therefore visible to admins through `PageAdminAppService.GetAsync` but invisible to anonymous visitors through `PagePublicAppService.FindBySlugAsync` even though both reach the *same* row.
+
+## Exceptions visible to public callers
+
+Because the public services share the domain layer, they can also raise the same `BusinessException` subtypes the [domain layer](./cms-kit-domain.mdx#exceptions) defines. The most common ones a public caller may receive:
+
+| Exception | Cause |
+| --- | --- |
+| `EntityNotCommentableException` | `CommentManager.CreateAsync` against an entity type not in `ICommentEntityTypeDefinitionStore`. |
+| `EntityCantHaveRatingException` | `RatingManager.SetStarAsync` against an unregistered entity type. |
+| `EntityCantHaveReactionException` | `ReactionManager.GetOrCreateAsync` with a reaction not allowed for the entity type. |
+| `EntityCannotBeMarkedException` | `MarkedItemManager.ToggleAsync` against an unregistered entity type. |
+| `EntityNotTaggableException` | `TagPublicAppService.GetAllRelatedTagsAsync` against an unregistered entity type. |
+| `AbpAuthorizationException` | Public delete endpoints (`BlogPostPublicAppService.DeleteAsync`, `RatingPublicAppService.DeleteAsync`) when the current user is not the row's `CreatorId`. |
+
+All map to the standard ABP `BusinessException` HTTP middleware: error code, localized message and 4xx status code. Anonymous read endpoints never throw `EntityNotFoundException` — they return `null` so the storefront renders a 404 page instead.
+
+## Anonymous vs authenticated reads
+
+Several public services adjust their behavior based on `CurrentUser.IsAuthenticated`:
+
+* `ReactionPublicAppService.GetForSelectionAsync` returns aggregate counts for anonymous users and adds per-user `IsSelectedByCurrentUser` flags when the user is signed in.
+* `MarkedItemPublicAppService.GetForUserAsync` returns `IsMarkedByCurrentUser = false` for anonymous calls instead of throwing.
+* `CommentPublicAppService.GetListAsync` runs without `[Authorize]` so anonymous visitors can read threads; `CreateAsync` re-checks `[Authorize]` so only signed-in users can post.
+* `BlogPostPublicAppService.GetListAsync` accepts an optional `FilterOnFavorites` flag that is only meaningful for authenticated users (it injects `CurrentUser.GetId()` as the marked-item filter).
+
+The pattern keeps the public site SEO-friendly (anonymous reads work) while still letting authenticated users see personalized state.
+
+## Settings touched from the public layer
+
+`CommentPublicAppService` is the only public service that reads an `ISettingManager` value — the per-tenant `CmsKitSettings.Comments.RequireApprovement` toggle. When the setting is `true`, only `CommentApproveState.Approved` rows are returned; when `false`, `Approved | Waiting` rows are returned so visitors see their newly-posted comments immediately. The setting is written by the admin moderation UI via `ICommentAdminAppService.UpdateSettingsAsync` — see [CMS App](./cms-kit-application.mdx#commentadminappservice).
+
+## See also
+
+* [CMS Kit Domain](./cms-kit-domain.mdx) — the full aggregate and manager reference.
+* [CMS Kit Public Application](./cms-kit-public-application.mdx) — the app services that consume this surface.
+* [CMS Kit Application (Admin)](./cms-kit-application.mdx) — the admin counterpart.
+* [Users module](./users-module.mdx) — the `CmsUser` lookup pipeline.

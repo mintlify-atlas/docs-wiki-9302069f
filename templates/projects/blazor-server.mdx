@@ -1,0 +1,409 @@
+---
+title: "Blazor.Server (Interactive Server)"
+description: "Reference for the Blazor.Server project — ABP's non-tiered, server-rendered Blazor host that runs UI, API, and OpenIddict in one process using Interactive Server render mode."
+icon: "server"
+keywords: ["abp", "Blazor Server", "Interactive Server", "Blazorise", "Razor Components", "non-tiered"]
+---
+
+`Blazor.Server` is ABP's **non-tiered Blazor Server** host. Components render on the server and use the SignalR circuit for client interactivity. Because everything (UI, application services, EF Core, OpenIddict) runs in a single process, components can inject `IRepository<,>` and application services directly — no HTTP hop.
+
+<Info>
+Source: `templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Blazor.Server/`. If you need the tiered topology (separate AuthServer + API), see [Blazor.Server.Tiered](./blazor-tiered). If you want mixed server/WASM render modes, see [Blazor.WebApp](./blazor-webapp).
+</Info>
+
+## When you get this project
+
+`abp new -t app -u blazor-server` (without `--tiered`) generates this project.
+
+## Project file
+
+```xml MyCompanyName.MyProjectName.Blazor.Server.csproj
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UserSecretsId>MyCompanyName.MyProjectName-4681b4fd-151f-4221-84a4-929d86723e4c</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly.Server" Version="10.0.2" />
+    <PackageReference Include="Blazorise.Bootstrap5" Version="1.8.8" />
+    <PackageReference Include="Blazorise.Icons.FontAwesome" Version="1.8.8" />
+    <PackageReference Include="Serilog.AspNetCore" Version="9.0.0" />
+    <PackageReference Include="Serilog.Sinks.Async" Version="2.1.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Volo.Abp.AspNetCore.Components.Server.LeptonXLiteTheme" Version="5.0.0" />
+    <PackageReference Include="Volo.Abp.AspNetCore.Mvc.UI.Theme.LeptonXLite" Version="5.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Application\MyCompanyName.MyProjectName.Application.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.HttpApi\MyCompanyName.MyProjectName.HttpApi.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.EntityFrameworkCore\MyCompanyName.MyProjectName.EntityFrameworkCore.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Autofac\Volo.Abp.Autofac.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Swashbuckle\Volo.Abp.Swashbuckle.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.AspNetCore.Serilog\Volo.Abp.AspNetCore.Serilog.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\account\src\Volo.Abp.Account.Web.OpenIddict\Volo.Abp.Account.Web.OpenIddict.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\identity\src\Volo.Abp.Identity.Blazor.Server\Volo.Abp.Identity.Blazor.Server.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\tenant-management\src\Volo.Abp.TenantManagement.Blazor.Server\Volo.Abp.TenantManagement.Blazor.Server.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\setting-management\src\Volo.Abp.SettingManagement.Blazor.Server\Volo.Abp.SettingManagement.Blazor.Server.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('./openiddict.pfx')">
+    <None Remove="openiddict.pfx" />
+    <EmbeddedResource Include="openiddict.pfx">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </EmbeddedResource>
+  </ItemGroup>
+
+</Project>
+```
+
+| Reference | Role |
+| --- | --- |
+| `Blazorise.Bootstrap5` + `Blazorise.Icons.FontAwesome` | The UI toolkit ABP's Blazor modules are built on. |
+| `Volo.Abp.AspNetCore.Components.Server.LeptonXLiteTheme` | LeptonX Lite layout/components for Razor components on the server. |
+| `Volo.Abp.AspNetCore.Mvc.UI.Theme.LeptonXLite` | MVC-side theme (still needed for `/Account/*` Razor Pages). |
+| `Volo.Abp.Identity.Blazor.Server`, `TenantManagement.Blazor.Server`, `SettingManagement.Blazor.Server` | The server-side Blazor implementations of the admin modules. |
+| `Volo.Abp.Account.Web.OpenIddict` | Login pages + local OpenIddict authorization server. |
+
+## Program.cs
+
+```csharp Program.cs
+public class Program
+{
+    public async static Task<int> Main(string[] args)
+    {
+        Log.Logger = new LoggerConfiguration()
+#if DEBUG
+            .MinimumLevel.Debug()
+#else
+            .MinimumLevel.Information()
+#endif
+            .MinimumLevel.Override("Microsoft", LogEventLevel.Information)
+            .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
+            .Enrich.FromLogContext()
+            .WriteTo.Async(c => c.File("Logs/logs.txt"))
+            .WriteTo.Async(c => c.Console())
+            .CreateLogger();
+        try
+        {
+            Log.Information("Starting web host.");
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Host.AddAppSettingsSecretsJson()
+                .UseAutofac()
+                .UseSerilog();
+            await builder.AddApplicationAsync<MyProjectNameBlazorModule>();
+            var app = builder.Build();
+            await app.InitializeApplicationAsync();
+            await app.RunAsync();
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            if (ex is HostAbortedException) { throw; }
+            Log.Fatal(ex, "Host terminated unexpectedly!");
+            return 1;
+        }
+        finally { Log.CloseAndFlush(); }
+    }
+}
+```
+
+## The module class
+
+```csharp
+[DependsOn(
+    typeof(MyProjectNameApplicationModule),
+    typeof(MyProjectNameEntityFrameworkCoreModule),
+    typeof(MyProjectNameHttpApiModule),
+    typeof(AbpAutofacModule),
+    typeof(AbpSwashbuckleModule),
+    typeof(AbpAspNetCoreSerilogModule),
+    typeof(AbpAccountWebOpenIddictModule),
+    typeof(AbpAspNetCoreComponentsServerLeptonXLiteThemeModule),
+    typeof(AbpAspNetCoreMvcUiLeptonXLiteThemeModule),
+    typeof(AbpIdentityBlazorServerModule),
+    typeof(AbpTenantManagementBlazorServerModule),
+    typeof(AbpSettingManagementBlazorServerModule)
+)]
+public class MyProjectNameBlazorModule : AbpModule { /* ... */ }
+```
+
+### PreConfigureServices
+
+The PreConfigure block does four things: register the localization resource, wire OpenIddict validation, switch on production certificates outside of dev, and tell ABP that this host is a Blazor Web App.
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    var hostingEnvironment = context.Services.GetHostingEnvironment();
+    var configuration = context.Services.GetConfiguration();
+
+    context.Services.PreConfigure<AbpMvcDataAnnotationsLocalizationOptions>(options =>
+    {
+        options.AddAssemblyResource(
+            typeof(MyProjectNameResource),
+            typeof(MyProjectNameDomainModule).Assembly,
+            typeof(MyProjectNameDomainSharedModule).Assembly,
+            typeof(MyProjectNameApplicationModule).Assembly,
+            typeof(MyProjectNameApplicationContractsModule).Assembly,
+            typeof(MyProjectNameBlazorModule).Assembly);
+    });
+
+    PreConfigure<OpenIddictBuilder>(builder =>
+    {
+        builder.AddValidation(options =>
+        {
+            options.AddAudiences("MyProjectName");
+            options.UseLocalServer();
+            options.UseAspNetCore();
+        });
+    });
+
+    if (!hostingEnvironment.IsDevelopment())
+    {
+        PreConfigure<AbpOpenIddictAspNetCoreOptions>(options =>
+        {
+            options.AddDevelopmentEncryptionAndSigningCertificate = false;
+        });
+        PreConfigure<OpenIddictServerBuilder>(serverBuilder =>
+        {
+            serverBuilder.AddProductionEncryptionAndSigningCertificate(
+                "openiddict.pfx", "00000000-0000-0000-0000-000000000000");
+        });
+    }
+
+    PreConfigure<AbpAspNetCoreComponentsWebOptions>(options =>
+    {
+        options.IsBlazorWebApp = true;
+    });
+}
+```
+
+`IsBlazorWebApp = true` is the switch that tells the ABP component framework to use the new `MapRazorComponents<App>()` rendering pipeline.
+
+### ConfigureServices
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    var hostingEnvironment = context.Services.GetHostingEnvironment();
+    var configuration = context.Services.GetConfiguration();
+
+    context.Services.AddRazorComponents()
+        .AddInteractiveServerComponents();
+
+    ConfigureAuthentication(context);
+    ConfigureUrls(configuration);
+    ConfigureBundles();
+    ConfigureVirtualFileSystem(hostingEnvironment);
+    ConfigureSwaggerServices(context.Services);
+    ConfigureAutoApiControllers();
+    ConfigureBlazorise(context);
+    ConfigureRouter(context);
+    ConfigureMenu(context);
+
+    context.Services.AddMapperlyObjectMapper<MyProjectNameBlazorModule>();
+}
+```
+
+<AccordionGroup>
+  <Accordion title="Bundles (MVC and Blazor)" icon="layer-group">
+    Both bundles are configured because the Razor Pages login flow uses the MVC bundle and the Razor Components use the Blazor bundle.
+
+    ```csharp
+    Configure<AbpBundlingOptions>(options =>
+    {
+        options.StyleBundles.Configure(LeptonXLiteThemeBundles.Styles.Global,
+            bundle => bundle.AddFiles("/global-styles.css"));
+
+        options.StyleBundles.Configure(BlazorLeptonXLiteThemeBundles.Styles.Global, bundle =>
+        {
+            bundle.AddFiles("/blazor-global-styles.css");
+            //You can remove the following line if you don't use Blazor CSS isolation for components
+            bundle.AddFiles(new BundleFile("/MyCompanyName.MyProjectName.Blazor.Server.styles.css", true));
+        });
+    });
+    ```
+  </Accordion>
+  <Accordion title="Blazorise" icon="palette">
+    ```csharp
+    context.Services.AddBootstrap5Providers().AddFontAwesomeIcons();
+    ```
+  </Accordion>
+  <Accordion title="Router" icon="route">
+    ```csharp
+    Configure<AbpRouterOptions>(options =>
+    {
+        options.AppAssembly = typeof(MyProjectNameBlazorModule).Assembly;
+    });
+    ```
+
+    Tells ABP's router which assembly contains the application's component routes.
+  </Accordion>
+  <Accordion title="Auto API controllers" icon="plug">
+    Even though most data access is in-proc, Swagger and external callers still benefit from generated controllers:
+
+    ```csharp
+    Configure<AbpAspNetCoreMvcOptions>(options =>
+    {
+        options.ConventionalControllers.Create(typeof(MyProjectNameApplicationModule).Assembly);
+    });
+    ```
+  </Accordion>
+  <Accordion title="Authentication" icon="key">
+    Same dual setup as the API host: bearer is forwarded to OpenIddict validation; cookies handle the Razor login pages.
+
+    ```csharp
+    context.Services.ForwardIdentityAuthenticationForBearer(
+        OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme);
+    context.Services.Configure<AbpClaimsPrincipalFactoryOptions>(options =>
+    {
+        options.IsDynamicClaimsEnabled = true;
+    });
+    ```
+  </Accordion>
+</AccordionGroup>
+
+### OnApplicationInitialization
+
+```csharp
+public override void OnApplicationInitialization(ApplicationInitializationContext context)
+{
+    var env = context.GetEnvironment();
+    var app = context.GetApplicationBuilder();
+
+    app.UseAbpRequestLocalization();
+
+    if (env.IsDevelopment())  app.UseDeveloperExceptionPage();
+    else
+    {
+        app.UseExceptionHandler("/Error");
+        app.UseHsts();
+    }
+
+    app.UseHttpsRedirection();
+    app.UseCorrelationId();
+    app.MapAbpStaticAssets();
+    app.UseRouting();
+    app.UseAuthentication();
+    app.UseAbpOpenIddictValidation();
+
+    if (MultiTenancyConsts.IsEnabled) app.UseMultiTenancy();
+    app.UseUnitOfWork();
+    app.UseDynamicClaims();
+    app.UseAntiforgery();
+    app.UseAuthorization();
+
+    app.UseSwagger();
+    app.UseAbpSwaggerUI(options =>
+    {
+        options.SwaggerEndpoint("/swagger/v1/swagger.json", "MyProjectName API");
+    });
+
+    app.UseConfiguredEndpoints(builder =>
+    {
+        builder.MapRazorComponents<App>()
+            .AddInteractiveServerRenderMode()
+            .AddAdditionalAssemblies(
+                builder.ServiceProvider
+                    .GetRequiredService<IOptions<AbpRouterOptions>>()
+                    .Value.AdditionalAssemblies.ToArray());
+    });
+}
+```
+
+`UseAntiforgery()` is required for Blazor Server's enhanced navigation + form post protections. `MapRazorComponents<App>().AddInteractiveServerRenderMode()` declares the server render mode for the entire app.
+
+## appsettings.json
+
+```json appsettings.json
+{
+  "App": {
+    "SelfUrl": "https://localhost:44308",
+    "RedirectAllowedUrls": "https://localhost:44308"
+  },
+  "ConnectionStrings": {
+    "Default": "Server=(LocalDb)\\MSSQLLocalDB;Database=MyProjectName;Trusted_Connection=True;TrustServerCertificate=True"
+  },
+  "AuthServer": {
+    "Authority": "https://localhost:44308",
+    "RequireHttpsMetadata": false
+  },
+  "StringEncryption": {
+    "DefaultPassPhrase": "gsKnGZ041HLL4IM8"
+  }
+}
+```
+
+`AuthServer:Authority` and `App:SelfUrl` point to the same host — this is the **non-tiered** marker. Compare with [Blazor.Server.Tiered](./blazor-tiered), where `Authority` points to the external AuthServer.
+
+## File layout
+
+```
+MyCompanyName.MyProjectName.Blazor.Server/
+├── Components/
+│   ├── App.razor             # Root document
+│   ├── Routes.razor          # <Router> + AuthorizeRouteView
+│   └── Pages/                # Page components (Index.razor, Counter.razor…)
+├── Menus/
+│   └── MyProjectNameMenuContributor.cs
+├── Properties/launchSettings.json
+├── wwwroot/
+│   ├── blazor-global-styles.css   # Blazor-side bundle source
+│   ├── global-styles.css          # MVC-side bundle source
+│   ├── favicon.ico
+│   └── images/
+├── appsettings.json
+├── appsettings.Development.json
+├── abp.resourcemapping.js
+├── package.json
+├── web.config
+├── _Imports.razor
+├── MyProjectNameBrandingProvider.cs
+├── MyProjectNameComponentBase.cs    # Base class for your components (gives L, AuthorizationService…)
+├── MyProjectNameBlazorModule.cs
+└── Program.cs
+```
+
+`MyProjectNameComponentBase` is a convenience base class injected with `IStringLocalizer<MyProjectNameResource>` and other common services, so your pages can write `@L["Welcome"]` directly.
+
+## Render mode
+
+| Component | Render mode |
+| --- | --- |
+| `App.razor` | – (renders the document; no interactivity) |
+| `Routes.razor` | `InteractiveServer` |
+| Admin pages from `Identity.Blazor.Server` etc. | `InteractiveServer` |
+
+Use `[StreamRendering]` on page components to keep `Loading…` placeholders during async data load.
+
+## Endpoints exposed
+
+<CardGroup cols={2}>
+  <Card title="UI (Razor Components)" icon="window">
+    `/`, `/Identity/Users`, `/Identity/Roles`, `/TenantManagement/Tenants`, `/SettingManagement` — all Blazor Server pages.
+  </Card>
+  <Card title="MVC / Razor Pages" icon="window-restore">
+    `/Account/Login`, `/Account/Register`, `/connect/authorize` (consent), `/Error`.
+  </Card>
+  <Card title="HTTP API" icon="plug">
+    `/api/app/*` (auto-generated), plus admin module endpoints.
+  </Card>
+  <Card title="OpenIddict + Swagger" icon="key">
+    `/connect/*`, `/.well-known/openid-configuration`, `/swagger/index.html`.
+  </Card>
+</CardGroup>
+
+## Related templates
+
+- [Blazor.Server.Tiered](./blazor-tiered) — the tiered (separate AuthServer) variant.
+- [Blazor.WebApp](./blazor-webapp) — Blazor Web App with server + WebAssembly render modes.
+- [Blazor](./blazor) — Blazor WebAssembly variant.
+- [DbMigrator](./db-migrator) — seeds OpenIddict applications.

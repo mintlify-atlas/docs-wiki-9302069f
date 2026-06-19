@@ -1,0 +1,406 @@
+---
+title: "Background Workers — Singleton Loops with Periodic Timers"
+sidebarTitle: "BG Workers"
+description: "Reference for Volo.Abp.BackgroundWorkers: IBackgroundWorker, BackgroundWorkerBase, AsyncPeriodicBackgroundWorkerBase, PeriodicBackgroundWorkerBase, IBackgroundWorkerManager, BackgroundWorkerManager, PeriodicBackgroundWorkerContext, BackgroundWorkerNameAttribute, AbpBackgroundWorkerOptions."
+---
+
+## Purpose
+
+A *background worker* is a singleton service that runs from application start to shutdown — typically a polling loop, a queue consumer, or a periodic maintenance task. `Volo.Abp.BackgroundWorkers` provides the contract (`IBackgroundWorker : IRunnable`), the in-process manager that starts/stops every registered worker with the host, and two convenient base classes that wrap an `AbpAsyncTimer` / `AbpTimer` around a `DoWorkAsync` / `DoWork` method scoped through `IServiceScopeFactory`.
+
+Provider modules (`Volo.Abp.BackgroundWorkers.Hangfire`, `.Quartz`, `.TickerQ`) **replace** `BackgroundWorkerManager` with one that converts the same `Period` / `CronExpression` into a Hangfire `RecurringJob`, a Quartz `IJobDetail` + `ITrigger`, or a TickerQ `CronTicker`. That means your worker class stays unchanged and only the host module changes.
+
+Source is at
+[`framework/src/Volo.Abp.BackgroundWorkers/Volo/Abp/BackgroundWorkers/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.BackgroundWorkers/Volo/Abp/BackgroundWorkers).
+
+## Key types
+
+| Type | File | Role |
+| --- | --- | --- |
+| `IBackgroundWorker` | `IBackgroundWorker.cs` | `: IRunnable, ISingletonDependency`. The marker contract. |
+| `BackgroundWorkerBase` | `BackgroundWorkerBase.cs` | Abstract base; default `StartAsync` / `StopAsync` log and flip a `CancellationTokenSource`. |
+| `AsyncPeriodicBackgroundWorkerBase` | `AsyncPeriodicBackgroundWorkerBase.cs` | `+ AbpAsyncTimer` + per-tick DI scope + async `DoWorkAsync(workerContext)`. |
+| `PeriodicBackgroundWorkerBase` | `PeriodicBackgroundWorkerBase.cs` | Same as above but on the synchronous `AbpTimer` and `DoWork(workerContext)`. |
+| `PeriodicBackgroundWorkerContext` | `PeriodicBackgroundWorkerContext.cs` | `(IServiceProvider, CancellationToken)` handed to the periodic callback. |
+| `IBackgroundWorkerManager` | `IBackgroundWorkerManager.cs` | `: IRunnable` + `AddAsync(IBackgroundWorker)`. |
+| `BackgroundWorkerManager` | `BackgroundWorkerManager.cs` | In-process singleton; keeps a `List<IBackgroundWorker>` and forwards Start/Stop. |
+| `BackgroundWorkerNameAttribute` | `BackgroundWorkerNameAttribute.cs` | Stable name used as a `RecurringJobId` (Hangfire) / `JobKey` (Quartz) / function name (TickerQ). |
+| `IBackgroundWorkerNameProvider` | `IBackgroundWorkerNameProvider.cs` | Strategy interface the attribute implements. |
+| `BackgroundWorkersApplicationInitializationContextExtensions` | `BackgroundWorkersApplicationInitializationContextExtensions.cs` | `context.AddBackgroundWorkerAsync<TWorker>()` helper. |
+| `AbpBackgroundWorkerOptions` | `AbpBackgroundWorkerOptions.cs` | Single `IsEnabled` switch (default `true`, forced to `false` in *data-migration* environments). |
+| `AbpBackgroundWorkersModule` | `AbpBackgroundWorkersModule.cs` | Wires everything up; starts/stops the manager on application init/shutdown. |
+
+## `IBackgroundWorker` and the lifecycle contract
+
+```csharp
+public interface IBackgroundWorker : IRunnable, ISingletonDependency { }
+
+// IRunnable from Volo.Abp.Threading
+public interface IRunnable
+{
+    Task StartAsync(CancellationToken cancellationToken = default);
+    Task StopAsync (CancellationToken cancellationToken = default);
+}
+```
+
+Because the interface inherits `ISingletonDependency`, ABP's conventional registrar adds every concrete worker as a **singleton** to the DI container; no manual registration is required.
+
+## `BackgroundWorkerBase`
+
+```csharp
+public abstract class BackgroundWorkerBase : IBackgroundWorker
+{
+    public IAbpLazyServiceProvider LazyServiceProvider { get; set; } = default!;
+    public IServiceProvider        ServiceProvider     { get; set; } = default!;
+
+    protected ILoggerFactory LoggerFactory => LazyServiceProvider.LazyGetRequiredService<ILoggerFactory>();
+    protected ILogger        Logger        => LazyServiceProvider.LazyGetService<ILogger>(
+        provider => LoggerFactory?.CreateLogger(GetType().FullName!) ?? NullLogger.Instance);
+
+    protected CancellationTokenSource StoppingTokenSource { get; set; }
+    protected CancellationToken       StoppingToken       { get; set; }
+
+    public BackgroundWorkerBase()
+    {
+        StoppingTokenSource = new CancellationTokenSource();
+        StoppingToken       = StoppingTokenSource.Token;
+    }
+
+    public virtual Task StartAsync(CancellationToken ct = default) { Logger.LogDebug(...); return Task.CompletedTask; }
+    public virtual Task StopAsync (CancellationToken ct = default) { StoppingTokenSource.Cancel(); /* ... */ }
+}
+```
+
+A few things worth noting:
+
+* `IAbpLazyServiceProvider` and `IServiceProvider` are property-injected by ABP's `ObjectAccessor` machinery — workers don't have to take them in a constructor.
+* `StoppingToken` lets long-running loops observe shutdown without touching the host token directly.
+* `ToString()` defaults to `GetType().FullName` so worker logs are easy to grep.
+
+## `AsyncPeriodicBackgroundWorkerBase` — most workers extend this
+
+```csharp
+public abstract class AsyncPeriodicBackgroundWorkerBase : BackgroundWorkerBase
+{
+    protected IServiceScopeFactory ServiceScopeFactory { get; }
+    protected AbpAsyncTimer Timer { get; }
+    public int Period => Timer.Period;
+    public string? CronExpression { get; protected set; }   // honoured by provider managers
+
+    protected AsyncPeriodicBackgroundWorkerBase(AbpAsyncTimer timer, IServiceScopeFactory ssf)
+    {
+        ServiceScopeFactory = ssf;
+        Timer = timer;
+        Timer.Elapsed = Timer_Elapsed;
+    }
+
+    public override async Task StartAsync(CancellationToken ct = default)
+    {
+        StartCancellationToken = ct;
+        await base.StartAsync(ct);
+        Timer.Start(ct);
+    }
+
+    public override async Task StopAsync(CancellationToken ct = default)
+    {
+        Timer.Stop(ct);
+        await base.StopAsync(ct);
+    }
+
+    private async Task DoWorkAsync(CancellationToken ct = default)
+    {
+        using (var scope = ServiceScopeFactory.CreateScope())
+        {
+            try { await DoWorkAsync(new PeriodicBackgroundWorkerContext(scope.ServiceProvider, ct)); }
+            catch (Exception ex)
+            {
+                await scope.ServiceProvider.GetRequiredService<IExceptionNotifier>()
+                    .NotifyAsync(new ExceptionNotificationContext(ex));
+                Logger.LogException(ex);
+            }
+        }
+    }
+
+    protected abstract Task DoWorkAsync(PeriodicBackgroundWorkerContext workerContext);
+}
+```
+
+Three guarantees the base class buys you for free:
+
+1. **A fresh DI scope every tick.** Database contexts, current tenant, and current user are all scoped, so each `DoWorkAsync` invocation behaves like a self-contained request.
+2. **All exceptions go through `IExceptionNotifier`.** That is the same pipeline used by web requests, so the same listeners (Sentry, App Insights, etc.) catch worker failures.
+3. **A single shutdown signal.** Both `StartCancellationToken` and `StoppingToken` flip when the host stops.
+
+### `PeriodicBackgroundWorkerBase`
+
+Identical surface but with `AbpTimer` (the synchronous variant) and `protected abstract void DoWork(PeriodicBackgroundWorkerContext)`. Prefer the async base unless you have a legitimately blocking workload that you do **not** want awaited.
+
+### `PeriodicBackgroundWorkerContext`
+
+```csharp
+public class PeriodicBackgroundWorkerContext
+{
+    public IServiceProvider ServiceProvider { get; }
+    public CancellationToken CancellationToken { get; }
+}
+```
+
+Carries the **per-tick scope provider** — always resolve services from `workerContext.ServiceProvider`, never from a captured constructor field.
+
+## A canonical worker
+
+```csharp
+[BackgroundWorkerName("Inventory/StockReconciler")]
+public class StockReconcilerWorker : AsyncPeriodicBackgroundWorkerBase
+{
+    public StockReconcilerWorker(AbpAsyncTimer timer, IServiceScopeFactory ssf)
+        : base(timer, ssf)
+    {
+        Timer.Period = 60_000;     // 60s — only used by the in-process timer
+        // CronExpression = "0 */10 * * *"; // alternative for Hangfire/Quartz/TickerQ
+    }
+
+    protected override async Task DoWorkAsync(PeriodicBackgroundWorkerContext workerContext)
+    {
+        var inventory = workerContext.ServiceProvider.GetRequiredService<IInventoryAppService>();
+        await inventory.ReconcileAsync(workerContext.CancellationToken);
+    }
+}
+```
+
+Register it once during module initialization:
+
+```csharp
+public override async Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+{
+    await context.AddBackgroundWorkerAsync<StockReconcilerWorker>();
+}
+```
+
+## `IBackgroundWorkerManager`
+
+```csharp
+public interface IBackgroundWorkerManager : IRunnable
+{
+    Task AddAsync(IBackgroundWorker worker, CancellationToken cancellationToken = default);
+}
+```
+
+`AddAsync` is **idempotent in intent** but not in storage — calling it twice with the same instance results in two `StartAsync` calls. Use a single registration per module.
+
+### `BackgroundWorkerManager` (in-process)
+
+```csharp
+public class BackgroundWorkerManager : IBackgroundWorkerManager, ISingletonDependency, IDisposable
+{
+    protected bool IsRunning { get; private set; }
+    private readonly List<IBackgroundWorker> _backgroundWorkers = new();
+
+    public virtual async Task AddAsync(IBackgroundWorker worker, CancellationToken ct = default)
+    {
+        _backgroundWorkers.Add(worker);
+        if (IsRunning) await worker.StartAsync(ct);
+    }
+
+    public virtual async Task StartAsync(CancellationToken ct = default)
+    {
+        IsRunning = true;
+        foreach (var w in _backgroundWorkers) await w.StartAsync(ct);
+    }
+
+    public virtual async Task StopAsync(CancellationToken ct = default)
+    {
+        IsRunning = false;
+        foreach (var w in _backgroundWorkers) await w.StopAsync(ct);
+    }
+}
+```
+
+Workers added **before** `StartAsync` are batch-started by the loop; workers added **after** start immediately. Provider managers override `AddAsync` to enrol the worker into Hangfire / Quartz / TickerQ — see the provider-specific pages.
+
+## `BackgroundWorkersApplicationInitializationContextExtensions`
+
+```csharp
+public static async Task<ApplicationInitializationContext> AddBackgroundWorkerAsync<TWorker>(
+    this ApplicationInitializationContext context, CancellationToken ct = default)
+    where TWorker : IBackgroundWorker
+{
+    await context.AddBackgroundWorkerAsync(typeof(TWorker), ct);
+    return context;
+}
+
+public static async Task<ApplicationInitializationContext> AddBackgroundWorkerAsync(
+    this ApplicationInitializationContext context, Type workerType, CancellationToken ct = default)
+{
+    if (!workerType.IsAssignableTo<IBackgroundWorker>())
+        throw new AbpException("Given type must implement IBackgroundWorker");
+
+    if (ct == default)
+    {
+        var hostLifetime = context.ServiceProvider.GetService<IHostApplicationLifetime>();
+        if (hostLifetime != null) ct = hostLifetime.ApplicationStopping;
+    }
+
+    await context.ServiceProvider
+        .GetRequiredService<IBackgroundWorkerManager>()
+        .AddAsync((IBackgroundWorker)context.ServiceProvider.GetRequiredService(workerType), ct);
+
+    return context;
+}
+```
+
+Two subtleties:
+
+* When you don't pass a `CancellationToken`, the helper picks up `IHostApplicationLifetime.ApplicationStopping` for you, ensuring the worker's stopping token actually fires when the .NET host shuts down.
+* The worker is resolved from DI, so you can declare constructor dependencies normally.
+
+## `BackgroundWorkerNameAttribute`
+
+```csharp
+[BackgroundWorkerName("Inventory/StockReconciler")]
+public class StockReconcilerWorker : AsyncPeriodicBackgroundWorkerBase { /* ... */ }
+```
+
+Helpers:
+
+```csharp
+BackgroundWorkerNameAttribute.GetName<TWorker>();            // attribute name OR FullName
+BackgroundWorkerNameAttribute.GetName(typeof(TWorker));
+BackgroundWorkerNameAttribute.GetNameOrNull<TWorker>();      // attribute name OR null
+BackgroundWorkerNameAttribute.GetNameOrNull(typeof(TWorker));
+```
+
+The name is consumed by:
+
+| Provider | What it becomes |
+| --- | --- |
+| In-process `BackgroundWorkerManager` | Nothing — pure `IBackgroundWorker.ToString()` (`FullName`). |
+| `HangfireBackgroundWorkerManager` | `RecurringJobId` for `RecurringJob.AddOrUpdate(...)`. |
+| `QuartzPeriodicBackgroundWorkerAdapter<TWorker>` | `JobBuilder.WithIdentity(name)` / `TriggerBuilder.WithIdentity(name)`. |
+| `AbpTickerQBackgroundWorkerManager` | Key in `AbpTickerQFunctionProvider.Functions`, also the `CronTicker.Function`. |
+
+Give the worker a stable, namespaced name to keep multi-host scheduling consistent across deployments.
+
+## `AbpBackgroundWorkerOptions`
+
+```csharp
+public class AbpBackgroundWorkerOptions
+{
+    public bool IsEnabled { get; set; } = true;
+}
+```
+
+| Option | Default | Notes |
+| --- | --- | --- |
+| `IsEnabled` | `true`, but **forced to `false`** when `Services.IsDataMigrationEnvironment()` returns true | The single global on/off switch for the in-process manager. Provider modules additionally short-circuit their respective server / scheduler when this is `false`. |
+
+`AbpBackgroundWorkersModule` reads it on `OnApplicationInitializationAsync`:
+
+```csharp
+public override async Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+{
+    var options = context.ServiceProvider.GetRequiredService<IOptions<AbpBackgroundWorkerOptions>>().Value;
+    if (options.IsEnabled)
+    {
+        var lifetime = context.ServiceProvider.GetService<IHostApplicationLifetime>();
+        var ct = lifetime?.ApplicationStopping ?? CancellationToken.None;
+        await context.ServiceProvider.GetRequiredService<IBackgroundWorkerManager>().StartAsync(ct);
+    }
+}
+
+public override async Task OnApplicationShutdownAsync(ApplicationShutdownContext context)
+{
+    /* symmetrical: StopAsync(...) */
+}
+```
+
+The *data-migration environment* trick is used by ABP's CLI templates: dotnet-ef and the *DbMigrator* console projects don't want long-running loops kicking off while they apply migrations.
+
+## Worker registrations across providers
+
+The table below shows how the same `AsyncPeriodicBackgroundWorkerBase`-derived worker is interpreted by each provider's `IBackgroundWorkerManager` override.
+
+| Manager | Recognised worker shapes | Schedule source | Identity |
+| --- | --- | --- | --- |
+| `BackgroundWorkerManager` (in-process) | Any `IBackgroundWorker` | `Timer.Period` directly | `ToString()` / `FullName` |
+| `HangfireBackgroundWorkerManager` | `IHangfireBackgroundWorker`, `AsyncPeriodicBackgroundWorkerBase`, `PeriodicBackgroundWorkerBase` | `CronExpression` if set, else `GetCron(Period)` | `RecurringJobId` (attr) → `HangfirePeriodicBackgroundWorkerAdapter<TWorker>.DoWorkAsync` |
+| `QuartzBackgroundWorkerManager` | `IQuartzBackgroundWorker`, `AsyncPeriodicBackgroundWorkerBase`, `PeriodicBackgroundWorkerBase` | `CronExpression` → `WithCronSchedule(...)`, else `Period` → `WithSimpleSchedule(...)` | `JobKey/TriggerKey` from `BackgroundWorkerNameAttribute` |
+| `AbpTickerQBackgroundWorkerManager` | `AsyncPeriodicBackgroundWorkerBase`, `PeriodicBackgroundWorkerBase` | `CronExpression` if set, else `GetCron(Period)` (5-field) | TickerQ function name from `BackgroundWorkerNameAttribute` |
+
+In every provider an explicit `CronExpression` wins over `Period`; `GetCron(Period)` is a fallback that maps milliseconds → a coarse five-field cron expression.
+
+## `IBackgroundWorkerLifeCycleHelper` — historical note
+
+Earlier ABP releases shipped an `IBackgroundWorkerLifeCycleHelper` to start/stop the manager during host lifecycle. That role is now fulfilled directly by `AbpBackgroundWorkersModule.OnApplicationInitializationAsync` / `OnApplicationShutdownAsync` (shown above), so the helper interface no longer exists. If you are reading older guides, treat any `IBackgroundWorkerLifeCycleHelper` reference as “the start/stop the module already does for you.”
+
+## Cookbook
+
+<AccordionGroup>
+<Accordion title="Drive a worker from a cron expression">
+
+```csharp
+public class NightlyReportWorker : AsyncPeriodicBackgroundWorkerBase
+{
+    public NightlyReportWorker(AbpAsyncTimer timer, IServiceScopeFactory ssf) : base(timer, ssf)
+    {
+        Timer.Period = 60_000;          // safety net for the in-process worker
+        CronExpression = "0 2 * * *";  // 02:00 daily — consumed by Hangfire/Quartz/TickerQ
+    }
+
+    protected override Task DoWorkAsync(PeriodicBackgroundWorkerContext ctx)
+        => ctx.ServiceProvider.GetRequiredService<IReportService>().BuildAsync(ctx.CancellationToken);
+}
+```
+
+</Accordion>
+<Accordion title="Disable background workers in a console migrator">
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    Configure<AbpBackgroundWorkerOptions>(o => o.IsEnabled = false);
+}
+```
+
+Or rely on `Services.AddDataMigrationEnvironment()` which is set automatically by the `DbMigrator` templates.
+
+</Accordion>
+<Accordion title="Register a worker conditionally">
+
+```csharp
+public override async Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+{
+    var env = context.ServiceProvider.GetRequiredService<IWebHostEnvironment>();
+    if (env.IsProduction())
+    {
+        await context.AddBackgroundWorkerAsync<NightlyReportWorker>();
+    }
+}
+```
+
+</Accordion>
+<Accordion title="Replace the manager">
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class MyWorkerManager : BackgroundWorkerManager
+{
+    public override async Task AddAsync(IBackgroundWorker worker, CancellationToken ct = default)
+    {
+        Logger.LogInformation("Registering worker: {0}", worker);
+        await base.AddAsync(worker, ct);
+    }
+}
+```
+
+This is exactly the trick `HangfireBackgroundWorkerManager`, `QuartzBackgroundWorkerManager`, and `AbpTickerQBackgroundWorkerManager` use — none of them invent a new interface, they just override `AddAsync`.
+
+</Accordion>
+</AccordionGroup>
+
+## Related pages
+
+* [Background Jobs Core](./background-jobs-core) — `BackgroundJobWorker` is itself a periodic worker built on this stack.
+* [Hangfire Workers](./hangfire-workers) — `HangfireBackgroundWorkerManager` overrides `AddAsync` to register a `RecurringJob`.
+* [Quartz Workers](./quartz-workers) — `QuartzBackgroundWorkerManager` schedules an `IJobDetail` + `ITrigger`.
+* [TickerQ Workers](./tickerq-workers) — `AbpTickerQBackgroundWorkerManager` registers a TickerQ `CronTicker`.

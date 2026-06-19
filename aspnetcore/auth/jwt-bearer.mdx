@@ -1,0 +1,477 @@
+---
+title: "Volo.Abp.AspNetCore.Authentication.JwtBearer"
+sidebarTitle: "JWT Bearer"
+description: "ABP's JWT bearer integration — AddAbpJwtBearer wiring, OnChallenge error-info plumbing, remote dynamic-claims contributor and the bridge to AbpClaimsPrincipalFactoryOptions.RemoteRefreshUrl."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Authentication.JwtBearer` is the **thin adapter** between the stock
+`Microsoft.AspNetCore.Authentication.JwtBearer` middleware and the ABP framework's claims /
+dynamic-claims pipeline.
+
+It does three jobs and nothing more:
+
+1. Provides `AddAbpJwtBearer(...)` — a drop-in replacement for `AddJwtBearer(...)` that lights
+   up ABP's structured `OnChallenge` error reporting via `AbpAspNetCoreTokenUnauthorizedErrorInfo`.
+2. Wires the [`WebRemoteDynamicClaimsPrincipalContributor`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Authentication.JwtBearer/Volo/Abp/AspNetCore/Authentication/JwtBearer/DynamicClaims/WebRemoteDynamicClaimsPrincipalContributor.cs)
+   so that a relying party (an API gateway, a Web BFF, or another API behind a JWT) can
+   transparently refresh dynamic claims (roles, permissions, profile values) against the
+   identity server by calling its remote refresh endpoint.
+3. Supplies a tiny **JWT token middleware** that re-runs `AuthenticateAsync(...)` when an
+   earlier middleware reset `HttpContext.User` to an anonymous principal.
+
+<Info>
+This package does **not** ship its own JWT validator. It defers entirely to
+`Microsoft.AspNetCore.Authentication.JwtBearer`. The Microsoft `JwtBearerOptions` you pass into
+`AddAbpJwtBearer` are configured exactly as you would for a stock ASP.NET Core API; the
+ABP-specific behavior is layered on top via the options pipeline and event delegation.
+</Info>
+
+## Module definition
+
+```csharp Volo/Abp/AspNetCore/Authentication/JwtBearer/AbpAspNetCoreAuthenticationJwtBearerModule.cs
+using Microsoft.Extensions.DependencyInjection;
+using Volo.Abp.AspNetCore.Authentication.JwtBearer.DynamicClaims;
+using Volo.Abp.Caching;
+using Volo.Abp.Modularity;
+using Volo.Abp.Security;
+using Volo.Abp.Security.Claims;
+
+namespace Volo.Abp.AspNetCore.Authentication.JwtBearer;
+
+[DependsOn(typeof(AbpSecurityModule), typeof(AbpCachingModule), typeof(AbpAspNetCoreAbstractionsModule))]
+public class AbpAspNetCoreAuthenticationJwtBearerModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddHttpClient();
+        context.Services.AddHttpContextAccessor();
+
+        if (context.Services.ExecutePreConfiguredActions<WebRemoteDynamicClaimsPrincipalContributorOptions>().IsEnabled &&
+            context.Services.ExecutePreConfiguredActions<AbpClaimsPrincipalFactoryOptions>().IsRemoteRefreshEnabled)
+        {
+            context.Services.AddTransient<WebRemoteDynamicClaimsPrincipalContributor>();
+            context.Services.AddTransient<WebRemoteDynamicClaimsPrincipalContributorCache>();
+        }
+    }
+}
+```
+
+| Dependency | Why |
+| --- | --- |
+| `AbpSecurityModule` | Brings in `AbpClaimsPrincipalFactoryOptions`, `AbpClaimTypes`, the dynamic-claims contributor base classes and the security primitives that the contributor relies on. |
+| `AbpCachingModule` | The remote refresh cache item (`AbpDynamicClaimCacheItem`) is stored in `IDistributedCache<T>`, so the caching module must be present. |
+| `AbpAspNetCoreAbstractionsModule` | Provides `AbpAspNetCoreTokenUnauthorizedErrorInfo` (a scoped DI service) that the `OnChallenge` event uses to surface structured error information. |
+
+The module always registers `IHttpClientFactory` and `IHttpContextAccessor`. It then runs a
+`PreConfigure` evaluation: only if **both** `WebRemoteDynamicClaimsPrincipalContributorOptions.IsEnabled`
+and `AbpClaimsPrincipalFactoryOptions.IsRemoteRefreshEnabled` are turned on does it register the
+`WebRemoteDynamicClaimsPrincipalContributor` and its cache. This keeps the assembly safe to
+reference from APIs that only validate JWTs and never need to call back to the identity server.
+
+## Adding JWT bearer authentication
+
+The entry point is the set of `AddAbpJwtBearer` extension methods, all of which ultimately route
+to the four-argument overload that customizes Microsoft's `JwtBearerOptions`:
+
+```csharp Microsoft/Extensions/DependencyInjection/AbpJwtBearerExtensions.cs
+public static AuthenticationBuilder AddAbpJwtBearer(this AuthenticationBuilder builder)
+    => builder.AddAbpJwtBearer(JwtBearerDefaults.AuthenticationScheme, _ => { });
+
+public static AuthenticationBuilder AddAbpJwtBearer(this AuthenticationBuilder builder, Action<JwtBearerOptions> configureOptions)
+    => builder.AddAbpJwtBearer(JwtBearerDefaults.AuthenticationScheme, configureOptions);
+
+public static AuthenticationBuilder AddAbpJwtBearer(this AuthenticationBuilder builder, string authenticationScheme, Action<JwtBearerOptions> configureOptions)
+    => builder.AddAbpJwtBearer(authenticationScheme, "Bearer", configureOptions);
+```
+
+A typical registration in an API host:
+
+```csharp
+context.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddAbpJwtBearer(options =>
+    {
+        options.Authority = configuration["AuthServer:Authority"];
+        options.RequireHttpsMetadata = configuration.GetValue<bool>("AuthServer:RequireHttpsMetadata");
+        options.Audience = "MyApi";
+        options.MapInboundClaims = false;
+    });
+```
+
+### What `AddAbpJwtBearer` does on top of `AddJwtBearer`
+
+The interesting bit is the four-argument overload — it runs `configureOptions` against a probe
+`JwtBearerOptions`, derives the **remote refresh URL**, and then defers to the real
+`AddJwtBearer` while wrapping `Events.OnChallenge`:
+
+```csharp Microsoft/Extensions/DependencyInjection/AbpJwtBearerExtensions.cs
+public static AuthenticationBuilder AddAbpJwtBearer(this AuthenticationBuilder builder,
+    string authenticationScheme, string displayName, Action<JwtBearerOptions> configureOptions)
+{
+    builder.Services.Configure<AbpClaimsPrincipalFactoryOptions>(options =>
+    {
+        var jwtBearerOption = new JwtBearerOptions();
+        configureOptions?.Invoke(jwtBearerOption);
+        if (!jwtBearerOption.Authority.IsNullOrEmpty())
+        {
+            options.RemoteRefreshUrl = jwtBearerOption.Authority.RemovePostFix("/") + options.RemoteRefreshUrl;
+        }
+    });
+
+    return builder.AddJwtBearer(authenticationScheme, displayName, options =>
+    {
+        configureOptions?.Invoke(options);
+
+        options.Events ??= new JwtBearerEvents();
+        var previousOnChallenge = options.Events.OnChallenge;
+        options.Events.OnChallenge = async eventContext =>
+        {
+            await previousOnChallenge(eventContext);
+
+            if (eventContext.Handled ||
+                !string.IsNullOrEmpty(eventContext.Error) ||
+                !string.IsNullOrEmpty(eventContext.ErrorDescription) ||
+                !string.IsNullOrEmpty(eventContext.ErrorUri))
+            {
+                return;
+            }
+
+            var tokenUnauthorizedErrorInfo = eventContext.HttpContext.RequestServices
+                .GetRequiredService<AbpAspNetCoreTokenUnauthorizedErrorInfo>();
+            if (string.IsNullOrEmpty(tokenUnauthorizedErrorInfo.Error) &&
+                string.IsNullOrEmpty(tokenUnauthorizedErrorInfo.ErrorDescription) &&
+                string.IsNullOrEmpty(tokenUnauthorizedErrorInfo.ErrorUri))
+            {
+                return;
+            }
+
+            eventContext.Error = tokenUnauthorizedErrorInfo.Error;
+            eventContext.ErrorDescription = tokenUnauthorizedErrorInfo.ErrorDescription;
+            eventContext.ErrorUri = tokenUnauthorizedErrorInfo.ErrorUri;
+        };
+    });
+}
+```
+
+Three things happen:
+
+1. **`RemoteRefreshUrl` is rebased onto the Authority.** Without this step the path-only default
+   `/api/account/dynamic-claims/refresh` would be resolved against the relying party's own host,
+   which is almost never what you want — dynamic claims live on the auth server. Re-running
+   `configureOptions` against a throwaway `JwtBearerOptions` is how this method "reads" the
+   authority without taking a dependency on the eventual `Microsoft.Extensions.Options` snapshot.
+2. **`configureOptions` is forwarded to the underlying `AddJwtBearer`.** Everything you set on
+   `JwtBearerOptions` — `Authority`, `Audience`, `TokenValidationParameters`,
+   `RequireHttpsMetadata`, `BackchannelHttpHandler`, `MapInboundClaims`, custom `Events`, … —
+   reaches the real Microsoft handler unchanged.
+3. **`OnChallenge` is chained, not replaced.** The original delegate runs first. If it has not
+   already handled the response and has not already populated an `error` / `error_description` /
+   `error_uri` triple, ABP looks up `AbpAspNetCoreTokenUnauthorizedErrorInfo` (a `IScopedDependency`
+   bound to the current request) and lifts those fields onto the challenge so the `WWW-Authenticate`
+   header surfaces structured information from deeper layers.
+
+### `AbpAspNetCoreTokenUnauthorizedErrorInfo`
+
+```csharp Volo/Abp/AspNetCore/Authentication/AbpAspNetCoreTokenUnauthorizedErrorInfo.cs
+public class AbpAspNetCoreTokenUnauthorizedErrorInfo : IScopedDependency
+{
+    public string? Error { get; set; }
+
+    public string? ErrorDescription { get; set; }
+
+    public string? ErrorUri { get; set; }
+}
+```
+
+This scoped service exists in the `Volo.Abp.AspNetCore.Abstractions` package. Any code in the
+request pipeline can resolve it (typically an exception filter, a token-revocation check or a
+multi-tenancy guard) and stamp an `error` value. The chained `OnChallenge` then propagates that
+value all the way out to the 401 response. Because the service is scoped per request, it
+disappears after the response is written.
+
+## JWT token middleware
+
+The `UseJwtTokenMiddleware` extension reruns authentication mid-pipeline. It is useful when a
+preceding middleware reset `HttpContext.User` (for example, after an upstream tenant resolution
+re-builds the principal) or when authentication is wired downstream of a custom auth scheme that
+did not run on this branch.
+
+```csharp Microsoft/AspNetCore/Builder/ApplicationBuilderAbpJwtTokenMiddlewareExtension.cs
+public static IApplicationBuilder UseJwtTokenMiddleware(this IApplicationBuilder app,
+    string schema = JwtBearerDefaults.AuthenticationScheme)
+{
+    return app.Use(async (ctx, next) =>
+    {
+        if (ctx.User.Identity?.IsAuthenticated != true)
+        {
+            var result = await ctx.AuthenticateAsync(schema);
+            if (result.Succeeded && result.Principal != null)
+            {
+                ctx.User = result.Principal;
+            }
+        }
+
+        await next();
+    });
+}
+```
+
+Place it **after** `UseAuthentication()` and **before** `UseAuthorization()` if you need it:
+
+```csharp
+app.UseAuthentication();
+app.UseJwtTokenMiddleware();
+app.UseAuthorization();
+```
+
+The middleware never *fails* — if authentication does not succeed it simply passes the
+anonymous principal along, leaving authorization filters to decide what to do.
+
+## Claims mapping
+
+The package does not ship a JWT-specific claim mapper of its own. Mapping of inbound JWT claims
+to ABP-canonical claim names is handled by **`AbpClaimsPrincipalFactoryOptions.ClaimsMap`** in
+`Volo.Abp.Security`, which seeds the table below by default:
+
+| ABP claim (`AbpClaimTypes.*`) | JWT/OIDC claim names mapped to it |
+| --- | --- |
+| `UserName` (`ClaimTypes.Name`) | `preferred_username`, `unique_name`, `ClaimTypes.Name` |
+| `Name` (`ClaimTypes.GivenName`) | `given_name`, `ClaimTypes.GivenName` |
+| `SurName` (`ClaimTypes.Surname`) | `family_name`, `ClaimTypes.Surname` |
+| `Role` (`ClaimTypes.Role`) | `role`, `roles`, `ClaimTypes.Role` |
+| `Email` (`ClaimTypes.Email`) | `email`, `ClaimTypes.Email` |
+
+You can extend the map from your module's `PreConfigureServices`:
+
+```csharp
+PreConfigure<AbpClaimsPrincipalFactoryOptions>(options =>
+{
+    options.ClaimsMap[AbpClaimTypes.UserId].Add("sub");
+});
+```
+
+<Warning>
+If you set `JwtBearerOptions.MapInboundClaims = false` (recommended for OIDC-style tokens), the
+inbound claim names will be the raw JWT names (`sub`, `preferred_username`, `role`, …) and the
+table above will work as advertised. If you leave Microsoft's default mapping enabled, JWT
+claims are first translated into `ClaimTypes.*` URIs before ABP sees them — adjust your map
+accordingly.
+</Warning>
+
+## Dynamic claims over JWT
+
+When an API needs to honor permission / role / profile changes that happened on the identity
+server **without waiting for the token to expire**, it can enable the remote dynamic-claims
+contributor that ships in this package.
+
+### `WebRemoteDynamicClaimsPrincipalContributorOptions`
+
+```csharp Volo/Abp/AspNetCore/Authentication/JwtBearer/DynamicClaims/WebRemoteDynamicClaimsPrincipalContributorOptions.cs
+public class WebRemoteDynamicClaimsPrincipalContributorOptions
+{
+    public bool IsEnabled { get; set; }
+
+    public string AuthenticationScheme { get; set; }
+
+    public WebRemoteDynamicClaimsPrincipalContributorOptions()
+    {
+        IsEnabled = false;
+        AuthenticationScheme = JwtBearerDefaults.AuthenticationScheme;
+    }
+}
+```
+
+| Property | Default | Notes |
+| --- | --- | --- |
+| `IsEnabled` | `false` | Master switch. Must be set **in `PreConfigureServices`** because the module reads the value during `ConfigureServices`. |
+| `AuthenticationScheme` | `"Bearer"` | The scheme the contributor calls `HttpContext.AuthenticateAsync(scheme)` against to retrieve the upstream access token. Set this if you register the JWT scheme under a custom name (for example, `"jwt"` when chaining cookies + JWT). |
+
+Wire-up from a downstream API:
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    PreConfigure<WebRemoteDynamicClaimsPrincipalContributorOptions>(options =>
+    {
+        options.IsEnabled = true;
+    });
+
+    PreConfigure<AbpClaimsPrincipalFactoryOptions>(options =>
+    {
+        options.IsDynamicClaimsEnabled = true;
+        options.DynamicContributors.Add<WebRemoteDynamicClaimsPrincipalContributor>();
+    });
+}
+```
+
+### `WebRemoteDynamicClaimsPrincipalContributor`
+
+This contributor is a thin closed generic over the framework base class:
+
+```csharp Volo/Abp/AspNetCore/Authentication/JwtBearer/DynamicClaims/WebRemoteDynamicClaimsPrincipalContributor.cs
+[DisableConventionalRegistration]
+public class WebRemoteDynamicClaimsPrincipalContributor
+    : RemoteDynamicClaimsPrincipalContributorBase<
+        WebRemoteDynamicClaimsPrincipalContributor,
+        WebRemoteDynamicClaimsPrincipalContributorCache>
+{
+
+}
+```
+
+It inherits the standard "look in cache, otherwise refresh, then re-add into the principal"
+pipeline from `RemoteDynamicClaimsPrincipalContributorBase<,>` in `Volo.Abp.Security`. The
+interesting code lives in the cache class below.
+
+### `WebRemoteDynamicClaimsPrincipalContributorCache`
+
+```csharp Volo/Abp/AspNetCore/Authentication/JwtBearer/DynamicClaims/WebRemoteDynamicClaimsPrincipalContributorCache.cs
+public class WebRemoteDynamicClaimsPrincipalContributorCache
+    : RemoteDynamicClaimsPrincipalContributorCacheBase<WebRemoteDynamicClaimsPrincipalContributorCache>
+{
+    public const string HttpClientName = nameof(WebRemoteDynamicClaimsPrincipalContributorCache);
+
+    protected IDistributedCache<AbpDynamicClaimCacheItem> Cache { get; }
+    protected IHttpClientFactory HttpClientFactory { get; }
+    protected IHttpContextAccessor HttpContextAccessor { get; }
+    protected IOptions<WebRemoteDynamicClaimsPrincipalContributorOptions> Options { get; }
+
+    protected async override Task<AbpDynamicClaimCacheItem?> GetCacheAsync(Guid userId, Guid? tenantId = null)
+    {
+        return await Cache.GetAsync(AbpDynamicClaimCacheItem.CalculateCacheKey(userId, tenantId));
+    }
+
+    protected async override Task RefreshAsync(Guid userId, Guid? tenantId = null)
+    {
+        if (HttpContextAccessor.HttpContext == null)
+        {
+            throw new AbpException($"Failed to refresh remote claims for user: {userId} - HttpContext is null!");
+        }
+
+        var authenticateResult = await HttpContextAccessor.HttpContext
+            .AuthenticateAsync(Options.Value.AuthenticationScheme);
+        if (!authenticateResult.Succeeded)
+        {
+            throw new AbpException($"Failed to refresh remote claims for user: {userId} - authentication failed!");
+        }
+
+        var accessToken = authenticateResult.Properties?.GetTokenValue("access_token");
+        if (accessToken.IsNullOrWhiteSpace())
+        {
+            throw new AbpException($"Failed to refresh remote claims for user: {userId} - access_token is null or empty!");
+        }
+
+        var client = HttpClientFactory.CreateClient(HttpClientName);
+        var requestMessage = new HttpRequestMessage(HttpMethod.Post,
+            AbpClaimsPrincipalFactoryOptions.Value.RemoteRefreshUrl);
+        requestMessage.SetBearerToken(accessToken);
+        var response = await client.SendAsync(requestMessage);
+        response.EnsureSuccessStatusCode();
+    }
+}
+```
+
+Step by step:
+
+```mermaid
+sequenceDiagram
+    participant API as Downstream API
+    participant Cache as IDistributedCache
+    participant Ctx as HttpContext (JWT)
+    participant Auth as Identity Server
+
+    API->>Cache: GetAsync(userId, tenantId)
+    alt cache hit
+        Cache-->>API: AbpDynamicClaimCacheItem
+    else cache miss / expired
+        API->>Ctx: AuthenticateAsync("Bearer")
+        Ctx-->>API: access_token
+        API->>Auth: POST {Authority}/api/account/dynamic-claims/refresh
+        Note over API,Auth: Authorization: Bearer {access_token}
+        Auth-->>API: 2xx (writes new cache item)
+        API->>Cache: GetAsync(userId, tenantId)
+        Cache-->>API: refreshed item
+    end
+```
+
+`HttpClientName` is the constant `"WebRemoteDynamicClaimsPrincipalContributorCache"`, so you can
+chain Polly handlers or set a `BaseAddress` on `IHttpClientFactory` for the named client:
+
+```csharp
+context.Services.AddHttpClient(WebRemoteDynamicClaimsPrincipalContributorCache.HttpClientName)
+    .AddPolicyHandler(GetRetryPolicy());
+```
+
+## Why the rebased `RemoteRefreshUrl` matters
+
+`AbpClaimsPrincipalFactoryOptions.RemoteRefreshUrl` defaults to the **path**
+`/api/account/dynamic-claims/refresh`. On the identity server itself this path is resolved
+against the same host that issues tokens, but on a downstream API the path would otherwise
+resolve to the API's own host. The `AddAbpJwtBearer` extension reads `JwtBearerOptions.Authority`
+and prepends it:
+
+```csharp
+if (!jwtBearerOption.Authority.IsNullOrEmpty())
+{
+    options.RemoteRefreshUrl = jwtBearerOption.Authority.RemovePostFix("/") + options.RemoteRefreshUrl;
+}
+```
+
+After registration, `RemoteRefreshUrl` is therefore an absolute URL like
+`https://auth.contoso.com/api/account/dynamic-claims/refresh` regardless of which API host the
+relying party runs on.
+
+## End-to-end registration cheat-sheet
+
+```csharp
+public class MyApiHostModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<WebRemoteDynamicClaimsPrincipalContributorOptions>(options =>
+        {
+            options.IsEnabled = true;
+        });
+
+        PreConfigure<AbpClaimsPrincipalFactoryOptions>(options =>
+        {
+            options.IsRemoteRefreshEnabled = true;
+            options.IsDynamicClaimsEnabled = true;
+            options.DynamicContributors.Add<WebRemoteDynamicClaimsPrincipalContributor>();
+        });
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+
+        context.Services
+            .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+            .AddAbpJwtBearer(options =>
+            {
+                options.Authority = configuration["AuthServer:Authority"];
+                options.Audience  = "MyApi";
+                options.MapInboundClaims = false;
+                options.RequireHttpsMetadata = !context.Services.GetHostingEnvironment().IsDevelopment();
+            });
+    }
+
+    public override void OnApplicationInitialization(ApplicationInitializationContext context)
+    {
+        var app = context.GetApplicationBuilder();
+        app.UseAuthentication();
+        app.UseJwtTokenMiddleware();      // optional: re-auth after tenant resolution
+        app.UseAuthorization();
+    }
+}
+```
+
+## Related packages
+
+| Package | Why you might also need it |
+| --- | --- |
+| [`Volo.Abp.Security`](../core/security) | Defines `AbpClaimTypes`, `AbpClaimsPrincipalFactoryOptions`, the dynamic-claims contributor base classes and the `AbpDynamicClaimCacheItem` cache item used here. |
+| [`Volo.Abp.AspNetCore.Abstractions`](../core/aspnetcore-abstractions) | Defines `AbpAspNetCoreTokenUnauthorizedErrorInfo`, the scoped DI service consumed by `OnChallenge`. |
+| [`Volo.Abp.AspNetCore.Authentication.OpenIdConnect`](./openid-connect) | The matching adapter for cookie-based interactive flows; uses the same `AbpClaimsPrincipalFactoryOptions` and the same `RemoteRefreshUrl` rebasing logic. |
+| [`Volo.Abp.AspNetCore.Authentication.OAuth`](./oauth) | Hosts the shared `MapAbpClaimTypes` / `MultipleClaimAction` / `RemoveDuplicateClaimAction` helpers that the OIDC adapter applies to authorization-code flows. |

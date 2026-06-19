@@ -1,0 +1,602 @@
+---
+title: "Unit of Work and Transactions in ABP Framework"
+sidebarTitle: "Unit of Work"
+description: "How AmbientUnitOfWork, UnitOfWorkManager, the reservation pattern, and UnitOfWorkEventPublisher coordinate writes, transactions, and events."
+---
+
+ABP's unit-of-work (UoW) layer wraps every business operation in a deterministic boundary: changes are batched, transactions are coordinated across multiple database APIs, and local + distributed events are queued until the UoW completes successfully. The orchestration is split between `UnitOfWorkManager`, `AmbientUnitOfWork`, the `UnitOfWork` implementation, and the `UnitOfWorkInterceptor` that wraps application-service methods. This page walks the full lifecycle from `Begin` to `CompleteAsync`.
+
+## Lifecycle at a glance
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Caller as Calling Code
+    participant Mgr as UnitOfWorkManager
+    participant Ambient as AmbientUnitOfWork
+    participant Uow as UnitOfWork
+    participant Db as ISupportsSavingChanges
+    participant Tx as ITransactionApi
+    participant Pub as UnitOfWorkEventPublisher
+    participant Local as ILocalEventBus
+    participant Dist as IDistributedEventBus
+
+    Caller->>Mgr: Begin(options) or Reserve(name)
+    Mgr->>Ambient: SetUnitOfWork(uow)
+    Mgr-->>Caller: IUnitOfWork handle
+    Caller->>Uow: AddDatabaseApi / AddTransactionApi
+    Caller->>Caller: business logic mutates entities
+    Caller->>Uow: CompleteAsync()
+    Uow->>Db: SaveChangesAsync()
+    loop until queues drain
+        Uow->>Pub: PublishLocalEventsAsync
+        Pub->>Local: PublishAsync (onUoWComplete: false)
+        Uow->>Pub: PublishDistributedEventsAsync
+        Pub->>Dist: PublishAsync (onUoWComplete: false)
+        Uow->>Db: SaveChangesAsync() (handlers may add more)
+    end
+    Uow->>Tx: CommitAsync()
+    Uow-->>Caller: complete
+    Note over Uow,Ambient: Dispose restores outer UoW
+```
+
+## Stage 1 — `UnitOfWorkManager.Begin`
+
+`UnitOfWorkManager` ([`Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWorkManager.cs:8`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWorkManager.cs#L8)) is a singleton that owns the per-request UoW state via `IAmbientUnitOfWork`:
+
+```csharp
+public IUnitOfWork? Current => _ambientUnitOfWork.GetCurrentByChecking();
+
+public IUnitOfWork Begin(AbpUnitOfWorkOptions options, bool requiresNew = false)
+{
+    Check.NotNull(options, nameof(options));
+
+    var currentUow = Current;
+    if (currentUow != null && !requiresNew)
+    {
+        return new ChildUnitOfWork(currentUow);
+    }
+
+    var unitOfWork = CreateNewUnitOfWork();
+    unitOfWork.Initialize(options);
+
+    return unitOfWork;
+}
+```
+
+Three behaviours are encoded:
+
+| Scenario                            | Result                                                                       |
+| ----------------------------------- | ---------------------------------------------------------------------------- |
+| Ambient UoW exists, `requiresNew=false` | Returns a `ChildUnitOfWork` that no-ops on `CompleteAsync`/`Dispose`.       |
+| Ambient UoW exists, `requiresNew=true`  | Creates a new UoW whose `Outer` points at the existing ambient one.        |
+| No ambient UoW                          | Creates a fresh UoW and immediately initialises it with the options.        |
+
+### `CreateNewUnitOfWork`
+
+```csharp
+private IUnitOfWork CreateNewUnitOfWork()
+{
+    var scope = _serviceScopeFactory.CreateScope();
+    try
+    {
+        var outerUow = _ambientUnitOfWork.UnitOfWork;
+        var unitOfWork = scope.ServiceProvider.GetRequiredService<IUnitOfWork>();
+
+        unitOfWork.SetOuter(outerUow);
+        _ambientUnitOfWork.SetUnitOfWork(unitOfWork);
+
+        unitOfWork.Disposed += (sender, args) =>
+        {
+            _ambientUnitOfWork.SetUnitOfWork(outerUow);
+            scope.Dispose();
+        };
+
+        return unitOfWork;
+    }
+    catch
+    {
+        scope.Dispose();
+        throw;
+    }
+}
+```
+
+A fresh `IServiceScope` backs each UoW so transient dependencies (most importantly `DbContextProvider`) get their own instances; on `Disposed` the scope is released and the ambient slot reverts to the outer UoW.
+
+## Stage 2 — `AmbientUnitOfWork`
+
+`AmbientUnitOfWork` ([`AmbientUnitOfWork.cs:5`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Uow/Volo/Abp/Uow/AmbientUnitOfWork.cs#L5)) keeps the current UoW in an `AsyncLocal<T>`, which is what lets nested `await` calls inside an application service still see the same UoW:
+
+```csharp
+[ExposeServices(typeof(IAmbientUnitOfWork), typeof(IUnitOfWorkAccessor))]
+public class AmbientUnitOfWork : IAmbientUnitOfWork, ISingletonDependency
+{
+    public IUnitOfWork? UnitOfWork => _currentUow.Value;
+    private readonly AsyncLocal<IUnitOfWork?> _currentUow;
+
+    public AmbientUnitOfWork()
+    {
+        _currentUow = new AsyncLocal<IUnitOfWork?>();
+    }
+
+    public void SetUnitOfWork(IUnitOfWork? unitOfWork)
+    {
+        _currentUow.Value = unitOfWork;
+    }
+
+    public IUnitOfWork? GetCurrentByChecking()
+    {
+        var uow = UnitOfWork;
+        //Skip reserved unit of work
+        while (uow != null && (uow.IsReserved || uow.IsDisposed || uow.IsCompleted))
+        {
+            uow = uow.Outer;
+        }
+        return uow;
+    }
+}
+```
+
+`GetCurrentByChecking` is the reason that reserved UoWs (created via `Reserve`) are transparent until upgraded — `IUnitOfWorkManager.Current` returns `null` while the outer slot holds a reservation, so application services do not accidentally write to it.
+
+## Stage 3 — Reservation pattern
+
+ASP.NET Core hosts insert `AbpUnitOfWorkMiddleware` and `AbpUowActionFilter` so the UoW for a request is "reserved" by name and later "begun" with the proper options once MVC has bound the action. The middleware portion ([`AbpUnitOfWorkMiddleware.cs:33`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore/Volo/Abp/AspNetCore/Uow/AbpUnitOfWorkMiddleware.cs#L33)):
+
+```csharp
+using (var uow = _unitOfWorkManager.Reserve(UnitOfWork.UnitOfWorkReservationName))
+{
+    await next(context);
+    await uow.CompleteAsync(_cancellationTokenProvider.Token);
+}
+```
+
+`Reserve` ([`UnitOfWorkManager.cs:35`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWorkManager.cs#L35)) marks the UoW with a reservation name but does **not** initialise options yet:
+
+```csharp
+public IUnitOfWork Reserve(string reservationName, bool requiresNew = false)
+{
+    Check.NotNull(reservationName, nameof(reservationName));
+
+    if (!requiresNew &&
+        _ambientUnitOfWork.UnitOfWork != null &&
+        _ambientUnitOfWork.UnitOfWork.IsReservedFor(reservationName))
+    {
+        return new ChildUnitOfWork(_ambientUnitOfWork.UnitOfWork);
+    }
+
+    var unitOfWork = CreateNewUnitOfWork();
+    unitOfWork.Reserve(reservationName);
+
+    return unitOfWork;
+}
+```
+
+The filter (or interceptor) then upgrades the reservation via `TryBeginReserved`:
+
+```csharp
+public bool TryBeginReserved(string reservationName, AbpUnitOfWorkOptions options)
+{
+    var uow = _ambientUnitOfWork.UnitOfWork;
+
+    //Find reserved unit of work starting from current and going to outers
+    while (uow != null && !uow.IsReservedFor(reservationName))
+    {
+        uow = uow.Outer;
+    }
+
+    if (uow == null)
+    {
+        return false;
+    }
+
+    uow.Initialize(options);
+    return true;
+}
+```
+
+The constant `UnitOfWork.UnitOfWorkReservationName = "_AbpActionUnitOfWork"` ([`UnitOfWork.cs:17`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWork.cs#L17)) is the shared key between middleware, filter, and `UnitOfWorkInterceptor`.
+
+## Stage 4 — `UnitOfWorkInterceptor`
+
+`UnitOfWorkInterceptor` ([`UnitOfWorkInterceptor.cs:11`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWorkInterceptor.cs#L11)) is woven into application services via Autofac's dynamic proxy. Its `InterceptAsync` decides whether to upgrade a reservation or open a brand-new UoW:
+
+```csharp
+public override async Task InterceptAsync(IAbpMethodInvocation invocation)
+{
+    if (!UnitOfWorkHelper.IsUnitOfWorkMethod(invocation.Method, out var unitOfWorkAttribute))
+    {
+        await invocation.ProceedAsync();
+        return;
+    }
+
+    using (var scope = _serviceScopeFactory.CreateScope())
+    {
+        var options = CreateOptions(scope.ServiceProvider, invocation, unitOfWorkAttribute);
+        var unitOfWorkManager = scope.ServiceProvider.GetRequiredService<IUnitOfWorkManager>();
+
+        //Trying to begin a reserved UOW by AbpUnitOfWorkMiddleware
+        if (unitOfWorkManager.TryBeginReserved(UnitOfWork.UnitOfWorkReservationName, options))
+        {
+            await invocation.ProceedAsync();
+            if (unitOfWorkManager.Current != null)
+            {
+                await unitOfWorkManager.Current.SaveChangesAsync();
+            }
+            return;
+        }
+
+        using (var uow = unitOfWorkManager.Begin(options))
+        {
+            await invocation.ProceedAsync();
+            await uow.CompleteAsync();
+        }
+    }
+}
+```
+
+`UnitOfWorkHelper.IsUnitOfWorkMethod` returns true when:
+
+1. The method or its declaring type carries `[UnitOfWork]`, **or**
+2. The declaring type implements `IUnitOfWorkEnabled` (e.g. `IApplicationService`, `IRepository`).
+
+### Transaction-flag heuristic
+
+`CreateOptions` either honours the attribute, the registered `IUnitOfWorkTransactionBehaviourProvider`, or falls back to "non-transactional if the method name starts with Get":
+
+```csharp
+options.IsTransactional = defaultOptions.CalculateIsTransactional(
+    autoValue: serviceProvider.GetRequiredService<IUnitOfWorkTransactionBehaviourProvider>().IsTransactional
+               ?? !invocation.Method.Name.StartsWith("Get", StringComparison.InvariantCultureIgnoreCase)
+);
+```
+
+ASP.NET Core overrides this provider through `AspNetCoreUnitOfWorkTransactionBehaviourProvider` ([`Uow/AspNetCoreUnitOfWorkTransactionBehaviourProvider.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore/Volo/Abp/AspNetCore/Uow/AspNetCoreUnitOfWorkTransactionBehaviourProvider.cs)) so GET-style HTTP methods stay non-transactional.
+
+## Stage 5 — `[UnitOfWork]` attribute
+
+`UnitOfWorkAttribute` ([`UnitOfWorkAttribute.cs:10`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWorkAttribute.cs#L10)) provides static overrides:
+
+```csharp
+[AttributeUsage(AttributeTargets.Method | AttributeTargets.Class | AttributeTargets.Interface)]
+public class UnitOfWorkAttribute : Attribute
+{
+    public bool? IsTransactional { get; set; }
+    public int? Timeout { get; set; }
+    public IsolationLevel? IsolationLevel { get; set; }
+    public bool IsDisabled { get; set; }
+    // constructors...
+
+    public virtual void SetOptions(AbpUnitOfWorkOptions options)
+    {
+        if (IsTransactional.HasValue) options.IsTransactional = IsTransactional.Value;
+        if (Timeout.HasValue) options.Timeout = Timeout;
+        if (IsolationLevel.HasValue) options.IsolationLevel = IsolationLevel;
+    }
+}
+```
+
+`SetOptions` is called before the heuristic above, letting the attribute author win when present.
+
+<Tip>
+Use `[UnitOfWork(IsDisabled = true)]` to fully bypass UoW wrapping for a method — typical for endpoints that touch only external services.
+</Tip>
+
+## Stage 6 — `AbpUnitOfWorkOptions`
+
+`AbpUnitOfWorkOptions` ([`AbpUnitOfWorkOptions.cs:5`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Uow/Volo/Abp/Uow/AbpUnitOfWorkOptions.cs#L5)) is the data carrier:
+
+```csharp
+public class AbpUnitOfWorkOptions : IAbpUnitOfWorkOptions
+{
+    public bool IsTransactional { get; set; }
+    public IsolationLevel? IsolationLevel { get; set; }
+    public int? Timeout { get; set; } // milliseconds
+
+    public AbpUnitOfWorkOptions Clone()
+    {
+        return new AbpUnitOfWorkOptions
+        {
+            IsTransactional = IsTransactional,
+            IsolationLevel = IsolationLevel,
+            Timeout = Timeout
+        };
+    }
+}
+```
+
+When `UnitOfWork.Initialize(options)` runs, it clones and normalises against `AbpUnitOfWorkDefaultOptions` so per-call mutations cannot leak into other requests.
+
+## Stage 7 — `UnitOfWork` internals
+
+`UnitOfWork` ([`UnitOfWork.cs:12`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWork.cs#L12)) holds dictionaries of `IDatabaseApi` / `ITransactionApi` indexed by key (one per `DbContext` type by default). When EF Core's `AbpDbContextProvider` first resolves a `DbContext`, it calls `unitOfWork.AddDatabaseApi` so subsequent saves coordinate through the UoW.
+
+### Initialisation
+
+```csharp
+public virtual void Initialize(AbpUnitOfWorkOptions options)
+{
+    if (Options != null)
+    {
+        throw new AbpException("This unit of work has already been initialized.");
+    }
+
+    Options = _defaultOptions.Normalize(options.Clone());
+    IsReserved = false;
+}
+```
+
+A UoW can be initialised exactly once — reservation calls `Reserve(name)` which sets `IsReserved = true`; later `Initialize(options)` flips it back.
+
+### `SaveChangesAsync`
+
+```csharp
+public virtual async Task SaveChangesAsync(CancellationToken cancellationToken = default)
+{
+    if (_isRolledback) return;
+
+    foreach (var databaseApi in GetAllActiveDatabaseApis())
+    {
+        if (databaseApi is ISupportsSavingChanges supportsSavingChangesDatabaseApi)
+        {
+            await supportsSavingChangesDatabaseApi.SaveChangesAsync(cancellationToken);
+        }
+    }
+}
+```
+
+`EfCoreDatabaseApi` implements `ISupportsSavingChanges` and proxies to `DbContext.SaveChangesAsync()`.
+
+### `CompleteAsync`
+
+The most consequential method — it drives the save/event/save loop:
+
+```csharp
+public virtual async Task CompleteAsync(CancellationToken cancellationToken = default)
+{
+    if (_isRolledback) return;
+    PreventMultipleComplete();
+
+    try
+    {
+        _isCompleting = true;
+        await SaveChangesAsync(cancellationToken);
+
+        LocalEvents.AddRange(GetEventsRecords(LocalEventWithPredicates));
+        LocalEventWithPredicates.Clear();
+        DistributedEvents.AddRange(GetEventsRecords(DistributedEventWithPredicates));
+        DistributedEventWithPredicates.Clear();
+
+        while (LocalEvents.Any() || DistributedEvents.Any())
+        {
+            if (LocalEvents.Any())
+            {
+                var localEventsToBePublished = LocalEvents.OrderBy(e => e.EventOrder).ToArray();
+                LocalEvents.Clear();
+                await UnitOfWorkEventPublisher.PublishLocalEventsAsync(localEventsToBePublished);
+            }
+
+            if (DistributedEvents.Any())
+            {
+                var distributedEventsToBePublished = DistributedEvents.OrderBy(e => e.EventOrder).ToArray();
+                DistributedEvents.Clear();
+                await UnitOfWorkEventPublisher.PublishDistributedEventsAsync(distributedEventsToBePublished);
+            }
+
+            await SaveChangesAsync(cancellationToken);
+
+            LocalEvents.AddRange(GetEventsRecords(LocalEventWithPredicates));
+            LocalEventWithPredicates.Clear();
+            DistributedEvents.AddRange(GetEventsRecords(DistributedEventWithPredicates));
+            DistributedEventWithPredicates.Clear();
+        }
+
+        await CommitTransactionsAsync(cancellationToken);
+        IsCompleted = true;
+        await OnCompletedAsync();
+    }
+    catch (Exception ex)
+    {
+        _exception = ex;
+        throw;
+    }
+}
+```
+
+### Event drain loop
+
+Because local/distributed event handlers may themselves call into repositories and queue further events, the loop keeps running until both queues are empty. After every event batch a fresh `SaveChangesAsync` flushes any new changes introduced by handlers. Only when the queues are stable does `CommitTransactionsAsync` finalise transactions.
+
+### Rollback
+
+```csharp
+public virtual async Task RollbackAsync(CancellationToken cancellationToken = default)
+{
+    if (_isRolledback) return;
+    _isRolledback = true;
+    await RollbackAllAsync(cancellationToken);
+}
+```
+
+The action filter calls `RollbackAsync` when MVC's `Succeed(result)` returns false (i.e. action returned a non-2xx `ObjectResult`).
+
+## Stage 8 — `UnitOfWorkEventPublisher`
+
+Local and distributed events are not published directly to the buses while the UoW is active; instead they enter the UoW's per-instance queues. When `CompleteAsync` drains them, it hands batches to `UnitOfWorkEventPublisher` ([`Volo.Abp.EventBus/Volo/Abp/EventBus/UnitOfWorkEventPublisher.cs:9`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.EventBus/Volo/Abp/EventBus/UnitOfWorkEventPublisher.cs#L9)):
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class UnitOfWorkEventPublisher : IUnitOfWorkEventPublisher, ITransientDependency
+{
+    private readonly ILocalEventBus _localEventBus;
+    private readonly IDistributedEventBus _distributedEventBus;
+
+    public async Task PublishLocalEventsAsync(IEnumerable<UnitOfWorkEventRecord> localEvents)
+    {
+        foreach (var localEvent in localEvents)
+        {
+            await _localEventBus.PublishAsync(
+                localEvent.EventType,
+                localEvent.EventData,
+                onUnitOfWorkComplete: false
+            );
+        }
+    }
+
+    public async Task PublishDistributedEventsAsync(IEnumerable<UnitOfWorkEventRecord> distributedEvents)
+    {
+        foreach (var distributedEvent in distributedEvents)
+        {
+            await _distributedEventBus.PublishAsync(
+                distributedEvent.EventType,
+                distributedEvent.EventData,
+                onUnitOfWorkComplete: false,
+                useOutbox: distributedEvent.UseOutbox
+            );
+        }
+    }
+}
+```
+
+The crucial argument is `onUnitOfWorkComplete: false` — it tells the bus to publish immediately rather than re-queue, breaking what would otherwise be an infinite loop.
+
+## Stage 9 — Disposal and failure paths
+
+`UnitOfWork.Dispose` ([`UnitOfWork.cs:303`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWork.cs#L303)) is the cleanup hook:
+
+```csharp
+public virtual void Dispose()
+{
+    if (IsDisposed) return;
+    IsDisposed = true;
+
+    DisposeTransactions();
+
+    if (!IsCompleted || _exception != null)
+    {
+        OnFailed();
+    }
+
+    OnDisposed();
+}
+```
+
+`DisposeTransactions` calls `ITransactionApi.Dispose()` on every active transaction, swallowing exceptions to avoid masking the original failure. `OnFailed` fires the `Failed` event (with the exception and rollback flag), and `OnDisposed` releases the underlying `IServiceScope` through the `Disposed` handler installed by `UnitOfWorkManager.CreateNewUnitOfWork`.
+
+## Stage-to-file reference
+
+| Stage | File                                                                                                       | Function                              | Purpose                                                                   |
+| ----- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------- | ------------------------------------------------------------------------- |
+| 1     | `Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWorkManager.cs`                                                           | `Begin`                               | Open a new UoW or return a `ChildUnitOfWork`.                             |
+| 1     | `Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWorkManager.cs`                                                           | `CreateNewUnitOfWork`                 | Allocate `IServiceScope` and resolve `IUnitOfWork`.                       |
+| 2     | `Volo.Abp.Uow/Volo/Abp/Uow/AmbientUnitOfWork.cs`                                                           | `SetUnitOfWork` / `GetCurrentByChecking` | `AsyncLocal`-backed ambient slot.                                       |
+| 3     | `Volo.Abp.AspNetCore/Volo/Abp/AspNetCore/Uow/AbpUnitOfWorkMiddleware.cs`                                   | `InvokeAsync`                         | Reserves `_AbpActionUnitOfWork`.                                          |
+| 3     | `Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWorkManager.cs`                                                           | `Reserve` / `TryBeginReserved`        | Reservation and upgrade.                                                  |
+| 4     | `Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWorkInterceptor.cs`                                                       | `InterceptAsync`                      | Wraps app-service methods.                                                |
+| 5     | `Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWorkAttribute.cs`                                                         | `SetOptions`                          | Per-method options override.                                              |
+| 6     | `Volo.Abp.Uow/Volo/Abp/Uow/AbpUnitOfWorkOptions.cs`                                                        | `Clone`                               | Per-call options snapshot.                                                |
+| 7     | `Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWork.cs`                                                                  | `Initialize`                          | Normalise options, enable saves/events.                                   |
+| 7     | `Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWork.cs`                                                                  | `SaveChangesAsync`                    | Flush every active `ISupportsSavingChanges` API.                          |
+| 7     | `Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWork.cs`                                                                  | `CompleteAsync`                       | Save → event drain → commit transactions.                                 |
+| 7     | `Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWork.cs`                                                                  | `RollbackAsync` / `RollbackAllAsync`  | Rollback per `ISupportsRollback`.                                         |
+| 8     | `Volo.Abp.EventBus/Volo/Abp/EventBus/UnitOfWorkEventPublisher.cs`                                          | `PublishLocalEventsAsync` / `PublishDistributedEventsAsync` | Push queued events to the buses.                          |
+| 9     | `Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWork.cs`                                                                  | `Dispose` / `OnFailed` / `OnDisposed` | Release transactions and the service scope.                               |
+
+## Adding work to the queue
+
+Repositories enqueue events through `IUnitOfWork.AddOrReplaceLocalEvent` / `AddOrReplaceDistributedEvent`, which are how `AbpDbContext` raises the EF Core entity-change-tracker events:
+
+```csharp
+public virtual void AddOrReplaceDistributedEvent(
+    UnitOfWorkEventRecord eventRecord,
+    Predicate<UnitOfWorkEventRecord>? replacementSelector = null)
+{
+    DistributedEventWithPredicates.Add(new KeyValuePair<UnitOfWorkEventRecord, Predicate<UnitOfWorkEventRecord>?>(eventRecord, replacementSelector));
+}
+```
+
+`GetEventsRecords` later collapses replaceable records so re-saving the same entity twice in one UoW publishes only the final state:
+
+```csharp
+protected virtual List<UnitOfWorkEventRecord> GetEventsRecords(List<KeyValuePair<UnitOfWorkEventRecord, Predicate<UnitOfWorkEventRecord>?>> eventWithPredicates)
+{
+    var eventRecords = new List<UnitOfWorkEventRecord>();
+    foreach (var eventWithPredicate in eventWithPredicates)
+    {
+        var eventRecord = eventWithPredicate.Key;
+        var replacementSelector = eventWithPredicate.Value;
+
+        if (replacementSelector == null)
+        {
+            eventRecords.Add(eventRecord);
+        }
+        else
+        {
+            var foundIndex = eventRecords.FindIndex(replacementSelector);
+            if (foundIndex < 0) eventRecords.Add(eventRecord);
+            else
+            {
+                eventRecord.SetOrder(eventRecords[foundIndex].EventOrder);
+                eventRecords[foundIndex] = eventRecord;
+            }
+        }
+    }
+    return eventRecords;
+}
+```
+
+## Nested and reserved interactions
+
+<CardGroup cols={2}>
+  <Card title="ChildUnitOfWork" icon="layer-group">
+    Returned by `Begin` when an ambient UoW already exists. Its `CompleteAsync`/`Dispose` are no-ops so inner code can use `using (var uow = ...)` without breaking the outer transaction.
+  </Card>
+  <Card title="Reserved UoW" icon="bookmark">
+    Created by middleware; invisible to `IUnitOfWorkManager.Current` until `TryBeginReserved` upgrades it with options. This is the mechanism that lets multiple application-service calls in one HTTP request share a single transaction.
+  </Card>
+  <Card title="requiresNew" icon="arrows-split-up-and-left">
+    Pass `requiresNew: true` to `Begin` to force a brand new UoW whose `Outer` is the ambient one. Useful for emitting audit logs even when the surrounding UoW will roll back.
+  </Card>
+  <Card title="UnitOfWorkAttribute on interface" icon="puzzle-piece">
+    Because the attribute is allowed on interfaces, you can tag `IRepository<TEntity>` methods once and have every implementation participate without re-declaring.
+  </Card>
+</CardGroup>
+
+## Failure semantics
+
+`Failed` and `Disposed` events on `IUnitOfWork` ([`UnitOfWork.cs:39`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWork.cs#L39)) let infrastructure react to UoW outcomes:
+
+```csharp
+public event EventHandler<UnitOfWorkFailedEventArgs> Failed = default!;
+public event EventHandler<UnitOfWorkEventArgs> Disposed = default!;
+```
+
+`PreventMultipleComplete` guards against calling `CompleteAsync` twice:
+
+```csharp
+private void PreventMultipleComplete()
+{
+    if (IsCompleted || _isCompleting)
+    {
+        throw new AbpException("Completion has already been requested for this unit of work.");
+    }
+}
+```
+
+## Related flows
+
+<CardGroup cols={2}>
+  <Card title="Request lifecycle" icon="arrow-right-arrow-left" href="/flows/http-request-lifecycle">
+    Where the reservation pattern is set up by `AbpUnitOfWorkMiddleware` and upgraded by `AbpUowActionFilter`.
+  </Card>
+  <Card title="Distributed events" icon="tower-broadcast" href="/flows/distributed-event-publishing">
+    How `UnitOfWorkEventPublisher` cooperates with outbox storage.
+  </Card>
+  <Card title="Authorization" icon="user-shield" href="/flows/authentication-and-authorization">
+    The interceptor ordering (`Authorization → Auditing → UnitOfWork`) configured by the Autofac module.
+  </Card>
+  <Card title="Application startup" icon="rocket" href="/flows/application-startup">
+    `AbpUnitOfWorkModule` is part of `AbpAspNetCoreModule.DependsOn` and gets configured during the startup waterfall.
+  </Card>
+</CardGroup>

@@ -1,0 +1,484 @@
+---
+title: "Volo.Abp.AspNetCore.Mvc.UI core abstractions"
+sidebarTitle: "MVC UI Core"
+description: "Theming primitives, page layout, alert manager, layout hooks, AbpPageModel, AbpMvcLibsService and the wwwroot/libs sanity check — the shared foundation under every MVC theme."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Mvc.UI` is the **theme-agnostic MVC UI foundation**. It defines what a
+"theme" is (`ITheme`, `IThemeSelector`, `IThemeManager`), the per-request layout state
+(`IPageLayout`, `ContentLayout`, `BreadCrumb`), the user-facing alert flash mechanism
+(`IAlertManager`), and the `AbpPageModel` / `AbpPage` base classes that every theme inherits
+from. It does **not** ship any UI of its own — concrete themes
+([Theme.Shared](/aspnetcore/mvc-ui/mvc-ui-theme-shared) and downstream themes) plug into
+these contracts.
+
+## Module
+
+```csharp
+[DependsOn(typeof(AbpAspNetCoreMvcModule))]
+[DependsOn(typeof(AbpUiNavigationModule))]
+public class AbpAspNetCoreMvcUiModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<IMvcBuilder>(mvcBuilder =>
+        {
+            mvcBuilder.AddApplicationPartIfNotExists(typeof(AbpAspNetCoreMvcUiModule).Assembly);
+        });
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.AddEmbedded<AbpAspNetCoreMvcUiModule>();
+        });
+    }
+}
+```
+
+The assembly is added as an MVC application part so view components and Razor pages it ships
+become discoverable, and the embedded view set is registered with the virtual file system.
+
+## Public surface
+
+<CardGroup cols={2}>
+  <Card title="Theming" icon="palette">ITheme, IThemeManager, IThemeSelector, AbpThemingOptions, ThemeInfo, ThemeNameAttribute, StandardLayouts.</Card>
+  <Card title="Layout" icon="square-poll-vertical">IPageLayout, PageLayout, ContentLayout, BreadCrumb, BreadCrumbItem.</Card>
+  <Card title="Alerts" icon="bell">IAlertManager, AlertManager, AlertList, AlertMessage, AlertType.</Card>
+  <Card title="Razor Pages" icon="file-code">AbpPageModel, AbpPage, ServiceBasedPageModelActivatorProvider, AbpMvcUiOptions.</Card>
+</CardGroup>
+
+| Type | Kind | Lifetime | Role |
+| --- | --- | --- | --- |
+| `AbpMvcUiOptions` | options | — | `LoginUrl`, `LogoutUrl` (default `/Account/Login`, `/Account/Logout`). |
+| `ITheme` | interface | — | `GetLayout(name, fallbackToDefault)`. |
+| `IThemeManager` | interface | — | `CurrentTheme` accessor. |
+| `IThemeSelector` | interface | — | `GetCurrentThemeInfo()` returns the registered `ThemeInfo`. |
+| `DefaultThemeManager` | class | Scoped | Caches the resolved `ITheme` in `HttpContext.Items["__AbpCurrentTheme"]`. |
+| `DefaultThemeSelector` | class | Transient | Picks by `AbpThemingOptions.DefaultThemeName` or the first registered theme. |
+| `ThemeDictionary` / `ThemeExtensions` | class / static | — | Keyed `Dictionary<string, ThemeInfo>`; `GetApplicationLayout`, `GetAccountLayout`, `GetPublicLayout`, `GetEmptyLayout`. |
+| `ThemeNameAttribute` | attribute | — | `[ThemeName("LeptonX")]` overrides the inferred theme name. |
+| `StandardLayouts` | static constants | — | `"Application"`, `"Account"`, `"Public"`, `"Empty"`. |
+| `IPageLayout` / `PageLayout` | interface / class | Scoped | `Content` of type `ContentLayout`. |
+| `ContentLayout` | class | — | `Title`, `BreadCrumb`, `MenuItemName`, `ShowToolbar`. |
+| `BreadCrumb`, `BreadCrumbItem` | classes | — | The breadcrumb list rendered by the theme layout. |
+| `IAlertManager` / `AlertManager` | interface / class | Scoped | Per-request user-facing alert list. |
+| `AlertList`, `AlertMessage`, `AlertType` | classes / enum | — | Typed alert push helpers (`Info`, `Warning`, `Danger`, `Success`). |
+| `AbpPageModel` / `AbpPage` | classes | — | Common Razor-page base with localization, alerts and current user. |
+| `ServiceBasedPageModelActivatorProvider` | class | — | Resolves `PageModel` instances from DI so constructor injection works in Razor Pages. |
+| `LayoutHookViewComponent` | view component | Transient | Renders matching `LayoutHookInfo` view components in a layout slot. |
+
+## `AbpMvcUiOptions`
+
+```csharp
+public class AbpMvcUiOptions
+{
+    /// <summary>Default value: "/Account/Login".</summary>
+    public string LoginUrl  { get; set; } = "/Account/Login";
+
+    /// <summary>Default value: "/Account/Logout".</summary>
+    public string LogoutUrl { get; set; } = "/Account/Logout";
+}
+```
+
+The theme's `_Layout.cshtml` and the user menu read these to render login/logout links. Apps
+that host the Account module under a different mount point override the values once:
+
+```csharp
+Configure<AbpMvcUiOptions>(options =>
+{
+    options.LoginUrl  = "/auth/login";
+    options.LogoutUrl = "/auth/logout";
+});
+```
+
+## Theming
+
+### `ITheme` and `ThemeExtensions`
+
+```csharp
+public interface ITheme
+{
+    string GetLayout(string name, bool fallbackToDefault = true);
+}
+
+public static class ThemeExtensions
+{
+    public static string GetApplicationLayout(this ITheme theme, bool fallbackToDefault = true)
+        => theme.GetLayout(StandardLayouts.Application, fallbackToDefault);
+
+    public static string GetAccountLayout(this ITheme theme, bool fallbackToDefault = true)
+        => theme.GetLayout(StandardLayouts.Account, fallbackToDefault);
+
+    public static string GetPublicLayout(this ITheme theme, bool fallbackToDefault = true)
+        => theme.GetLayout(StandardLayouts.Public, fallbackToDefault);
+
+    public static string GetEmptyLayout(this ITheme theme, bool fallbackToDefault = true)
+        => theme.GetLayout(StandardLayouts.Empty, fallbackToDefault);
+}
+```
+
+A theme returns a Razor layout path for each standard layout name. The four constants in
+`StandardLayouts` are what views call into — every theme must implement at least
+`Application` and either return a unique layout for the others or `fallbackToDefault: true`.
+
+### `ThemeNameAttribute` and `ThemeInfo`
+
+```csharp
+[AttributeUsage(AttributeTargets.Class)]
+public class ThemeNameAttribute : Attribute
+{
+    public string Name { get; set; }
+
+    public static string GetName(Type themeType)
+        => themeType.GetCustomAttributes(true).OfType<ThemeNameAttribute>()
+               .FirstOrDefault()?.Name ?? themeType.Name;
+}
+
+public class ThemeInfo
+{
+    public Type ThemeType { get; }
+    public string Name { get; }
+
+    public ThemeInfo(Type themeType)
+    {
+        if (!typeof(ITheme).IsAssignableFrom(themeType))
+            throw new AbpException(/* must implement ITheme */);
+
+        ThemeType = themeType;
+        Name = ThemeNameAttribute.GetName(themeType);
+    }
+}
+```
+
+`Name` defaults to the class's CLR name when no attribute is present.
+
+### `AbpThemingOptions` and registration
+
+```csharp
+public class AbpThemingOptions
+{
+    public ThemeDictionary Themes { get; }
+    public string? DefaultThemeName { get; set; }
+
+    /// <summary>If set, the `base` element is added to head: `<base href="/BaseUrl/" />`.</summary>
+    public string? BaseUrl { get; set; }
+}
+```
+
+Themes register themselves in their module's `ConfigureServices`:
+
+```csharp
+Configure<AbpThemingOptions>(options =>
+{
+    options.Themes.Add<MyTheme>();
+    options.DefaultThemeName = "MyTheme";
+});
+```
+
+`Themes.Add<TTheme>()` creates a `ThemeInfo` and stores it under the theme's name. The same
+DI registration must expose `TTheme` as `ITheme`-implementing service.
+
+### `DefaultThemeManager`
+
+```csharp
+public class DefaultThemeManager : IThemeManager, IScopedDependency
+{
+    private const string CurrentThemeHttpContextKey = "__AbpCurrentTheme";
+
+    public ITheme CurrentTheme => GetCurrentTheme();
+
+    protected virtual ITheme GetCurrentTheme()
+    {
+        var preSelected = HttpContextAccessor.HttpContext!.Items[CurrentThemeHttpContextKey] as ITheme;
+
+        if (preSelected == null)
+        {
+            preSelected = (ITheme)ServiceProvider.GetRequiredService(ThemeSelector.GetCurrentThemeInfo().ThemeType);
+            HttpContextAccessor.HttpContext.Items[CurrentThemeHttpContextKey] = preSelected;
+        }
+
+        return preSelected;
+    }
+}
+```
+
+The selected `ITheme` instance is cached in `HttpContext.Items`, so multiple view components
+hitting `IThemeManager.CurrentTheme` in the same request share one allocation. Override
+`DefaultThemeSelector` to drive selection by URL prefix, user preference, etc.
+
+### `DefaultThemeSelector`
+
+```csharp
+public class DefaultThemeSelector : IThemeSelector, ITransientDependency
+{
+    public virtual ThemeInfo GetCurrentThemeInfo()
+    {
+        if (!Options.Themes.Any())
+            throw new AbpException("No theme registered! Use AbpThemingOptions to register themes.");
+
+        if (Options.DefaultThemeName == null)
+            return Options.Themes.Values.First();
+
+        var themeInfo = Options.Themes.Values.FirstOrDefault(t => t.Name == Options.DefaultThemeName);
+        if (themeInfo == null)
+            throw new AbpException("Default theme is configured but it's not found in the registered themes: " + Options.DefaultThemeName);
+
+        return themeInfo;
+    }
+}
+```
+
+## Layout state
+
+### `IPageLayout` / `PageLayout`
+
+```csharp
+public interface IPageLayout
+{
+    ContentLayout Content { get; }
+}
+
+public class PageLayout : IPageLayout, IScopedDependency
+{
+    public ContentLayout Content { get; }
+    public PageLayout() => Content = new ContentLayout();
+}
+```
+
+Scoped — one `PageLayout` per request. The theme's `_Layout.cshtml` injects it and uses it
+to populate `<title>`, the breadcrumb area, the toolbar visibility, and the active menu
+highlight.
+
+### `ContentLayout`
+
+```csharp
+public class ContentLayout
+{
+    public string? Title       { get; set; }
+    public BreadCrumb BreadCrumb { get; }
+    public string? MenuItemName { get; set; }
+    public bool ShowToolbar    { get; set; } = true;
+
+    public virtual bool ShouldShowBreadCrumb()
+    {
+        if (BreadCrumb.Items.Any()) return true;
+        return BreadCrumb.ShowCurrent || BreadCrumb.ShowHome;
+    }
+}
+```
+
+| Property | Meaning |
+| --- | --- |
+| `Title` | Heading at the top of the content area (often the same as `<title>`). |
+| `BreadCrumb` | Configures whether to show home/current and the manual items. |
+| `MenuItemName` | The menu identifier to highlight in the sidebar. |
+| `ShowToolbar` | Used by themes to suppress the [page toolbar](/aspnetcore/mvc-ui/mvc-ui-theme-shared) on full-bleed pages. |
+
+`BreadCrumb` has `ShowHome = true` and `ShowCurrent = true` by default; setting both to
+`false` and leaving `Items` empty causes `ShouldShowBreadCrumb` to return false.
+
+### Breadcrumb
+
+```csharp
+public class BreadCrumb
+{
+    public bool ShowHome    { get; set; } = true;
+    public bool ShowCurrent { get; set; } = true;
+    public List<BreadCrumbItem> Items { get; }
+
+    public void Add(string text, string? url = null, string? icon = null)
+        => Items.Add(new BreadCrumbItem(text, url, icon));
+}
+
+public class BreadCrumbItem
+{
+    public string Text  { get; set; }
+    public string? Icon { get; set; }
+    public string? Url  { get; set; }
+}
+```
+
+In a Razor page:
+
+```cshtml
+@inject IPageLayout PageLayout
+
+@{
+    PageLayout.Content.Title = "Orders";
+    PageLayout.Content.MenuItemName = "Sales.Orders";
+    PageLayout.Content.BreadCrumb.Add("Sales", "/sales");
+    PageLayout.Content.BreadCrumb.Add("Orders");
+}
+```
+
+## Alerts
+
+### `IAlertManager` / `AlertList`
+
+```csharp
+public interface IAlertManager
+{
+    AlertList Alerts { get; }
+}
+
+public class AlertManager : IAlertManager, IScopedDependency
+{
+    public AlertList Alerts { get; } = new();
+}
+
+public class AlertList : List<AlertMessage>
+{
+    public void Add(AlertType type, string text, string? title = null, bool dismissible = true);
+    public void Info(string text, string? title = null, bool dismissible = true);
+    public void Warning(string text, string? title = null, bool dismissible = true);
+    public void Danger(string text, string? title = null, bool dismissible = true);
+    public void Success(string text, string? title = null, bool dismissible = true);
+}
+```
+
+`AlertManager` is scoped per request. The theme layout renders the list and clears it; alerts
+are display-once. Use `TempData` if you need an alert to survive a redirect.
+
+```csharp
+AlertManager.Alerts.Success(L["UserCreatedSuccessfully"]);
+```
+
+### `AlertMessage` / `AlertType`
+
+```csharp
+public enum AlertType
+{
+    Default, Primary, Secondary, Success, Danger, Warning, Info, Light, Dark
+}
+
+public class AlertMessage
+{
+    public string Text  { get; set; }
+    public AlertType Type { get; set; }
+    public string? Title { get; set; }
+    public bool Dismissible { get; set; }
+}
+```
+
+The Bootstrap theme maps `AlertType` 1:1 onto `.alert-*` CSS classes.
+
+## Razor pages
+
+### `AbpPageModel`
+
+`AbpPageModel` is the framework's base `PageModel`. Concrete pages inherit from it and
+receive:
+
+- `L` — `IStringLocalizer` resolved from `LocalizationResourceType` or `LocalizationResource`.
+- `Logger` — lazy `ILogger`.
+- `CurrentUser`, `CurrentTenant`, `Clock` — DI services as properties.
+- `AlertManager`, `PageLayout`, `ObjectMapperContext`.
+- `AuthorizationService` and a convenience `IsGranted(name)`.
+
+Constructor-injected services are still allowed and rely on
+`ServiceBasedPageModelActivatorProvider`, which is registered when `AbpAspNetCoreMvcUiModule`
+is loaded.
+
+### `ServiceBasedPageModelActivatorProvider`
+
+This DI-backed `IPageModelActivatorProvider` replaces ASP.NET Core's default
+`DefaultPageModelActivatorProvider`. The default uses `Activator.CreateInstance` and ignores
+constructor parameters; the service-based variant uses `ActivatorUtilities` so constructor
+injection works in Razor Pages just like in MVC controllers.
+
+## `wwwroot/libs` check — `AbpMvcLibsService`
+
+```csharp
+public class AbpMvcLibsOptions { public bool CheckLibs { get; set; } }
+
+public class AbpMvcLibsService : IAbpMvcLibsService, ITransientDependency
+{
+    public virtual void CheckLibs(ApplicationInitializationContext context)
+    {
+        if (options.CheckLibs)
+        {
+            app.Use(async (httpContext, next) =>
+            {
+                if (!httpContext.Request.IsAjax() && !await CheckLibsAsyncOnceAsync(httpContext))
+                {
+                    var errorPage = new AbpMvcLibsErrorPage();
+                    await errorPage.ExecuteAsync(httpContext);
+                    return;
+                }
+
+                await next(httpContext);
+            });
+        }
+    }
+}
+```
+
+If `wwwroot/libs` is missing or empty on a non-AJAX request, the middleware short-circuits
+to a friendly error page that tells the developer to run `abp install-libs`. The check runs
+once per process. `AbpAspNetCoreMvcUiBundlingModule` sets `CheckLibs = true` automatically
+unless the app is running as a `IsDataMigrationEnvironment`.
+
+## Layout hooks — `LayoutHookViewComponent`
+
+```csharp
+public class LayoutHookViewComponent : AbpViewComponent
+{
+    public virtual IViewComponentResult Invoke(string name, string? layout)
+    {
+        var hooks = Options.Hooks.GetOrDefault(name)?
+            .Where(x => IsViewComponent(x) && (string.IsNullOrWhiteSpace(x.Layout) || x.Layout == layout))
+            .ToArray() ?? Array.Empty<LayoutHookInfo>();
+
+        return View("~/Volo/Abp/AspNetCore/Mvc/UI/Components/LayoutHook/Default.cshtml",
+            new LayoutHookViewModel(hooks, layout));
+    }
+}
+```
+
+Themes invoke `<vc:layout-hook name="..." layout="..." />` in their layout files; any
+module that registered a `LayoutHookInfo` for that name renders its own view component
+inside the hook slot. The check `string.IsNullOrWhiteSpace(x.Layout) || x.Layout == layout`
+lets a hook be either global or scoped to one layout name.
+
+`AbpLayoutHookOptions` and `LayoutHookInfo` are declared in `Volo.Abp.UI` — this view
+component just renders the dictionary.
+
+## Standard layout constants
+
+```csharp
+public static class StandardLayouts
+{
+    public const string Application = "Application";
+    public const string Account     = "Account";
+    public const string Public      = "Public";
+    public const string Empty       = "Empty";
+}
+```
+
+Used by `ThemeExtensions` and by every theme's `GetLayout` implementation. Pages explicitly
+target one of these names through the theme:
+
+```cshtml
+@inject IThemeManager ThemeManager
+@{
+    Layout = ThemeManager.CurrentTheme.GetAccountLayout();
+}
+```
+
+## Lifetime summary
+
+| Service | Lifetime |
+| --- | --- |
+| `IThemeManager` (`DefaultThemeManager`) | Scoped |
+| `IThemeSelector` (`DefaultThemeSelector`) | Transient |
+| `IPageLayout` (`PageLayout`) | Scoped |
+| `IAlertManager` (`AlertManager`) | Scoped |
+| `IAbpMvcLibsService` (`AbpMvcLibsService`) | Transient |
+| `LayoutHookViewComponent` | Per request (view component) |
+
+The scoped registrations are what make "per-request" semantics work — every view component
+in a request sees the same alerts and the same layout state.

@@ -1,0 +1,250 @@
+---
+title: "Angular ng-packs Workspace Overview"
+sidebarTitle: "NG Overview"
+description: "Tour of the @abp/ng.* Angular library monorepo: nx workspace layout, every published package, dependency edges, and how the pieces compose at runtime."
+---
+
+The Angular client side of ABP lives in a single nx workspace under
+[`npm/ng-packs`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs). Every `@abp/ng.*`
+library that you `npm install` into an Angular host application is produced from a project under
+that workspace's [`packages/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages)
+folder. There is no separate repo, no separate publish pipeline — the C# server side and the
+Angular client side ship from the same git history.
+
+This page is the entry point for the **Angular packages** section of the wiki. It catalogues
+every published library, shows how they depend on each other, and points you at the deep-dive
+page for each one.
+
+## Workspace layout
+
+The workspace root is `npm/ng-packs`. The relevant top-level files are:
+
+| Path | Purpose |
+| --- | --- |
+| [`package.json`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/package.json) | Pinned Angular CLI / Nx / `angular-oauth2-oidc` versions and `nx run-many` build scripts. |
+| [`nx.json`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/nx.json) | Nx workspace config — declares `libsDir: "packages"` so every folder under `packages/` is an Nx library project. |
+| [`tsconfig.base.json`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/tsconfig.base.json) | TypeScript path mappings — the `@abp/ng.*` aliases that let one package import another by its public name during development. |
+| [`apps/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/apps) | Sample / dev Angular hosts (`dev-app`, end-to-end app) that the libraries are exercised against. |
+| [`packages/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages) | The 13 publishable libraries. |
+| [`scripts/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/scripts) | Build / mock / template-sync tooling. |
+| [`dist/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/dist) (build output) | Where `nx run-many --target=build --all` writes each library. |
+
+The build is driven by a single npm script:
+
+```json package.json
+"build:all": "nx run-many --target=build --all --exclude=dev-app,schematics --prod && npm run build:schematics",
+"build:schematics": "cd scripts && yarn && yarn build:schematics && cd .."
+```
+
+Each library has its own `ng-package.json`, `project.json`, and `package.json`, so it can be built
+and published independently to npm under its own version.
+
+## The package catalogue
+
+Every folder under `packages/` becomes one published npm name. The npm name is declared in the
+library's `package.json` (it is *not* the same as the folder name in every case — for example
+`packages/theme-basic` ships as `@abp/ng.theme.basic`).
+
+| Folder | npm package | Wiki page | Role |
+| --- | --- | --- | --- |
+| [`core/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/core) | `@abp/ng.core` | [NG Core](/frontend/angular/core) | Base infrastructure — config state, environment, REST, localization, permissions, multi-tenancy. |
+| [`components/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/components) | `@abp/ng.components` | [NG Components](/frontend/angular/components) | Standalone reusable widgets: page chrome, tree, dynamic form, extensible table, lookup, chart.js wrapper. |
+| [`oauth/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/oauth) | `@abp/ng.oauth` | [NG OAuth](/frontend/angular/oauth) | `angular-oauth2-oidc` bridge — `AuthFlowStrategy`, code/password flows, token storage, `AbpOAuthService`. |
+| [`account-core/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/account-core) | `@abp/ng.account.core` | [Account Core](/frontend/angular/account-core) | UI-agnostic helpers (`AuthWrapperService`, `TenantBoxService`) shared between the bundled account UI and any custom or commercial host. |
+| [`account/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/account) | `@abp/ng.account` | [NG Account](/frontend/angular/account) | The default `/account/...` route tree — login, register, forgot/reset password, manage profile. |
+| [`identity/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/identity) | `@abp/ng.identity` | [NG Identity](/frontend/angular/identity) | Users page, roles page, organization units, claim types. |
+| [`permission-management/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/permission-management) | `@abp/ng.permission-management` | [NG Permissions](/frontend/angular/permission-management) | The `<abp-permission-management>` modal used everywhere a "Permissions" action exists. |
+| [`feature-management/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/feature-management) | `@abp/ng.feature-management` | [NG Features](/frontend/angular/feature-management) | The "Features" management modal — bool/text/select feature editors. |
+| [`setting-management/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/setting-management) | `@abp/ng.setting-management` | [NG Settings](/frontend/angular/setting-management) | The Settings page route + tab host. |
+| [`tenant-management/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/tenant-management) | `@abp/ng.tenant-management` | [NG Tenants](/frontend/angular/tenant-management) | The Tenants admin page (CRUD + connection strings). |
+| [`theme-shared/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/theme-shared) | `@abp/ng.theme.shared` | [Theme Shared](/frontend/angular/theme-shared) | Theme-neutral primitives — `ConfirmationService`, `ToasterService`, `BreadcrumbComponent`, `AbpVisibleDirective`, modal, button. |
+| [`theme-basic/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/theme-basic) | `@abp/ng.theme.basic` | [NG Basic Theme](/frontend/angular/theme-basic) | The "Basic" Bootstrap-based shell — application layout, account layout, sidebar/header, menu service. |
+| [`schematics/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/schematics) + [`generators/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/generators) | `@abp/ng.schematics` + `@abp/nx.generators` | [NG Schematics](/frontend/angular/schematics-and-generators) | The `generate-proxy`, `create-lib`, `change-theme`, `ssr-add` and `ai-config` schematics + their Nx-generator twins. |
+
+Three more packages from the broader ABP namespace are referenced everywhere but live in other
+repos / build outputs and so are *not* covered by this section:
+
+- `@abp/ng.theme.lepton-x` — the commercial / OSS LeptonX theme, listed as a peer dev dependency
+  in [`package.json`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/package.json).
+- `@abp/utils` — pure-JS helpers, published from the `npm/abp.utils` subtree.
+- `@abp/ng.components/extensible`, `@abp/ng.components/page`, `@abp/ng.components/tree`,
+  `@abp/ng.components/dynamic-form`, `@abp/ng.components/lookup`, `@abp/ng.components/chart.js`
+  — these are **secondary entry points** of `@abp/ng.components`, not separate packages. Each one
+  is described on the [Components](/frontend/angular/components) page.
+
+## Secondary entry points
+
+Several libraries use Angular's secondary-entry-point pattern (`ng-package.json` files inside
+subdirectories) so consumers can tree-shake unused parts. The most important ones are inside
+`@abp/ng.components`:
+
+```text
+@abp/ng.components/page          ← <abp-page>, <abp-page-title>, ...
+@abp/ng.components/tree          ← <abp-tree>
+@abp/ng.components/extensible    ← <abp-extensible-table>, <abp-extensible-form>, <abp-page-toolbar>
+@abp/ng.components/lookup        ← <abp-lookup-search>
+@abp/ng.components/dynamic-form  ← <abp-dynamic-form>
+@abp/ng.components/chart.js      ← <abp-chart>
+```
+
+Each of the module packages (`identity`, `tenant-management`, `permission-management`, …) ships a
+`/proxy` secondary entry point too — that's where the generated DTOs and service clients land. So
+a typical import in an application looks like:
+
+```ts
+import {
+  GetIdentityUsersInput,
+  IdentityUserService,
+} from '@abp/ng.identity/proxy';
+```
+
+## Dependency graph
+
+The packages form a strict layered graph: every arrow points "downhill" toward `@abp/ng.core`.
+
+```mermaid
+graph TD
+  CORE["@abp/ng.core"]
+  OAUTH["@abp/ng.oauth"]
+  COMPONENTS["@abp/ng.components"]
+  THEMESHARED["@abp/ng.theme.shared"]
+  THEMEBASIC["@abp/ng.theme.basic"]
+  ACCOUNTCORE["@abp/ng.account.core"]
+  ACCOUNT["@abp/ng.account"]
+  IDENTITY["@abp/ng.identity"]
+  PERM["@abp/ng.permission-management"]
+  FEAT["@abp/ng.feature-management"]
+  SET["@abp/ng.setting-management"]
+  TEN["@abp/ng.tenant-management"]
+  SCHEMA["@abp/ng.schematics"]
+
+  OAUTH --> CORE
+  COMPONENTS --> CORE
+  COMPONENTS --> THEMESHARED
+  THEMESHARED --> CORE
+  THEMEBASIC --> CORE
+  THEMEBASIC --> THEMESHARED
+  THEMEBASIC --> ACCOUNTCORE
+  ACCOUNTCORE --> CORE
+  ACCOUNTCORE --> THEMESHARED
+  ACCOUNT --> CORE
+  ACCOUNT --> THEMESHARED
+  ACCOUNT --> COMPONENTS
+  ACCOUNT --> ACCOUNTCORE
+  ACCOUNT --> OAUTH
+  IDENTITY --> CORE
+  IDENTITY --> THEMESHARED
+  IDENTITY --> COMPONENTS
+  PERM --> CORE
+  PERM --> THEMESHARED
+  FEAT --> CORE
+  FEAT --> THEMESHARED
+  SET --> CORE
+  SET --> THEMESHARED
+  TEN --> CORE
+  TEN --> THEMESHARED
+  TEN --> COMPONENTS
+  SCHEMA -.codegen.-> IDENTITY
+  SCHEMA -.codegen.-> TEN
+  SCHEMA -.codegen.-> PERM
+```
+
+A few rules fall out of that diagram:
+
+- **`@abp/ng.core` has no internal dependencies.** It is the only library that may be imported
+  *without* first picking a theme or auth strategy. Everything else transitively depends on it.
+- **`@abp/ng.oauth` is the only auth implementation shipped in this repo.** It plugs itself into
+  `@abp/ng.core`'s `AuthService` / `authGuard` extension points via
+  [`provideAbpOAuth()`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/oauth/src/lib/providers/oauth-module-config.provider.ts).
+- **The theme packages only depend on `core` and `theme-shared`**, never on the feature
+  packages. A different theme (LeptonX, custom) can be swapped in without touching identity,
+  tenant-management, etc.
+- **`@abp/ng.schematics`** sits to the side: it never runs at application runtime — it generates
+  TypeScript source files into the consumer project at *build/dev* time.
+
+## Bootstrapping in a host app
+
+A new Angular host wires the packages up with the `provide*` functions exported by each library.
+The minimum surface looks like this (the dev-app under
+[`apps/dev-app`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/apps) is the canonical
+example):
+
+```ts main.ts
+import { bootstrapApplication } from '@angular/platform-browser';
+import { provideRouter } from '@angular/router';
+import { provideAnimations } from '@angular/platform-browser/animations';
+
+import { provideAbpCore, withOptions } from '@abp/ng.core';
+import { provideAbpOAuth } from '@abp/ng.oauth';
+import { provideAbpThemeShared } from '@abp/ng.theme.shared';
+import { provideThemeBasicConfig } from '@abp/ng.theme.basic';
+import { provideSettingManagementConfig } from '@abp/ng.setting-management/config';
+import { provideAccountConfig } from '@abp/ng.account/config';
+import { provideIdentityConfig } from '@abp/ng.identity/config';
+import { provideTenantManagementConfig } from '@abp/ng.tenant-management/config';
+
+import { AppComponent } from './app/app.component';
+import { APP_ROUTES } from './app/app.routes';
+import { environment } from './environments/environment';
+
+bootstrapApplication(AppComponent, {
+  providers: [
+    provideAnimations(),
+    provideRouter(APP_ROUTES),
+
+    provideAbpCore(withOptions({ environment })),
+    provideAbpOAuth(),
+    provideAbpThemeShared(),
+    provideThemeBasicConfig(),
+
+    provideSettingManagementConfig(),
+    provideAccountConfig(),
+    provideIdentityConfig(),
+    provideTenantManagementConfig(),
+  ],
+});
+```
+
+The `withOptions({ environment })` call hands `EnvironmentService` the `apis`, `oAuthConfig` and
+`localization` map that the rest of the framework reads from. From that point on every other
+package — including the lazy-loaded route trees in `@abp/ng.identity`, `@abp/ng.account`, etc —
+shares state through `ConfigStateService`, `EnvironmentService` and `SessionStateService` from
+`@abp/ng.core`.
+
+## How the pages in this section are organised
+
+Each page below the overview describes **one library at a time**. The structure is consistent:
+
+<CardGroup cols={2}>
+  <Card title="Public API" icon="code">
+    Everything exported from `public-api.ts` — modules, providers, services, components,
+    directives, tokens.
+  </Card>
+  <Card title="Wiring" icon="plug">
+    The `provideXyz` / `forRoot` entry points, route factories (`createRoutes(options)`), and the
+    `_CONFIG_OPTIONS` injection tokens that customise them.
+  </Card>
+  <Card title="Real source" icon="file-code">
+    Excerpts taken verbatim from the linked source files at the version of `dev` indexed for these
+    docs, so signatures match what you actually import.
+  </Card>
+  <Card title="Extension points" icon="puzzle-piece">
+    Every contributor / replaceable-component / extensions hook the library exposes — these are how
+    you customise ABP without forking it.
+  </Card>
+</CardGroup>
+
+<Tip>
+If you're new to the Angular UI, start with [NG Core](/frontend/angular/core), then
+[NG OAuth](/frontend/angular/oauth), then [NG Basic Theme](/frontend/angular/theme-basic) — those
+three pages cover everything that runs *before* your first route is matched. The feature-module
+pages can be read in any order.
+</Tip>
+
+## Where this content comes from
+
+Unless otherwise linked, every TypeScript excerpt on the pages that follow comes directly from the
+file path shown above the snippet, under
+[`abpframework/abp/npm/ng-packs/packages/<lib>/src/lib/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages).
+We never paraphrase signatures — if the upstream code changes, these pages will be updated to match
+on the next sync.

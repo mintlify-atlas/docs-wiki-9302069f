@@ -1,0 +1,310 @@
+---
+title: "ASP.NET Core hosts inside templates/app-nolayers/aspnet-core"
+sidebarTitle: "NoLayer AspNet"
+description: "Concrete project layout of each single-project host under templates/app-nolayers/aspnet-core/: Mvc, Blazor.Server, Blazor.WebAssembly, Host — csproj, Program.cs, Data folder."
+---
+
+This page walks the single-project hosts under `templates/app-nolayers/aspnet-core/`. The big-picture trade-offs are covered in the [Single-Layer overview](/templates/app-nolayers-overview); here we look at what each `csproj` actually contains.
+
+## Top-level layout
+
+```
+templates/app-nolayers/aspnet-core/
+├── MyCompanyName.MyProjectName.slnx
+├── NuGet.Config
+├── README.md
+├── migrate-database.ps1               # dotnet run -- --migrate-database
+├── MyCompanyName.MyProjectName.Mvc/                 # default
+├── MyCompanyName.MyProjectName.Mvc.Mongo/
+├── MyCompanyName.MyProjectName.Blazor.Server/
+├── MyCompanyName.MyProjectName.Blazor.Server.Mongo/
+├── MyCompanyName.MyProjectName.Blazor.WebAssembly/
+│   ├── Client/
+│   ├── Server/
+│   ├── Server.Mongo/
+│   └── Shared/
+├── MyCompanyName.MyProjectName.Host/                # API-only for Angular
+└── MyCompanyName.MyProjectName.Host.Mongo/
+```
+
+There is no `common.props` here — each project is self-contained and declares its own properties / NuGet feeds.
+
+## Folder layout per project
+
+Every host (Mvc, Blazor.Server, Host) has the same internal shape. Using `Mvc/` as the canonical example:
+
+| Subfolder / file | Purpose |
+| --- | --- |
+| `MyProjectNameModule.cs` | The single `AbpModule` for the entire app |
+| `MyProjectNameBrandingProvider.cs` | UI branding text |
+| `MyProjectNameGlobalFeatureConfigurator.cs` | Enables/disables ABP global features |
+| `MyProjectNameModuleExtensionConfigurator.cs` | Adds extra properties to Identity / Tenant entities |
+| `Program.cs` | Generic Host bootstrap with `--migrate-database` switch |
+| `appsettings.json` | Connection string, OpenIddict signing certificate config, OAuth settings |
+| `package.json` | Front-end NPM packages (LeptonX, jquery) — restored by `abp install-libs` |
+| `web.config` | IIS hosting bundle |
+| `abp.resourcemapping.js` | Bundles client assets from `node_modules` into `wwwroot` |
+| `Data/` | `DbContext`, `DbContextFactory`, `DbMigrationService`, seed contributors |
+| `Entities/` | Your domain entities (the template starts empty) |
+| `Services/` | App services (auto-exposed as APIs by `ConfigureAutoApiControllers`) |
+| `ObjectMapping/` | Mapperly profiles |
+| `Localization/MyProjectName/*.json` | Localization resources |
+| `Menus/` | `IMenuContributor` implementations |
+| `Migrations/` | EF Core migrations (removed in `*.Mongo` variants) |
+| `Pages/` | Razor Pages (Mvc) or Razor Components (Blazor) |
+| `wwwroot/` | Static assets, generated bundles |
+
+## The MVC host csproj
+
+The most striking thing about the no-layers `csproj` is the **number of references in a single file**. Where the layered template spreads the same set across Domain, Application, EntityFrameworkCore, HttpApi and Web, here every `Volo.Abp.*.{Application,HttpApi,EntityFrameworkCore,Web}` reference lives next to each other:
+
+```xml
+<!-- templates/app-nolayers/aspnet-core/MyCompanyName.MyProjectName.Mvc/MyCompanyName.MyProjectName.Mvc.csproj (excerpt) -->
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <GenerateEmbeddedFilesManifest>true</GenerateEmbeddedFilesManifest>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Serilog.AspNetCore" Version="9.0.0" />
+    <PackageReference Include="Serilog.Sinks.Async" Version="2.1.0" />
+  </ItemGroup>
+
+  <!-- LeptonX Lite theme (from NuGet feed) -->
+  <ItemGroup>
+    <!-- <TEMPLATE-REMOVE> -->
+    <ProjectReference Include="..\..\..\..\framework\src\Volo.Abp.AspNetCore.Mvc.UI.MultiTenancy\..." />
+    <ProjectReference Include="..\..\..\..\framework\src\Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared\..." />
+    <!-- </TEMPLATE-REMOVE> -->
+    <PackageReference Include="Volo.Abp.AspNetCore.Mvc.UI.Theme.LeptonXLite" Version="5.0.0" />
+  </ItemGroup>
+
+  <!-- Framework -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\framework\src\Volo.Abp.AspNetCore.Mvc\..." />
+    <ProjectReference Include="..\..\..\..\framework\src\Volo.Abp.Autofac\..." />
+    <ProjectReference Include="..\..\..\..\framework\src\Volo.Abp.Mapperly\..." />
+    <ProjectReference Include="..\..\..\..\framework\src\Volo.Abp.Swashbuckle\..." />
+    <ProjectReference Include="..\..\..\..\framework\src\Volo.Abp.AspNetCore.Serilog\..." />
+    <ProjectReference Include="..\..\..\..\framework\src\Volo.Abp.EntityFrameworkCore.SqlServer\..." />
+  </ItemGroup>
+
+  <!-- Account module -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\modules\account\src\Volo.Abp.Account.Application\..." />
+    <ProjectReference Include="..\..\..\..\modules\account\src\Volo.Abp.Account.HttpApi\..." />
+    <ProjectReference Include="..\..\..\..\modules\account\src\Volo.Abp.Account.Web.OpenIddict\..." />
+  </ItemGroup>
+
+  <!-- Identity + OpenIddict modules -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\modules\identity\src\Volo.Abp.PermissionManagement.Domain.Identity\..." />
+    <ProjectReference Include="..\..\..\..\modules\identity\src\Volo.Abp.Identity.Application\..." />
+    <ProjectReference Include="..\..\..\..\modules\identity\src\Volo.Abp.Identity.HttpApi\..." />
+    <ProjectReference Include="..\..\..\..\modules\identity\src\Volo.Abp.Identity.EntityFrameworkCore\..." />
+    <ProjectReference Include="..\..\..\..\modules\openiddict\src\Volo.Abp.OpenIddict.EntityFrameworkCore\..." />
+    <ProjectReference Include="..\..\..\..\modules\identity\src\Volo.Abp.Identity.Web\..." />
+  </ItemGroup>
+
+  <!-- TenantManagement, FeatureManagement, SettingManagement, AuditLogging, … -->
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.FileProviders.Embedded" Version="10.0.2" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Tools" Version="10.0.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Remove="Localization\MyProjectName\*.json" />
+    <EmbeddedResource Include="Localization\MyProjectName\*.json" />
+  </ItemGroup>
+</Project>
+```
+
+The `*.Mongo` sibling drops every `*.EntityFrameworkCore` reference, replaces `Volo.Abp.EntityFrameworkCore.SqlServer` with `Volo.Abp.MongoDB`, and adds `Volo.Abp.Identity.MongoDB` / `Volo.Abp.OpenIddict.MongoDB` instead.
+
+## Program.cs
+
+Every host shares the same `Program.cs` template: configure Serilog, switch between *normal run* and *migration run* based on `--migrate-database`, and use Autofac + Serilog with the WebApplication builder.
+
+```csharp
+// templates/app-nolayers/aspnet-core/MyCompanyName.MyProjectName.Mvc/Program.cs
+public class Program
+{
+    public async static Task<int> Main(string[] args)
+    {
+//<TEMPLATE-REMOVE IF-NOT='dbms:PostgreSQL'>
+        // https://www.npgsql.org/efcore/release-notes/6.0.html#opting-out-of-the-new-timestamp-mapping-logic
+        AppContext.SetSwitch("Npgsql.EnableLegacyTimestampBehavior", true);
+//</TEMPLATE-REMOVE>
+        var loggerConfiguration = new LoggerConfiguration()
+#if DEBUG
+            .MinimumLevel.Debug()
+#else
+            .MinimumLevel.Information()
+#endif
+            .MinimumLevel.Override("Microsoft", LogEventLevel.Information)
+            .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
+            .Enrich.FromLogContext()
+            .WriteTo.Async(c => c.File("Logs/logs.txt"))
+            .WriteTo.Async(c => c.Console());
+
+        if (IsMigrateDatabase(args))
+        {
+            loggerConfiguration.MinimumLevel.Override("Volo.Abp", LogEventLevel.Warning);
+            loggerConfiguration.MinimumLevel.Override("Microsoft", LogEventLevel.Warning);
+        }
+
+        Log.Logger = loggerConfiguration.CreateLogger();
+
+        try
+        {
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Host.AddAppSettingsSecretsJson()
+                .UseAutofac()
+                .UseSerilog();
+            if (IsMigrateDatabase(args))
+            {
+                builder.Services.AddDataMigrationEnvironment();
+            }
+            await builder.AddApplicationAsync<MyProjectNameModule>();
+            var app = builder.Build();
+            await app.InitializeApplicationAsync();
+
+            if (IsMigrateDatabase(args))
+            {
+                await app.Services
+                    .GetRequiredService<MyProjectNameDbMigrationService>()
+                    .MigrateAsync();
+                return 0;
+            }
+
+            Log.Information("Starting MyCompanyName.MyProjectName.");
+            await app.RunAsync();
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            if (ex is HostAbortedException) { throw; }
+            Log.Fatal(ex, "MyCompanyName.MyProjectName terminated unexpectedly!");
+            return 1;
+        }
+        finally
+        {
+            Log.CloseAndFlush();
+        }
+    }
+
+    private static bool IsMigrateDatabase(string[] args)
+        => args.Any(x => x.Contains("--migrate-database", StringComparison.OrdinalIgnoreCase));
+}
+```
+
+`<TEMPLATE-REMOVE IF-NOT='dbms:PostgreSQL'>` is a conditional removal — when the CLI sees `-d postgresql`, the block stays. Otherwise the Npgsql `AppContext` switch is stripped.
+
+## The `Data/` folder
+
+This is what replaces the separate `DbMigrator` console of the layered template:
+
+| File | Role |
+| --- | --- |
+| `MyProjectNameDbContext.cs` | EF Core `DbContext` aggregating every module's tables (`builder.ConfigureIdentity()`, `builder.ConfigureOpenIddict()`, …) |
+| `MyProjectNameDbContextFactory.cs` | Design-time factory so `dotnet ef migrations add` works |
+| `MyProjectNameDbMigrationService.cs` | Calls `dbSchemaMigrator.MigrateAsync` then runs `IDataSeedContributor`s |
+| `MyProjectNameEFCoreDbSchemaMigrator.cs` | Implements `IDbSchemaMigrator` by calling `Database.MigrateAsync()` |
+| `MyProjectNameEfCoreEntityExtensionMappings.cs` | Maps the extra-property columns added by `ModuleExtensionConfigurator` |
+| `OpenIddictDataSeedContributor.cs` | Seeds the OpenIddict application records (`MyProjectName_App`, `MyProjectName_Swagger`, …) |
+
+The Mongo variants replace these with `MyProjectNameMongoDbContext.cs` plus an in-process Mongo seed contributor; the `Schema` / `Migrations` machinery is not needed.
+
+## migrate-database.ps1
+
+The script in the solution root just invokes the host with the migration flag:
+
+```powershell
+# templates/app-nolayers/aspnet-core/migrate-database.ps1
+dotnet run --project MyCompanyName.MyProjectName --migrate-database
+```
+
+That single line replaces the entire `MyCompanyName.MyProjectName.DbMigrator` console of the layered template.
+
+## Host vs Mvc vs Blazor variants
+
+| Project | Differences from `Mvc` |
+| --- | --- |
+| `Mvc.Mongo` | Removes EF Core references, swaps in `Volo.Abp.MongoDB` + `Volo.Abp.Identity.MongoDB` + `Volo.Abp.OpenIddict.MongoDB`. No `Migrations/` folder. |
+| `Blazor.Server` | Razor Components instead of Razor Pages. `MyProjectNameComponentBase.cs` added. Routes via `_Imports.razor` and `Components/Routes.razor`. |
+| `Blazor.Server.Mongo` | Mongo variant of the above. |
+| `Blazor.WebAssembly/Client` | Pure Blazor WASM SDK; `Program.cs` uses `WebAssemblyHostBuilder`. No `Data/`, only `HttpApi.Client`-style typed clients. |
+| `Blazor.WebAssembly/Server` | Hosts the WASM static files **and** the API; references the `Client` project so its output is served. |
+| `Blazor.WebAssembly/Server.Mongo` | Mongo backend variant of `Server`. |
+| `Blazor.WebAssembly/Shared` | Lightweight classlib holding the DTOs both sides agree on. |
+| `Host` | Strips the MVC UI: no `Pages`, only `Controllers/`. Pairs with the [Angular SPA](/templates/app-nolayers-angular). |
+| `Host.Mongo` | Mongo backend variant of `Host`. |
+
+All variants compile from the same `MyProjectNameModule.cs` skeleton — the `DependsOn` lists differ only by the UI/DB modules they include.
+
+## Host (API-only) csproj
+
+The `Host` project is the minimal API surface used with Angular. Its dependencies look like an `HttpApi.Host` from the layered template, but every module's `*.Application` is added directly because there is no separate application project:
+
+```xml
+<!-- templates/app-nolayers/aspnet-core/MyCompanyName.MyProjectName.Host/MyCompanyName.MyProjectName.Host.csproj (excerpt) -->
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <GenerateEmbeddedFilesManifest>true</GenerateEmbeddedFilesManifest>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\framework\src\Volo.Abp.AspNetCore.Mvc\..." />
+    <ProjectReference Include="..\..\..\..\framework\src\Volo.Abp.Autofac\..." />
+    <ProjectReference Include="..\..\..\..\framework\src\Volo.Abp.AspNetCore.Authentication.JwtBearer\..." />
+    <ProjectReference Include="..\..\..\..\framework\src\Volo.Abp.EntityFrameworkCore.SqlServer\..." />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\modules\account\src\Volo.Abp.Account.Application\..." />
+    <ProjectReference Include="..\..\..\..\modules\account\src\Volo.Abp.Account.HttpApi\..." />
+    <ProjectReference Include="..\..\..\..\modules\account\src\Volo.Abp.Account.Web.OpenIddict\..." />
+    <!-- … Identity, OpenIddict, PermissionManagement, TenantManagement, FeatureManagement,
+         SettingManagement, AuditLogging Application + HttpApi + EntityFrameworkCore … -->
+  </ItemGroup>
+</Project>
+```
+
+## Dependency picture
+
+```mermaid
+flowchart LR
+    UI["Razor Pages / Blazor / API controllers"] --> Module["MyProjectNameModule (single AbpModule)"]
+    Services["Services/*.cs (app services)"] --> Module
+    Entities["Entities/*.cs (aggregates)"] --> Module
+    Module --> Data["Data/<br/>MyProjectNameDbContext<br/>MyProjectNameDbMigrationService<br/>OpenIddictDataSeedContributor"]
+    Module --> Modules["Volo.Abp.* modules<br/>(Account, Identity, OpenIddict,<br/>TenantManagement, …)"]
+    Data --> Provider{{"EF Core SqlServer<br/>— or —<br/>Volo.Abp.MongoDB"}}
+```
+
+Compared to the layered template's graph, every node except `Provider` collapses into a single `csproj`.
+
+## When to choose which variant
+
+| Goal | Project |
+| --- | --- |
+| Razor pages app with SQL Server | `Mvc/` |
+| Razor pages on Mongo | `Mvc.Mongo/` |
+| Blazor Server with SQL | `Blazor.Server/` |
+| Blazor WASM with SQL backend | `Blazor.WebAssembly/Server/` (hosts Client) |
+| Backend for Angular SPA, SQL | `Host/` |
+| Backend for Angular SPA, Mongo | `Host.Mongo/` |
+
+## See also
+
+- [Single-Layer overview](/templates/app-nolayers-overview) — rationale and project list.
+- [NoLayer Angular](/templates/app-nolayers-angular) — the SPA that pairs with `Host` / `Host.Mongo`.
+- [Layered ASP.NET Core](/templates/app-aspnet-core) — the layered alternative.
+- [`abp install-libs`](/tooling/cli/install-libs) — populates `wwwroot/libs` from the `package.json`.

@@ -1,0 +1,248 @@
+---
+title: "Volo.Abp.AspNetCore.Mvc.Dapr ASP.NET wiring"
+sidebarTitle: "MVC Dapr"
+description: "AbpAspNetCoreMvcDaprModule, DaprAppApiTokenValidator and the HttpContext extensions that authenticate Dapr-side requests against ABP's app API token configuration."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Mvc.Dapr` is the **ASP.NET-side glue** between an ABP MVC application
+and the [Dapr](https://dapr.io) sidecar:
+
+- It registers an `IDaprAppApiTokenValidator` that compares the inbound `dapr-api-token` HTTP header against the value supplied by `IDaprApiTokenProvider` (from `Volo.Abp.Dapr`).
+- It exposes `HttpContext` extension methods (`ValidateDaprAppApiToken`, `IsValidDaprAppApiToken`, `GetDaprAppApiTokenOrNull`) so any custom Dapr-facing endpoint (subscriptions, bindings) can guard itself in one call.
+- It is the dependency that the [Mvc.Dapr.EventBus](/aspnetcore/dapr/mvc-dapr-eventbus) module builds on top of.
+
+The module does **not** open any endpoints by itself — that's the EventBus module's job.
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreMvcModule),
+    typeof(AbpDaprModule)
+)]
+public class AbpAspNetCoreMvcDaprModule : AbpModule
+{
+}
+```
+
+Two dependencies:
+
+- `AbpAspNetCoreMvcModule` — to compose `HttpContext`, endpoints, and the antiforgery / authentication pipeline.
+- `AbpDaprModule` — supplies `IDaprApiTokenProvider`, the Dapr serializer, and the configuration types (`AbpDaprOptions` with `AppApiToken`).
+
+No `ConfigureServices` body: the only DI registration is `DaprAppApiTokenValidator` itself,
+which carries `ISingletonDependency` and is therefore auto-wired by ABP's convention scanner.
+
+## Public surface
+
+<CardGroup cols={2}>
+  <Card title="IDaprAppApiTokenValidator" icon="key">Three-method contract: validate, check-or-throw, peek.</Card>
+  <Card title="DaprAppApiTokenValidator" icon="shield">Singleton implementation that reads `dapr-api-token` and compares against `IDaprApiTokenProvider`.</Card>
+  <Card title="DaprHttpContextExtensions" icon="bolt">`ValidateDaprAppApiToken()`, `IsValidDaprAppApiToken()`, `GetDaprAppApiTokenOrNull()`.</Card>
+</CardGroup>
+
+| Type | Kind | Lifetime | Role |
+| --- | --- | --- | --- |
+| `IDaprAppApiTokenValidator` | interface | — | Methods: `CheckDaprAppApiToken`, `IsValidDaprAppApiToken`, `GetDaprAppApiTokenOrNull`. |
+| `DaprAppApiTokenValidator` | class | Singleton | Reads the configured token via `IDaprApiTokenProvider.GetAppApiToken()`. |
+| `DaprHttpContextExtensions` | static class | — | One-liner helpers on `HttpContext`. |
+
+## `IDaprAppApiTokenValidator`
+
+```csharp
+public interface IDaprAppApiTokenValidator
+{
+    void CheckDaprAppApiToken();
+    bool IsValidDaprAppApiToken();
+    string? GetDaprAppApiTokenOrNull();
+}
+```
+
+| Method | Behavior |
+| --- | --- |
+| `CheckDaprAppApiToken()` | Throws `AbpAuthorizationException` if the inbound token is missing or wrong; returns silently otherwise. |
+| `IsValidDaprAppApiToken()` | Bool predicate — same logic but never throws. |
+| `GetDaprAppApiTokenOrNull()` | Reads the `dapr-api-token` header and returns its raw value (or `null`). Does not compare. |
+
+A configuration with **no app token** is treated as "open" — `CheckDaprAppApiToken()`
+returns successfully and `IsValidDaprAppApiToken()` returns `true`. This matches Dapr's own
+behavior when `app-api-token` isn't configured on the sidecar.
+
+## `DaprAppApiTokenValidator`
+
+```csharp
+public class DaprAppApiTokenValidator : IDaprAppApiTokenValidator, ISingletonDependency
+{
+    protected IHttpContextAccessor HttpContextAccessor { get; }
+    protected HttpContext HttpContext => GetHttpContext();
+
+    public virtual void CheckDaprAppApiToken()
+    {
+        var expectedAppApiToken = GetConfiguredAppApiTokenOrNull();
+        if (expectedAppApiToken.IsNullOrWhiteSpace()) return;
+
+        var headerAppApiToken = GetDaprAppApiTokenOrNull();
+        if (headerAppApiToken.IsNullOrWhiteSpace())
+            throw new AbpAuthorizationException(
+                "Expected Dapr App API Token is not provided! Dapr should set the 'dapr-api-token' HTTP header.");
+
+        if (expectedAppApiToken != headerAppApiToken)
+            throw new AbpAuthorizationException(
+                "The Dapr App API Token (provided in the 'dapr-api-token' HTTP header) doesn't match the expected value!");
+    }
+
+    public virtual bool IsValidDaprAppApiToken()
+    {
+        var expectedAppApiToken = GetConfiguredAppApiTokenOrNull();
+        if (expectedAppApiToken.IsNullOrWhiteSpace()) return true;
+
+        var headerAppApiToken = GetDaprAppApiTokenOrNull();
+        return expectedAppApiToken == headerAppApiToken;
+    }
+
+    public virtual string? GetDaprAppApiTokenOrNull()
+    {
+        string? apiTokenHeader = HttpContext.Request.Headers["dapr-api-token"];
+        return string.IsNullOrEmpty(apiTokenHeader) || apiTokenHeader.Length < 1
+            ? null
+            : apiTokenHeader;
+    }
+
+    protected virtual string? GetConfiguredAppApiTokenOrNull()
+        => HttpContext.RequestServices
+            .GetRequiredService<IDaprApiTokenProvider>()
+            .GetAppApiToken();
+
+    protected virtual HttpContext GetHttpContext()
+        => HttpContextAccessor.HttpContext ?? throw new AbpException("HttpContext is not available!");
+}
+```
+
+The singleton lifetime is safe — all state lives on the per-request `HttpContext` retrieved
+through `IHttpContextAccessor`. `GetHttpContext()` throws cleanly when the validator is
+invoked outside an HTTP request (e.g. a background job mistakenly calling
+`IsValidDaprAppApiToken()`).
+
+`IDaprApiTokenProvider` lives in `Volo.Abp.Dapr` and resolves the token from either
+configuration (`AbpDaprOptions.AppApiToken`) or an environment variable
+(`APP_API_TOKEN`). The "configured token is empty" branch deliberately permits anonymous
+access so apps that don't enable token auth still work.
+
+### Failure modes
+
+| Inbound state | Outcome |
+| --- | --- |
+| No configured token | All checks pass silently. |
+| Token configured, header missing or empty | `AbpAuthorizationException` ("token is not provided"). |
+| Token configured, header value differs | `AbpAuthorizationException` ("doesn't match the expected value"). |
+| Token configured, header value matches | All checks pass silently. |
+
+`AbpAuthorizationException` is caught by ABP's exception filter and turned into a 401/403 by
+the framework — Dapr surfaces this back to the publisher as a delivery failure.
+
+## `DaprHttpContextExtensions`
+
+```csharp
+public static class DaprHttpContextExtensions
+{
+    public static void ValidateDaprAppApiToken(this HttpContext httpContext)
+        => httpContext.RequestServices.GetRequiredService<IDaprAppApiTokenValidator>().CheckDaprAppApiToken();
+
+    public static bool IsValidDaprAppApiToken(this HttpContext httpContext)
+        => httpContext.RequestServices.GetRequiredService<IDaprAppApiTokenValidator>().IsValidDaprAppApiToken();
+
+    public static string? GetDaprAppApiTokenOrNull(HttpContext httpContext)
+        => httpContext.RequestServices.GetRequiredService<IDaprAppApiTokenValidator>().GetDaprAppApiTokenOrNull();
+}
+```
+
+These extensions exist so endpoint code does not have to inject `IDaprAppApiTokenValidator`
+into every controller / minimal handler. The
+[Mvc.Dapr.EventBus](/aspnetcore/dapr/mvc-dapr-eventbus) module's pub/sub handler uses
+`httpContext.ValidateDaprAppApiToken()` as the very first call.
+
+Note the API asymmetry on the last method — `GetDaprAppApiTokenOrNull(HttpContext httpContext)`
+is **not** declared with `this`, mirroring the source. Pass the `HttpContext` explicitly:
+
+```csharp
+var token = DaprHttpContextExtensions.GetDaprAppApiTokenOrNull(httpContext);
+```
+
+## Usage
+
+### Minimal API or controller handler
+
+```csharp
+endpoints.MapPost("/api/integrations/orders/dapr-subscriber", async httpContext =>
+{
+    httpContext.ValidateDaprAppApiToken(); // 401 if missing/wrong, allow otherwise
+
+    var json = await JsonDocument.ParseAsync(httpContext.Request.Body);
+    // …handle the message
+});
+```
+
+### MVC controller
+
+```csharp
+[ApiController]
+[Route("api/dapr/state")]
+public class DaprStateNotificationController : ControllerBase
+{
+    [HttpPost]
+    public IActionResult Notify()
+    {
+        HttpContext.ValidateDaprAppApiToken();
+        // …
+        return Ok();
+    }
+}
+```
+
+### Bool predicate for conditional handling
+
+`IsValidDaprAppApiToken` is preferred when an endpoint should answer with a 200 even on a
+bad token but skip the business logic (e.g. when Dapr retries an already-handled message):
+
+```csharp
+if (!httpContext.IsValidDaprAppApiToken())
+{
+    logger.LogWarning("Ignoring unverified Dapr callback");
+    httpContext.Response.StatusCode = StatusCodes.Status204NoContent;
+    return;
+}
+```
+
+## Token configuration
+
+The application token comes from `AbpDaprOptions` (in `Volo.Abp.Dapr`):
+
+```csharp
+Configure<AbpDaprOptions>(options =>
+{
+    options.AppApiToken = configuration["Dapr:AppApiToken"];
+});
+```
+
+Or via the `APP_API_TOKEN` environment variable on the Dapr sidecar; the default
+`IDaprApiTokenProvider` reads either source. The validator only ever compares **string
+equality** — there is no hashing or signing involved (Dapr's token model is a static shared
+secret).
+
+<Tip>
+Rotating the app token requires updating both the configuration value the app reads and the
+Dapr sidecar's `--app-api-token` flag. Do it during a maintenance window — a mismatch causes
+every Dapr-initiated request to fail with a 401 until the values match again.
+</Tip>
+
+## Lifetime summary
+
+| Service | Lifetime |
+| --- | --- |
+| `IDaprAppApiTokenValidator` (`DaprAppApiTokenValidator`) | Singleton |
+| `DaprHttpContextExtensions` | n/a (static class) |
+
+A singleton lifetime works because nothing on the validator persists across requests —
+state is fetched through `IHttpContextAccessor` on every call.

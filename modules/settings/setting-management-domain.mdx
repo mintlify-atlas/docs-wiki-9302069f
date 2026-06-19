@@ -1,0 +1,290 @@
+---
+title: "Volo.Abp.SettingManagement.Domain"
+sidebarTitle: "Domain"
+description: "Setting aggregate, repository contracts, and the SettingManager that resolves values from defaults, configuration, global, tenant, and user scopes."
+---
+
+## What this package provides
+
+`Volo.Abp.SettingManagement.Domain` adds **persistent, multi-scope** setting values on top of the
+read-only [`Volo.Abp.Settings`](/framework/core/settings) abstractions. The framework's settings
+module defines what a setting *is*; this module lets you change one at runtime, store the change in
+the database, and resolve the right value for the current user / tenant / host.
+
+The package ships:
+
+- The `Setting` aggregate (`Name` + `Value` + `ProviderName` + `ProviderKey`)
+- The `SettingDefinitionRecord` aggregate for the dynamic-definition store
+- Repository contracts (`ISettingRepository`, `ISettingDefinitionRecordRepository`)
+- The `SettingManager` orchestrator with a `ISettingManagementProvider` chain
+  (Default → Configuration → Global → Tenant → User)
+- A `SettingManagementStore` that implements `ISettingStore` and is what `ISettingProvider` ends up
+  calling
+- A distributed `SettingCacheItem` cache + invalidator
+- The dynamic setting initialiser that mirrors code definitions into the DB
+
+## Module class
+
+```csharp Volo/Abp/SettingManagement/AbpSettingManagementDomainModule.cs
+[DependsOn(
+    typeof(AbpSettingsModule),
+    typeof(AbpDddDomainModule),
+    typeof(AbpSettingManagementDomainSharedModule),
+    typeof(AbpCachingModule)
+)]
+public class AbpSettingManagementDomainModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<SettingManagementOptions>(options =>
+        {
+            options.Providers.Add<DefaultValueSettingManagementProvider>();
+            options.Providers.Add<ConfigurationSettingManagementProvider>();
+            options.Providers.Add<GlobalSettingManagementProvider>();
+            options.Providers.Add<TenantSettingManagementProvider>();
+            options.Providers.Add<UserSettingManagementProvider>();
+        });
+
+        if (context.Services.IsDataMigrationEnvironment())
+        {
+            Configure<SettingManagementOptions>(options =>
+            {
+                options.SaveStaticSettingsToDatabase = false;
+                options.IsDynamicSettingStoreEnabled = false;
+            });
+        }
+    }
+
+    public override async Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+    {
+        var rootServiceProvider = context.ServiceProvider.GetRequiredService<IRootServiceProvider>();
+        var initializer = rootServiceProvider.GetRequiredService<SettingDynamicInitializer>();
+        await initializer.InitializeAsync(true, _cancellationTokenSource.Token);
+    }
+}
+```
+
+The provider list above is the **read order** — `SettingManager` walks them top-down and the first
+non-null value wins. Writes happen at the explicitly-requested scope (Global, Tenant, User).
+
+## Aggregates
+
+| Type | Base | Purpose |
+| --- | --- | --- |
+| `Setting` | `Entity<Guid>`, `IAggregateRoot<Guid>` | Persisted setting value scoped by provider |
+| `SettingDefinitionRecord` | `BasicAggregateRoot<Guid>`, `IHasExtraProperties` | DB-mirrored setting definition for the dynamic store |
+
+### `Setting`
+
+```csharp Volo/Abp/SettingManagement/Setting.cs
+public class Setting : Entity<Guid>, IAggregateRoot<Guid>
+{
+    [NotNull]
+    public virtual string Name { get; protected set; }
+
+    [NotNull]
+    public virtual string Value { get; internal set; }
+
+    [CanBeNull]
+    public virtual string ProviderName { get; protected set; }
+
+    [CanBeNull]
+    public virtual string ProviderKey { get; protected set; }
+
+    public Setting(
+        Guid id,
+        [NotNull] string name,
+        [NotNull] string value,
+        [CanBeNull] string providerName = null,
+        [CanBeNull] string providerKey = null)
+    {
+        Id = id;
+        Name = name;
+        Value = value;
+        ProviderName = providerName;
+        ProviderKey = providerKey;
+    }
+}
+```
+
+Note that **`Value` setter is `internal`** so updates have to go through repository methods that
+ABP can audit. The composite uniqueness is `(Name, ProviderName, ProviderKey)`.
+
+### `SettingDefinitionRecord`
+
+`SettingDefinitionRecord` mirrors `SettingDefinition` for the dynamic-store flow:
+
+```csharp Volo/Abp/SettingManagement/SettingDefinitionRecord.cs
+public class SettingDefinitionRecord : BasicAggregateRoot<Guid>, IHasExtraProperties
+{
+    public string Name { get; set; }
+    public string DisplayName { get; set; }
+    public string Description { get; set; }
+    public string DefaultValue { get; set; }
+
+    public bool IsVisibleToClients { get; set; }
+    /// <summary>Comma separated list of provider names.</summary>
+    public string Providers { get; set; }
+    public bool IsInherited { get; set; }
+    public bool IsEncrypted { get; set; }
+}
+```
+
+The boolean flags map 1-to-1 onto the framework `SettingDefinition` properties; the dynamic
+initialiser uses `HasSameData` / `Patch` to diff and update.
+
+## Repositories
+
+| Interface | Notes |
+| --- | --- |
+| `ISettingRepository` | Lookup by `(name, providerName, providerKey)`; list/bulk variants |
+| `ISettingDefinitionRecordRepository` | CRUD for the dynamic-definition records |
+
+```csharp Volo/Abp/SettingManagement/ISettingRepository.cs
+public interface ISettingRepository : IBasicRepository<Setting, Guid>
+{
+    Task<Setting> FindAsync(string name, string providerName, string providerKey,
+        CancellationToken cancellationToken = default);
+
+    Task<List<Setting>> GetListAsync(string providerName, string providerKey,
+        CancellationToken cancellationToken = default);
+
+    Task<List<Setting>> GetListAsync(string[] names, string providerName, string providerKey,
+        CancellationToken cancellationToken = default);
+}
+```
+
+## The `SettingManager`
+
+`ISettingManager` is the developer-facing API for reading the *resolved* setting value or writing a
+new one at a chosen scope.
+
+```csharp Volo/Abp/SettingManagement/ISettingManager.cs
+public interface ISettingManager
+{
+    Task<string> GetOrNullAsync(string name, string providerName,
+        string providerKey, bool fallback = true);
+
+    Task<List<SettingValue>> GetAllAsync(string providerName, string providerKey,
+        bool fallback = true);
+
+    Task SetAsync(string name, string value, string providerName,
+        string providerKey, bool forceToSet = false);
+
+    Task DeleteAsync(string providerName, string providerKey);
+}
+```
+
+`SettingManager` composes the providers declared in `SettingManagementOptions` and runs the
+fallback chain:
+
+```csharp Volo/Abp/SettingManagement/SettingManager.cs
+public class SettingManager : ISettingManager, ISingletonDependency
+{
+    public virtual Task<string> GetOrNullAsync(
+        string name, string providerName, string providerKey, bool fallback = true)
+    {
+        Check.NotNull(name, nameof(name));
+        Check.NotNull(providerName, nameof(providerName));
+        return GetOrNullInternalAsync(name, providerName, providerKey, fallback);
+    }
+
+    public virtual async Task<List<SettingValue>> GetAllAsync(
+        string providerName, string providerKey, bool fallback = true)
+    {
+        var settingDefinitions = await SettingDefinitionManager.GetAllAsync();
+        var providers = Enumerable.Reverse(Providers)
+            .SkipWhile(c => c.Name != providerName);
+        // …iterate providers until each setting has a value
+    }
+}
+```
+
+### Provider chain & ordering
+
+The five built-in providers, in increasing scope precedence:
+
+| Provider | Name constant | Resolved from |
+| --- | --- | --- |
+| `DefaultValueSettingManagementProvider` | `DefaultValueSettingValueProvider.ProviderName` | `SettingDefinition.DefaultValue` |
+| `ConfigurationSettingManagementProvider` | `ConfigurationSettingValueProvider.ProviderName` | `IConfiguration` (`appsettings.json`, env vars) |
+| `GlobalSettingManagementProvider` | `GlobalSettingValueProvider.ProviderName` | Host-wide row in `AbpSettings` |
+| `TenantSettingManagementProvider` | `TenantSettingValueProvider.ProviderName` | Per-tenant row in `AbpSettings` |
+| `UserSettingManagementProvider` | `UserSettingValueProvider.ProviderName` | Per-user row in `AbpSettings` |
+
+Reads use `fallback = true` by default — if there's no User-scoped value, walk back through Tenant,
+Global, Configuration, and Default. Writes target one specific provider.
+
+The framework exposes ergonomic extensions for the common cases:
+
+```csharp
+await settingManager.SetGlobalAsync(MySettings.PageSize, "20");
+await settingManager.SetForCurrentTenantAsync(MySettings.PageSize, "10");
+await settingManager.SetForUserAsync(currentUserId, MySettings.PageSize, "5");
+
+var pageSize = await settingProvider.GetOrNullAsync(MySettings.PageSize);
+```
+
+## `SettingManagementProvider` base
+
+User / Tenant / Global providers all extend the same abstract base that delegates persistence to
+the `ISettingManagementStore`:
+
+```csharp Volo/Abp/SettingManagement/SettingManagementProvider.cs
+public abstract class SettingManagementProvider : ISettingManagementProvider
+{
+    public abstract string Name { get; }
+    protected ISettingManagementStore SettingManagementStore { get; }
+
+    public virtual async Task<string> GetOrNullAsync(SettingDefinition setting, string providerKey)
+        => await SettingManagementStore.GetOrNullAsync(setting.Name, Name, NormalizeProviderKey(providerKey));
+
+    public virtual async Task SetAsync(SettingDefinition setting, string value, string providerKey)
+        => await SettingManagementStore.SetAsync(setting.Name, value, Name, NormalizeProviderKey(providerKey));
+}
+```
+
+`SettingManagementStore` in turn writes through `ISettingRepository`, encrypts values flagged with
+`IsEncrypted` via `ISettingEncryptionService`, and invalidates the distributed `SettingCacheItem`
+entry so subsequent reads on other nodes see the new value.
+
+## `SettingManagementOptions`
+
+```csharp
+public class SettingManagementOptions
+{
+    public ITypeList<ISettingManagementProvider> Providers { get; }
+
+    /// <summary>Default: true.</summary>
+    public bool SaveStaticSettingsToDatabase { get; set; } = true;
+
+    /// <summary>Default: false.</summary>
+    public bool IsDynamicSettingStoreEnabled { get; set; }
+}
+```
+
+- `Providers` — the resolution chain documented above. You can `Add`/`Insert`/`Remove` providers to
+  introduce custom scopes (e.g. *Edition*).
+- `SaveStaticSettingsToDatabase` — when `true` (the default), the dynamic initialiser writes a
+  `SettingDefinitionRecord` for every code-registered setting at startup. Turn this off in
+  data-migration tooling.
+- `IsDynamicSettingStoreEnabled` — when `true`, the framework `ISettingDefinitionManager` will look
+  up unknown setting names through `DynamicSettingDefinitionStore` instead of failing. Useful for
+  microservice topologies where one service registers settings the others should consume.
+
+## Dynamic setting initialization
+
+`SettingDynamicInitializer` walks every code-defined `SettingDefinition`, serialises it via
+`SettingDefinitionSerializer`, and asks `StaticSettingSaver` (the implementation of
+`IStaticSettingSaver`) to upsert the resulting records through `ISettingDefinitionRecordRepository`.
+
+`StaticSettingDefinitionChangedEventHandler` listens to entity events on `SettingDefinitionRecord`
+and notifies the `DynamicSettingDefinitionStoreInMemoryCache` on every node so the in-memory cache
+of dynamic definitions stays consistent across the cluster.
+
+## Where to go next
+
+- Application layer: [`Volo.Abp.SettingManagement.Application`](/modules/settings/setting-management-application)
+- HTTP endpoints: [`Volo.Abp.SettingManagement.HttpApi`](/modules/settings/setting-management-http-api)
+- Persistence: [`EntityFrameworkCore`](/modules/settings/setting-management-ef-core) ·
+  [`MongoDB`](/modules/settings/setting-management-mongodb)

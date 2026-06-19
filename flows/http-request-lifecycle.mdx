@@ -1,0 +1,463 @@
+---
+title: "HTTP Request Lifecycle in ABP ASP.NET Core Apps"
+sidebarTitle: "Request Lifecycle"
+description: "Trace an HTTP request through ABP middleware, MVC filters, unit-of-work reservation, controllers, application services, and response shaping."
+---
+
+Once `app.RunAsync()` returns control to Kestrel, every inbound request follows a well-defined chain composed during [application startup](/flows/application-startup). The pipeline order is fixed by `OnApplicationInitialization` in the host module; this page walks the request as it travels through ABP's middleware stack, MVC filters, the controller layer, and finally the application service where business logic executes.
+
+## Sequence overview
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Kestrel
+    participant Loc as AbpRequestLocalizationMiddleware
+    participant CorId as AbpCorrelationIdMiddleware
+    participant Route as RoutingMiddleware
+    participant Auth as AuthenticationMiddleware
+    participant MT as MultiTenancyMiddleware
+    participant Uow as AbpUnitOfWorkMiddleware
+    participant Claims as AbpDynamicClaimsMiddleware
+    participant Az as AuthorizationMiddleware
+    participant Aud as AbpAuditingMiddleware
+    participant Ex as AbpExceptionHandlingMiddleware
+    participant Filter as AbpUowActionFilter
+    participant Ctrl as AbpController
+    participant Svc as ApplicationService
+    participant Repo as IRepository
+
+    Kestrel->>Loc: HttpContext
+    Loc->>CorId: next()
+    CorId->>Route: next()
+    Route->>Auth: endpoint resolved
+    Auth->>MT: ClaimsPrincipal set
+    MT->>Uow: ICurrentTenant.Change(tenantId)
+    Uow->>Claims: Reserve "_AbpActionUnitOfWork"
+    Claims->>Az: dynamic claims merged
+    Az->>Aud: policy evaluated
+    Aud->>Ex: BeginScope() for audit log
+    Ex->>Filter: invoke endpoint
+    Filter->>Ctrl: TryBeginReserved UoW
+    Ctrl->>Svc: action method
+    Svc->>Repo: query / mutate
+    Repo-->>Svc: entity
+    Svc-->>Ctrl: DTO
+    Ctrl-->>Filter: ObjectResult
+    Filter->>Filter: SaveChangesAsync
+    Filter-->>Uow: CompleteAsync
+    Uow-->>Aud: SaveAsync (audit)
+    Aud-->>Kestrel: 200 OK + JSON
+```
+
+## The pipeline as configured
+
+The template `OnApplicationInitialization` at [`templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Web/MyProjectNameWebModule.cs:204`](https://github.com/abpframework/abp/blob/dev/templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Web/MyProjectNameWebModule.cs#L204) defines the canonical Web project pipeline:
+
+```csharp
+app.UseAbpRequestLocalization();
+app.UseCorrelationId();
+app.MapAbpStaticAssets();
+app.UseRouting();
+app.UseAuthentication();
+app.UseAbpOpenIddictValidation();
+
+if (MultiTenancyConsts.IsEnabled)
+{
+    app.UseMultiTenancy();
+}
+
+app.UseUnitOfWork();
+app.UseDynamicClaims();
+app.UseAuthorization();
+app.UseSwagger();
+app.UseAbpSwaggerUI(/*...*/);
+app.UseAuditing();
+app.UseAbpSerilogEnrichers();
+app.UseConfiguredEndpoints();
+```
+
+The order matters: `MultiTenancyMiddleware` must observe a populated `ClaimsPrincipal`; `UnitOfWorkMiddleware` must run before `AuthorizationMiddleware` so dynamic claim resolution can read the current tenant; `AbpAuditingMiddleware` is appended late so it captures the entire pipeline duration.
+
+## Stage 1 — Request culture and correlation
+
+`AbpRequestLocalizationMiddleware` ([`AbpRequestLocalizationMiddleware.cs:12`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore/Microsoft/AspNetCore/RequestLocalization/AbpRequestLocalizationMiddleware.cs#L12)) defers to ASP.NET Core's built-in `RequestLocalizationMiddleware` but rebuilds the options on every invocation, allowing dynamic localization providers to add languages at runtime:
+
+```csharp
+public async override Task InvokeAsync(HttpContext context, RequestDelegate next)
+{
+    var middleware = new RequestLocalizationMiddleware(
+        next,
+        new OptionsWrapper<RequestLocalizationOptions>(
+            await _requestLocalizationOptionsProvider.GetLocalizationOptionsAsync()
+        ),
+        _loggerFactory
+    );
+
+    context.Response.OnStarting(() => { /* set culture cookie */ });
+
+    await middleware.Invoke(context);
+}
+```
+
+`AbpCorrelationIdMiddleware` ([`Tracing/AbpCorrelationIdMiddleware.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore/Volo/Abp/AspNetCore/Tracing/AbpCorrelationIdMiddleware.cs)) ensures every downstream call (HTTP, distributed events, logs) shares the same `X-Correlation-ID` header.
+
+## Stage 2 — Routing and authentication
+
+Standard ASP.NET Core `UseRouting()` resolves the endpoint and attaches its `EndpointMetadata` to `HttpContext.GetEndpoint()`. `UseAuthentication()` then materialises `HttpContext.User`. For JWT-bearer hosts that means `JwtBearerHandler` validates the token; for the OpenIddict-protected hosts in the templates, `UseAbpOpenIddictValidation()` adds local introspection.
+
+The accompanying module [`AbpAspNetCoreAuthenticationJwtBearerModule.cs:10`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Authentication.JwtBearer/Volo/Abp/AspNetCore/Authentication/JwtBearer/AbpAspNetCoreAuthenticationJwtBearerModule.cs#L10) only wires `HttpClient`, `HttpContextAccessor`, and the dynamic-claims contributor:
+
+```csharp
+context.Services.AddHttpClient();
+context.Services.AddHttpContextAccessor();
+
+if (context.Services.ExecutePreConfiguredActions<WebRemoteDynamicClaimsPrincipalContributorOptions>().IsEnabled &&
+    context.Services.ExecutePreConfiguredActions<AbpClaimsPrincipalFactoryOptions>().IsRemoteRefreshEnabled)
+{
+    context.Services.AddTransient<WebRemoteDynamicClaimsPrincipalContributor>();
+    context.Services.AddTransient<WebRemoteDynamicClaimsPrincipalContributorCache>();
+}
+```
+
+Full authentication and authorization mechanics are covered in [Authentication & Authorization](/flows/authentication-and-authorization).
+
+## Stage 3 — Multi-tenancy resolution
+
+`MultiTenancyMiddleware` ([`MultiTenancyMiddleware.cs:19`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.MultiTenancy/Volo/Abp/AspNetCore/MultiTenancy/MultiTenancyMiddleware.cs#L19)) runs `ITenantConfigurationProvider.GetAsync` and, if the result differs from `ICurrentTenant.Id`, opens a `using (_currentTenant.Change(tenant.Id, tenant.Name))` scope that wraps the remainder of the pipeline:
+
+```csharp
+public async override Task InvokeAsync(HttpContext context, RequestDelegate next)
+{
+    TenantConfiguration? tenant = null;
+    try
+    {
+        tenant = await _tenantConfigurationProvider.GetAsync(saveResolveResult: true);
+    }
+    catch (Exception e)
+    {
+        Logger.LogException(e);
+
+        if (await _options.MultiTenancyMiddlewareErrorPageBuilder(context, e))
+        {
+            return;
+        }
+    }
+
+    if (tenant?.Id != _currentTenant.Id)
+    {
+        using (_currentTenant.Change(tenant?.Id, tenant?.Name))
+        {
+            // ...continue pipeline...
+        }
+    }
+    // ...
+}
+```
+
+`ITenantConfigurationProvider` consults a chain of resolve contributors (`CookieTenantResolveContributor`, `DomainTenantResolveContributor`, `FormTenantResolveContributor`, etc.) registered in `AbpAspNetCoreMultiTenancyModule`.
+
+## Stage 4 — Unit-of-work reservation
+
+`AbpUnitOfWorkMiddleware` ([`AbpUnitOfWorkMiddleware.cs:14`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore/Volo/Abp/AspNetCore/Uow/AbpUnitOfWorkMiddleware.cs#L14)) does not begin an active UoW — it reserves a slot using the well-known reservation name so that the action filter (or an application-service interceptor) can later "claim" the same UoW:
+
+```csharp
+public async override Task InvokeAsync(HttpContext context, RequestDelegate next)
+{
+    if (await ShouldSkipAsync(context, next) || IsIgnoredUrl(context))
+    {
+        await next(context);
+        return;
+    }
+
+    using (var uow = _unitOfWorkManager.Reserve(UnitOfWork.UnitOfWorkReservationName))
+    {
+        await next(context);
+        await uow.CompleteAsync(_cancellationTokenProvider.Token);
+    }
+}
+```
+
+`UnitOfWork.UnitOfWorkReservationName == "_AbpActionUnitOfWork"` ([`UnitOfWork.cs:17`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWork.cs#L17)). Reserved units of work are explained in depth in [Unit of Work and Transactions](/flows/unit-of-work-and-transactions).
+
+<Note>
+Blazor render endpoints are deliberately skipped — see the override of `ShouldSkipAsync`. Otherwise a single `DbContext` would be re-entered by concurrent component renders.
+</Note>
+
+## Stage 5 — Dynamic claims and authorization
+
+`AbpDynamicClaimsMiddleware` ([`Security/Claims/AbpDynamicClaimsMiddleware.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore/Volo/Abp/AspNetCore/Security/Claims/AbpDynamicClaimsMiddleware.cs)) calls every `IAbpDynamicClaimsPrincipalContributor` so the `ClaimsPrincipal` is up to date with the live database (newly assigned roles, freshly granted permissions, language preference, etc.).
+
+The vanilla `UseAuthorization()` middleware then resolves the matched endpoint's `AuthorizeAttribute`/`IAuthorizationPolicy` and invokes `IAuthorizationService`, which ABP replaces with `AbpAuthorizationService` ([`Authorization/AbpAuthorizationService.cs:11`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Authorization/Volo/Abp/Authorization/AbpAuthorizationService.cs#L11)).
+
+## Stage 6 — Auditing scope
+
+`AbpAuditingMiddleware` ([`Auditing/AbpAuditingMiddleware.cs:14`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore/Volo/Abp/AspNetCore/Auditing/AbpAuditingMiddleware.cs#L14)) wraps the rest of the pipeline in `IAuditingManager.BeginScope()`:
+
+```csharp
+using (var saveHandle = _auditingManager.BeginScope())
+{
+    try
+    {
+        await next(context);
+        if (_auditingManager.Current.Log.Exceptions.Any())
+        {
+            hasError = true;
+        }
+    }
+    catch (Exception ex)
+    {
+        hasError = true;
+        if (!_auditingManager.Current.Log.Exceptions.Contains(ex))
+        {
+            _auditingManager.Current.Log.Exceptions.Add(ex);
+        }
+        throw;
+    }
+    finally
+    {
+        if (await ShouldWriteAuditLogAsync(_auditingManager.Current.Log, context, hasError))
+        {
+            if (UnitOfWorkManager.Current != null)
+            {
+                await UnitOfWorkManager.Current.SaveChangesAsync();
+            }
+            await saveHandle.SaveAsync();
+        }
+    }
+}
+```
+
+If a UoW is active when the audit scope closes, the middleware flushes pending changes so the audit log can attach entity-change information before persistence.
+
+## Stage 7 — Exception handling
+
+`AbpExceptionHandlingMiddleware` ([`ExceptionHandling/AbpExceptionHandlingMiddleware.cs:18`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore/Volo/Abp/AspNetCore/ExceptionHandling/AbpExceptionHandlingMiddleware.cs#L18)) sits inside `UseConfiguredEndpoints()` and triggers only when an `ObjectResult`-bound endpoint throws. It serialises a `RemoteServiceErrorResponse`:
+
+```csharp
+public async override Task InvokeAsync(HttpContext context, RequestDelegate next)
+{
+    try
+    {
+        await next(context);
+    }
+    catch (Exception ex)
+    {
+        if (context.Response.HasStarted)
+        {
+            _logger.LogWarning("An exception occurred, but response has already started!");
+            throw;
+        }
+
+        if (context.Items["_AbpActionInfo"] is AbpActionInfoInHttpContext actionInfo)
+        {
+            if (actionInfo.IsObjectResult)
+            {
+                await HandleAndWrapException(context, ex);
+                return;
+            }
+        }
+
+        throw;
+    }
+}
+```
+
+The `_AbpActionInfo` slot is set by `AbpUowActionFilter` (next stage) so the middleware can decide whether to wrap the exception as JSON or rethrow for ASP.NET Core's default page.
+
+## Stage 8 — MVC action filters
+
+When routing dispatches to an MVC endpoint, three ABP filters fire **before** the controller body executes:
+
+| Filter                  | File                                                                                                                | Role                                                                                                                |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `AbpUowActionFilter`    | `Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/Uow/AbpUowActionFilter.cs`                                          | Begins the actual UoW for `[UnitOfWork]`-decorated actions.                                                          |
+| `AbpAuditActionFilter`  | `Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/Auditing/AbpAuditActionFilter.cs`                                   | Times each action and attaches an `AuditLogActionInfo`.                                                              |
+| `AbpExceptionFilter`    | `Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/ExceptionHandling/AbpExceptionFilter.cs`                             | Catches `BusinessException`/`AbpAuthorizationException` and converts them to a `JsonResult` with proper status codes. |
+
+`AbpUowActionFilter.OnActionExecutionAsync` ([`AbpUowActionFilter.cs:14`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/Uow/AbpUowActionFilter.cs#L14)) tries to upgrade the reservation made by the middleware:
+
+```csharp
+context.HttpContext.Items["_AbpActionInfo"] = new AbpActionInfoInHttpContext
+{
+    IsObjectResult = context.ActionDescriptor.HasObjectResult()
+};
+
+if (unitOfWorkAttr?.IsDisabled == true)
+{
+    await next();
+    return;
+}
+
+var options = CreateOptions(context, unitOfWorkAttr);
+var unitOfWorkManager = context.GetRequiredService<IUnitOfWorkManager>();
+var cancellationTokenProvider = context.GetRequiredService<ICancellationTokenProvider>();
+
+//Trying to begin a reserved UOW by AbpUnitOfWorkMiddleware
+if (unitOfWorkManager.TryBeginReserved(UnitOfWork.UnitOfWorkReservationName, options))
+{
+    var result = await next();
+    if (Succeed(result))
+    {
+        await SaveChangesAsync(context, unitOfWorkManager, cancellationTokenProvider.Token);
+    }
+    else
+    {
+        await RollbackAsync(context, unitOfWorkManager, cancellationTokenProvider.Token);
+    }
+
+    return;
+}
+```
+
+The dance `Reserve → TryBeginReserved → CompleteAsync` is what lets the middleware own the UoW lifetime while the action filter decides its transactional options.
+
+## Stage 9 — Controller and application service
+
+ABP controllers extend `AbpController` ([`Mvc/AbpController.cs:23`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/AbpController.cs#L23)):
+
+```csharp
+public abstract class AbpController : Controller, IAvoidDuplicateCrossCuttingConcerns
+{
+    public IAbpLazyServiceProvider LazyServiceProvider { get; set; } = default!;
+
+    protected IUnitOfWorkManager UnitOfWorkManager => LazyServiceProvider.LazyGetRequiredService<IUnitOfWorkManager>();
+    protected IObjectMapper ObjectMapper => LazyServiceProvider.LazyGetService<IObjectMapper>(/*...*/);
+    protected IGuidGenerator GuidGenerator => LazyServiceProvider.LazyGetService<IGuidGenerator>(SimpleGuidGenerator.Instance);
+    // ... ICurrentUser, ICurrentTenant, IClock, IStringLocalizer, ILogger ...
+}
+```
+
+`IAvoidDuplicateCrossCuttingConcerns` is a marker so dynamic-proxy interceptors do not run authorization/auditing/UoW twice when an action invokes an application service — the controller has already been wrapped by the filter pipeline.
+
+When the action calls an application service, the call passes through Autofac's interception layer, which executes (in order):
+
+| Interceptor                | File                                                                                                       | Behaviour                                                                                                  |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `AuthorizationInterceptor` | `Volo.Abp.Authorization/Volo/Abp/Authorization/AuthorizationInterceptor.cs`                                 | Calls `IMethodInvocationAuthorizationService.CheckAsync` against `AuthorizeAttribute`/permission requirements. |
+| `AuditingInterceptor`      | `Volo.Abp.Auditing/Volo/Abp/Auditing/AuditingInterceptor.cs`                                                | Adds the call to the ambient `IAuditingManager.Current` if outside an MVC action.                          |
+| `UnitOfWorkInterceptor`    | `Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWorkInterceptor.cs`                                                        | Skips if the action filter already activated the reserved UoW; otherwise begins a new UoW.                  |
+
+`AuthorizationInterceptor.InterceptAsync` ([`AuthorizationInterceptor.cs:8`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Authorization/Volo/Abp/Authorization/AuthorizationInterceptor.cs#L8)):
+
+```csharp
+public override async Task InterceptAsync(IAbpMethodInvocation invocation)
+{
+    await AuthorizeAsync(invocation);
+    await invocation.ProceedAsync();
+}
+
+protected virtual async Task AuthorizeAsync(IAbpMethodInvocation invocation)
+{
+    await _methodInvocationAuthorizationService.CheckAsync(
+        new MethodInvocationAuthorizationContext(invocation.Method)
+    );
+}
+```
+
+`UnitOfWorkInterceptor.InterceptAsync` ([`UnitOfWorkInterceptor.cs:11`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWorkInterceptor.cs#L11)) demonstrates how the reservation chain links back to the middleware:
+
+```csharp
+if (unitOfWorkManager.TryBeginReserved(UnitOfWork.UnitOfWorkReservationName, options))
+{
+    await invocation.ProceedAsync();
+
+    if (unitOfWorkManager.Current != null)
+    {
+        await unitOfWorkManager.Current.SaveChangesAsync();
+    }
+    return;
+}
+
+using (var uow = unitOfWorkManager.Begin(options))
+{
+    await invocation.ProceedAsync();
+    await uow.CompleteAsync();
+}
+```
+
+<Tip>
+The "Get" heuristic in `CreateOptions` defaults the transaction flag to **false** for read-only methods whose name starts with `Get`. Override `IUnitOfWorkTransactionBehaviourProvider` to customise.
+</Tip>
+
+## Stage 10 — Response shaping
+
+After the action returns, MVC executes its formatters (`SystemTextJsonOutputFormatter` by default). For dynamic API controllers (i.e. application-service-derived controllers built via `AbpServiceConvention`), an `ObjectResult` becomes a JSON body wrapped only on error by the exception filter/middleware.
+
+The action filter's `SaveChangesAsync` flushes pending DB writes via `IUnitOfWorkManager.Current.SaveChangesAsync()` before the request unwinds. When control returns to `AbpUnitOfWorkMiddleware`, the surrounding `using` block triggers `uow.CompleteAsync()`, which is where **distributed events** queued during the action get published — see [Distributed Event Publishing](/flows/distributed-event-publishing).
+
+## Stage 11 — Audit log persistence and cleanup
+
+Back in `AbpAuditingMiddleware.InvokeAsync`, the `finally` block decides whether to call `saveHandle.SaveAsync()` based on `ShouldWriteAuditLogAsync`:
+
+```csharp
+if (!AuditingOptions.IsEnabledForAnonymousUsers && !CurrentUser.IsAuthenticated)
+{
+    return false;
+}
+
+if (!AuditingOptions.IsEnabledForGetRequests &&
+    (string.Equals(httpContext.Request.Method, HttpMethods.Get, StringComparison.OrdinalIgnoreCase) ||
+     string.Equals(httpContext.Request.Method, HttpMethods.Head, StringComparison.OrdinalIgnoreCase)))
+{
+    return false;
+}
+```
+
+By default, anonymous and `GET`/`HEAD` requests are skipped to keep the audit table lean.
+
+## Stage-to-file reference
+
+| Stage | File                                                                                                                                  | Function                          | Purpose                                                            |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- | ------------------------------------------------------------------ |
+| 1     | `Volo.Abp.AspNetCore/Microsoft/AspNetCore/RequestLocalization/AbpRequestLocalizationMiddleware.cs`                                    | `InvokeAsync`                     | Per-request culture selection.                                     |
+| 1     | `Volo.Abp.AspNetCore/Volo/Abp/AspNetCore/Tracing/AbpCorrelationIdMiddleware.cs`                                                       | `InvokeAsync`                     | Correlation header propagation.                                    |
+| 2     | `Volo.Abp.AspNetCore.Authentication.JwtBearer/.../AbpAspNetCoreAuthenticationJwtBearerModule.cs`                                      | `ConfigureServices`               | Wires JWT validation services.                                     |
+| 3     | `Volo.Abp.AspNetCore.MultiTenancy/Volo/Abp/AspNetCore/MultiTenancy/MultiTenancyMiddleware.cs`                                          | `InvokeAsync`                     | Resolves tenant; opens `ICurrentTenant.Change` scope.              |
+| 4     | `Volo.Abp.AspNetCore/Volo/Abp/AspNetCore/Uow/AbpUnitOfWorkMiddleware.cs`                                                              | `InvokeAsync`                     | Reserves the `_AbpActionUnitOfWork`.                               |
+| 5     | `Volo.Abp.AspNetCore/Volo/Abp/AspNetCore/Security/Claims/AbpDynamicClaimsMiddleware.cs`                                               | `InvokeAsync`                     | Refreshes the `ClaimsPrincipal`.                                   |
+| 5     | `Volo.Abp.Authorization/Volo/Abp/Authorization/AbpAuthorizationService.cs`                                                            | `AuthorizeAsync`                  | Evaluates the matched endpoint policy.                             |
+| 6     | `Volo.Abp.AspNetCore/Volo/Abp/AspNetCore/Auditing/AbpAuditingMiddleware.cs`                                                           | `InvokeAsync`                     | Opens audit scope; persists log on completion.                     |
+| 7     | `Volo.Abp.AspNetCore/Volo/Abp/AspNetCore/ExceptionHandling/AbpExceptionHandlingMiddleware.cs`                                         | `InvokeAsync`                     | Wraps unhandled object-result exceptions.                          |
+| 8     | `Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/Uow/AbpUowActionFilter.cs`                                                           | `OnActionExecutionAsync`          | Activates the reserved UoW.                                        |
+| 8     | `Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/Auditing/AbpAuditActionFilter.cs`                                                    | `OnActionExecutionAsync`          | Times the action; appends an `AuditLogActionInfo`.                 |
+| 8     | `Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/ExceptionHandling/AbpExceptionFilter.cs`                                             | `OnExceptionAsync`                | Converts business exceptions to JSON.                              |
+| 9     | `Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/AbpController.cs`                                                                    | Action method                     | Executes the user-defined endpoint.                                |
+| 9     | `Volo.Abp.Authorization/Volo/Abp/Authorization/AuthorizationInterceptor.cs`                                                           | `InterceptAsync`                  | Re-checks authorization for direct app-service calls.              |
+| 9     | `Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWorkInterceptor.cs`                                                                                  | `InterceptAsync`                  | Joins or begins the UoW for app-service methods.                   |
+| 9     | `Volo.Abp.Auditing/Volo/Abp/Auditing/AuditingInterceptor.cs`                                                                          | `InterceptAsync`                  | Records the call into the audit scope.                             |
+| 10    | `Volo.Abp.Uow/Volo/Abp/Uow/UnitOfWork.cs`                                                                                             | `CompleteAsync`                   | Persists changes, fires local + distributed events.                |
+
+## Common pitfalls
+
+<CardGroup cols={2}>
+  <Card title="Forgetting UseUnitOfWork()" icon="database">
+    Without `app.UseUnitOfWork()` no reservation exists, so each application-service call begins (and commits) a separate UoW — defeating cross-service consistency.
+  </Card>
+  <Card title="UseAuthorization after UseUnitOfWork ordering" icon="lock">
+    The template places `UseUnitOfWork()` **before** `UseAuthorization()` so dynamic-claim contributors can rely on the active UoW. Reversing the order breaks dynamic policies that read from `DbContext`.
+  </Card>
+  <Card title="Returning IActionResult mismatched with object filter" icon="circle-exclamation">
+    `_AbpActionInfo.IsObjectResult` is set from `context.ActionDescriptor.HasObjectResult()`. Returning a `ContentResult` from a JSON endpoint will cause `AbpExceptionHandlingMiddleware` to rethrow instead of wrapping.
+  </Card>
+  <Card title="Manual UoW inside action" icon="rotate-left">
+    Beginning `_unitOfWorkManager.Begin(...)` inside an MVC action creates a nested `ChildUnitOfWork`. Always rely on the reservation pattern unless you explicitly need an isolated UoW.
+  </Card>
+</CardGroup>
+
+## Related flows
+
+<CardGroup cols={2}>
+  <Card title="Application startup" icon="rocket" href="/flows/application-startup">
+    The middleware order described here is set by the host module's `OnApplicationInitialization`, fired during startup stage 6.
+  </Card>
+  <Card title="Unit of work" icon="database" href="/flows/unit-of-work-and-transactions">
+    The reservation/complete handshake between middleware, filter, and interceptor.
+  </Card>
+  <Card title="Auth flow" icon="user-shield" href="/flows/authentication-and-authorization">
+    Detailed mechanics of `UseAuthentication` → `UseAuthorization` → policy evaluation.
+  </Card>
+  <Card title="Dynamic proxies" icon="network-wired" href="/flows/dynamic-http-api-and-client-proxies">
+    What `ApplicationApiDescriptionModel` and `AspNetCoreApiDescriptionModelProvider` do for the API surface that this pipeline exposes.
+  </Card>
+</CardGroup>

@@ -1,0 +1,319 @@
+---
+title: "Volo.Abp.AspNetCore.Mvc.UI.MultiTenancy switcher"
+sidebarTitle: "MVC Tenancy UI"
+description: "AbpTenantController, AbpTenantAppService and the TenantSwitchModal Razor Page that lets MVC users switch tenants by typing a tenant name."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Mvc.UI.MultiTenancy` plugs the **tenant-switch UX** into MVC apps:
+
+- a Razor Page modal (`TenantSwitchModal.cshtml`) bound to `IAbpAntiForgeryManager` and
+  `AbpAspNetCoreMultiTenancyOptions`;
+- a small client-side script (`tenant-switch.js`) that auto-completes the tenant name from
+  the JSON API;
+- a public JSON API exposed via `AbpTenantController` for lookup by name and id;
+- a `IAbpTenantAppService` implementation that talks to `ITenantStore`.
+
+The module assumes you already have a tenant store (typically Identity's
+`TenantManagementModule`), AbpAspNetCoreMultiTenancyModule, and the [Theme.Shared](/aspnetcore/mvc-ui/mvc-ui-theme-shared) layout
+chain configured.
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreMvcUiThemeSharedModule),
+    typeof(AbpAspNetCoreMultiTenancyModule)
+)]
+public class AbpAspNetCoreMvcUiMultiTenancyModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<AbpMvcDataAnnotationsLocalizationOptions>(options =>
+        {
+            options.AddAssemblyResource(
+                typeof(AbpUiMultiTenancyResource),
+                typeof(AbpAspNetCoreMvcUiMultiTenancyModule).Assembly);
+        });
+
+        PreConfigure<IMvcBuilder>(mvcBuilder =>
+        {
+            mvcBuilder.AddApplicationPartIfNotExists(typeof(AbpAspNetCoreMvcUiMultiTenancyModule).Assembly);
+        });
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.AddEmbedded<AbpAspNetCoreMvcUiMultiTenancyModule>();
+        });
+
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Resources
+                .Add<AbpUiMultiTenancyResource>("en")
+                .AddVirtualJson("/Volo/Abp/AspNetCore/Mvc/UI/MultiTenancy/Localization");
+        });
+
+        Configure<AbpBundlingOptions>(options =>
+        {
+            options.ScriptBundles
+                .Get(StandardBundles.Scripts.Global)
+                .AddFiles("/Pages/Abp/MultiTenancy/tenant-switch.js");
+        });
+    }
+}
+```
+
+Three startup effects:
+
+- `AbpUiMultiTenancyResource` is registered as a [localization resource](/framework/fundamentals/localization) with translations for every language json under `Localization/`.
+- The assembly is added as an MVC application part so the Razor Page is discovered, and the embedded file set is registered with the virtual file system.
+- `tenant-switch.js` is appended to the **`Global` script bundle** so it's available everywhere without each layout opting in.
+
+## Public surface
+
+<CardGroup cols={2}>
+  <Card title="AbpTenantController" icon="server">Public read-only HTTP API at /api/abp/multi-tenancy.</Card>
+  <Card title="AbpTenantAppService" icon="layer-group">Looks up tenants via ITenantStore + ITenantNormalizer.</Card>
+  <Card title="TenantSwitchModalModel" icon="window-maximize">Razor Page that sets the tenant cookie via AbpMultiTenancyCookieHelper.</Card>
+  <Card title="AbpUiMultiTenancyResource" icon="language">Localization resource for the switcher UI strings.</Card>
+</CardGroup>
+
+| Type | Kind | Lifetime | Role |
+| --- | --- | --- | --- |
+| `AbpTenantController` | controller | Per-request | Two GET endpoints under `/api/abp/multi-tenancy/tenants/...`. |
+| `AbpTenantAppService` | class | Transient (via `ApplicationService`) | Implements `IAbpTenantAppService`. |
+| `TenantSwitchModalModel` | Razor PageModel | Per-request | `OnGet` pre-fills the form; `OnPost` sets the cookie. |
+| `AbpUiMultiTenancyResource` | type-marker | — | Localization resource type. |
+
+## `AbpTenantController`
+
+```csharp
+[Area("abp")]
+[RemoteService(Name = "abp")]
+[Route("api/abp/multi-tenancy")]
+public class AbpTenantController : AbpControllerBase, IAbpTenantAppService
+{
+    private readonly IAbpTenantAppService _abpTenantAppService;
+
+    [HttpGet]
+    [Route("tenants/by-name/{name}")]
+    public virtual async Task<FindTenantResultDto> FindTenantByNameAsync(string name)
+        => await _abpTenantAppService.FindTenantByNameAsync(name);
+
+    [HttpGet]
+    [Route("tenants/by-id/{id}")]
+    public virtual async Task<FindTenantResultDto> FindTenantByIdAsync(Guid id)
+        => await _abpTenantAppService.FindTenantByIdAsync(id);
+}
+```
+
+It's a **passthrough** to `IAbpTenantAppService`. The `[Area("abp")]` and `[RemoteService(Name = "abp")]` attributes make the endpoints available to the
+[`Volo.Abp.Http.Client`](/framework/api-development/dynamic-csharp-client) proxies, so a SPA
+or another service can call them through the generated client without dealing with raw URLs.
+
+| Route | Verb | Returns |
+| --- | --- | --- |
+| `/api/abp/multi-tenancy/tenants/by-name/{name}` | GET | `FindTenantResultDto` |
+| `/api/abp/multi-tenancy/tenants/by-id/{id}` | GET | `FindTenantResultDto` |
+
+The endpoints are intentionally **anonymous** — clients need to look up a tenant before they
+have a session.
+
+## `AbpTenantAppService`
+
+```csharp
+public class AbpTenantAppService : ApplicationService, IAbpTenantAppService
+{
+    protected ITenantStore TenantStore { get; }
+    protected ITenantNormalizer TenantNormalizer { get; }
+
+    public virtual async Task<FindTenantResultDto> FindTenantByNameAsync(string name)
+    {
+        var tenant = await TenantStore.FindAsync(TenantNormalizer.NormalizeName(name)!);
+
+        if (tenant == null)
+            return new FindTenantResultDto { Success = false };
+
+        return new FindTenantResultDto
+        {
+            Success = true,
+            TenantId = tenant.Id,
+            Name = tenant.Name,
+            NormalizedName = tenant.NormalizedName,
+            IsActive = tenant.IsActive
+        };
+    }
+
+    public virtual async Task<FindTenantResultDto> FindTenantByIdAsync(Guid id)
+    {
+        var tenant = await TenantStore.FindAsync(id);
+
+        if (tenant == null)
+            return new FindTenantResultDto { Success = false };
+
+        return new FindTenantResultDto
+        {
+            Success = true,
+            TenantId = tenant.Id,
+            Name = tenant.Name,
+            NormalizedName = tenant.NormalizedName,
+            IsActive = tenant.IsActive
+        };
+    }
+}
+```
+
+The lookup is intentionally **shallow** — only enough info to render the switcher UI:
+`Success`, `TenantId`, `Name`, `NormalizedName`, `IsActive`. No permissions, no edition,
+no membership data crosses this boundary.
+
+`ITenantNormalizer.NormalizeName(...)` lower-cases the name (or applies whatever normalizer
+the host registered) so lookup ignores case the same way Identity does.
+
+## `TenantSwitchModalModel`
+
+```csharp
+public class TenantSwitchModalModel : AbpPageModel
+{
+    [BindProperty] public TenantInfoModel Input { get; set; } = default!;
+
+    protected ITenantStore TenantStore { get; }
+    protected ITenantNormalizer TenantNormalizer { get; }
+    protected AbpAspNetCoreMultiTenancyOptions Options { get; }
+
+    public TenantSwitchModalModel(
+        ITenantStore tenantStore,
+        ITenantNormalizer tenantNormalizer,
+        IOptions<AbpAspNetCoreMultiTenancyOptions> options)
+    {
+        TenantStore = tenantStore;
+        TenantNormalizer = tenantNormalizer;
+        Options = options.Value;
+        LocalizationResourceType = typeof(AbpUiMultiTenancyResource);
+    }
+
+    public virtual async Task OnGetAsync()
+    {
+        Input = new TenantInfoModel();
+
+        if (CurrentTenant.IsAvailable)
+        {
+            var tenant = await TenantStore.FindAsync(CurrentTenant.GetId());
+            Input.Name = tenant?.Name;
+        }
+    }
+
+    public virtual async Task OnPostAsync()
+    {
+        Guid? tenantId = null;
+        if (!Input.Name.IsNullOrEmpty())
+        {
+            var tenant = await TenantStore.FindAsync(TenantNormalizer.NormalizeName(Input.Name!)!);
+            if (tenant == null)
+                throw new UserFriendlyException(L["GivenTenantIsNotExist", Input.Name!]);
+
+            if (!tenant.IsActive)
+                throw new UserFriendlyException(L["GivenTenantIsNotAvailable", Input.Name!]);
+
+            tenantId = tenant.Id;
+        }
+
+        AbpMultiTenancyCookieHelper.SetTenantCookie(HttpContext, tenantId, Options.TenantKey);
+    }
+
+    public class TenantInfoModel
+    {
+        [InputInfoText("SwitchTenantHint")]
+        public string? Name { get; set; }
+    }
+}
+```
+
+| Phase | Behavior |
+| --- | --- |
+| `OnGetAsync` | If a tenant is already current, pre-fills the form with its name so the user can see what they're already on. |
+| `OnPostAsync` | Empty input clears the cookie (switch to host). Non-empty name is looked up; missing tenants throw a localized `UserFriendlyException`; inactive tenants throw a different one. On success, `AbpMultiTenancyCookieHelper.SetTenantCookie` writes the `__tenant` cookie (key from `AbpAspNetCoreMultiTenancyOptions.TenantKey`). |
+
+`UserFriendlyException` is caught by the framework's exception filter and rendered into the
+modal as an inline error banner — no full-page redirect.
+
+`[InputInfoText("SwitchTenantHint")]` on `TenantInfoModel.Name` causes the
+[`AbpInputTagHelper`](/aspnetcore/mvc-ui/mvc-ui-bootstrap) to render a localized hint under the input field, pulling
+the string `SwitchTenantHint` from `AbpUiMultiTenancyResource`.
+
+## Client-side script — `tenant-switch.js`
+
+The script bundled with the Global JS bundle does two things:
+
+- Binds the `data-toggle="modal"` button in the navbar to open the modal Razor Page via an AJAX-loaded HTML snippet (no full page reload).
+- On submit, posts the form and reads the response: on success, reloads the page so the new tenant cookie takes effect; on failure, shows the localized error in the modal.
+
+It uses `abp.appPath` (set by the theme or `AbpAppPath` extension) to compute the modal's
+URL so the script works under a non-root base path.
+
+## Localization
+
+```csharp
+Configure<AbpLocalizationOptions>(options =>
+{
+    options.Resources
+        .Add<AbpUiMultiTenancyResource>("en")
+        .AddVirtualJson("/Volo/Abp/AspNetCore/Mvc/UI/MultiTenancy/Localization");
+});
+```
+
+The resource is loaded from the embedded JSON files under `Localization/`:
+
+| Language file | Locale |
+| --- | --- |
+| `en.json` | English (default) |
+| `en-GB.json` | English (UK) |
+| `de.json`, `es.json`, `fr.json`, `it.json`, … | localized per culture |
+| `zh-Hans.json`, `zh-Hant.json` | Chinese (Simplified / Traditional) |
+| `ar.json` | Arabic (RTL) |
+
+Strings used by the switcher (`SwitchTenantHint`, `GivenTenantIsNotExist`,
+`GivenTenantIsNotAvailable`, `Tenant`, etc.) are translated in every shipped culture file.
+
+The `PreConfigure<AbpMvcDataAnnotationsLocalizationOptions>` block ensures that data
+annotations on `TenantInfoModel` (the `[InputInfoText]` attribute in particular) are
+resolved against this resource.
+
+## How `tenant-switch.js` ends up everywhere
+
+```csharp
+Configure<AbpBundlingOptions>(options =>
+{
+    options.ScriptBundles
+        .Get(StandardBundles.Scripts.Global)
+        .AddFiles("/Pages/Abp/MultiTenancy/tenant-switch.js");
+});
+```
+
+Two things to notice:
+
+- `Get(StandardBundles.Scripts.Global)` **assumes the Global bundle exists** — that's why this module depends on `AbpAspNetCoreMvcUiThemeSharedModule`, which creates it in its own `ConfigureServices`.
+- The path is a **virtual file**, not a physical one. The script is shipped as an embedded resource in this assembly and served from the virtual file system by the dynamic file provider middleware.
+
+## Lifetime summary
+
+| Service | Lifetime |
+| --- | --- |
+| `AbpTenantController` | Per-request (MVC controller) |
+| `AbpTenantAppService` (`IAbpTenantAppService`) | Transient |
+| `TenantSwitchModalModel` | Per-request (Razor PageModel) |
+
+Both server-side endpoints are anonymous — they expose **only** name/id/active info, never
+permissions or membership data. The cookie write happens through
+`AbpMultiTenancyCookieHelper`, which respects the configured `TenantKey` and cookie options
+declared in `AbpAspNetCoreMultiTenancyOptions`.
+
+<Tip>
+Apps that already render their own switcher (LeptonX has its own dropdown) typically still
+depend on this module to reuse `AbpTenantAppService` and the JSON API — they only suppress
+the modal page by overriding the layout placeholder.
+</Tip>

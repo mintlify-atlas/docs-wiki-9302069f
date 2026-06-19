@@ -1,0 +1,243 @@
+---
+title: "Identity HTTP API Client"
+sidebarTitle: "API Client"
+description: "Reference for Volo.Abp.Identity.HttpApi.Client — auto-generated static client proxies (IdentityUserClientProxy, IdentityRoleClientProxy), HttpClientExternalUserLookupServiceProvider, HttpClientUserRoleFinder and AbpIdentityHttpApiClientModule."
+---
+
+The **`Volo.Abp.Identity.HttpApi.Client`** package lets a remote consumer call the Identity module's HTTP API as if it were a local service. It registers **static client proxies** that implement every `IIdentity…AppService` interface and translate calls to HTTP requests targeting `RemoteServices:AbpIdentity:BaseUrl`.
+
+```csharp
+[DependsOn(
+    typeof(AbpIdentityApplicationContractsModule),
+    typeof(AbpHttpClientModule))]
+public class AbpIdentityHttpApiClientModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddStaticHttpClientProxies(
+            typeof(AbpIdentityApplicationContractsModule).Assembly,
+            IdentityRemoteServiceConsts.RemoteServiceName
+        );
+
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.AddEmbedded<AbpIdentityHttpApiClientModule>();
+        });
+    }
+}
+```
+
+`AddStaticHttpClientProxies(applicationContractsAssembly, remoteServiceName)` is the one-liner that:
+
+1. **Scans `Volo.Abp.Identity.Application.Contracts`** for every `IRemoteService` (i.e. every `IApplicationService`).
+2. **Resolves each interface to its `*ClientProxy.Generated.cs` partial class** baked into this assembly under `ClientProxies/`.
+3. **Registers the proxy as the implementation** of the interface, so any DI consumer asking for `IIdentityUserAppService` receives `IdentityUserClientProxy` instead of `IdentityUserAppService`.
+
+## How the proxies are generated
+
+The `*Generated.cs` files are produced by ABP's `generate-proxy` tooling (`abp generate-proxy -t csharp`). Each file is **flagged as auto-generated** so it can be regenerated without losing customisations — those go in the **companion partial class** (`IdentityUserClientProxy.cs`) which is left empty by default:
+
+```csharp
+// IdentityUserClientProxy.cs  (NOT generated — customise here)
+namespace Volo.Abp.Identity;
+
+public partial class IdentityUserClientProxy { }
+```
+
+The generated half is a thin wrapper around `ClientProxyBase<TService>.RequestAsync<TResult>(string methodName, ClientProxyRequestTypeValue arguments)`:
+
+```csharp
+// IdentityUserClientProxy.Generated.cs
+[Dependency(ReplaceServices = true)]
+[ExposeServices(typeof(IIdentityUserAppService), typeof(IdentityUserClientProxy))]
+public partial class IdentityUserClientProxy
+    : ClientProxyBase<IIdentityUserAppService>, IIdentityUserAppService
+{
+    public virtual async Task<IdentityUserDto> GetAsync(Guid id)
+    {
+        return await RequestAsync<IdentityUserDto>(nameof(GetAsync),
+            new ClientProxyRequestTypeValue { { typeof(Guid), id } });
+    }
+
+    public virtual async Task<PagedResultDto<IdentityUserDto>> GetListAsync(GetIdentityUsersInput input)
+    {
+        return await RequestAsync<PagedResultDto<IdentityUserDto>>(nameof(GetListAsync),
+            new ClientProxyRequestTypeValue { { typeof(GetIdentityUsersInput), input } });
+    }
+
+    public virtual async Task<IdentityUserDto> CreateAsync(IdentityUserCreateDto input)
+    {
+        return await RequestAsync<IdentityUserDto>(nameof(CreateAsync),
+            new ClientProxyRequestTypeValue { { typeof(IdentityUserCreateDto), input } });
+    }
+    // ... etc for UpdateAsync, DeleteAsync, GetRolesAsync, GetAssignableRolesAsync,
+    // UpdateRolesAsync, FindByUsernameAsync, FindByEmailAsync
+}
+```
+
+`ClientProxyBase` consults the embedded **API description** (the JSON file under the virtual file system that lists every endpoint with its route template, HTTP method and parameter binding) so the proxy knows that `GetAsync(Guid id)` becomes `GET /api/identity/users/{id}` without re-reading attributes from the controller assembly.
+
+The two attributes at class level are the key wiring:
+
+- `[Dependency(ReplaceServices = true)]` — the proxy **replaces** any previously registered implementation. In a tiered deployment, this is what makes consumers transparently use HTTP instead of in-proc calls.
+- `[ExposeServices(typeof(IIdentityUserAppService), typeof(IdentityUserClientProxy))]` — the proxy is registered both as the interface and as the concrete type, so a caller can resolve either.
+
+## Proxy classes provided
+
+| Interface | Generated proxy | Customisation partial |
+| --- | --- | --- |
+| `IIdentityUserAppService` | `IdentityUserClientProxy.Generated.cs` | `IdentityUserClientProxy.cs` |
+| `IIdentityRoleAppService` | `IdentityRoleClientProxy.Generated.cs` | `IdentityRoleClientProxy.cs` |
+| `IIdentityUserLookupAppService` (obsolete) | `IdentityUserLookupClientProxy.Generated.cs` | `IdentityUserLookupClientProxy.cs` |
+| `IIdentityUserIntegrationService` | `Integration/IdentityUserIntegrationClientProxy.Generated.cs` | `Integration/IdentityUserIntegrationClientProxy.cs` |
+
+## Cross-module adapters
+
+In addition to the proxies, the API Client package ships two adapter classes that let **other modules** keep working in a distributed setup without depending on the in-proc identity types.
+
+### `HttpClientExternalUserLookupServiceProvider`
+
+Implements `IExternalUserLookupServiceProvider` (defined in `Volo.Abp.Users.Abstractions`) by forwarding to the integration proxy. Registered with `TryRegister = true`, so if no other implementation is already in the container it becomes the default.
+
+```csharp
+[Dependency(TryRegister = true)]
+public class HttpClientExternalUserLookupServiceProvider
+    : IExternalUserLookupServiceProvider, ITransientDependency
+{
+    protected IIdentityUserIntegrationService IdentityUserIntegrationService { get; }
+
+    public HttpClientExternalUserLookupServiceProvider(IIdentityUserIntegrationService svc)
+        => IdentityUserIntegrationService = svc;
+
+    public virtual Task<IUserData> FindByIdAsync(Guid id, CancellationToken ct = default)
+        => IdentityUserIntegrationService.FindByIdAsync(id);
+
+    public virtual Task<IUserData> FindByUserNameAsync(string userName, CancellationToken ct = default)
+        => IdentityUserIntegrationService.FindByUserNameAsync(userName);
+
+    public async Task<List<IUserData>> SearchAsync(
+        string sorting = null,
+        string filter = null,
+        int maxResultCount = int.MaxValue,
+        int skipCount = 0,
+        CancellationToken ct = default)
+    {
+        var result = await IdentityUserIntegrationService.SearchAsync(new UserLookupSearchInputDto
+        {
+            Filter = filter,
+            MaxResultCount = maxResultCount,
+            SkipCount = skipCount,
+            Sorting = sorting
+        });
+        return result.Items.Cast<IUserData>().ToList();
+    }
+
+    public Task<long> GetCountAsync(string filter = null, CancellationToken ct = default)
+        => IdentityUserIntegrationService.GetCountAsync(new UserLookupCountInputDto { Filter = filter });
+}
+```
+
+### `HttpClientUserRoleFinder`
+
+Same idea for `IUserRoleFinder` — the framework's authorization layer calls this to enumerate a user's roles when evaluating a permission check.
+
+```csharp
+[Dependency(TryRegister = true)]
+public class HttpClientUserRoleFinder : IUserRoleFinder, ITransientDependency
+{
+    protected IIdentityUserAppService _userAppService { get; }
+    protected IIdentityUserIntegrationService _userIntegrationService { get; }
+
+    [Obsolete("Use GetRoleNamesAsync instead.")]
+    public virtual async Task<string[]> GetRolesAsync(Guid userId)
+    {
+        var output = await _userAppService.GetRolesAsync(userId);
+        return output.Items.Select(r => r.Name).ToArray();
+    }
+
+    public virtual Task<string[]> GetRoleNamesAsync(Guid userId)
+        => _userIntegrationService.GetRoleNamesAsync(userId);
+
+    public virtual async Task<List<UserFinderResult>> SearchUserAsync(string filter, int page = 1)
+    { /* ... uses _userIntegrationService.SearchAsync ... */ }
+
+    public virtual async Task<List<RoleFinderResult>> SearchRoleAsync(string filter, int page = 1)
+    { /* ... uses _userIntegrationService.SearchRoleAsync ... */ }
+
+    public virtual async Task<List<UserFinderResult>> SearchUserByIdsAsync(Guid[] ids)
+    { /* ... */ }
+
+    public virtual async Task<List<RoleFinderResult>> SearchRoleByNamesAsync(string[] names)
+    { /* ... */ }
+}
+```
+
+### `IdentityUserDtoExtensions`
+
+A small static extension class that converts `IdentityUserDto` to the lightweight `IUserData` view exposed to other modules. This is what lets `IdentityUserDto` satisfy the `IUserData` interface contractually without adding base-class baggage to the DTO itself.
+
+## Configuration — `RemoteServices`
+
+In `appsettings.json`:
+
+```json
+{
+  "RemoteServices": {
+    "Default":     { "BaseUrl": "https://my-identity.example.com/" },
+    "AbpIdentity": { "BaseUrl": "https://my-identity.example.com/" }
+  }
+}
+```
+
+The name `"AbpIdentity"` matches `IdentityRemoteServiceConsts.RemoteServiceName`. If no per-service entry exists the proxy falls back to `"Default"`.
+
+The actual HTTP call is performed by the **`AbpHttpClient`** infrastructure — that's where bearer tokens are attached, exception responses are translated back into `BusinessException` / `EntityNotFoundException`, and dynamic JSON-options are honoured.
+
+## Choosing static vs. dynamic proxies
+
+| Aspect | Static (this package) | Dynamic (`Volo.Abp.Http.Client.Dynamic`) |
+| --- | --- | --- |
+| Discovery | Embedded API description shipped with the package. | Fetched from the server on startup. |
+| Performance | Faster — no reflection. | Slower — discovery + reflection. |
+| Versioning | Caller must update the contracts package when the server changes. | Pulled at runtime. |
+| Default? | Yes for ABP-published modules. | Only for external callers without contracts. |
+
+ABP-published modules (Identity, Tenant Management, OpenIddict, …) always ship a **static** client proxy package because the contracts are stable and the perf win matters in microservice deployments.
+
+## Microservice wiring example
+
+```csharp
+[DependsOn(typeof(AbpIdentityHttpApiClientModule))]
+public class MyConsumerModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        // Use the default OAuth client-credentials grant when calling identity:
+        context.Services.Configure<AbpRemoteServiceOptions>(options =>
+        {
+            options.RemoteServices.Default = new RemoteServiceConfiguration("https://identity-api/");
+        });
+    }
+}
+```
+
+A controller in `MyConsumerModule` can now inject `IIdentityUserAppService` directly:
+
+```csharp
+public class TicketsController : AbpControllerBase
+{
+    private readonly IIdentityUserAppService _users;
+    public TicketsController(IIdentityUserAppService users) => _users = users;
+
+    [HttpGet, Route("api/tickets/{userName}/assigned")]
+    public async Task<IActionResult> Assigned(string userName)
+    {
+        var user = await _users.FindByUsernameAsync(userName);
+        return user is null ? NotFound() : Ok(/* ... */);
+    }
+}
+```
+
+The same call works locally (in a monolith) without changing the consumer — the only difference is which implementation DI resolves.
+
+Continue to [EF Core](./identity-ef-core.mdx) for the relational persistence provider, or back to the [Application Contracts](./identity-application-contracts.mdx) for the interfaces these proxies implement.

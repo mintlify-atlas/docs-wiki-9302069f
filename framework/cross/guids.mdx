@@ -1,0 +1,332 @@
+---
+title: "Volo.Abp.Guids"
+sidebarTitle: "Guids"
+description: "Pluggable Guid generation — IGuidGenerator with a database-friendly SequentialGuidGenerator (string / binary / at-end variants) and a Guid.NewGuid fallback."
+---
+
+## Purpose
+
+`Volo.Abp.Guids` is the single-responsibility package that defines `IGuidGenerator` and ships a
+**sequential-Guid** implementation suited to the underlying database engine. Why does this need
+its own abstraction?
+
+1. **Index fragmentation.** `Guid.NewGuid()` is cryptographically random; clustered indexes on
+   such Guids fragment heavily. Sequential Guids preserve mostly-monotonic ordering, which
+   keeps B-tree inserts in append-mode.
+2. **Different databases compare Guids differently.** SQL Server's `uniqueidentifier` sort
+   order is **not** the byte order; PostgreSQL/MySQL compare by `Guid.ToString()` order;
+   Oracle compares by raw byte order. A single "sequential" algorithm cannot satisfy all
+   three — hence `SequentialGuidType`.
+3. **Testability.** Production code can depend on `IGuidGenerator`; tests can supply a
+   deterministic stub (e.g. `Guid.Empty`-emitting fake).
+
+## Module
+
+```csharp framework/src/Volo.Abp.Guids/Volo/Abp/Guids/AbpGuidsModule.cs
+public class AbpGuidsModule : AbpModule { }
+```
+
+The module is empty by design — the only thing the package contributes is the `IGuidGenerator`
+implementation and its options, both of which are auto-registered through ABP's conventional
+DI scan (`SequentialGuidGenerator : IGuidGenerator, ITransientDependency`).
+
+## Contract — `IGuidGenerator`
+
+```csharp framework/src/Volo.Abp.Guids/Volo/Abp/Guids/IGuidGenerator.cs
+public interface IGuidGenerator
+{
+    Guid Create();
+}
+```
+
+That is the entire surface. Application code that needs an id for a new aggregate root
+injects `IGuidGenerator` rather than calling `Guid.NewGuid()`:
+
+```csharp
+public class Book : AggregateRoot<Guid>
+{
+    public Book(Guid id, string name) : base(id) { Name = name; }
+    public string Name { get; set; } = default!;
+}
+
+public class BookManager : DomainService
+{
+    private readonly IGuidGenerator _guids;
+    private readonly IBookRepository _books;
+
+    public BookManager(IGuidGenerator guids, IBookRepository books)
+    {
+        _guids = guids; _books = books;
+    }
+
+    public async Task<Book> CreateAsync(string name)
+    {
+        var id = _guids.Create();
+        var book = new Book(id, name);
+        return await _books.InsertAsync(book);
+    }
+}
+```
+
+## Default implementation — `SequentialGuidGenerator`
+
+```csharp framework/src/Volo.Abp.Guids/Volo/Abp/Guids/SequentialGuidGenerator.cs
+public class SequentialGuidGenerator : IGuidGenerator, ITransientDependency
+{
+    public AbpSequentialGuidGeneratorOptions Options { get; }
+
+    private static readonly RandomNumberGenerator RandomNumberGenerator =
+        RandomNumberGenerator.Create();
+
+    public SequentialGuidGenerator(IOptions<AbpSequentialGuidGeneratorOptions> options)
+    {
+        Options = options.Value;
+    }
+
+    public Guid Create() => Create(Options.GetDefaultSequentialGuidType());
+
+    public Guid Create(SequentialGuidType guidType) { ... }
+}
+```
+
+The implementation is taken from
+[`jhtodd/SequentialGuid`](https://github.com/jhtodd/SequentialGuid) and is reproduced
+in full below because every byte position matters:
+
+```csharp framework/src/Volo.Abp.Guids/Volo/Abp/Guids/SequentialGuidGenerator.cs
+public Guid Create(SequentialGuidType guidType)
+{
+    // We start with 10 bytes of cryptographically strong random data.
+    var randomBytes = new byte[10];
+    RandomNumberGenerator.GetBytes(randomBytes);
+
+    // 6-byte timestamp at millisecond resolution.
+    long timestamp = DateTime.UtcNow.Ticks / 10000L;
+    byte[] timestampBytes = BitConverter.GetBytes(timestamp);
+    if (BitConverter.IsLittleEndian)
+        Array.Reverse(timestampBytes);
+
+    byte[] guidBytes = new byte[16];
+
+    switch (guidType)
+    {
+        case SequentialGuidType.SequentialAsString:
+        case SequentialGuidType.SequentialAsBinary:
+            Buffer.BlockCopy(timestampBytes, 2, guidBytes, 0, 6);
+            Buffer.BlockCopy(randomBytes, 0, guidBytes, 6, 10);
+
+            if (guidType == SequentialGuidType.SequentialAsString && BitConverter.IsLittleEndian)
+            {
+                Array.Reverse(guidBytes, 0, 4);
+                Array.Reverse(guidBytes, 4, 2);
+            }
+            break;
+
+        case SequentialGuidType.SequentialAtEnd:
+            Buffer.BlockCopy(randomBytes, 0, guidBytes, 0, 10);
+            Buffer.BlockCopy(timestampBytes, 2, guidBytes, 10, 6);
+            break;
+    }
+
+    return new Guid(guidBytes);
+}
+```
+
+### Anatomy of a sequential Guid
+
+| Layout | Bytes 0-5 | Bytes 6-15 |
+| --- | --- | --- |
+| `SequentialAsString` / `SequentialAsBinary` | 6-byte timestamp (millisecond ticks since `DateTime.MinValue`) | 10 random bytes |
+| `SequentialAtEnd` | 10 random bytes | 6-byte timestamp |
+
+The `SequentialAsString` variant additionally reverses bytes 0–3 and 4–5 on little-endian
+systems so that the *string* representation sorts ascending. This is needed because .NET's
+`Guid.ToString` treats those segments as `Int32`/`Int16` and reverses them on little-endian
+hosts.
+
+The timestamp resolution is **one millisecond**, with the byte length giving roughly
+5,900 years of headroom before the value cycles.
+
+## Options — `AbpSequentialGuidGeneratorOptions`
+
+```csharp framework/src/Volo.Abp.Guids/Volo/Abp/Guids/AbpSequentialGuidGeneratorOptions.cs
+public class AbpSequentialGuidGeneratorOptions
+{
+    /// <summary>
+    /// Default value: null (unspecified).
+    /// </summary>
+    public SequentialGuidType? DefaultSequentialGuidType { get; set; }
+
+    /// <summary>
+    /// Get the <see cref="DefaultSequentialGuidType"/> value
+    /// or returns <see cref="SequentialGuidType.SequentialAtEnd"/>
+    /// if <see cref="DefaultSequentialGuidType"/> was null.
+    /// </summary>
+    public SequentialGuidType GetDefaultSequentialGuidType()
+    {
+        return DefaultSequentialGuidType ?? SequentialGuidType.SequentialAtEnd;
+    }
+}
+```
+
+| Value | Effect |
+| --- | --- |
+| `DefaultSequentialGuidType = null` (out of the box) | Falls back to `SequentialAtEnd`, which is **SQL Server-optimal**. |
+| `SequentialAsString` | Use for MySQL / PostgreSQL — the string form of the Guid sorts ascending. |
+| `SequentialAsBinary` | Use for Oracle — the byte form of the Guid sorts ascending. |
+| `SequentialAtEnd` | Use for SQL Server — sorts ascending on `uniqueidentifier` (SQL Server's special sort order). |
+
+EF Core integrations decide the default for you. Inspect them or override explicitly:
+
+```csharp
+Configure<AbpSequentialGuidGeneratorOptions>(options =>
+{
+    options.DefaultSequentialGuidType = SequentialGuidType.SequentialAsString;
+});
+```
+
+The integration packages (e.g. `Volo.Abp.EntityFrameworkCore.PostgreSql`) push the right value
+into this option during their own `ConfigureServices`, so a default solution does not have to
+choose.
+
+## `SequentialGuidType`
+
+```csharp framework/src/Volo.Abp.Guids/Volo/Abp/Guids/SequentialGuidType.cs
+public enum SequentialGuidType
+{
+    /// <summary>
+    /// The GUID should be sequential when formatted using the <see cref="Guid.ToString()" /> method.
+    /// Used by MySql and PostgreSql.
+    /// </summary>
+    SequentialAsString,
+
+    /// <summary>
+    /// The GUID should be sequential when formatted using the <see cref="Guid.ToByteArray()" /> method.
+    /// Used by Oracle.
+    /// </summary>
+    SequentialAsBinary,
+
+    /// <summary>
+    /// The sequential portion of the GUID should be located at the end of the Data4 block.
+    /// Used by SqlServer.
+    /// </summary>
+    SequentialAtEnd
+}
+```
+
+## Fallback / test helper — `SimpleGuidGenerator`
+
+```csharp framework/src/Volo.Abp.Guids/Volo/Abp/Guids/SimpleGuidGenerator.cs
+public class SimpleGuidGenerator : IGuidGenerator
+{
+    public static SimpleGuidGenerator Instance { get; } = new SimpleGuidGenerator();
+    public virtual Guid Create() => Guid.NewGuid();
+}
+```
+
+Not registered through DI — it's a static fallback you can use:
+
+- in **abstractions** assemblies that cannot afford the `Microsoft.Extensions.Options` reference,
+- in **tests** that need deterministic seeding via a subclass,
+- in **migrations / one-shot scripts** where injecting `IGuidGenerator` is overkill.
+
+For tests where ids must be predictable, subclass it:
+
+```csharp
+public class DeterministicGuidGenerator : IGuidGenerator
+{
+    private int _counter;
+    public Guid Create() => new Guid(Interlocked.Increment(ref _counter), 0, 0,
+        new byte[] {0,0,0,0,0,0,0,0});
+}
+```
+
+…and register it for the test container:
+
+```csharp
+context.Services.Replace(
+    ServiceDescriptor.Singleton<IGuidGenerator, DeterministicGuidGenerator>());
+```
+
+## Pipeline summary
+
+```mermaid
+flowchart LR
+    Caller["IGuidGenerator.Create()"] --> Gen[SequentialGuidGenerator]
+    Gen --> Rand["RandomNumberGenerator<br/>10 bytes"]
+    Gen --> Ts["DateTime.UtcNow.Ticks / 10000<br/>6 bytes"]
+    Rand --> Compose
+    Ts --> Compose["Compose by SequentialGuidType"]
+    Compose --> Guid["new Guid(16 bytes)"]
+```
+
+## Decision matrix
+
+| Database | Recommended | Why |
+| --- | --- | --- |
+| SQL Server (`uniqueidentifier`) | `SequentialAtEnd` | Mirrors SQL Server's compare order (last bytes win), so clustered-index inserts append. |
+| PostgreSQL (`uuid`) | `SequentialAsString` | `uuid` columns sort by their canonical text representation. |
+| MySQL (`CHAR(36)` / `BINARY(16)`) | `SequentialAsString` (with `CHAR(36)`) or `SequentialAsBinary` (with `BINARY(16)`) | Pick whichever matches your storage format. |
+| Oracle (`RAW(16)`) | `SequentialAsBinary` | Compares the raw 16-byte form. |
+| MongoDB | Doesn't matter for index ordering, but `SequentialAtEnd` still helps for ObjectId-like behavior on string serialization. | Random Guids are fine; sequential improves locality of insert into clustered shards. |
+
+<Tip>
+**Do not depend on the timestamp portion for ordering across machines.** The clock skew
+between two hosts can be tens of milliseconds; the timestamp resolution is one millisecond.
+For a strictly monotonically ordered identifier across a cluster, layer a snowflake-style id
+on top, or sort by `(CreationTime, Id)` in your repository.
+</Tip>
+
+<Info>
+`RandomNumberGenerator.Create()` is allocated once in a `static readonly` field, so calls to
+`Create()` do not allocate the generator each time. The per-call allocations are bounded —
+two `byte[]` and the resulting `Guid` value.
+</Info>
+
+## Collision behaviour
+
+Even with 10 bytes (80 bits) of randomness and a millisecond-resolution timestamp, the chance
+of two sequential Guids colliding *within the same millisecond on the same machine* is
+roughly `2^-40` per pair. Across a cluster, the timestamp portion partitions ids by
+"received-in-the-same-millisecond" buckets — a `birthday-paradox` collision needs ~10⁶
+ids in that bucket. For practical aggregate-root issuance rates (thousands per second per
+node) this is comfortable; if you generate millions of ids per second per node, prefer a
+ULID/SnowflakeId with explicit node bits.
+
+## Interplay with EF Core's value generators
+
+EF Core has its own `SequentialGuidValueGenerator`. ABP's repositories deliberately call
+`IGuidGenerator.Create()` *during construction of the aggregate* so the id is known
+**before** the entity reaches the change tracker. Reasons:
+
+- Domain events raised before save can reference a stable id.
+- The application service may need to return the new id to the caller after `Insert`
+  without re-fetching.
+- Outbox/inbox patterns can persist the entity and its events in the same transaction
+  using the same id everywhere.
+
+If you skip `IGuidGenerator.Create()` and rely on EF Core's value generator instead, your
+domain events will see `Guid.Empty` until `SaveChanges` runs, which breaks the patterns above.
+
+## Lifecycle observations
+
+- The `SequentialGuidGenerator` itself is **transient** but holds no per-instance state
+  beyond the options reference; the underlying `RandomNumberGenerator` is **static**, which
+  is fine — `RandomNumberGenerator` instances are thread-safe.
+- The options object is read once per `Create()` call to allow runtime changes (e.g. a test
+  that flips between two `SequentialGuidType` values inside a single process).
+
+## Summary
+
+`Volo.Abp.Guids` is two interfaces, two implementations, and an enum:
+
+| Class | Role |
+| --- | --- |
+| `IGuidGenerator` | Inject this in domain services / application services. |
+| `SequentialGuidGenerator` (default) | Generates clustered-index-friendly Guids in a database-specific layout. |
+| `SimpleGuidGenerator` | `Guid.NewGuid()`-based fallback for tests and abstractions assemblies. |
+| `AbpSequentialGuidGeneratorOptions` | Holds the `SequentialGuidType`; defaults to `SequentialAtEnd`. |
+| `SequentialGuidType` | `SequentialAsString` / `SequentialAsBinary` / `SequentialAtEnd`. |
+
+Pick the type that matches your database, leave it on default for SQL Server, and inject the
+generator everywhere you would have written `Guid.NewGuid()`.

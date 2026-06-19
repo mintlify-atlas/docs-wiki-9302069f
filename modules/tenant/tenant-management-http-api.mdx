@@ -1,0 +1,318 @@
+---
+title: "Volo.Abp.TenantManagement.HttpApi"
+sidebarTitle: "Tenant HTTP API"
+description: "TenantController: ABP-style controller that exposes ITenantAppService as REST under api/multi-tenancy/tenants and reuses the localization resources of the FeatureManagement and AbpUi packages."
+keywords: ["TenantController", "ABP tenant REST API", "api/multi-tenancy/tenants", "ABP HTTP API module", "dynamic web API"]
+---
+
+## What this package provides
+
+`Volo.Abp.TenantManagement.HttpApi` is a tiny package whose only job is to expose
+[`ITenantAppService`](/modules/tenant/tenant-management-application) over HTTP. Instead of
+relying on ABP's *dynamic* API controllers, it ships a hand-written `TenantController` so the
+exact route names and verbs are pinned and discoverable in Swagger, OpenAPI generators and IDE
+tooling.
+
+The module is `AbpTenantManagementHttpApiModule`. Three things happen at startup:
+
+1. The controller assembly is registered as an MVC application part so ASP.NET Core can find
+   the controller.
+2. The localization resource for this module is linked to the `AbpFeatureManagement` and
+   `AbpUi` resources so the management UI strings cascade correctly.
+3. The dependency on `AbpTenantManagementApplicationContractsModule` ensures the DTOs and
+   permission definitions are also loaded.
+
+```csharp Volo/Abp/TenantManagement/AbpTenantManagementHttpApiModule.cs
+[DependsOn(
+    typeof(AbpTenantManagementApplicationContractsModule),
+    typeof(AbpFeatureManagementHttpApiModule),
+    typeof(AbpAspNetCoreMvcModule)
+)]
+public class AbpTenantManagementHttpApiModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<IMvcBuilder>(mvcBuilder =>
+        {
+            mvcBuilder.AddApplicationPartIfNotExists(typeof(AbpTenantManagementHttpApiModule).Assembly);
+        });
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Resources
+                .Get<AbpTenantManagementResource>()
+                .AddBaseTypes(
+                    typeof(AbpFeatureManagementResource),
+                    typeof(AbpUiResource));
+        });
+    }
+}
+```
+
+<Tip>
+Reading this package in isolation will not show the *implementation* — the controller just
+forwards every call to `ITenantAppService`. If you want to know what each call actually does
+(seeding, distributed events, cache invalidation), follow the link from each section back to
+the [application layer](/modules/tenant/tenant-management-application).
+</Tip>
+
+## `TenantController`
+
+`TenantController` derives from `AbpControllerBase` (not vanilla `Controller`) because a few
+ABP filters depend on the base type for context propagation. It implements `ITenantAppService`
+so that the dynamic client proxy generator can still treat the controller as the source of
+truth for routes — clients generated from the contracts assembly are guaranteed to match this
+shape.
+
+```csharp Volo/Abp/TenantManagement/TenantController.cs
+[Controller]
+[RemoteService(Name = TenantManagementRemoteServiceConsts.RemoteServiceName)]
+[Area(TenantManagementRemoteServiceConsts.ModuleName)]
+[Route("api/multi-tenancy/tenants")]
+public class TenantController : AbpControllerBase, ITenantAppService
+{
+    protected ITenantAppService TenantAppService { get; }
+
+    public TenantController(ITenantAppService tenantAppService)
+    {
+        TenantAppService = tenantAppService;
+    }
+}
+```
+
+The relevant constants live in `TenantManagementRemoteServiceConsts`:
+
+```csharp Volo/Abp/TenantManagement/TenantManagementRemoteServiceConsts.cs
+public class TenantManagementRemoteServiceConsts
+{
+    public const string RemoteServiceName = "AbpTenantManagement";
+
+    public const string ModuleName = "multi-tenancy";
+}
+```
+
+| Attribute | Effect |
+| --- | --- |
+| `[Controller]` | Treats the type as a controller despite not deriving from `Controller`. |
+| `[RemoteService(Name = "AbpTenantManagement")]` | Tags every action so the dynamic HTTP API client generator emits a single proxy under this remote-service name. |
+| `[Area("multi-tenancy")]` | Areas are used by the API explorer to group endpoints in Swagger. |
+| `[Route("api/multi-tenancy/tenants")]` | Base path. Every action attribute below appends sub-routes. |
+
+The comment in the source (`//TODO: Throws exception on validation if we inherit from
+Controller`) explains why the type extends `AbpControllerBase` rather than `Controller`:
+inheriting from MVC's `Controller` triggers a different model-validation pipeline that double-
+applies validation to the already-validated `ICrudAppService` input DTOs.
+
+## Endpoints
+
+### `GET /api/multi-tenancy/tenants/{id}`
+
+```csharp Volo/Abp/TenantManagement/TenantController.cs
+[HttpGet]
+[Route("{id}")]
+public virtual Task<TenantDto> GetAsync(Guid id)
+{
+    return TenantAppService.GetAsync(id);
+}
+```
+
+Reads a single tenant by id. Authorization is enforced by the class-level
+`[Authorize(TenantManagementPermissions.Tenants.Default)]` on `TenantAppService`.
+
+### `GET /api/multi-tenancy/tenants`
+
+```csharp Volo/Abp/TenantManagement/TenantController.cs
+[HttpGet]
+public virtual Task<PagedResultDto<TenantDto>> GetListAsync(GetTenantsInput input)
+{
+    return TenantAppService.GetListAsync(input);
+}
+```
+
+`GetTenantsInput` binds from the query string:
+
+| Query parameter | Purpose | Default |
+| --- | --- | --- |
+| `Filter` | Substring match on `Tenant.Name`. | `null` (no filter) |
+| `Sorting` | OrderBy expression (`"name desc"`, `"creationTime"`, …). | `"Name"` if blank. |
+| `SkipCount` | Offset for paging. | `0` |
+| `MaxResultCount` | Page size, clamped by `AbpAspNetCoreMvcOptions`. | `10` |
+
+The app service rewrites a blank `Sorting` to `nameof(Tenant.Name)` before calling the
+repository, so consumers never see a 500 because they forgot to specify an order.
+
+### `POST /api/multi-tenancy/tenants`
+
+```csharp Volo/Abp/TenantManagement/TenantController.cs
+[HttpPost]
+public virtual Task<TenantDto> CreateAsync(TenantCreateDto input)
+{
+    ValidateModel();
+    return TenantAppService.CreateAsync(input);
+}
+```
+
+The explicit `ValidateModel()` call protects against scenarios where MVC's automatic model
+validation is suppressed (for example by a custom application part) — even then, the
+controller will refuse a malformed `TenantCreateDto`.
+
+The body is `TenantCreateDto`:
+
+```json
+{
+  "name": "acme",
+  "adminEmailAddress": "admin@acme.test",
+  "adminPassword": "1q2w3E*"
+}
+```
+
+`AdminPassword` is marked `[DisableAuditing]` on the DTO so it will not show up in the audit
+log entry produced by `Volo.Abp.AuditLogging`.
+
+### `PUT /api/multi-tenancy/tenants/{id}`
+
+```csharp Volo/Abp/TenantManagement/TenantController.cs
+[HttpPut]
+[Route("{id}")]
+public virtual Task<TenantDto> UpdateAsync(Guid id, TenantUpdateDto input)
+{
+    return TenantAppService.UpdateAsync(id, input);
+}
+```
+
+If `TenantUpdateDto.ConcurrencyStamp` is sent and does not match the row's current stamp the
+repository raises an `AbpDbConcurrencyException` which the standard ABP exception filter maps
+to a `409 Conflict`.
+
+### `DELETE /api/multi-tenancy/tenants/{id}`
+
+```csharp Volo/Abp/TenantManagement/TenantController.cs
+[HttpDelete]
+[Route("{id}")]
+public virtual Task DeleteAsync(Guid id)
+{
+    return TenantAppService.DeleteAsync(id);
+}
+```
+
+Because `Tenant` is a `FullAuditedAggregateRoot`, the underlying `DeleteAsync` is a **soft
+delete**. Subsequent `GetAsync`/`GetListAsync` calls will not return the row.
+
+### `GET /api/multi-tenancy/tenants/{id}/default-connection-string`
+
+```csharp Volo/Abp/TenantManagement/TenantController.cs
+[HttpGet]
+[Route("{id}/default-connection-string")]
+public virtual Task<string> GetDefaultConnectionStringAsync(Guid id)
+{
+    return TenantAppService.GetDefaultConnectionStringAsync(id);
+}
+```
+
+Returns the value stored under
+`Data.ConnectionStrings.DefaultConnectionStringName` for the tenant, or `null` when there is
+no override (i.e. the tenant uses the host's default connection string).
+
+### `PUT /api/multi-tenancy/tenants/{id}/default-connection-string`
+
+```csharp Volo/Abp/TenantManagement/TenantController.cs
+[HttpPut]
+[Route("{id}/default-connection-string")]
+public virtual Task UpdateDefaultConnectionStringAsync(Guid id, string defaultConnectionString)
+{
+    return TenantAppService.UpdateDefaultConnectionStringAsync(id, defaultConnectionString);
+}
+```
+
+The string is bound from the query string — there is no JSON body. The application service
+publishes a `TenantChangedEvent` only when the value actually changed, so calling the endpoint
+with an identical value is a safe no-op.
+
+<Warning>
+Connection strings are stored **in cleartext** in the `AbpTenantConnectionStrings` table by
+default. If you need at-rest encryption replace the property converters on the EF mapping (see
+the [EF Core provider page](/modules/tenant/tenant-management-ef-core)) with a wrapper that
+calls into your KMS, or store an opaque key here and resolve the real connection string
+elsewhere.
+</Warning>
+
+### `DELETE /api/multi-tenancy/tenants/{id}/default-connection-string`
+
+```csharp Volo/Abp/TenantManagement/TenantController.cs
+[HttpDelete]
+[Route("{id}/default-connection-string")]
+public virtual Task DeleteDefaultConnectionStringAsync(Guid id)
+{
+    return TenantAppService.DeleteDefaultConnectionStringAsync(id);
+}
+```
+
+Removes the override, after which the tenant falls back to the host's
+`ConnectionStrings:Default`.
+
+## Endpoint summary
+
+| Verb | Route | Action | Authorization |
+| --- | --- | --- | --- |
+| `GET` | `/api/multi-tenancy/tenants/{id}` | `GetAsync` | `AbpTenantManagement.Tenants` |
+| `GET` | `/api/multi-tenancy/tenants` | `GetListAsync` | `AbpTenantManagement.Tenants` |
+| `POST` | `/api/multi-tenancy/tenants` | `CreateAsync` | `AbpTenantManagement.Tenants.Create` |
+| `PUT` | `/api/multi-tenancy/tenants/{id}` | `UpdateAsync` | `AbpTenantManagement.Tenants.Update` |
+| `DELETE` | `/api/multi-tenancy/tenants/{id}` | `DeleteAsync` | `AbpTenantManagement.Tenants.Delete` |
+| `GET` | `/api/multi-tenancy/tenants/{id}/default-connection-string` | `GetDefaultConnectionStringAsync` | `…ManageConnectionStrings` |
+| `PUT` | `/api/multi-tenancy/tenants/{id}/default-connection-string` | `UpdateDefaultConnectionStringAsync` | `…ManageConnectionStrings` |
+| `DELETE` | `/api/multi-tenancy/tenants/{id}/default-connection-string` | `DeleteDefaultConnectionStringAsync` | `…ManageConnectionStrings` |
+
+## Localization composition
+
+```csharp Volo/Abp/TenantManagement/AbpTenantManagementHttpApiModule.cs
+Configure<AbpLocalizationOptions>(options =>
+{
+    options.Resources
+        .Get<AbpTenantManagementResource>()
+        .AddBaseTypes(
+            typeof(AbpFeatureManagementResource),
+            typeof(AbpUiResource));
+});
+```
+
+Stacking these base types means a key requested with the tenant-management resource — for
+example `Permission:ManageFeatures` — falls back to the FeatureManagement resource and then
+to the AbpUi resource if the tenant-management JSON does not define it. That is why a
+fresh translation file only has to ship the keys that differ from the FeatureManagement /
+AbpUi defaults.
+
+## How clients consume the API
+
+Three integration shapes target this controller:
+
+- **Static C# client** — `Volo.Abp.TenantManagement.HttpApi.Client` registers an
+  `ITenantAppService` proxy via `AddStaticHttpClientProxies`, so the dynamic-proxy generator
+  emits typed calls without the runtime cost of dispatch.
+- **JavaScript / TypeScript** — the angular CLI generates a `TenantService` from the OpenAPI
+  document produced by `Swashbuckle`. The route attribute on `TenantController` is the source
+  of truth for those generated routes.
+- **Direct HTTP** — third-party callers can simply POST/PUT/DELETE against
+  `/api/multi-tenancy/tenants`. The endpoints are stable across ABP releases — the contract
+  is captured by `ITenantAppService` in
+  [Application Contracts](/modules/tenant/tenant-management-application).
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Application Layer" icon="layer-group" href="/modules/tenant/tenant-management-application">
+    The `TenantAppService` behind every endpoint.
+  </Card>
+  <Card title="Domain" icon="cube" href="/modules/tenant/tenant-management-domain">
+    `Tenant`, `TenantManager`, validators and the caching `TenantStore`.
+  </Card>
+  <Card title="EF Core Provider" icon="database" href="/modules/tenant/tenant-management-ef-core">
+    Persistence side — table mapping and repository.
+  </Card>
+  <Card title="Dynamic HTTP API & Client Proxies" icon="bolt" href="/flows/dynamic-http-api-and-client-proxies">
+    How `[RemoteService]` and `ITenantAppService` work together to generate proxies.
+  </Card>
+</CardGroup>

@@ -1,0 +1,336 @@
+---
+title: "EntityFrameworkCore Project"
+description: "The EntityFrameworkCore project provides the DbContext, DbContextFactory, schema migrator, EF Core entity extensions, and module mappings for the ABP application template."
+seoTitle: "ABP EntityFrameworkCore Project — DbContext, Migrations, ReplaceDbContext"
+seoDescription: "Anatomy of MyCompanyName.MyProjectName.EntityFrameworkCore: DbContext with ReplaceDbContext, design‑time factory, schema migrator, Migrations folder, EF Core entity extension mappings, and module configuration."
+---
+
+## Purpose
+
+`MyCompanyName.MyProjectName.EntityFrameworkCore` is the **persistence implementation** for relational databases. It defines a single `MyProjectNameDbContext` that hosts all entities — yours plus those of every ABP module — and provides the migrator that the `DbMigrator` host uses to apply schema and seed.
+
+It is one of two alternative persistence projects (the other being `MongoDB`); only one is referenced by the host. The template ships with **SQL Server** by default but the same project supports PostgreSQL, MySQL, SQLite, and Oracle simply by swapping `UseSqlServer` for another provider.
+
+<Info>
+This project is also the **target for `dotnet ef`**: `Add-Migration`, `Update-Database`, and `Script-Migration` are run from here.
+</Info>
+
+## Project file layout
+
+| Path                                                                | Purpose                                                          |
+| ------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `EntityFrameworkCore/MyProjectNameDbContext.cs`                     | The single `AbpDbContext` shared by every module.               |
+| `EntityFrameworkCore/MyProjectNameDbContextFactory.cs`              | `IDesignTimeDbContextFactory` for EF tooling.                   |
+| `EntityFrameworkCore/MyProjectNameEntityFrameworkCoreModule.cs`     | ABP module — registers the DbContext + DBMS provider.            |
+| `EntityFrameworkCore/MyProjectNameEfCoreEntityExtensionMappings.cs` | Maps `ObjectExtensionManager` properties to EF columns.          |
+| `EntityFrameworkCore/EntityFrameworkCoreMyProjectNameDbSchemaMigrator.cs` | Calls `Database.MigrateAsync()` via DI.                    |
+| `Migrations/*.cs`                                                   | Generated EF Core migration files + model snapshot.              |
+
+## csproj — package references
+
+```xml MyCompanyName.MyProjectName.EntityFrameworkCore.csproj
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Domain\MyCompanyName.MyProjectName.Domain.csproj" />
+    <PackageReference Include="Volo.Abp.EntityFrameworkCore.SqlServer" />
+    <PackageReference Include="Volo.Abp.PermissionManagement.EntityFrameworkCore" />
+    <PackageReference Include="Volo.Abp.SettingManagement.EntityFrameworkCore" />
+    <PackageReference Include="Volo.Abp.Identity.EntityFrameworkCore" />
+    <PackageReference Include="Volo.Abp.BackgroundJobs.EntityFrameworkCore" />
+    <PackageReference Include="Volo.Abp.AuditLogging.EntityFrameworkCore" />
+    <PackageReference Include="Volo.Abp.TenantManagement.EntityFrameworkCore" />
+    <PackageReference Include="Volo.Abp.FeatureManagement.EntityFrameworkCore" />
+    <PackageReference Include="Volo.Abp.OpenIddict.EntityFrameworkCore" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Tools" Version="10.0.2">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+</Project>
+```
+
+| Reference                                                  | What it brings                                                |
+| ---------------------------------------------------------- | ------------------------------------------------------------- |
+| `Volo.Abp.EntityFrameworkCore.SqlServer`                   | `UseSqlServer()` extension + module dependency.               |
+| `Volo.Abp.Identity.EntityFrameworkCore`                    | `ConfigureIdentity(builder)` extension + repositories.        |
+| `Volo.Abp.OpenIddict.EntityFrameworkCore`                  | `ConfigureOpenIddict(builder)` extension + repositories.      |
+| `Volo.Abp.PermissionManagement.EntityFrameworkCore`        | `ConfigurePermissionManagement(builder)` + repositories.      |
+| `Volo.Abp.SettingManagement.EntityFrameworkCore`           | `ConfigureSettingManagement(builder)` + repositories.         |
+| `Volo.Abp.BackgroundJobs.EntityFrameworkCore`              | `ConfigureBackgroundJobs(builder)` + repositories.            |
+| `Volo.Abp.AuditLogging.EntityFrameworkCore`                | `ConfigureAuditLogging(builder)` + repositories.              |
+| `Volo.Abp.TenantManagement.EntityFrameworkCore`            | `ConfigureTenantManagement(builder)` + repositories.          |
+| `Volo.Abp.FeatureManagement.EntityFrameworkCore`           | `ConfigureFeatureManagement(builder)` + repositories.         |
+| `Microsoft.EntityFrameworkCore.Tools`                      | Powers `dotnet ef` design‑time commands. Marked `PrivateAssets=all` so it isn't propagated. |
+
+<Tip>
+To switch DBMS, replace `Volo.Abp.EntityFrameworkCore.SqlServer` with `Volo.Abp.EntityFrameworkCore.PostgreSql` (or MySQL / SQLite / Oracle), update the `UseXxx()` call in the module + factory, and add a new initial migration.
+</Tip>
+
+## The `MyProjectNameDbContext`
+
+```csharp EntityFrameworkCore/MyProjectNameDbContext.cs
+[ReplaceDbContext(typeof(IIdentityDbContext))]
+[ReplaceDbContext(typeof(ITenantManagementDbContext))]
+[ConnectionStringName("Default")]
+public class MyProjectNameDbContext :
+    AbpDbContext<MyProjectNameDbContext>,
+    IIdentityDbContext,
+    ITenantManagementDbContext
+{
+    /* Add DbSet properties for your Aggregate Roots / Entities here. */
+
+    //Identity
+    public DbSet<IdentityUser> Users { get; set; }
+    public DbSet<IdentityRole> Roles { get; set; }
+    public DbSet<IdentityClaimType> ClaimTypes { get; set; }
+    public DbSet<OrganizationUnit> OrganizationUnits { get; set; }
+    public DbSet<IdentitySecurityLog> SecurityLogs { get; set; }
+    public DbSet<IdentityLinkUser> LinkUsers { get; set; }
+    public DbSet<IdentityUserDelegation> UserDelegations { get; set; }
+    public DbSet<IdentitySession> Sessions { get; set; }
+    // Tenant Management
+    public DbSet<Tenant> Tenants { get; set; }
+    public DbSet<TenantConnectionString> TenantConnectionStrings { get; set; }
+
+    public MyProjectNameDbContext(DbContextOptions<MyProjectNameDbContext> options)
+        : base(options)
+    {
+    }
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+
+        builder.ConfigurePermissionManagement();
+        builder.ConfigureSettingManagement();
+        builder.ConfigureBackgroundJobs();
+        builder.ConfigureAuditLogging();
+        builder.ConfigureIdentity();
+        builder.ConfigureOpenIddict();
+        builder.ConfigureFeatureManagement();
+        builder.ConfigureTenantManagement();
+
+        //builder.Entity<YourEntity>(b =>
+        //{
+        //    b.ToTable(MyProjectNameConsts.DbTablePrefix + "YourEntities", MyProjectNameConsts.DbSchema);
+        //    b.ConfigureByConvention();
+        //});
+    }
+}
+```
+
+Three ABP concepts are worth pulling out:
+
+### `[ReplaceDbContext]`
+
+`[ReplaceDbContext(typeof(IIdentityDbContext))]` tells ABP: *"whenever a service asks for `IIdentityDbContext`, give it `MyProjectNameDbContext` instead"*. The Identity repositories therefore use **this** DbContext, so a single `SaveChangesAsync` flushes user changes and your own entity changes in one transaction.
+
+The same is done for `ITenantManagementDbContext`. Other modules (Permission Management, Audit Logging, etc.) keep their own DbContexts because cross‑module joins are rare; you can replace them too by adding more attributes.
+
+### `[ConnectionStringName("Default")]`
+
+ABP resolves the connection string by looking up `ConnectionStrings:Default` in `IConfiguration`. The attribute is also used by `MyProjectNameDbContextFactory` so design‑time tools pick the same key.
+
+### `ConfigureXxx(builder)` extension methods
+
+Each module ships an `OnModelCreating` extension on `ModelBuilder` that registers its tables. By calling them in `OnModelCreating`, the migration generated from this DbContext includes **every module's schema** — `AbpUsers`, `AbpRoles`, `AbpAuditLogs`, `OpenIddictApplications`, etc. — which is exactly what the initial migration in `Migrations/` contains.
+
+## The `MyProjectNameDbContextFactory`
+
+```csharp EntityFrameworkCore/MyProjectNameDbContextFactory.cs
+public class MyProjectNameDbContextFactory : IDesignTimeDbContextFactory<MyProjectNameDbContext>
+{
+    public MyProjectNameDbContext CreateDbContext(string[] args)
+    {
+        MyProjectNameEfCoreEntityExtensionMappings.Configure();
+
+        var configuration = BuildConfiguration();
+
+        var builder = new DbContextOptionsBuilder<MyProjectNameDbContext>()
+            .UseSqlServer(configuration.GetConnectionString("Default"));
+
+        return new MyProjectNameDbContext(builder.Options);
+    }
+
+    private static IConfigurationRoot BuildConfiguration()
+    {
+        var builder = new ConfigurationBuilder()
+            .SetBasePath(Path.Combine(Directory.GetCurrentDirectory(), "../MyCompanyName.MyProjectName.DbMigrator/"))
+            .AddJsonFile("appsettings.json", optional: false);
+
+        return builder.Build();
+    }
+}
+```
+
+EF Core tooling (`dotnet ef migrations add Initial`) instantiates this factory instead of bootstrapping the full ABP application. Notable points:
+
+- **Connection string is loaded from the `DbMigrator` project's `appsettings.json`.** That's a deliberate convention — both the migrator and the EF Core tooling agree on the same connection at design time.
+- **Entity extension mappings are configured eagerly.** If you have added properties through `ObjectExtensionManager`, they must be present when EF Core builds the model snapshot; otherwise migrations will be incomplete.
+- **No DI container is built.** Anything you need at design time has to be set up via static configuration; never inject a service into this factory.
+
+## The `MyProjectNameEntityFrameworkCoreModule`
+
+```csharp EntityFrameworkCore/MyProjectNameEntityFrameworkCoreModule.cs
+[DependsOn(
+    typeof(MyProjectNameDomainModule),
+    typeof(AbpIdentityEntityFrameworkCoreModule),
+    typeof(AbpOpenIddictEntityFrameworkCoreModule),
+    typeof(AbpPermissionManagementEntityFrameworkCoreModule),
+    typeof(AbpSettingManagementEntityFrameworkCoreModule),
+    typeof(AbpEntityFrameworkCoreSqlServerModule),
+    typeof(AbpBackgroundJobsEntityFrameworkCoreModule),
+    typeof(AbpAuditLoggingEntityFrameworkCoreModule),
+    typeof(AbpTenantManagementEntityFrameworkCoreModule),
+    typeof(AbpFeatureManagementEntityFrameworkCoreModule)
+)]
+public class MyProjectNameEntityFrameworkCoreModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        MyProjectNameEfCoreEntityExtensionMappings.Configure();
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<MyProjectNameDbContext>(options =>
+        {
+            /* Remove "includeAllEntities: true" to create
+             * default repositories only for aggregate roots */
+            options.AddDefaultRepositories(includeAllEntities: true);
+        });
+
+        Configure<AbpDbContextOptions>(options =>
+        {
+            /* The main point to change your DBMS.
+             * See also MyProjectNameMigrationsDbContextFactory for EF Core tooling. */
+            options.UseSqlServer();
+        });
+    }
+}
+```
+
+- `AddAbpDbContext<TContext>` registers the DbContext + `IDbContextProvider<TContext>` and (with `AddDefaultRepositories`) creates `IRepository<TEntity, TKey>` for every entity. `includeAllEntities: true` means even non‑aggregate‑root entities get default repositories — useful for prototyping, less ideal for strict DDD.
+- `Configure<AbpDbContextOptions>` is the **single line** to change DBMS — `UseSqlServer()`, `UseNpgsql()`, `UseMySql()`, `UseSqlite()`, `UseOracle()`. It applies the provider globally to every DbContext registered through ABP.
+
+## EF Core entity extension mappings
+
+```csharp EntityFrameworkCore/MyProjectNameEfCoreEntityExtensionMappings.cs (excerpt)
+public static class MyProjectNameEfCoreEntityExtensionMappings
+{
+    private static readonly OneTimeRunner OneTimeRunner = new OneTimeRunner();
+
+    public static void Configure()
+    {
+        MyProjectNameGlobalFeatureConfigurator.Configure();
+        MyProjectNameModuleExtensionConfigurator.Configure();
+
+        OneTimeRunner.Run(() =>
+        {
+            // Example: map a property to a table field.
+            // ObjectExtensionManager.Instance
+            //     .MapEfCoreProperty<IdentityUser, string>(
+            //         "MyProperty",
+            //         (entityBuilder, propertyBuilder) =>
+            //         {
+            //             propertyBuilder.HasMaxLength(128);
+            //         });
+        });
+    }
+}
+```
+
+This is the **EF Core mirror** of the configurators in `Domain.Shared`. You only edit `MyProjectNameModuleExtensionConfigurator` (high‑level) when you want a property to exist as a feature; you also edit **this** file (low‑level) to give the new property a column type, max length, default value, or index. Both are called from `PreConfigureServices`.
+
+## Schema migrator implementation
+
+```csharp EntityFrameworkCore/EntityFrameworkCoreMyProjectNameDbSchemaMigrator.cs
+public class EntityFrameworkCoreMyProjectNameDbSchemaMigrator
+    : IMyProjectNameDbSchemaMigrator, ITransientDependency
+{
+    private readonly IServiceProvider _serviceProvider;
+
+    public EntityFrameworkCoreMyProjectNameDbSchemaMigrator(IServiceProvider serviceProvider)
+        => _serviceProvider = serviceProvider;
+
+    public async Task MigrateAsync()
+    {
+        /* We intentionally resolve the MyProjectNameDbContext
+         * from IServiceProvider (instead of directly injecting it)
+         * to properly get the connection string of the current tenant in the
+         * current scope.
+         */
+        await _serviceProvider
+            .GetRequiredService<MyProjectNameDbContext>()
+            .Database
+            .MigrateAsync();
+    }
+}
+```
+
+The comment explains the design: a tenant scope (`CurrentTenant.Change(tenantId)`) must be active before the DbContext is resolved so it picks up the tenant's connection string. Resolving from `IServiceProvider` defers DbContext creation until that scope is active.
+
+## The `Migrations/` folder
+
+The template ships with a fully scaffolded **Initial** migration that creates every ABP module table:
+
+```csharp Migrations/20251218020130_Initial.cs (excerpt)
+public partial class Initial : Migration
+{
+    protected override void Up(MigrationBuilder migrationBuilder)
+    {
+        migrationBuilder.CreateTable(
+            name: "AbpAuditLogs",
+            columns: table => new
+            {
+                Id = table.Column<Guid>(type: "uniqueidentifier", nullable: false),
+                ApplicationName = table.Column<string>(type: "nvarchar(96)", maxLength: 96, nullable: true),
+                UserId = table.Column<Guid>(type: "uniqueidentifier", nullable: true),
+                // ...
+            },
+            constraints: table => table.PrimaryKey("PK_AbpAuditLogs", x => x.Id));
+        // ... 30+ more CreateTable calls for OpenIddict, Identity, etc.
+    }
+}
+```
+
+Alongside it, `MyProjectNameDbContextModelSnapshot.cs` holds the **current** model state for EF Core. You shouldn't edit either by hand — they regenerate when you run `Add-Migration`.
+
+Run from this project directory:
+
+```bash
+dotnet ef migrations add AddBooks
+dotnet ef database update
+```
+
+The first generates a migration file; the second applies it. Both rely on `MyProjectNameDbContextFactory`.
+
+## Conventions
+
+<CardGroup cols={2}>
+  <Card title="One DbContext to rule them all" icon="layer-group">
+    The template ships with a single DbContext shared by all modules — easy joins, easy transactions. Use `[ReplaceDbContext]` to add more modules' interfaces.
+  </Card>
+  <Card title="Configure by convention" icon="gears">
+    Always call `b.ConfigureByConvention()` inside `builder.Entity<T>` blocks — ABP applies multi‑tenancy, soft‑delete, audit, and concurrency filters from a single line.
+  </Card>
+  <Card title="Prefix tables" icon="tag">
+    Use `MyProjectNameConsts.DbTablePrefix + "Books"` so every business table sits next to the `App*` peers and apart from `Abp*` module tables.
+  </Card>
+  <Card title="Generate, don't hand‑edit migrations" icon="wand-magic-sparkles">
+    Use `dotnet ef migrations add` after every model change; review the diff but never edit the generated files manually.
+  </Card>
+</CardGroup>

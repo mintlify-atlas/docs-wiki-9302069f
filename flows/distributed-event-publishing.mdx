@@ -1,0 +1,734 @@
+---
+title: "Distributed Event Publishing in ABP with Outbox & Inbox"
+sidebarTitle: "Event Bus Flow"
+description: "Walk an event from IDistributedEventBus.PublishAsync through unit of work, EF Core outbox, broker, inbox processor, and IDistributedEventHandler."
+---
+
+ABP's distributed event bus is a single abstraction (`IDistributedEventBus`) layered over multiple delivery mechanisms (RabbitMQ, Kafka, Azure Service Bus, or in-process). The hard part is not the transport — it is the transactional outbox/inbox pattern that keeps event delivery consistent with the unit of work that produced it. This page traces an event from `PublishAsync` through `UnitOfWorkEventPublisher`, the EF Core outbox, the broker, the inbox processor, and finally `EventHandlerInvoker` dispatching to your `IDistributedEventHandler<T>`.
+
+## Sequence overview
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Caller as ApplicationService
+    participant Bus as IDistributedEventBus
+    participant Base as DistributedEventBusBase
+    participant Uow as IUnitOfWork
+    participant Publisher as UnitOfWorkEventPublisher
+    participant Outbox as DbContextEventOutbox
+    participant Sender as OutboxSender
+    participant Broker as Message Broker
+    participant Inbox as DbContextEventInbox
+    participant Processor as InboxProcessor
+    participant Concrete as LocalDistributedEventBus
+    participant Invoker as EventHandlerInvoker
+    participant Factory as IocEventHandlerFactory
+    participant Handler as IDistributedEventHandler<TEvent>
+
+    Caller->>Bus: PublishAsync(eventData, onUnitOfWorkComplete: true, useOutbox: true)
+    Bus->>Base: PublishAsync(type, data, true, true)
+    Base->>Uow: AddOrReplaceDistributedEvent(record)
+    Uow-->>Base: queued
+    Caller->>Uow: CompleteAsync()
+    Uow->>Publisher: PublishDistributedEventsAsync(records)
+    Publisher->>Base: PublishAsync(onUowComplete: false, useOutbox: true)
+    Base->>Outbox: AddToOutboxAsync → EnqueueAsync
+    Outbox-->>Base: OutgoingEventRecord saved with row
+
+    loop AbpEventBusBoxesOptions.PeriodTimeSpan
+        Sender->>Outbox: GetWaitingEventsAsync(maxCount, filter)
+        Outbox-->>Sender: List<OutgoingEventInfo>
+        Sender->>Concrete: PublishFromOutboxAsync(event, config)
+        Concrete->>Broker: serialize + transport (Rabbit/Kafka/...)
+        Sender->>Outbox: DeleteAsync(id)
+    end
+
+    Broker-->>Inbox: incoming event (consumer side)
+    Inbox->>Inbox: EnqueueAsync(IncomingEventRecord)
+
+    loop PeriodTimeSpan
+        Processor->>Inbox: GetWaitingEventsAsync
+        Processor->>Concrete: ProcessFromInboxAsync(event, config)
+        Concrete->>Invoker: TriggerHandlersFromInbox → InvokeAsync
+        Invoker->>Factory: GetHandler()
+        Factory-->>Invoker: handler from scope
+        Invoker->>Handler: HandleEventAsync(eventData)
+        Handler-->>Invoker: completed
+        Processor->>Inbox: MarkAsProcessedAsync(id)
+    end
+```
+
+The flow is intentionally long because each segment can fail independently and the outbox/inbox tables let ABP retry safely without re-running the originating transaction.
+
+## Stages at a glance
+
+| Stage | File | Function | Purpose |
+| --- | --- | --- | --- |
+| 1. Publish API | `Abstractions/.../IDistributedEventBus.cs` | `PublishAsync<TEvent>` | Producer entry point with `useOutbox`/`onUnitOfWorkComplete` switches |
+| 2. UoW integration | `Distributed/DistributedEventBusBase.cs` | `PublishAsync` / `AddToUnitOfWork` | Defer publication until the UoW commits |
+| 3. UoW completion | `UnitOfWorkEventPublisher.cs` | `PublishDistributedEventsAsync` | Drain the UoW's distributed event queue |
+| 4. Outbox write | `EntityFrameworkCore/DistributedEvents/DbContextEventOutbox.cs` | `EnqueueAsync` | Insert `OutgoingEventRecord` in the same transaction |
+| 5. Outbox dispatch | `Distributed/OutboxSender.cs` | `RunAsync` / `PublishOutgoingMessagesAsync` | Forward to concrete broker |
+| 6. Broker | concrete `IDistributedEventBus` (e.g. `RabbitMqDistributedEventBus`) | `PublishFromOutboxAsync` | Transport-specific delivery |
+| 7. Inbox write | `EntityFrameworkCore/DistributedEvents/DbContextEventInbox.cs` | `EnqueueAsync` | Persist incoming messages with `Status = Pending` |
+| 8. Inbox dispatch | `Distributed/InboxProcessor.cs` | `RunAsync` | Pull pending events, retry with back-off |
+| 9. Handler dispatch | `EventHandlerInvoker.cs` | `InvokeAsync` | Reflection-cached call to `HandleEventAsync` |
+| 10. Handler resolution | `IocEventHandlerFactory.cs` | `GetHandler` | Resolve handler from a scoped IoC container |
+
+## Stage 1 — IDistributedEventBus.PublishAsync
+
+The public surface is small. From [`IDistributedEventBus.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.EventBus.Abstractions/Volo/Abp/EventBus/Distributed/IDistributedEventBus.cs):
+
+```csharp
+public interface IDistributedEventBus : IEventBus
+{
+    IDisposable Subscribe<TEvent>(IDistributedEventHandler<TEvent> handler)
+        where TEvent : class;
+
+    Task PublishAsync<TEvent>(
+        TEvent eventData,
+        bool onUnitOfWorkComplete = true,
+        bool useOutbox = true)
+        where TEvent : class;
+
+    Task PublishAsync(
+        Type eventType,
+        object eventData,
+        bool onUnitOfWorkComplete = true,
+        bool useOutbox = true);
+}
+```
+
+The two boolean flags govern every interesting decision downstream:
+
+| Flag | Default | Effect |
+| --- | --- | --- |
+| `onUnitOfWorkComplete` | `true` | If a UoW is active, the publication is deferred to UoW.Complete; otherwise it runs immediately |
+| `useOutbox` | `true` | If an outbox is configured for the event type, persist to the outbox first; the `OutboxSender` ships it asynchronously |
+
+Setting both to `false` produces the most direct path: a synchronous publish to the broker, no transactional guarantees, no retries.
+
+## Stage 2 — DistributedEventBusBase routes the call
+
+[`DistributedEventBusBase`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.EventBus/Volo/Abp/EventBus/Distributed/DistributedEventBusBase.cs) is the abstract base of every transport implementation. The main `PublishAsync` makes three decisions:
+
+```csharp
+public virtual async Task PublishAsync(
+    Type eventType,
+    object eventData,
+    bool onUnitOfWorkComplete = true,
+    bool useOutbox = true)
+{
+    if (onUnitOfWorkComplete && UnitOfWorkManager.Current != null)
+    {
+        AddToUnitOfWork(
+            UnitOfWorkManager.Current,
+            new UnitOfWorkEventRecord(eventType, eventData, EventOrderGenerator.GetNext(), useOutbox)
+        );
+        return;
+    }
+
+    if (useOutbox)
+    {
+        if (await AddToOutboxAsync(eventType, eventData))
+        {
+            return;
+        }
+    }
+
+    await PublishToEventBusAsync(eventType, eventData);
+
+    await TriggerDistributedEventSentAsync(new DistributedEventSent()
+    {
+        Source = DistributedEventSource.Direct,
+        EventName = EventNameAttribute.GetNameOrDefault(eventType),
+        EventData = eventData
+    });
+}
+```
+
+The branching is the entire outbox pattern in eight lines:
+
+<Steps>
+<Step title="Defer to UoW">
+A live UoW with `onUnitOfWorkComplete = true` queues the event via `unitOfWork.AddOrReplaceDistributedEvent(record)`. The base class returns without touching the broker.
+</Step>
+<Step title="Use outbox if available">
+Without an active UoW (or with `onUnitOfWorkComplete = false`), the bus tries `AddToOutboxAsync`. If an outbox is configured for the event type, the event is inserted into the database table and the method returns — the actual delivery happens later, asynchronously.
+</Step>
+<Step title="Direct publish">
+If no outbox matches, the bus calls `PublishToEventBusAsync` (the transport-specific implementation) and fires `DistributedEventSent` for observability.
+</Step>
+</Steps>
+
+The matching `AddToOutboxAsync` inspects the registered outbox configs:
+
+```csharp
+protected virtual async Task<bool> AddToOutboxAsync(Type eventType, object eventData)
+{
+    var unitOfWork = UnitOfWorkManager.Current;
+    if (unitOfWork == null) return false;
+
+    var addedToOutbox = false;
+
+    foreach (var outboxConfig in AbpDistributedEventBusOptions.Outboxes.Values.OrderBy(x => x.Selector is null))
+    {
+        if (outboxConfig.Selector == null || outboxConfig.Selector(eventType))
+        {
+            var eventOutbox = (IEventOutbox)unitOfWork.ServiceProvider.GetRequiredService(outboxConfig.ImplementationType);
+            var eventName = EventNameAttribute.GetNameOrDefault(eventType);
+
+            await OnAddToOutboxAsync(eventName, eventType, eventData);
+
+            var outgoingEventInfo = new OutgoingEventInfo(
+                GuidGenerator.Create(),
+                eventName,
+                Serialize(eventData),
+                Clock.Now
+            );
+
+            var correlationId = CorrelationIdProvider.Get();
+            if (correlationId != null)
+            {
+                outgoingEventInfo.SetCorrelationId(correlationId);
+            }
+
+            await eventOutbox.EnqueueAsync(outgoingEventInfo);
+            addedToOutbox = true;
+        }
+    }
+
+    return addedToOutbox;
+}
+```
+
+`Selector` is a per-outbox filter — apps with multiple databases can route events from `OrdersDbContext` to its own outbox and events from `ProductsDbContext` to a different one.
+
+## Stage 3 — UnitOfWorkEventPublisher drains queued events
+
+When `IUnitOfWork.CompleteAsync` runs, ABP's unit-of-work machinery delegates to [`UnitOfWorkEventPublisher`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.EventBus/Volo/Abp/EventBus/UnitOfWorkEventPublisher.cs):
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class UnitOfWorkEventPublisher : IUnitOfWorkEventPublisher, ITransientDependency
+{
+    private readonly ILocalEventBus _localEventBus;
+    private readonly IDistributedEventBus _distributedEventBus;
+
+    public async Task PublishLocalEventsAsync(IEnumerable<UnitOfWorkEventRecord> localEvents)
+    {
+        foreach (var localEvent in localEvents)
+        {
+            await _localEventBus.PublishAsync(
+                localEvent.EventType,
+                localEvent.EventData,
+                onUnitOfWorkComplete: false
+            );
+        }
+    }
+
+    public async Task PublishDistributedEventsAsync(IEnumerable<UnitOfWorkEventRecord> distributedEvents)
+    {
+        foreach (var distributedEvent in distributedEvents)
+        {
+            await _distributedEventBus.PublishAsync(
+                distributedEvent.EventType,
+                distributedEvent.EventData,
+                onUnitOfWorkComplete: false,
+                useOutbox: distributedEvent.UseOutbox
+            );
+        }
+    }
+}
+```
+
+Three subtleties:
+
+<Note>
+The publisher always sets `onUnitOfWorkComplete: false` to break the recursion — by the time UoW completion runs, the deferred queue has already been drained and the events must reach either the outbox or the broker on this call.
+</Note>
+
+<Note>
+`UseOutbox` is preserved per record. The original `PublishAsync` arguments are remembered in `UnitOfWorkEventRecord`, so the producer's intent ("use outbox" vs. "bypass outbox") survives the deferral.
+</Note>
+
+<Note>
+Local events are published first (`PublishLocalEventsAsync`), then distributed events. This is the order the UoW invokes them; local handlers running inside the same UoW can therefore enrich state before the distributed event leaves the process.
+</Note>
+
+## Stage 4 — DbContextEventOutbox writes inside the transaction
+
+The default EF Core outbox is [`DbContextEventOutbox<TDbContext>`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.EntityFrameworkCore/Volo/Abp/EntityFrameworkCore/DistributedEvents/DbContextEventOutbox.cs):
+
+```csharp
+public class DbContextEventOutbox<TDbContext> : IDbContextEventOutbox<TDbContext>
+    where TDbContext : IHasEventOutbox
+{
+    [UnitOfWork]
+    public virtual async Task EnqueueAsync(OutgoingEventInfo outgoingEvent)
+    {
+        var dbContext = (IHasEventOutbox)await DbContextProvider.GetDbContextAsync();
+        dbContext.OutgoingEvents.Add(new OutgoingEventRecord(outgoingEvent));
+    }
+
+    [UnitOfWork]
+    public virtual async Task<List<OutgoingEventInfo>> GetWaitingEventsAsync(int maxCount, Expression<Func<IOutgoingEventInfo, bool>>? filter = null, CancellationToken cancellationToken = default)
+    {
+        var dbContext = (IHasEventOutbox)await DbContextProvider.GetDbContextAsync();
+
+        Expression<Func<OutgoingEventRecord, bool>>? transformedFilter = null;
+        if (filter != null)
+        {
+            transformedFilter = InboxOutboxFilterExpressionTransformer.Transform<IOutgoingEventInfo, OutgoingEventRecord>(filter)!;
+        }
+
+        var outgoingEventRecords = await dbContext
+            .OutgoingEvents
+            .AsNoTracking()
+            .WhereIf(transformedFilter != null, transformedFilter!)
+            .OrderBy(x => x.CreationTime)
+            .Take(maxCount)
+            .ToListAsync(cancellationToken: cancellationToken);
+
+        return outgoingEventRecords
+            .Select(x => x.ToOutgoingEventInfo())
+            .ToList();
+    }
+
+    [UnitOfWork]
+    public virtual async Task DeleteAsync(Guid id)
+    {
+        var dbContext = (IHasEventOutbox)await DbContextProvider.GetDbContextAsync();
+        await dbContext.OutgoingEvents.Where(x => x.Id == id).ExecuteDeleteAsync();
+    }
+}
+```
+
+The `[UnitOfWork]` attribute is critical: the `EnqueueAsync` call runs inside the *same* UoW that contains your domain changes. EF Core writes both the aggregate update and the outbox row in a single transaction. If the transaction rolls back, the event row disappears with it — there is no "ghost" event waiting in the outbox for an aggregate that never persisted.
+
+The `DbContext` must implement `IHasEventOutbox`, which exposes `DbSet<OutgoingEventRecord> OutgoingEvents { get; }`. The EF Core integration registers the table via `EventOutboxDbContextModelBuilderExtensions.ConfigureEventOutbox()` so the `OnModelCreating` call only requires a single line.
+
+## Stage 5 — OutboxSender forwards to the broker
+
+[`OutboxSender`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.EventBus/Volo/Abp/EventBus/Distributed/OutboxSender.cs) is the producer-side polling loop. It is owned by `OutboxSenderManager` (one sender per outbox config) and follows the same `AbpAsyncTimer` + `IAbpDistributedLock` pattern used by `BackgroundJobWorker`:
+
+```csharp
+public OutboxSender(
+    IServiceProvider serviceProvider,
+    AbpAsyncTimer timer,
+    IDistributedEventBus distributedEventBus,
+    IAbpDistributedLock distributedLock,
+   IOptions<AbpEventBusBoxesOptions> eventBusBoxesOptions)
+{
+    // ...
+    Timer.Period = Convert.ToInt32(EventBusBoxesOptions.PeriodTimeSpan.TotalMilliseconds);
+    Timer.Elapsed += TimerOnElapsed;
+    DistributedLockName = $"AbpOutbox_{OutboxConfig.DatabaseName}";
+}
+
+protected virtual async Task RunAsync()
+{
+    await using (var handle = await DistributedLock.TryAcquireAsync(DistributedLockName, cancellationToken: StoppingToken))
+    {
+        if (handle != null)
+        {
+            while (true)
+            {
+                var waitingEvents = await GetWaitingEventsAsync();
+                if (waitingEvents.Count <= 0) break;
+
+                Logger.LogInformation($"Found {waitingEvents.Count} events in the outbox.");
+
+                if (EventBusBoxesOptions.BatchPublishOutboxEvents)
+                {
+                    await PublishOutgoingMessagesInBatchAsync(waitingEvents);
+                }
+                else
+                {
+                    await PublishOutgoingMessagesAsync(waitingEvents);
+                }
+            }
+        }
+        else
+        {
+            Logger.LogDebug("Could not obtain the distributed lock: " + DistributedLockName);
+            try { await Task.Delay(EventBusBoxesOptions.DistributedLockWaitDuration, StoppingToken); }
+            catch (TaskCanceledException) { }
+        }
+    }
+}
+
+protected virtual async Task PublishOutgoingMessagesAsync(List<OutgoingEventInfo> waitingEvents)
+{
+    foreach (var waitingEvent in waitingEvents)
+    {
+        await DistributedEventBus
+            .AsSupportsEventBoxes()
+            .PublishFromOutboxAsync(waitingEvent, OutboxConfig);
+
+        await Outbox.DeleteAsync(waitingEvent.Id);
+
+        Logger.LogInformation($"Sent the event to the message broker with id = {waitingEvent.Id:N}");
+    }
+}
+```
+
+The `DistributedLockName` is partitioned by database, so a fleet of three instances all hosting the same outbox compete for a single key — at most one publishes at a time. Each successful send results in a `DeleteAsync(id)` on the row; if `PublishFromOutboxAsync` throws, the row stays and the next tick retries.
+
+## Stage 6 — Transport-specific publish
+
+`PublishFromOutboxAsync` is implemented by each concrete bus. `LocalDistributedEventBus` is the simplest case — it short-circuits back into the local event bus on the same process (useful for monoliths or integration tests). From [`LocalDistributedEventBus.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.EventBus/Volo/Abp/EventBus/Distributed/LocalDistributedEventBus.cs):
+
+```csharp
+public async override Task PublishFromOutboxAsync(OutgoingEventInfo outgoingEvent, OutboxConfig outboxConfig)
+{
+    await TriggerDistributedEventSentAsync(new DistributedEventSent()
+    {
+        Source = DistributedEventSource.Outbox,
+        EventName = outgoingEvent.EventName,
+        EventData = outgoingEvent.EventData
+    });
+
+    await TriggerDistributedEventReceivedAsync(new DistributedEventReceived
+    {
+        Source = DistributedEventSource.Direct,
+        EventName = outgoingEvent.EventName,
+        EventData = outgoingEvent.EventData
+    });
+
+    var eventType = EventTypes.GetOrDefault(outgoingEvent.EventName);
+    if (eventType == null) return;
+
+    var eventData = JsonSerializer.Deserialize(Encoding.UTF8.GetString(outgoingEvent.EventData), eventType)!;
+    if (await AddToInboxAsync(Guid.NewGuid().ToString(), outgoingEvent.EventName, eventType, eventData, null))
+    {
+        return;
+    }
+
+    await LocalEventBus.PublishAsync(eventType, eventData, false);
+}
+```
+
+For real transports (`RabbitMqDistributedEventBus`, `KafkaDistributedEventBus`, `AzureDistributedEventBus`) the implementation serialises the payload, sets headers (correlation id, tenant id, event name) and writes to the broker. The inbox-write step is performed by the consumer-side bus instead.
+
+## Stage 7 — DbContextEventInbox on the consumer
+
+When a consumer receives a message, its transport-specific subscriber writes to [`DbContextEventInbox<TDbContext>`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.EntityFrameworkCore/Volo/Abp/EntityFrameworkCore/DistributedEvents/DbContextEventInbox.cs):
+
+```csharp
+[UnitOfWork]
+public virtual async Task EnqueueAsync(IncomingEventInfo incomingEvent)
+{
+    var dbContext = await DbContextProvider.GetDbContextAsync();
+    dbContext.IncomingEvents.Add(new IncomingEventRecord(incomingEvent));
+}
+
+[UnitOfWork]
+public virtual async Task<List<IncomingEventInfo>> GetWaitingEventsAsync(int maxCount, Expression<Func<IIncomingEventInfo, bool>>? filter = null, CancellationToken cancellationToken = default)
+{
+    var dbContext = await DbContextProvider.GetDbContextAsync();
+
+    Expression<Func<IncomingEventRecord, bool>>? transformedFilter = null;
+    if (filter != null)
+    {
+        transformedFilter = InboxOutboxFilterExpressionTransformer.Transform<IIncomingEventInfo, IncomingEventRecord>(filter)!;
+    }
+
+    var now = Clock.Now;
+    var outgoingEventRecords = await dbContext
+        .IncomingEvents
+        .AsNoTracking()
+        .Where(x => x.Status == IncomingEventStatus.Pending)
+        .Where(x => x.NextRetryTime == null || x.NextRetryTime <= now)
+        .WhereIf(transformedFilter != null, transformedFilter!)
+        .OrderBy(x => x.CreationTime)
+        .Take(maxCount)
+        .ToListAsync(cancellationToken: cancellationToken);
+
+    return outgoingEventRecords.Select(x => x.ToIncomingEventInfo()).ToList();
+}
+
+[UnitOfWork]
+public virtual async Task MarkAsProcessedAsync(Guid id)
+{
+    var dbContext = await DbContextProvider.GetDbContextAsync();
+    await dbContext.IncomingEvents.Where(x => x.Id == id).ExecuteUpdateAsync(x =>
+        x.SetProperty(p => p.Status, _ => IncomingEventStatus.Processed)
+         .SetProperty(p => p.HandledTime, _ => Clock.Now));
+}
+
+[UnitOfWork]
+public virtual async Task<bool> ExistsByMessageIdAsync(string messageId)
+{
+    var dbContext = await DbContextProvider.GetDbContextAsync();
+    return await dbContext.IncomingEvents.AnyAsync(x => x.MessageId == messageId);
+}
+```
+
+`ExistsByMessageIdAsync` is the *idempotency guard*. When a broker delivers the same message twice, the receiver short-circuits in `DistributedEventBusBase.AddToInboxAsync`:
+
+```csharp
+if (!messageId.IsNullOrEmpty())
+{
+    if (await eventInbox.ExistsByMessageIdAsync(messageId!))
+    {
+        addToInbox = true;
+        continue;
+    }
+}
+```
+
+`MarkAsProcessedAsync` flips `Status` and stamps `HandledTime`. `Status` is later used by `DeleteOldEventsAsync` together with `WaitTimeToDeleteProcessedInboxEvents` so the inbox table does not grow indefinitely.
+
+## Stage 8 — InboxProcessor with retry policy
+
+[`InboxProcessor`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.EventBus/Volo/Abp/EventBus/Distributed/InboxProcessor.cs) consumes the inbox table on the same timer-and-lock pattern:
+
+```csharp
+protected virtual async Task RunAsync()
+{
+    if (StoppingToken.IsCancellationRequested) return;
+
+    await using (var handle = await DistributedLock.TryAcquireAsync(DistributedLockName, cancellationToken: StoppingToken))
+    {
+        if (handle != null)
+        {
+            await DeleteOldEventsAsync();
+
+            while (true)
+            {
+                var waitingEvents = await GetWaitingEventsAsync();
+                if (waitingEvents.Count <= 0) break;
+
+                Logger.LogInformation($"Found {waitingEvents.Count} events in the inbox.");
+
+                foreach (var waitingEvent in waitingEvents)
+                {
+                    try
+                    {
+                        using (var uow = UnitOfWorkManager.Begin(isTransactional: true, requiresNew: true))
+                        {
+                            await DistributedEventBus
+                                .AsSupportsEventBoxes()
+                                .ProcessFromInboxAsync(waitingEvent, InboxConfig);
+
+                            await Inbox.MarkAsProcessedAsync(waitingEvent.Id);
+
+                            await uow.CompleteAsync(StoppingToken);
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        Logger.LogError(e, $"Event with id = {waitingEvent.Id:N} processing failed.");
+
+                        if (EventBusBoxesOptions.InboxProcessorFailurePolicy == InboxProcessorFailurePolicy.RetryLater)
+                        {
+                            // bump RetryCount, compute NextRetryTime, MarkAsDiscarded if exhausted
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+```
+
+The processor opens a *new* transactional UoW per event so the handler's side effects and `MarkAsProcessedAsync` either both commit or both roll back. The `InboxProcessorFailurePolicy` is a tri-state controlled by `AbpEventBusBoxesOptions`:
+
+| Policy | Behaviour on handler failure |
+| --- | --- |
+| `Retry` | Throws — the event remains pending and the next tick re-tries immediately |
+| `RetryLater` | Increments `RetryCount`, computes `NextRetryTime` via `factor * 2^retryCount`, discards after `InboxProcessorMaxRetryCount` |
+| `Discard` | Flips `Status = Discarded` on first failure |
+
+## Stage 9 — Concrete bus → EventHandlerInvoker
+
+When the inbox row is picked up, the concrete bus calls `ProcessFromInboxAsync`. `LocalDistributedEventBus` implements it as:
+
+```csharp
+public async override Task ProcessFromInboxAsync(IncomingEventInfo incomingEvent, InboxConfig inboxConfig)
+{
+    var eventType = EventTypes.GetOrDefault(incomingEvent.EventName);
+    if (eventType == null) return;
+
+    var eventData = JsonSerializer.Deserialize(incomingEvent.EventData, eventType);
+    var exceptions = new List<Exception>();
+    using (CorrelationIdProvider.Change(incomingEvent.GetCorrelationId()))
+    {
+        await TriggerHandlersFromInboxAsync(eventType, eventData!, exceptions, inboxConfig);
+    }
+    if (exceptions.Any())
+    {
+        ThrowOriginalExceptions(eventType, exceptions);
+    }
+}
+```
+
+`TriggerHandlersFromInboxAsync` (in `DistributedEventBusBase`) iterates `GetHandlerFactories(eventType)` and, for each factory, invokes [`EventHandlerInvoker.InvokeAsync`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.EventBus/Volo/Abp/EventBus/EventHandlerInvoker.cs):
+
+```csharp
+public class EventHandlerInvoker : IEventHandlerInvoker, ISingletonDependency
+{
+    private readonly ConcurrentDictionary<string, EventHandlerInvokerCacheItem> _cache;
+
+    public async Task InvokeAsync(IEventHandler eventHandler, object eventData, Type eventType)
+    {
+        var cacheItem = _cache.GetOrAdd($"{eventHandler.GetType().FullName}-{eventType.FullName}", _ =>
+        {
+            var item = new EventHandlerInvokerCacheItem();
+
+            if (typeof(ILocalEventHandler<>).MakeGenericType(eventType).IsInstanceOfType(eventHandler))
+            {
+                item.Local = (IEventHandlerMethodExecutor?)Activator.CreateInstance(typeof(LocalEventHandlerMethodExecutor<>).MakeGenericType(eventType));
+            }
+
+            if (typeof(IDistributedEventHandler<>).MakeGenericType(eventType).IsInstanceOfType(eventHandler))
+            {
+                item.Distributed = (IEventHandlerMethodExecutor?)Activator.CreateInstance(typeof(DistributedEventHandlerMethodExecutor<>).MakeGenericType(eventType));
+            }
+
+            return item;
+        });
+
+        if (cacheItem.Local != null)
+        {
+            await cacheItem.Local.ExecutorAsync(eventHandler, eventData);
+        }
+
+        if (cacheItem.Distributed != null)
+        {
+            await cacheItem.Distributed.ExecutorAsync(eventHandler, eventData);
+        }
+
+        if (cacheItem.Local == null && cacheItem.Distributed == null)
+        {
+            throw new AbpException("The object instance is not an event handler. Object type: " + eventHandler.GetType().AssemblyQualifiedName);
+        }
+    }
+}
+```
+
+The invoker caches a `LocalEventHandlerMethodExecutor<TEvent>` and/or `DistributedEventHandlerMethodExecutor<TEvent>` per handler/event pair, eliminating reflection on every call. A single handler class implementing both `ILocalEventHandler<TEvent>` and `IDistributedEventHandler<TEvent>` for the same event will have *both* executors run.
+
+## Stage 10 — IocEventHandlerFactory resolves the handler
+
+`EventHandlerInvoker` receives an `IEventHandler` instance — but that instance must be resolved from DI each time so the handler can use scoped services (DbContext, repositories, current user). [`IocEventHandlerFactory`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.EventBus/Volo/Abp/EventBus/IocEventHandlerFactory.cs) creates the scope:
+
+```csharp
+public class IocEventHandlerFactory : IEventHandlerFactory, IDisposable
+{
+    public Type HandlerType { get; }
+    protected IServiceScopeFactory ScopeFactory { get; }
+
+    public IocEventHandlerFactory(IServiceScopeFactory scopeFactory, Type handlerType)
+    {
+        ScopeFactory = scopeFactory;
+        HandlerType = handlerType;
+    }
+
+    public IEventHandlerDisposeWrapper GetHandler()
+    {
+        var scope = ScopeFactory.CreateScope();
+        return new EventHandlerDisposeWrapper(
+            (IEventHandler)scope.ServiceProvider.GetRequiredService(HandlerType),
+            () => scope.Dispose()
+        );
+    }
+
+    public bool IsInFactories(List<IEventHandlerFactory> handlerFactories)
+    {
+        return handlerFactories
+            .OfType<IocEventHandlerFactory>()
+            .Any(f => f.HandlerType == HandlerType);
+    }
+
+    public void Dispose() { }
+}
+```
+
+`EventHandlerDisposeWrapper` defers scope disposal until the bus is done with the handler — the same wrapper handles both async and sync disposal so dispose order is correct regardless of how the handler completes.
+
+`LocalDistributedEventBus.Subscribe` shows the factory in action:
+
+```csharp
+public virtual void Subscribe(ITypeList<IEventHandler> handlers)
+{
+    foreach (var handler in handlers)
+    {
+        var interfaces = handler.GetInterfaces();
+        foreach (var @interface in interfaces)
+        {
+            if (!typeof(IEventHandler).GetTypeInfo().IsAssignableFrom(@interface))
+            {
+                continue;
+            }
+
+            var genericArgs = @interface.GetGenericArguments();
+            if (genericArgs.Length == 1)
+            {
+                Subscribe(genericArgs[0], new IocEventHandlerFactory(ServiceScopeFactory, handler));
+            }
+        }
+    }
+}
+```
+
+Each handler type listed in `AbpDistributedEventBusOptions.Handlers` becomes an `IocEventHandlerFactory(handlerType)` keyed by the event type extracted from its generic interface.
+
+## Local vs distributed mental model
+
+A common confusion: `LocalDistributedEventBus` is **not** the same as `LocalEventBus`.
+
+<CardGroup cols={2}>
+<Card title="ILocalEventBus" icon="microchip">
+In-process pub/sub. Subscribers run inside the same UoW as the publisher when `onUnitOfWorkComplete: true` is honoured. No outbox, no broker. Default implementation: `LocalEventBus` (singleton).
+</Card>
+<Card title="IDistributedEventBus" icon="tower-broadcast">
+Cross-process pub/sub. The same interface gets multiple backings — `LocalDistributedEventBus` (single-process fallback), `RabbitMqDistributedEventBus`, `KafkaDistributedEventBus`, etc. Always honours outbox/inbox semantics when configured.
+</Card>
+</CardGroup>
+
+`LocalDistributedEventBus` exists so applications can develop against `IDistributedEventBus` without standing up a broker and still get the *contract* of distributed events: outbox/inbox, idempotency, retry. In production you replace it with a real transport by installing the appropriate ABP integration module.
+
+## End-to-end timeline
+
+For `OrderAppService.PlaceOrderAsync` publishing an `OrderPlacedEto`:
+
+1. The app service is wrapped in a `[UnitOfWork]` scope.
+2. `_distributedEventBus.PublishAsync(new OrderPlacedEto { OrderId = id })` calls `DistributedEventBusBase.PublishAsync` with default flags.
+3. `UnitOfWorkManager.Current` is non-null → record is queued in the UoW via `AddOrReplaceDistributedEvent`.
+4. EF Core saves `Order` (and any other domain changes) to the database.
+5. The UoW invokes `UnitOfWorkEventPublisher.PublishDistributedEventsAsync` with `onUnitOfWorkComplete: false`.
+6. `AddToOutboxAsync` finds the matching outbox config and calls `DbContextEventOutbox.EnqueueAsync` — the `OutgoingEventRecord` is added to the *same* DbContext and saved in the *same* transaction.
+7. The transaction commits. The row is now durably in the outbox.
+8. Within `AbpEventBusBoxesOptions.PeriodTimeSpan`, the local `OutboxSender` acquires `AbpOutbox_<DatabaseName>`, calls `PublishFromOutboxAsync` on the real bus (e.g. RabbitMQ), then `DeleteAsync(id)`.
+9. The broker delivers the message to consumer hosts. Each consumer's transport handler writes the message into its own `DbContextEventInbox` row with `Status = Pending`.
+10. The consumer's `InboxProcessor` ticks, opens a new transactional UoW, calls `ProcessFromInboxAsync`, which fans out to `IDistributedEventHandler<OrderPlacedEto>` via `EventHandlerInvoker`.
+11. Handler succeeds → `MarkAsProcessedAsync` flips status; UoW commits both the handler's side effects and the inbox row update atomically.
+12. On the next sweep, `DeleteOldEventsAsync` clears processed rows older than `WaitTimeToDeleteProcessedInboxEvents`.
+
+## Practical guidance
+
+<Tip>
+`AddOrReplaceDistributedEvent` (in `IUnitOfWork`) **replaces** an event with the same identity when it sees a duplicate within the same UoW. This is how aggregate roots can emit `EntityUpdatedEto` repeatedly during a single command without flooding the outbox — only the final state is published.
+</Tip>
+
+<Warning>
+Outbox and inbox are correct only when both producer and consumer use a transactional UoW. Disabling the UoW (`[UnitOfWork(IsDisabled = true)]`) on a publishing method bypasses `AddToOutboxAsync` entirely; the event then publishes directly through the broker without atomic guarantees.
+</Warning>
+
+<Note>
+`EventNameAttribute` is the cross-process contract. The string returned by `EventNameAttribute.GetNameOrDefault(eventType)` is what travels in the broker message and what `EventTypes.GetOrDefault(eventName)` looks up on the consumer. Renaming the CLR type without preserving the attribute breaks every in-flight message.
+</Note>
+
+## Related flows
+
+<CardGroup cols={2}>
+<Card title="Unit of Work and Transactions" icon="diagram-project" href="/flows/unit-of-work-and-transactions">
+See how `IUnitOfWork.AddOrReplaceDistributedEvent` and the completion callbacks are wired into the transaction lifecycle.
+</Card>
+<Card title="Background Job Execution" icon="conveyor-belt" href="/flows/background-job-execution">
+`OutboxSender` and `InboxProcessor` reuse the same `AbpAsyncTimer` + `IAbpDistributedLock` pattern as `BackgroundJobWorker`.
+</Card>
+</CardGroup>

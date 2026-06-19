@@ -1,0 +1,340 @@
+---
+title: "OpenIddict Module"
+description: "Overview of the ABP OpenIddict module — packages, modules, options, token cleanup, claims pipeline, and the OAuth/OIDC server pre-wired by Volo.Abp.OpenIddict.AspNetCore."
+icon: "shield-halved"
+keywords: ["abp openiddict", "Volo.Abp.OpenIddict", "openid connect", "oauth2 server", "abp identity server replacement", "openiddict module"]
+---
+
+The **OpenIddict module** is ABP's first-class OAuth 2.0 / OpenID Connect server implementation. It builds on top of [openiddict/openiddict-core](https://github.com/openiddict/openiddict-core) and ships ABP-native domain entities, repositories, stores, managers, controllers, and token cleanup workers so that you can use OpenIddict the ABP way (DDD layering, distributed cache, distributed locking, multi-tenancy, object extensions, security logs).
+
+It is the recommended replacement for the IdentityServer4-based module. Starting from ABP 6.0, OpenIddict is the default authentication module in the ABP startup templates.
+
+<Info>
+This page is the umbrella overview. Deep-dive pages — [Domain](./openiddict-domain), [EF Core integration](./openiddict-ef-core), [MongoDB integration](./openiddict-mongodb) and [ASP.NET Core integration](./openiddict-aspnetcore) — drill into each layer's source code.
+</Info>
+
+## Packages
+
+The module is split into the following NuGet packages, mirroring the standard ABP layering best practice:
+
+<CardGroup cols={2}>
+  <Card title="Volo.Abp.OpenIddict.Domain.Shared" icon="cube">
+    Constants, error codes, security-log action names, localization resources, and the object-extension entity name registry.
+  </Card>
+  <Card title="Volo.Abp.OpenIddict.Domain" icon="database">
+    Domain entities (`OpenIddictApplication`, `OpenIddictAuthorization`, `OpenIddictScope`, `OpenIddictToken`), repository interfaces, ABP store/cache/manager implementations and the token cleanup background worker.
+  </Card>
+  <Card title="Volo.Abp.OpenIddict.EntityFrameworkCore" icon="layer-group">
+    `OpenIddictDbContext`, EF Core model configuration and the EF Core repository implementations.
+  </Card>
+  <Card title="Volo.Abp.OpenIddict.MongoDB" icon="leaf">
+    `OpenIddictMongoDbContext`, collection naming and MongoDB repository implementations.
+  </Card>
+  <Card title="Volo.Abp.OpenIddict.AspNetCore" icon="globe">
+    OpenIddict server wiring (`AddServer(...)`), `AuthorizeController`, `TokenController`, `UserInfoController`, `EndSessionController`, claims-principal pipeline, wildcard-domain support and extension grants.
+  </Card>
+  <Card title="Volo.Abp.OpenIddict.Installer" icon="box">
+    ABP CLI installer metadata (used by `abp add-module`).
+  </Card>
+</CardGroup>
+
+A `Volo.Abp.PermissionManagement.Domain.OpenIddict` package also ships in the same solution to grant client (application) permissions through the standard ABP permission management module.
+
+## Module dependencies
+
+The dependency graph (read from the `[DependsOn(...)]` attributes in source) is:
+
+```
+AbpOpenIddictAspNetCoreModule
+        |
+        +-- AbpAspNetCoreMvcUiThemeSharedModule
+        +-- AbpAspNetCoreMultiTenancyModule
+        +-- AbpOpenIddictDomainModule
+                |
+                +-- AbpDddDomainModule
+                +-- AbpIdentityDomainModule
+                +-- AbpOpenIddictDomainSharedModule
+                +-- AbpDistributedLockingAbstractionsModule
+                +-- AbpCachingModule
+                +-- AbpGuidsModule
+```
+
+Persistence is plugged in by adding either `AbpOpenIddictEntityFrameworkCoreModule` (depends on `AbpEntityFrameworkCoreModule`) **or** `AbpOpenIddictMongoDbModule` (depends on `AbpMongoDbModule`).
+
+## How the module wires OpenIddict-core
+
+`AbpOpenIddictDomainModule.ConfigureServices` calls `services.AddOpenIddict().AddCore(...)` and **replaces every default OpenIddict entity, store, manager** with ABP-flavoured implementations:
+
+```csharp
+// AbpOpenIddictDomainModule.cs
+private void AddOpenIddictCore(IServiceCollection services)
+{
+    var openIddictBuilder = services.AddOpenIddict()
+        .AddCore(builder =>
+        {
+            builder
+                .SetDefaultApplicationEntity<OpenIddictApplicationModel>()
+                .SetDefaultAuthorizationEntity<OpenIddictAuthorizationModel>()
+                .SetDefaultScopeEntity<OpenIddictScopeModel>()
+                .SetDefaultTokenEntity<OpenIddictTokenModel>();
+
+            builder
+                .ReplaceApplicationStore<OpenIddictApplicationModel, AbpOpenIddictApplicationStore>()
+                .ReplaceAuthorizationStore<OpenIddictAuthorizationModel, AbpOpenIddictAuthorizationStore>()
+                .ReplaceScopeStore<OpenIddictScopeModel, AbpOpenIddictScopeStore>()
+                .ReplaceTokenStore<OpenIddictTokenModel, AbpOpenIddictTokenStore>();
+
+            builder.ReplaceApplicationManager<OpenIddictApplicationModel, AbpApplicationManager>();
+            builder.ReplaceAuthorizationManager<OpenIddictAuthorizationModel, AbpAuthorizationManager>();
+            builder.ReplaceScopeManager<OpenIddictScopeModel, AbpScopeManager>();
+            builder.ReplaceTokenManager<OpenIddictTokenModel, AbpTokenManager>();
+
+            builder.Services.TryAddScoped(provider =>
+                (IAbpApplicationManager)provider.GetRequiredService<IOpenIddictApplicationManager>());
+
+            services.ExecutePreConfiguredActions(builder);
+        });
+
+    services.ExecutePreConfiguredActions(openIddictBuilder);
+}
+```
+
+Two important consequences:
+
+1. `services.ExecutePreConfiguredActions(builder)` lets any module call `PreConfigure<OpenIddictCoreBuilder>(...)` to tweak the builder before the runtime is finalized.
+2. The default OpenIddict entities used at runtime are the lightweight `OpenIddict*Model` classes — not the persisted EF/Mongo entities. Mapping between persistence entities (`OpenIddictApplication`, `OpenIddictAuthorization`, `OpenIddictScope`, `OpenIddictToken`) and runtime models is done by the `*Extensions.ToEntity()` / `ToModel()` helpers.
+
+## Core types at a glance
+
+| Type | Layer | Role |
+| --- | --- | --- |
+| `OpenIddictApplication` | Domain | Persisted client / relying-party aggregate root (Guid id, full-audited). |
+| `OpenIddictAuthorization` | Domain | Persisted consent/authorization aggregate root. |
+| `OpenIddictScope` | Domain | Persisted OAuth scope aggregate root. |
+| `OpenIddictToken` | Domain | Persisted token aggregate root (access / refresh / authorization code / device code). |
+| `OpenIddictApplicationModel` | Domain | Runtime DTO used by OpenIddict-core; what stores hand to `OpenIddictApplicationManager`. |
+| `AbpOpenIddictApplicationStore` | Domain | ABP `IOpenIddictApplicationStore<>` over `IOpenIddictApplicationRepository`. |
+| `AbpOpenIddictApplicationCache` | Domain | Distributed-cache wrapper around the application store. |
+| `AbpApplicationManager` | Domain | ABP override of `OpenIddictApplicationManager<>`, adds `FrontChannelLogoutUri`, `ClientUri`, `LogoUri`. |
+| `TokenCleanupBackgroundWorker` | Domain | Periodic worker that calls `TokenCleanupService.CleanAsync()` under a distributed lock. |
+| `OpenIddictDbContext` | EF Core | DbContext that owns the four `DbSet<>`s; flagged `[IgnoreMultiTenancy]`. |
+| `OpenIddictMongoDbContext` | MongoDB | Mongo context configuring the four collections. |
+| `AbpOpenIddictAspNetCoreModule` | ASP.NET Core | Calls `AddServer(...)`, registers controllers and claims pipeline. |
+| `AuthorizeController` | ASP.NET Core | `connect/authorize` endpoint. |
+| `TokenController` | ASP.NET Core | `connect/token` endpoint (partial classes per grant). |
+| `UserInfoController` | ASP.NET Core | `connect/userinfo` endpoint. |
+| `EndSessionController` | ASP.NET Core | `connect/endsession` endpoint. |
+
+## Domain entities — high-level shape
+
+The four persisted aggregate roots are full-audited (`FullAuditedAggregateRoot<Guid>` for Application/Scope, `AggregateRoot<Guid>` for Authorization/Token) and store most of their data as JSON strings (permissions, redirect URIs, properties, …). The same shape is mirrored by the EF Core `OpenIddictDbContext` and the MongoDB `OpenIddictMongoDbContext`.
+
+<AccordionGroup>
+  <Accordion title="OpenIddictApplication (client / relying party)">
+    Holds `ClientId`, `ClientSecret` (hashed by `AbpApplicationManager`), `ClientType`, `ApplicationType`, `ConsentType`, `DisplayName`, `DisplayNames` (JSON), `RedirectUris` (JSON array), `PostLogoutRedirectUris` (JSON array), `Permissions` (JSON array of OpenIddict permissions), `Requirements` (JSON), `Settings` (JSON), `JsonWebKeySet` (JSON), plus ABP-only fields `FrontChannelLogoutUri`, `ClientUri`, `LogoUri`.
+  </Accordion>
+  <Accordion title="OpenIddictAuthorization (consent grant)">
+    Holds `ApplicationId`, `Subject`, `Status` (`valid`/`revoked`), `Type` (`permanent`/`ad-hoc`), `Scopes` (JSON array), `CreationDate`, `Properties` (JSON).
+  </Accordion>
+  <Accordion title="OpenIddictScope (OAuth scope)">
+    Holds `Name`, `DisplayName`, `DisplayNames` (JSON), `Description`, `Descriptions` (JSON), `Resources` (JSON array), `Properties` (JSON).
+  </Accordion>
+  <Accordion title="OpenIddictToken (access / refresh / authcode / device code)">
+    Holds `ApplicationId`, `AuthorizationId`, `Subject`, `Type` (`access_token`, `refresh_token`, `authorization_code`, `device_code`, …), `Status`, `ReferenceId` (for reference tokens), `Payload`, `CreationDate`, `ExpirationDate`, `RedemptionDate`, `Properties` (JSON).
+  </Accordion>
+</AccordionGroup>
+
+See [openiddict-domain](./openiddict-domain) for the full property listing per entity, repository interfaces and store implementations.
+
+## ASP.NET Core endpoints
+
+`AbpOpenIddictAspNetCoreModule.AddOpenIddictServer(...)` registers the following endpoints (paths shown literal):
+
+| Endpoint | Path | Controller |
+| --- | --- | --- |
+| Authorization | `connect/authorize` + `connect/authorize/callback` | `AuthorizeController` |
+| Device authorization | `device` | (handled by passthrough) |
+| Introspection | `connect/introspect` | (handled by OpenIddict server) |
+| End session (logout) | `connect/endsession` | `EndSessionController` |
+| Pushed Authorization Request | `connect/par` | (handled by OpenIddict server) |
+| Revocation | `connect/revocat` | (handled by OpenIddict server) |
+| Token | `connect/token` | `TokenController` |
+| UserInfo | `connect/userinfo` | `UserInfoController` |
+| End-user verification | `connect/verify` | (passthrough) |
+
+The enabled flows are: `AuthorizationCode`, `Hybrid`, `Implicit`, `Password`, `ClientCredentials`, `RefreshToken`, `DeviceAuthorization`, `None`, `TokenExchange`.
+
+Pre-registered scopes are: `OpenId`, `Email`, `Profile`, `Phone`, `Roles`, `Address`, `OfflineAccess`.
+
+## Token cleanup
+
+A background worker prunes orphaned tokens and authorizations:
+
+```csharp
+// AbpOpenIddictDomainModule.OnApplicationInitializationAsync
+var options = context.ServiceProvider
+    .GetRequiredService<IOptions<TokenCleanupOptions>>().Value;
+if (options.IsCleanupEnabled)
+{
+    await context.ServiceProvider
+        .GetRequiredService<IBackgroundWorkerManager>()
+        .AddAsync(context.ServiceProvider
+            .GetRequiredService<TokenCleanupBackgroundWorker>());
+}
+```
+
+`TokenCleanupOptions` defaults:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `IsCleanupEnabled` | `true` | Master switch (also honors `AbpBackgroundWorkerOptions.IsEnabled`). |
+| `CleanupPeriod` | `3_600_000` ms (1 h) | Worker tick interval. |
+| `DisableAuthorizationPruning` | `false` | Skip orphan authorization pruning. |
+| `DisableTokenPruning` | `false` | Skip token pruning. |
+| `MinimumAuthorizationLifespan` | 14 days | Authorizations younger than this are kept. |
+| `MinimumTokenLifespan` | 14 days | Tokens younger than this are kept. |
+
+`TokenCleanupService.CleanAsync()` calls `TokenManager.PruneAsync(threshold)` first, then `AuthorizationManager.PruneAsync(threshold)` — the order is critical: tokens are always pruned before the ad-hoc authorizations they reference.
+
+`TokenCleanupBackgroundWorker` wraps the call in `IAbpDistributedLock.TryAcquireAsync(nameof(TokenCleanupBackgroundWorker))` so that the worker only runs on one node in a cluster.
+
+## Configuration cookbook
+
+### Disable token cleanup
+
+```csharp
+Configure<TokenCleanupOptions>(options =>
+{
+    options.IsCleanupEnabled = false;
+});
+```
+
+### Lower the cleanup period to 5 minutes
+
+```csharp
+Configure<TokenCleanupOptions>(options =>
+{
+    options.CleanupPeriod = 300_000;
+    options.MinimumTokenLifespan = TimeSpan.FromMinutes(15);
+    options.MinimumAuthorizationLifespan = TimeSpan.FromMinutes(15);
+});
+```
+
+### Tweak the OpenIddict-core builder
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    PreConfigure<OpenIddictCoreBuilder>(builder =>
+    {
+        builder.DisableEntityCaching();
+    });
+}
+```
+
+### Tweak the OpenIddict-server builder
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    PreConfigure<OpenIddictServerBuilder>(builder =>
+    {
+        builder.SetAccessTokenLifetime(TimeSpan.FromHours(2));
+        builder.SetRefreshTokenLifetime(TimeSpan.FromDays(30));
+    });
+}
+```
+
+### Suppress the development X.509 certificate auto-generation
+
+```csharp
+PreConfigure<AbpOpenIddictAspNetCoreOptions>(options =>
+{
+    options.AddDevelopmentEncryptionAndSigningCertificate = false;
+});
+```
+
+(Then register your own certificates via `PreConfigure<OpenIddictServerBuilder>(...)`).
+
+## Object extensions
+
+`AbpOpenIddictDomainModule.PostConfigureServices` applies object-extension configuration to the four entities and their runtime models, using `OpenIddictModuleExtensionConsts`:
+
+```csharp
+public class OpenIddictModuleExtensionConsts
+{
+    public const string ModuleName = "OpenIddict";
+
+    public static class EntityNames
+    {
+        public const string Application    = "Application";
+        public const string Authorization  = "Authorization";
+        public const string Scope          = "Scope";
+        public const string Token          = "Token";
+    }
+}
+```
+
+This means you can add extra properties through the standard ABP object extension manager and they will be persisted/loaded automatically by EF Core or MongoDB:
+
+```csharp
+ObjectExtensionManager.Instance
+    .AddOrUpdate<OpenIddictApplication, OpenIddictApplicationModel>(
+        configureAction: e =>
+        {
+            e.AddOrUpdateProperty<string>("OrganizationUnitId");
+        });
+```
+
+## Database table prefix & schema
+
+Both EF Core and MongoDB derive their physical names from:
+
+```csharp
+public static class AbpOpenIddictDbProperties
+{
+    public static string DbTablePrefix    { get; set; } = "OpenIddict";
+    public static string DbSchema         { get; set; } = AbpCommonDbProperties.DbSchema;
+    public const  string ConnectionStringName        = "AbpOpenIddict";
+}
+```
+
+Default EF Core table names are therefore `OpenIddictApplications`, `OpenIddictAuthorizations`, `OpenIddictScopes`, `OpenIddictTokens`. The MongoDB collection names use the same prefix.
+
+The dedicated connection string name is `AbpOpenIddict` — declare it in `appsettings.json` if you want a physically isolated database for OAuth artefacts.
+
+## Security logging
+
+Authentication outcomes are written to ABP's identity security log (`IdentitySecurityLogManager`) using:
+
+```csharp
+public static class OpenIddictSecurityLogIdentityConsts
+{
+    public const string OpenIddict = "OpenIddict";
+}
+```
+
+`TokenController.Password.cs` writes log entries with actions defined in `OpenIddictSecurityLogActionConsts` (e.g. `LoginInvalidUserName`, `LoginSucceeded`, `LoginRequiresTwoFactor`, `LoginNotAllowed`, …).
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Domain layer" icon="database" href="./openiddict-domain">
+    Entities, repositories, stores, caches, managers, cleanup.
+  </Card>
+  <Card title="EF Core integration" icon="layer-group" href="./openiddict-ef-core">
+    `OpenIddictDbContext`, model creating, repository LINQ.
+  </Card>
+  <Card title="MongoDB integration" icon="leaf" href="./openiddict-mongodb">
+    `OpenIddictMongoDbContext`, collection mapping, repositories.
+  </Card>
+  <Card title="ASP.NET Core integration" icon="globe" href="./openiddict-aspnetcore">
+    Controllers, server wiring, claims pipeline, extension grants.
+  </Card>
+  <Card title="Pro domain features" icon="crown" href="./openiddict-pro-domain">
+    What the commercial Pro module adds on top of OSS.
+  </Card>
+  <Card title="Application layer (Pro)" icon="cube" href="./openiddict-application">
+    Where to find the application services (Pro-only).
+  </Card>
+</CardGroup>

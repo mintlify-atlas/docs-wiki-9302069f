@@ -1,0 +1,482 @@
+---
+title: "Dependency Injection — Conventions, Exposed Services, Accessors"
+sidebarTitle: "DI"
+description: "Conventional registrars, ITransient/IScoped/ISingletonDependency markers, ExposeServices, ObjectAccessor, lazy/cached providers, and Autofac integration."
+---
+
+## Purpose
+
+`Volo.Abp.DependencyInjection` layers conventions on top of `Microsoft.Extensions.DependencyInjection`
+so module code rarely needs to call `AddTransient` / `AddScoped` / `AddSingleton` directly.
+It also defines the interception entry-point (`Interceptors` list on each registration) and
+exposes a handful of helpers — `ObjectAccessor<T>`, `IAbpLazyServiceProvider`,
+`ICachedServiceProvider`, `IRootServiceProvider` — that solve the common "I need the SP from
+inside a config callback" problem.
+
+All types live in
+[`framework/src/Volo.Abp.Core/Volo/Abp/DependencyInjection/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.Core/Volo/Abp/DependencyInjection),
+with the `IServiceCollection` extensions sitting at
+[`framework/src/Volo.Abp.Core/Microsoft/Extensions/DependencyInjection/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.Core/Microsoft/Extensions/DependencyInjection).
+
+## Marker interfaces
+
+```csharp
+public interface ITransientDependency { }
+public interface IScopedDependency    { }
+public interface ISingletonDependency { }
+```
+
+Three empty interfaces; the magic is the convention. `ConventionalRegistrarBase.GetServiceLifetimeFromClassHierarchy`
+reads them and maps to `ServiceLifetime`:
+
+```csharp Volo/Abp/DependencyInjection/ConventionalRegistrarBase.cs
+protected virtual ServiceLifetime? GetServiceLifetimeFromClassHierarchy(Type type)
+{
+    if (typeof(ITransientDependency).GetTypeInfo().IsAssignableFrom(type)) return ServiceLifetime.Transient;
+    if (typeof(ISingletonDependency).GetTypeInfo().IsAssignableFrom(type)) return ServiceLifetime.Singleton;
+    if (typeof(IScopedDependency).GetTypeInfo().IsAssignableFrom(type))    return ServiceLifetime.Scoped;
+    return null;
+}
+```
+
+A class that implements **none** of them and lacks a `[Dependency]` attribute is silently
+ignored by the default registrar.
+
+## Attributes that customise registration
+
+| Attribute | File | Effect |
+| --- | --- | --- |
+| `[Dependency(ServiceLifetime.X)]` | `DependencyAttribute.cs` | Overrides lifetime + offers `TryRegister`, `ReplaceServices`. |
+| `[ExposeServices(typeof(IFoo), typeof(IBar))]` | `ExposeServicesAttribute.cs` | Explicit list of service types. Optional `IncludeDefaults`, `IncludeSelf`. |
+| `[ExposeKeyedService<IFoo>(serviceKey)]` | `ExposeKeyedServiceAttribute.cs` | Registers a **keyed** service (.NET 8+). |
+| `[DisableConventionalRegistration]` | `DisableConventionalRegistrationAttribute.cs` | Opts the class out of the default registrar entirely. |
+| `[DisablePropertyInjection]` | `DisablePropertyInjectionAttribute.cs` | Prevents Autofac property injection on the marked type or property. |
+
+### `DependencyAttribute`
+
+```csharp Volo/Abp/DependencyInjection/DependencyAttribute.cs
+public class DependencyAttribute : Attribute
+{
+    public virtual ServiceLifetime? Lifetime { get; set; }
+    public virtual bool TryRegister { get; set; }
+    public virtual bool ReplaceServices { get; set; }
+
+    public DependencyAttribute() { }
+    public DependencyAttribute(ServiceLifetime lifetime) => Lifetime = lifetime;
+}
+```
+
+`DefaultConventionalRegistrar.AddType` then chooses how to inject the resulting
+`ServiceDescriptor` into the collection:
+
+```csharp
+if (dependencyAttribute?.ReplaceServices == true)      services.Replace(serviceDescriptor);
+else if (dependencyAttribute?.TryRegister == true)     services.TryAdd(serviceDescriptor);
+else                                                    services.Add(serviceDescriptor);
+```
+
+### `ExposeServicesAttribute`
+
+```csharp Volo/Abp/DependencyInjection/ExposeServicesAttribute.cs
+[AttributeUsage(AttributeTargets.Class, AllowMultiple = true)]
+public class ExposeServicesAttribute : Attribute, IExposedServiceTypesProvider
+{
+    public Type[] ServiceTypes { get; }
+    public bool IncludeDefaults { get; set; }
+    public bool IncludeSelf { get; set; }
+
+    public ExposeServicesAttribute(params Type[] serviceTypes)
+        => ServiceTypes = serviceTypes ?? Type.EmptyTypes;
+}
+```
+
+If `IncludeDefaults` is `true`, the attribute also adds the "default" service types — i.e.
+every interface whose stripped name (`IFoo` → `Foo`) is a suffix of the class name:
+
+```csharp
+private static List<Type> GetDefaultServices(Type type)
+{
+    var serviceTypes = new List<Type>();
+    foreach (var interfaceType in type.GetTypeInfo().GetInterfaces())
+    {
+        var interfaceName = interfaceType.Name;
+        if (interfaceType.IsGenericType)
+            interfaceName = interfaceType.Name.Left(interfaceType.Name.IndexOf('`'));
+        if (interfaceName.StartsWith("I"))
+            interfaceName = interfaceName.Right(interfaceName.Length - 1);
+        if (type.Name.EndsWith(interfaceName, StringComparison.OrdinalIgnoreCase))
+            serviceTypes.Add(interfaceType);
+    }
+    return serviceTypes;
+}
+```
+
+That is the rule behind `FooAppService : IFooAppService` being automatically registered against
+`IFooAppService`. The mechanism is rerun through `ExposedServiceExplorer.GetExposedServices` if
+no `[ExposeServices]` attribute is present.
+
+### `ExposeKeyedServiceAttribute<TServiceType>`
+
+```csharp
+[AttributeUsage(AttributeTargets.Class, AllowMultiple = true)]
+public class ExposeKeyedServiceAttribute<TServiceType> : Attribute, IExposedKeyedServiceTypesProvider
+    where TServiceType : class
+{
+    public ServiceIdentifier ServiceIdentifier { get; }
+
+    public ExposeKeyedServiceAttribute(object serviceKey)
+    {
+        if (serviceKey == null)
+            throw new AbpException(
+                $"{nameof(serviceKey)} can not be null! Use {nameof(ExposeServicesAttribute)} instead.");
+        ServiceIdentifier = new ServiceIdentifier(serviceKey, typeof(TServiceType));
+    }
+}
+```
+
+It binds the class to `(typeof(TServiceType), serviceKey)` so consumers can resolve
+`provider.GetRequiredKeyedService<TServiceType>(serviceKey)`.
+
+## `ConventionalRegistrarBase` — the auto-registration core
+
+```csharp Volo/Abp/DependencyInjection/ConventionalRegistrarBase.cs
+public abstract class ConventionalRegistrarBase : IConventionalRegistrar
+{
+    public virtual void AddAssembly(IServiceCollection services, Assembly assembly)
+    {
+        var types = AssemblyHelper.GetAllTypes(assembly)
+            .Where(type => type.IsClass && !type.IsAbstract && !type.IsGenericType)
+            .ToArray();
+        AddTypes(services, types);
+    }
+    public virtual void AddTypes(IServiceCollection services, params Type[] types) { ... }
+    public abstract void AddType(IServiceCollection services, Type type);
+}
+```
+
+The single point of customisation is the abstract `AddType`. `DefaultConventionalRegistrar`
+fills it in:
+
+```csharp Volo/Abp/DependencyInjection/DefaultConventionalRegistrar.cs
+public class DefaultConventionalRegistrar : ConventionalRegistrarBase
+{
+    public override void AddType(IServiceCollection services, Type type)
+    {
+        if (IsConventionalRegistrationDisabled(type)) return;
+
+        var dependencyAttribute = GetDependencyAttributeOrNull(type);
+        var lifeTime = GetLifeTimeOrNull(type, dependencyAttribute);
+        if (lifeTime == null) return;
+
+        var exposedServiceAndKeyedServiceTypes =
+            GetExposedKeyedServiceTypes(type)
+                .Concat(GetExposedServiceTypes(type).Select(t => new ServiceIdentifier(t)))
+                .ToList();
+
+        TriggerServiceExposing(services, type, exposedServiceAndKeyedServiceTypes);
+
+        foreach (var exposedServiceType in exposedServiceAndKeyedServiceTypes)
+        {
+            var serviceDescriptor = CreateServiceDescriptor(
+                type, exposedServiceType.ServiceKey, exposedServiceType.ServiceType,
+                allExposingServiceTypes, lifeTime.Value);
+
+            if (dependencyAttribute?.ReplaceServices == true)  services.Replace(serviceDescriptor);
+            else if (dependencyAttribute?.TryRegister == true) services.TryAdd(serviceDescriptor);
+            else                                                services.Add(serviceDescriptor);
+        }
+    }
+}
+```
+
+Notable behaviours from the base class:
+
+- **Type redirection** (`GetRedirectedTypeOrNull`): when a class exposes itself and one or more
+  interfaces with `ServiceLifetime.Singleton` or `Scoped`, the framework registers one canonical
+  descriptor against the implementation type and lets the interface descriptors resolve through
+  a provider lambda. This avoids creating two distinct instances when both the interface and
+  the impl are resolved.
+- **Service exposing actions**: `TriggerServiceExposing` runs `ServiceExposingActionList` so
+  external code (modules, tests) can observe or mutate the list of exposed service types
+  *before* descriptors are created. This is hooked up via `IServiceCollection.OnExposing(...)`.
+
+### Plugging in custom registrars
+
+You add a registrar via `services.AddConventionalRegistrar(new MyRegistrar())`. The mechanism:
+
+```csharp Microsoft/Extensions/DependencyInjection/ServiceCollectionConventionalRegistrationExtensions.cs
+private static ConventionalRegistrarList GetOrCreateRegistrarList(IServiceCollection services)
+{
+    var conventionalRegistrars = services
+        .GetSingletonInstanceOrNull<IObjectAccessor<ConventionalRegistrarList>>()?.Value;
+    if (conventionalRegistrars == null)
+    {
+        conventionalRegistrars = new ConventionalRegistrarList { new DefaultConventionalRegistrar() };
+        services.AddObjectAccessor(conventionalRegistrars);
+    }
+    return conventionalRegistrars;
+}
+```
+
+The list is stored in an `ObjectAccessor` (so it survives between PreConfigure and
+ConfigureServices). `AddAssembly` then iterates every registrar in order:
+
+```csharp
+public static IServiceCollection AddAssembly(this IServiceCollection services, Assembly assembly)
+{
+    foreach (var registrar in services.GetConventionalRegistrars())
+        registrar.AddAssembly(services, assembly);
+    return services;
+}
+```
+
+`AbpApplicationBase.ConfigureServices` calls `Services.AddAssembly(assembly)` for every
+assembly listed on every `AbpModuleDescriptor.AllAssemblies`.
+
+## `ObjectAccessor<T>` — the "fill it in later" pattern
+
+```csharp Volo/Abp/DependencyInjection/ObjectAccessor.cs
+public class ObjectAccessor<T> : IObjectAccessor<T>
+{
+    public T? Value { get; set; }
+    public ObjectAccessor() {}
+    public ObjectAccessor(T? obj) => Value = obj;
+}
+```
+
+```csharp Volo/Abp/DependencyInjection/IObjectAccessor.cs
+public interface IObjectAccessor<out T>
+{
+    T? Value { get; }
+}
+```
+
+The classic use case is `IServiceProvider` itself: `AbpApplicationBase` calls
+`services.TryAddObjectAccessor<IServiceProvider>()` *before* the SP exists, and then
+`SetServiceProvider` writes `Value = serviceProvider` once it does:
+
+```csharp
+protected virtual void SetServiceProvider(IServiceProvider serviceProvider)
+{
+    ServiceProvider = serviceProvider;
+    ServiceProvider.GetRequiredService<ObjectAccessor<IServiceProvider>>().Value = ServiceProvider;
+}
+```
+
+This is why `RootServiceProvider` is able to capture the SP in its constructor — it doesn't
+take `IServiceProvider`, it takes `IObjectAccessor<IServiceProvider>`.
+
+The accessor is inserted at **index 0** of the `ServiceCollection` (twice — once as
+`ObjectAccessor<T>`, once as `IObjectAccessor<T>`) so resolution stays O(1):
+
+```csharp Microsoft/Extensions/DependencyInjection/ServiceCollectionObjectAccessorExtensions.cs
+//Add to the beginning for fast retrieve
+services.Insert(0, ServiceDescriptor.Singleton(typeof(ObjectAccessor<T>), accessor));
+services.Insert(0, ServiceDescriptor.Singleton(typeof(IObjectAccessor<T>), accessor));
+```
+
+## `ServiceRegistrationActionList` and the interceptor entry-point
+
+```csharp Volo/Abp/DependencyInjection/ServiceRegistrationActionList.cs
+public class ServiceRegistrationActionList : List<Action<IOnServiceRegistredContext>>
+{
+    public bool IsClassInterceptorsDisabled { get; set; }
+    public IClassInterceptorsSelectorList DisabledClassInterceptorsSelectors { get; }
+
+    public ServiceRegistrationActionList()
+        => DisabledClassInterceptorsSelectors = new ClassInterceptorsSelectorList();
+}
+```
+
+Modules subscribe through `services.OnRegistered(ctx => ctx.Interceptors.Add<MyInterceptor>())`.
+`IOnServiceRegistredContext` carries the implementation type plus the **mutable** list of
+interceptors:
+
+```csharp Volo/Abp/DependencyInjection/IOnServiceRegistredContext.cs
+public interface IOnServiceRegistredContext
+{
+    ITypeList<IAbpInterceptor> Interceptors { get; }
+    Type ImplementationType { get; }
+    object? ServiceKey { get; }
+}
+```
+
+The Autofac integration (`Volo.Abp.Autofac.AbpAutofacServiceProviderFactory` + its registration
+extensions) is where this list is actually evaluated — each Autofac registration walks the list,
+fires the actions, and wires `AbpAsyncDeterminationInterceptor<TInterceptor>` for every
+`IAbpInterceptor` left in the resulting `Interceptors` list. See the [Aspects](./dynamic-proxy-and-aspects)
+page for the Castle-side mechanics.
+
+`services.DisableAbpClassInterceptors()` flips a global kill switch — useful for diagnostic
+builds. `services.DisableAbpClassInterceptors(NamedTypeSelector)` lets you exempt a specific
+set of types.
+
+## Cached service providers
+
+ABP provides four progressively-richer accessors around `IServiceProvider`:
+
+| Type | Lifetime | Behaviour |
+| --- | --- | --- |
+| `IRootServiceProvider` / `RootServiceProvider` | Singleton | Wraps the root SP via `IObjectAccessor<IServiceProvider>`; safe to inject into singletons that need the *un-scoped* provider. |
+| `ICachedServiceProvider` / `CachedServiceProvider` | Scoped | Per-scope memoisation — repeated `GetService<T>` calls return the same instance from a `ConcurrentDictionary<ServiceIdentifier, Lazy<object?>>`. |
+| `ITransientCachedServiceProvider` / `TransientCachedServiceProvider` | Transient | Same memoisation but only for the lifetime of the consumer. |
+| `IAbpLazyServiceProvider` / `AbpLazyServiceProvider` | Transient | Legacy alias of the transient cached provider. New code should prefer `ITransientCachedServiceProvider`. |
+
+The common base is `CachedServiceProviderBase`:
+
+```csharp Volo/Abp/DependencyInjection/CachedServiceProviderBase.cs
+public abstract class CachedServiceProviderBase : ICachedServiceProviderBase
+{
+    protected IServiceProvider ServiceProvider { get; }
+    protected ConcurrentDictionary<ServiceIdentifier, Lazy<object?>> CachedServices { get; }
+
+    public virtual object? GetService(Type serviceType)
+        => CachedServices.GetOrAdd(
+              new ServiceIdentifier(serviceType),
+              _ => new Lazy<object?>(() => ServiceProvider.GetService(serviceType))
+           ).Value;
+    // GetService<T>(defaultValue), GetService<T>(Func<IServiceProvider, object> factory),
+    // GetKeyedService, GetRequiredKeyedService overloads ...
+}
+```
+
+These types are what enable convenient **property-injection-like** access from inside an
+`ApplicationService` without the cost of resolving every property eagerly — the most common
+pattern is:
+
+```csharp
+public class MyService : ApplicationService
+{
+    public IFooService FooService => LazyServiceProvider.LazyGetRequiredService<IFooService>();
+}
+```
+
+## Autofac integration
+
+ABP's default DI container is `Microsoft.Extensions.DependencyInjection`, but it natively
+supports Autofac through the
+[`Volo.Abp.Autofac`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.Autofac)
+package. The integration entry-point is `AbpAutofacServiceProviderFactory`:
+
+```csharp Volo.Abp.Autofac/Volo/Abp/Autofac/AbpAutofacServiceProviderFactory.cs
+public class AbpAutofacServiceProviderFactory : IServiceProviderFactory<ContainerBuilder>
+{
+    private readonly ContainerBuilder _builder;
+    public AbpAutofacServiceProviderFactory(ContainerBuilder builder) => _builder = builder;
+
+    public ContainerBuilder CreateBuilder(IServiceCollection services)
+    {
+        _services = services;
+        _builder.Populate(services);
+        return _builder;
+    }
+
+    public IServiceProvider CreateServiceProvider(ContainerBuilder containerBuilder)
+        => new AutofacServiceProvider(containerBuilder.Build());
+}
+```
+
+Wire it into the host with `Host.UseServiceProviderFactory(new AbpAutofacServiceProviderFactory(new ContainerBuilder()))`
+(or, more idiomatically, `Host.UseAutofac()`, which the package also ships). The reason ABP
+prefers Autofac for production hosts is interception: Castle's dynamic proxy plays best with
+Autofac's registration API, which is where `ServiceRegistrationActionList` actually applies the
+recorded `Interceptors`. With pure MSDI you can still use ABP — just without dynamic-proxy
+interception (you keep middleware-based filtering for auth/UoW/audit through MVC filters
+instead).
+
+## End-to-end registration flow
+
+```mermaid
+flowchart TD
+    A["AbpApplicationBase.ConfigureServices"] --> B{"per module<br/>(in dependency order)"}
+    B --> C["services.AddAssembly(assembly)<br/>for each module.AllAssemblies"]
+    C --> D{"for each IConventionalRegistrar<br/>in ConventionalRegistrarList"}
+    D --> E["DefaultConventionalRegistrar.AddType(type)"]
+    E --> F{"DisableConventionalRegistration?"}
+    F -- yes --> Z["skip"]
+    F -- no --> G["GetDependencyAttributeOrNull(type)"]
+    G --> H["GetLifeTimeOrNull(type, attr)<br/>(via ITransient/Scoped/Singleton)"]
+    H --> I["GetExposedServiceTypes + GetExposedKeyedServices"]
+    I --> J["TriggerServiceExposing(...)"]
+    J --> K{"DependencyAttribute behaviour"}
+    K -- ReplaceServices --> L["services.Replace(descriptor)"]
+    K -- TryRegister --> M["services.TryAdd(descriptor)"]
+    K -- default --> N["services.Add(descriptor)"]
+    A --> O["module.ConfigureServices(context)<br/>// explicit registrations"]
+```
+
+## The `IServiceCollection` extension surface
+
+The `Microsoft.Extensions.DependencyInjection` namespace is augmented (in this same assembly)
+with these targeted helpers:
+
+| File | Extensions added |
+| --- | --- |
+| `ServiceCollectionApplicationExtensions.cs` | `AddApplication<TModule>` / `AddApplicationAsync<TModule>` / `GetApplicationName` / `GetAbpHostEnvironment` |
+| `ServiceCollectionCommonExtensions.cs` | `IsAdded<T>`, `GetSingletonInstance(OrNull)`, `GetObjectOrNull<T>`, `BuildServiceProviderFromFactory()` |
+| `ServiceCollectionConfigurationExtensions.cs` | `GetConfiguration()`, `ReplaceConfiguration(IConfiguration)` |
+| `ServiceCollectionConventionalRegistrationExtensions.cs` | `AddConventionalRegistrar`, `AddAssemblyOf<T>`, `AddAssembly`, `AddType<T>`, `AddTypes` |
+| `ServiceCollectionDynamicOptionsManagerExtensions.cs` | Replaces `IOptionsMonitor<T>` for `AbpDynamicOptionsManager<T>` derivatives. |
+| `ServiceCollectionLifetimeEventExtensions.cs` | `OnActivated`, `GetActivatedActionList` — registered as a per-instance hook. |
+| `ServiceCollectionLoggingExtensions.cs` | `GetInitLogger<T>()` — the "before ILogger exists" logger used by `ModuleLoader`. |
+| `ServiceCollectionObjectAccessorExtensions.cs` | `TryAddObjectAccessor`, `AddObjectAccessor`, `GetObjectOrNull`. |
+| `ServiceCollectionOptionsExtensions.cs` | `ReplaceOptionsFactory`, etc. |
+| `ServiceCollectionPreConfigureExtensions.cs` | `PreConfigure<TOptions>`, `ExecutePreConfiguredActions<TOptions>`, `GetPreConfigureActions`. |
+| `ServiceCollectionRegistrationActionExtensions.cs` | `OnRegistered`, `OnExposing`, `DisableAbpClassInterceptors`. |
+| `ServiceDescriptorExtensions.cs` | `GetImplementationType()` — needed by registrars that have to inspect already-registered descriptors. |
+
+## Practical recipes
+
+### Register a class against a single interface (default)
+
+```csharp
+public class FooManager : DomainService, IFooManager { /* ... */ }
+// IFooManager is auto-exposed because the class name ends with "Manager".
+```
+
+### Register against multiple specific interfaces
+
+```csharp
+[ExposeServices(typeof(IFoo), typeof(IBar), IncludeSelf = true)]
+public class FooBarService : IFoo, IBar, ITransientDependency { }
+```
+
+### Replace a default ABP service
+
+```csharp
+[Dependency(ReplaceServices = true)]
+[ExposeServices(typeof(ICurrentTenant))]
+public class MyCurrentTenant : ICurrentTenant, IScopedDependency { }
+```
+
+### Register only if not already there
+
+```csharp
+[Dependency(TryRegister = true)]
+public class DefaultPolicy : IPolicy, ISingletonDependency { }
+```
+
+### Opt out of conventional registration entirely
+
+```csharp
+[DisableConventionalRegistration]
+public class HandWrittenService : ITransientDependency { }
+// You must AddTransient<HandWrittenService>() yourself.
+```
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Modularity" icon="cubes" href="./modularity">
+    The driver that calls AddAssembly(...) on every module's assemblies.
+  </Card>
+  <Card title="Aspects" icon="layer-group" href="./dynamic-proxy-and-aspects">
+    How Interceptors lists on each registration are actually applied.
+  </Card>
+  <Card title="Options & Static Definitions" icon="sliders" href="./options-and-static-definitions">
+    `PreConfigure<TOptions>` and the wider options pattern.
+  </Card>
+  <Card title="Reflection" icon="magnifying-glass" href="./reflection-and-collections">
+    AssemblyHelper.GetAllTypes — the source of types the registrars iterate.
+  </Card>
+</CardGroup>

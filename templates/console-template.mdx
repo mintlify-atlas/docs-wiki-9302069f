@@ -1,0 +1,307 @@
+---
+title: "Minimal ABP console application template"
+sidebarTitle: "Console Tmpl"
+description: "Walk through templates/console/: the single-project Generic Host console app that wires Autofac, Serilog and a sample HelloWorld hosted service into an AbpModule."
+---
+
+`templates/console/` is the smallest of every ABP template. It produces a single `.csproj`, a single `AbpModule`, a single hosted service and a single `Program.cs`. The CLI selects it via `abp new Acme.HelloApp -t console` (or `abp new ... -t console`, which resolves to `ConsoleTemplate` in `Volo.Abp.Cli.ProjectBuilding`).
+
+## When to use it
+
+| Use case | Why |
+| --- | --- |
+| CLI tools that want ABP DI + modularity | You get `[DependsOn]`, `ITransientDependency`, Autofac, settings — without dragging in MVC. |
+| Batch / scheduled jobs | The Generic Host runs hosted services, ABP makes background-job modules available. |
+| Demos / training | The smallest possible ABP "hello world" — one screenful per file. |
+| EFCore design-time / data import tools | Easy to add an `EntityFrameworkCore` reference and reuse the same DbContext as your app. |
+
+It is **not** for production HTTP services — pick the [layered app](/templates/app-layered-overview) or [single-project app](/templates/app-nolayers-overview) for that.
+
+## Folder layout
+
+```
+templates/console/
+├── MyCompanyName.MyProjectName.slnx
+├── common.props
+└── src/
+    └── MyCompanyName.MyProjectName/
+        ├── HelloWorldService.cs
+        ├── MyCompanyName.MyProjectName.csproj
+        ├── MyProjectNameHostedService.cs
+        ├── MyProjectNameModule.cs
+        ├── Program.cs
+        ├── Properties/launchSettings.json
+        └── appsettings.json
+```
+
+A single solution with one project; `common.props` is two lines.
+
+```xml
+<!-- templates/console/MyCompanyName.MyProjectName.slnx -->
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/MyCompanyName.MyProjectName/MyCompanyName.MyProjectName.csproj" />
+  </Folder>
+</Solution>
+```
+
+```xml
+<!-- templates/console/common.props -->
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Version>0.1.0</Version>
+    <NoWarn>$(NoWarn);CS1591;CS0436</NoWarn>
+  </PropertyGroup>
+</Project>
+```
+
+## csproj
+
+The project is `Microsoft.NET.Sdk` (not `.Web`) with `OutputType=Exe`. Apart from `Volo.Abp.Autofac` it only depends on `Microsoft.Extensions.Hosting` and Serilog sinks:
+
+```xml
+<!-- templates/console/src/MyCompanyName.MyProjectName/MyCompanyName.MyProjectName.csproj -->
+<Project Sdk="Microsoft.NET.Sdk">
+    <Import Project="..\..\common.props" />
+
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework>net10.0</TargetFramework>
+        <Nullable>enable</Nullable>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\..\..\framework\src\Volo.Abp.Autofac\Volo.Abp.Autofac.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+      <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.2" />
+      <PackageReference Include="Serilog.Extensions.Hosting" Version="9.0.0" />
+      <PackageReference Include="Serilog.Extensions.Logging" Version="9.0.2" />
+      <PackageReference Include="Serilog.Sinks.Async" Version="2.1.0" />
+      <PackageReference Include="Serilog.Sinks.Console" Version="6.0.0" />
+      <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <Content Include="appsettings.json">
+            <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+            <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+        </Content>
+        <Content Include="appsettings.secrets.json"
+                 Condition="Exists('appsettings.secrets.json')">
+            <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+            <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+        </Content>
+    </ItemGroup>
+</Project>
+```
+
+Inside the framework solution the project references `Volo.Abp.Autofac.csproj` directly; in the packaged template (after `zip-templates.ps1`) that becomes `<PackageReference Include="Volo.Abp.Autofac" />`.
+
+| Package | Why it's there |
+| --- | --- |
+| `Volo.Abp.Autofac` | Replaces the default DI container — required for `AddApplicationAsync` to wire property injection / interception. |
+| `Microsoft.Extensions.Hosting` | Generic Host (`Host.CreateApplicationBuilder`). |
+| `Serilog.Extensions.Hosting` + sinks | ABP's logging convention writes to `Logs/logs.txt` and the console. |
+
+## Program.cs
+
+The bootstrap is the canonical "ABP + Generic Host" recipe:
+
+```csharp
+// templates/console/src/MyCompanyName.MyProjectName/Program.cs
+public class Program
+{
+    public async static Task<int> Main(string[] args)
+    {
+        Log.Logger = new LoggerConfiguration()
+#if DEBUG
+            .MinimumLevel.Debug()
+#else
+            .MinimumLevel.Information()
+#endif
+            .MinimumLevel.Override("Microsoft", LogEventLevel.Information)
+            .Enrich.FromLogContext()
+            .WriteTo.Async(c => c.File("Logs/logs.txt"))
+            .WriteTo.Async(c => c.Console())
+            .CreateLogger();
+
+        try
+        {
+            Log.Information("Starting console host.");
+
+            var builder = Host.CreateApplicationBuilder(args);
+
+            builder.Configuration.AddAppSettingsSecretsJson();
+            builder.Logging.ClearProviders().AddSerilog();
+
+            builder.ConfigureContainer(
+                builder.Services.AddAutofacServiceProviderFactory());
+
+            builder.Services.AddHostedService<MyProjectNameHostedService>();
+
+            await builder.Services.AddApplicationAsync<MyProjectNameModule>();
+
+            var host = builder.Build();
+
+            await host.InitializeAsync();
+
+            await host.RunAsync();
+
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            if (ex is HostAbortedException) { throw; }
+            Log.Fatal(ex, "Host terminated unexpectedly!");
+            return 1;
+        }
+        finally
+        {
+            Log.CloseAndFlush();
+        }
+    }
+}
+```
+
+Important details that differ from the WebApplication-style hosts:
+
+| Step | Why |
+| --- | --- |
+| `Host.CreateApplicationBuilder(args)` | The 8+ Generic Host builder API. Web hosts use `WebApplication.CreateBuilder` instead. |
+| `builder.Configuration.AddAppSettingsSecretsJson()` | ABP extension that lifts secrets from `appsettings.secrets.json` (matches the `Content Include` in the csproj). |
+| `builder.ConfigureContainer(builder.Services.AddAutofacServiceProviderFactory())` | Plumbing to make Autofac the container instead of the default Microsoft DI. |
+| `await builder.Services.AddApplicationAsync<MyProjectNameModule>()` | Registers every `[DependsOn]`-ed module class and runs `PreConfigureServices` / `ConfigureServices`. |
+| `await host.InitializeAsync()` | Runs `OnApplicationInitializationAsync` on every module — this is where modules emit their "ready" hooks. |
+
+## The module
+
+`MyProjectNameModule` is intentionally trivial — it depends on `AbpAutofacModule` and logs the value of one configuration key when the app initialises:
+
+```csharp
+// templates/console/src/MyCompanyName.MyProjectName/MyProjectNameModule.cs
+[DependsOn(
+    typeof(AbpAutofacModule)
+)]
+public class MyProjectNameModule : AbpModule
+{
+    public override Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+    {
+        var logger = context.ServiceProvider.GetRequiredService<ILogger<MyProjectNameModule>>();
+        var configuration = context.ServiceProvider.GetRequiredService<IConfiguration>();
+        logger.LogInformation($"MySettingName => {configuration["MySettingName"]}");
+
+        var hostEnvironment = context.ServiceProvider.GetRequiredService<IHostEnvironment>();
+        logger.LogInformation($"EnvironmentName => {hostEnvironment.EnvironmentName}");
+
+        return Task.CompletedTask;
+    }
+}
+```
+
+Add more `[DependsOn]` entries to plug in any ABP module — `Volo.Abp.BackgroundJobs`, `Volo.Abp.EventBus.RabbitMq`, your own EF Core data module — and they will participate in `OnApplicationInitializationAsync` and DI scope.
+
+## The hosted service
+
+The Generic Host calls `IHostedService.StartAsync` on every registered hosted service; the template wires one whose only job is to resolve and call a sample transient service:
+
+```csharp
+// templates/console/src/MyCompanyName.MyProjectName/MyProjectNameHostedService.cs
+public class MyProjectNameHostedService : IHostedService
+{
+    private readonly HelloWorldService _helloWorldService;
+
+    public MyProjectNameHostedService(HelloWorldService helloWorldService)
+    {
+        _helloWorldService = helloWorldService;
+    }
+
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        await _helloWorldService.SayHelloAsync();
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        return Task.CompletedTask;
+    }
+}
+```
+
+`HelloWorldService` is a typical ABP transient with conventional logger property injection:
+
+```csharp
+// templates/console/src/MyCompanyName.MyProjectName/HelloWorldService.cs
+public class HelloWorldService : ITransientDependency
+{
+    public ILogger<HelloWorldService> Logger { get; set; }
+
+    public HelloWorldService()
+    {
+        Logger = NullLogger<HelloWorldService>.Instance;
+    }
+
+    public Task SayHelloAsync()
+    {
+        Logger.LogInformation("Hello World!");
+        return Task.CompletedTask;
+    }
+}
+```
+
+`ITransientDependency` is the convention scan marker — Autofac registers `HelloWorldService` because the assembly is scanned during `AddApplicationAsync`. No manual `AddTransient` call is needed.
+
+## appsettings.json
+
+The template only ships a single key as an illustration of `IConfiguration` access:
+
+```json
+{
+  "MySettingName": "MySettingValue"
+}
+```
+
+`appsettings.secrets.json` is referenced in the csproj with `Condition="Exists(...)"` so you can drop it next to the exe to override settings without touching source control.
+
+## Runtime sequence
+
+```mermaid
+sequenceDiagram
+    participant Main as Program.Main
+    participant Builder as Host.CreateApplicationBuilder
+    participant DI as Autofac + ABP modules
+    participant Hosted as MyProjectNameHostedService
+    participant Hello as HelloWorldService
+
+    Main->>Builder: configure Serilog, secrets
+    Main->>DI: AddApplicationAsync<MyProjectNameModule>
+    DI->>DI: load AbpAutofacModule + MyProjectNameModule
+    Main->>DI: build host, InitializeAsync
+    DI->>DI: OnApplicationInitializationAsync logs config
+    Main->>Hosted: StartAsync (Generic Host)
+    Hosted->>Hello: SayHelloAsync
+    Hello-->>Hosted: Logger.LogInformation("Hello World!")
+    Hosted-->>Main: completed
+    Main->>Main: RunAsync (idle until SIGINT)
+```
+
+## How to extend it
+
+Common starter recipes:
+
+| Add | Steps |
+| --- | --- |
+| EF Core access | Add `PackageReference` to `Volo.Abp.EntityFrameworkCore` + provider, depend on `AbpEntityFrameworkCoreModule`, register a `DbContext` in `ConfigureServices`. |
+| RabbitMQ event listening | Depend on `AbpEventBusRabbitMqModule`, register subscribers as `ITransientDependency`. |
+| Background jobs | Depend on `AbpBackgroundJobsModule` (or Hangfire / Quartz integration), enqueue jobs from the hosted service. |
+| Scheduled CLI | Replace `IHostedService` with a service that exits after one pass; in `Program.Main`, call `host.RunAsync()` once and return. |
+
+## See also
+
+- [`abp new`](/tooling/cli/new-command) — `-t console` flag.
+- [Application startup flow](/flows/application-startup) — the `AddApplicationAsync` → `InitializeAsync` pipeline used here.
+- [Modularity model](/overview/modularity-model) — what `[DependsOn]` does at runtime.
+- [WPF template](/templates/wpf-template) — desktop-counterpart using the same Autofac wiring.
+- [MAUI template](/templates/maui-template) — mobile-counterpart.

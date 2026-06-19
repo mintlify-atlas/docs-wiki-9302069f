@@ -1,0 +1,304 @@
+---
+title: "ABP CLI — architecture and command catalog"
+sidebarTitle: "CLI Overview"
+description: "How the abp CLI is wired: Program.cs spins up an Abp application that hosts CliService, which parses arguments, asks ICommandSelector for a Type, and executes an IConsoleCommand. Includes the full 31-command catalog registered in AbpCliCoreModule."
+---
+
+The `abp` command-line tool is a fully fledged ABP application packaged as a .NET global tool.
+It is not a one-off `Main`+`switch` script: every verb you type — `abp new`, `abp build`,
+`abp generate-proxy` — is resolved through the same dependency-injection container, options
+system and event bus that an ABP web app uses. This page is the map of that container and
+the catalog of verbs you can invoke.
+
+| Aspect | Value |
+| --- | --- |
+| Entry assembly | `framework/src/Volo.Abp.Cli/Volo.Abp.Cli.csproj` |
+| Entry class | `Volo.Abp.Cli.Program` |
+| Root module | `Volo.Abp.Cli.AbpCliModule` |
+| Core module | `Volo.Abp.Cli.AbpCliCoreModule` |
+| Dispatcher | `Volo.Abp.Cli.CliService` |
+| Command lookup | `Volo.Abp.Cli.Commands.ICommandSelector` → `CommandSelector` |
+| Command contract | `Volo.Abp.Cli.Commands.IConsoleCommand` |
+| Options store | `Volo.Abp.Cli.AbpCliOptions.Commands` (`Dictionary<string, Type>`) |
+
+## Pipeline at a glance
+
+```mermaid
+flowchart LR
+    A["dotnet abp &lt;args&gt;"] --> B["Program.Main"]
+    B --> C["AbpApplicationFactory.Create&lt;AbpCliModule&gt;()"]
+    C --> D["application.Initialize()"]
+    D --> E["CliService.RunAsync(args)"]
+    E --> F["ICommandLineArgumentParser.Parse"]
+    F --> G["ICommandSelector.Select"]
+    G --> H["Resolve IConsoleCommand"]
+    H --> I["command.ExecuteAsync(args)"]
+    I --> J["application.Shutdown()"]
+```
+
+`Program.cs` performs only three jobs: configure `Serilog`, build the Abp application with
+`AbpAutofacModule`, and hand the raw `string[] args` to `CliService.RunAsync`. Everything
+else — version checks, telemetry, command lookup, error surfacing — is implemented by
+services resolved from the container.
+
+## The container modules
+
+`AbpCliModule` is intentionally tiny — it just pulls in the core module and Autofac:
+
+```csharp
+// framework/src/Volo.Abp.Cli/Volo/Abp/Cli/AbpCliModule.cs
+[DependsOn(
+    typeof(AbpCliCoreModule),
+    typeof(AbpAutofacModule)
+)]
+public class AbpCliModule : AbpModule
+{
+}
+```
+
+`AbpCliCoreModule` does the real configuration work. It pulls in `AbpDddDomainModule`,
+`AbpJsonModule`, `AbpIdentityModelModule`, `AbpMinifyModule`, `AbpHttpModule` and
+`AbpLocalizationModule`, registers the two named `HttpClient` instances the CLI uses
+(`CliConsts.HttpClientName` for ABP services, `CliConsts.GithubHttpClientName` for GitHub),
+wires the `AbpCliServiceProxyOptions.Generators` map, and most importantly populates the
+`AbpCliOptions.Commands` dictionary — the table that drives the entire command surface.
+
+<Note>
+`AbpCliCoreModule.ConfigureServices` also wires telemetry: if the environment variable
+`ABP_STUDIO_ENABLE_TELEMETRY` is not set to `false`, the `TelemetrySessionInfoEnricher`
+is left in place; if it is set to `false`, the live `ITelemetryService` is replaced with
+`NullTelemetryService`.
+</Note>
+
+## CommandSelector resolution rules
+
+`CommandSelector` is two lines of logic and is the canonical place to look up which class
+runs for a given verb:
+
+```csharp
+// framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/Commands/CommandSelector.cs
+public Type Select(CommandLineArgs commandLineArgs)
+{
+    if (commandLineArgs.Command.IsNullOrWhiteSpace())
+    {
+        return typeof(HelpCommand);
+    }
+
+    return Options.Commands.GetOrDefault(commandLineArgs.Command)
+           ?? typeof(HelpCommand);
+}
+```
+
+The dictionary is **case-insensitive** — it is constructed with
+`StringComparer.OrdinalIgnoreCase` in `AbpCliOptions`. The resolution rules are:
+
+| Input | Result |
+| --- | --- |
+| No verb (`abp`) | `HelpCommand` |
+| Verb not in `Options.Commands` | `HelpCommand` (prints usage, exits 0) |
+| `prompt` | Special-cased in `CliService.RunAsync` → enters interactive REPL |
+| `batch` | Special-cased in `CliService.RunAsync` → reads commands from a file |
+| Any other registered verb | The mapped `Type`, resolved from a scoped `IServiceProvider` |
+
+The mapped `Type` is resolved through `IServiceScopeFactory.CreateScope()` so each command
+runs in a fresh scope. This is the standard ABP scoping behaviour and is what allows
+commands to depend on scoped services like `ConnectionStringProvider` and
+`ICliAnalyticsCollect` without leaking state across batch lines.
+
+## The IConsoleCommand contract
+
+Every command implements a two-method interface:
+
+```csharp
+// framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/Commands/IConsoleCommand.cs
+public interface IConsoleCommand
+{
+    Task ExecuteAsync(CommandLineArgs commandLineArgs);
+
+    string GetUsageInfo();
+}
+```
+
+Every implementing class is also decorated with `ITransientDependency` so the conventional
+DI registration picks them up. The `HelpCommand` invokes `GetUsageInfo()` reflectively to
+render `abp help <command>` output.
+
+A typical command class additionally exposes:
+
+- `public const string Name = "…"` — the verb string, matched against `commandLineArgs.Command`.
+- `public static string GetShortDescription()` — the one-line description that appears in
+  `abp help` (called via reflection by `HelpCommand.GetUsageInfo`).
+- An inner `public static class Options` whose nested classes hold pairs of `Short` and
+  `Long` strings for each flag.
+
+## The 31-command catalog
+
+`AbpCliCoreModule.ConfigureServices` literally enumerates every verb registered in the CLI.
+The following table is built directly from that block (and from each command's
+`GetShortDescription()`):
+
+| Category | Verb | Class | Short description |
+| --- | --- | --- | --- |
+| Help & meta | `help` | `HelpCommand` | Show command line help. Write `abp help <command>`. |
+| Help & meta | `prompt` | `PromptCommand` | Enter an interactive REPL prompt. |
+| Help & meta | `cli` | `CliCommand` | Update or remove ABP CLI itself. |
+| Help & meta | `clear-download-cache` | `ClearDownloadCacheCommand` | Wipe the template-download cache. |
+| Solution creation | `new` | `NewCommand` | Generate a new solution based on the ABP startup templates. |
+| Solution creation | `get-source` | `GetSourceCommand` | Download the source code of a module. |
+| Solution creation | `list-templates` | `ListTemplatesCommand` | List the available templates. |
+| Solution creation | `list-modules` | `ListModulesCommand` | List the official ABP modules. |
+| Modification | `add-package` | `AddPackageCommand` | Add an ABP NuGet/NPM package to a project. |
+| Modification | `add-module` | `AddModuleCommand` | Add a multi-package ABP module to a solution. |
+| Modification | `update` | `UpdateCommand` | Update Volo NuGet & ABP NPM packages in a solution. |
+| Build | `build` | `BuildCommand` | Build a dotnet repository or solution (with change-detection). |
+| Build | `bundle` | `BundleCommand` | Bundle styles and scripts for Blazor WASM / MAUI Blazor. |
+| Build | `clean` | `CleanCommand` | Delete all `bin/obj` folders in the current folder. |
+| Build | `install-libs` | `InstallLibsCommand` | Install NPM packages for MVC / Razor Pages and Blazor Server UIs. |
+| Service proxies | `generate-proxy` | `GenerateProxyCommand` | Generate client service proxies and DTOs for HTTP APIs. |
+| Service proxies | `remove-proxy` | `RemoveProxyCommand` | Remove client service proxies and DTOs. |
+| Service proxies | `generate-razor-page` | `GenerateRazorPage` | Scaffold a Razor Page from an existing app service. |
+| EF Core | `create-migration-and-run-migrator` | `CreateMigrationAndRunMigratorCommand` | Create an EF Core migration and run the migrator project. |
+| EF Core | `recreate-initial-migration` | `RecreateInitialMigrationCommand` | Recreate the initial migration after schema edits. |
+| Auth | `login` | `LoginCommand` | Log in to abp.io with username/password. |
+| Auth | `login-info` | `LoginInfoCommand` | Show the currently logged-in user. |
+| Auth | `logout` | `LogoutCommand` | Log the current user out. |
+| Suite & tools | `suite` | `SuiteCommand` | Install / run the ABP Suite. |
+| Suite & tools | `translate` | `TranslateCommand` | Generate a translation JSON file for the current solution. |
+| Suite & tools | `mcp` | `McpCommand` | Run the CLI as a Model Context Protocol server. |
+| Channel switching | `switch-to-preview` | `SwitchToPreviewCommand` | Switch the installed CLI to a preview build. |
+| Channel switching | `switch-to-stable` | `SwitchToStableCommand` | Switch the installed CLI back to stable. |
+| Channel switching | `switch-to-nightly` | `SwitchToNightlyCommand` | Switch the installed CLI to nightly. |
+| Channel switching | `switch-to-prerc` | `SwitchToPreRcCommand` | Switch to pre-RC builds. |
+| Channel switching | `switch-to-local` | `SwitchToLocal` | Switch to a locally built CLI for development. |
+
+<Note>
+Verbs are matched case-insensitively. `abp NEW Acme.X` and `abp new Acme.X` resolve to the
+same `NewCommand` because `AbpCliOptions.Commands` is built with
+`StringComparer.OrdinalIgnoreCase`.
+</Note>
+
+## Two special verbs: `prompt` and `batch`
+
+`CliService.RunAsync` checks for two verbs **before** calling `ICommandSelector.Select`:
+
+```csharp
+if (commandLineArgs.IsCommand("prompt"))
+{
+    await RunPromptAsync();
+}
+else if (commandLineArgs.IsCommand("batch"))
+{
+    await RunBatchAsync(commandLineArgs);
+}
+else
+{
+    await RunInternalAsync(commandLineArgs);
+}
+```
+
+- `RunPromptAsync` reads lines from `Console.ReadLine()`, parses each as if it were a fresh
+  argv, and dispatches it; the loop terminates when the user types `exit`.
+- `RunBatchAsync` opens the path passed via `commandLineArgs.Target`, reads it line by line
+  (skipping blanks and `#`-comment lines), parses each line via
+  `ICommandLineArgumentParser.Parse(string)` and runs it.
+
+Because both paths re-parse each line into a new `CommandLineArgs`, every batch / prompt
+command goes through the same selector and DI scope as a stand-alone invocation.
+
+## Where the verbs are registered
+
+Every verb in the catalog above is registered in exactly one place:
+
+```csharp
+// framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/AbpCliCoreModule.cs
+Configure<AbpCliOptions>(options =>
+{
+    options.Commands[HelpCommand.Name] = typeof(HelpCommand);
+    options.Commands[PromptCommand.Name] = typeof(PromptCommand);
+    options.Commands[NewCommand.Name] = typeof(NewCommand);
+    options.Commands[GetSourceCommand.Name] = typeof(GetSourceCommand);
+    options.Commands[UpdateCommand.Name] = typeof(UpdateCommand);
+    options.Commands[AddPackageCommand.Name] = typeof(AddPackageCommand);
+    options.Commands[AddModuleCommand.Name] = typeof(AddModuleCommand);
+    options.Commands[ListModulesCommand.Name] = typeof(ListModulesCommand);
+    options.Commands[ListTemplatesCommand.Name] = typeof(ListTemplatesCommand);
+    options.Commands[LoginCommand.Name] = typeof(LoginCommand);
+    options.Commands[LoginInfoCommand.Name] = typeof(LoginInfoCommand);
+    options.Commands[LogoutCommand.Name] = typeof(LogoutCommand);
+    options.Commands[GenerateProxyCommand.Name] = typeof(GenerateProxyCommand);
+    options.Commands[RemoveProxyCommand.Name] = typeof(RemoveProxyCommand);
+    options.Commands[SuiteCommand.Name] = typeof(SuiteCommand);
+    options.Commands[SwitchToPreviewCommand.Name] = typeof(SwitchToPreviewCommand);
+    options.Commands[SwitchToStableCommand.Name] = typeof(SwitchToStableCommand);
+    options.Commands[SwitchToNightlyCommand.Name] = typeof(SwitchToNightlyCommand);
+    options.Commands[SwitchToPreRcCommand.Name] = typeof(SwitchToPreRcCommand);
+    options.Commands[SwitchToLocal.Name] = typeof(SwitchToLocal);
+    options.Commands[TranslateCommand.Name] = typeof(TranslateCommand);
+    options.Commands[BuildCommand.Name] = typeof(BuildCommand);
+    options.Commands[BundleCommand.Name] = typeof(BundleCommand);
+    options.Commands[CreateMigrationAndRunMigratorCommand.Name] =
+        typeof(CreateMigrationAndRunMigratorCommand);
+    options.Commands[InstallLibsCommand.Name] = typeof(InstallLibsCommand);
+    options.Commands[CleanCommand.Name] = typeof(CleanCommand);
+    options.Commands[CliCommand.Name] = typeof(CliCommand);
+    options.Commands[ClearDownloadCacheCommand.Name] =
+        typeof(ClearDownloadCacheCommand);
+    options.Commands[RecreateInitialMigrationCommand.Name] =
+        typeof(RecreateInitialMigrationCommand);
+    options.Commands[GenerateRazorPage.Name] = typeof(GenerateRazorPage);
+    options.Commands[McpCommand.Name] = typeof(McpCommand);
+
+    options.DisabledModulesToAddToSolution.Add("Volo.Abp.LeptonXTheme.Pro");
+    options.DisabledModulesToAddToSolution.Add("Volo.Abp.LeptonXTheme.Lite");
+});
+```
+
+This means there is exactly one extension point if you want to ship a custom verb in your
+own ABP application: depend on `AbpCliCoreModule` and add another entry to
+`AbpCliOptions.Commands` from your own module's `ConfigureServices`.
+
+## The `AbpCliOptions` knobs
+
+The options class exposes the command map plus a handful of CLI-wide settings:
+
+| Property | Default | Purpose |
+| --- | --- | --- |
+| `Commands` | populated by `AbpCliCoreModule` | The verb → `Type` map consumed by `CommandSelector`. |
+| `DisabledModulesToAddToSolution` | `["Volo.Abp.LeptonXTheme.Pro", "Volo.Abp.LeptonXTheme.Lite"]` | Module IDs that `add-module` refuses to install. |
+| `CacheTemplates` | `true` | When `false`, the template store ignores its on-disk cache and always re-downloads. |
+| `ToolName` | `"CLI"` | Display name surfaced in logs and analytics. |
+| `AlwaysHideExternalCommandOutput` | `false` | When `true`, suppresses stdout from shelled-out helpers like `dotnet build`. |
+
+## Hidden / system commands
+
+Two verbs are intentionally hidden from the `abp help` listing using the
+`HideFromCommandList` attribute (filtered out by `HelpCommand.NotHiddenFromCommandList`):
+
+- `prompt` — only useful when started interactively, not as a flag listed in help.
+- `mcp` — the Model Context Protocol server entry point; meant to be invoked by an MCP
+  client, not a human.
+
+These commands are still resolvable; they just don't clutter `abp help` output.
+
+## Failure surface
+
+`CliService.RunAsync` wraps the dispatch call in a two-arm `try/catch`:
+
+| Exception | Behaviour | Exit code |
+| --- | --- | --- |
+| `CliUsageException` | Logged as a warning. For MCP the message is routed to `IMcpLogger.Error` instead of stderr to keep the JSON-RPC stream clean. | `1` |
+| Any other `Exception` | Logged with `LogException`, registered as a telemetry error activity, then rethrown so the process aborts. | non-zero (host-defined) |
+
+Commands therefore throw `CliUsageException` for "you used me wrong" — bad arguments,
+missing files, ambiguous solution directory — and let everything else propagate.
+
+## Where to go next
+
+- [Program.cs](/tooling/cli/cli-program) — the boot sequence and version-check details.
+- [`abp new`](/tooling/cli/new-command) — the most-used verb and its template pipeline.
+- [`abp build` / `abp bundle`](/tooling/cli/build-and-bundle) — the build and Blazor bundle pipeline.
+- [`abp install-libs`](/tooling/cli/install-libs) — `libs.json` / `abp.resourcemapping.js`
+  resolution and the `node_modules → wwwroot` copy step.
+- [`abp generate-proxy`](/tooling/cli/generate-proxy) — the three generator backends.
+- [`abp add-module` / `abp add-package`](/tooling/cli/add-module-and-package) — the
+  `ProjectModification` namespace and the `ModuleManifest` shape.

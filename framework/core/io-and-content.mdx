@@ -1,0 +1,394 @@
+---
+title: "IO & Content — File, Directory, and Remote Stream Helpers"
+sidebarTitle: "IO & Content"
+description: "FileHelper async readers, DirectoryHelper guards, RemoteStreamContent — the wire-shape for binary HTTP responses across ABP's BLOB and file modules."
+---
+
+## Purpose
+
+Two tightly-scoped namespaces:
+
+- **`Volo.Abp.IO`** — small, allocation-conscious helpers around `System.IO`. They are used by
+  the BLOB Storing module, ABP CLI tools, the Virtual File System, and many places where the
+  framework needs idempotent file/directory operations or async reads with explicit
+  `FileOptions`.
+- **`Volo.Abp.Content`** — `IRemoteStreamContent` / `RemoteStreamContent`, the **wire shape** for
+  arbitrary binary payloads moving between HTTP endpoints and ABP application services.
+  Identity's avatar upload, BLOB Storing's "download blob" endpoint, and dynamic-client proxies
+  all speak `IRemoteStreamContent`.
+
+| Where | What lives there |
+| --- | --- |
+| `framework/src/Volo.Abp.Core/Volo/Abp/IO/FileHelper.cs` | `DeleteIfExists`, `GetExtension`, `ReadAllTextAsync`, `ReadAllBytesAsync`, `ReadAllLinesAsync`, `ReadFileWithoutBomAsync`. |
+| `framework/src/Volo.Abp.Core/Volo/Abp/IO/DirectoryHelper.cs` | `CreateIfNotExists`, `DeleteIfExists`, `IsSubDirectoryOf`, `ChangeCurrentDirectory`. |
+| `framework/src/Volo.Abp.Core/Volo/Abp/Content/IRemoteStreamContent.cs` | The contract. |
+| `framework/src/Volo.Abp.Core/Volo/Abp/Content/RemoteStreamContent.cs` | The default impl. |
+| `framework/src/Volo.Abp.Core/Volo/Abp/Http/MimeTypes.cs` | `MimeTypes.Application.Json`, `MimeTypes.Image.Png`, … — the canonical content-type constants used by every helper on this page. |
+
+## `FileHelper` — idempotent file operations
+
+```csharp Volo/Abp/IO/FileHelper.cs
+public static class FileHelper
+{
+    public static bool DeleteIfExists(string filePath) { ... }
+    public static string? GetExtension([NotNull] string fileNameWithExtension) { ... }
+    public static Task<string> ReadAllTextAsync(string path) { ... }
+    public static Task<byte[]> ReadAllBytesAsync(string path) { ... }
+    public static Task<string[]> ReadAllLinesAsync(string path,
+        Encoding? encoding = null,
+        FileMode fileMode = FileMode.Open,
+        FileAccess fileAccess = FileAccess.Read,
+        FileShare fileShare = FileShare.Read,
+        int bufferSize = 4096,
+        FileOptions fileOptions = FileOptions.Asynchronous | FileOptions.SequentialScan);
+    public static Task<string> ReadFileWithoutBomAsync(string path);
+}
+```
+
+### `DeleteIfExists`
+
+```csharp
+public static bool DeleteIfExists(string filePath)
+{
+    if (!File.Exists(filePath)) return false;
+    File.Delete(filePath);
+    return true;
+}
+```
+
+Returns `true` if a file was actually deleted, `false` otherwise. The dual-purpose return
+value lets callers conditionally log/notify without re-checking existence.
+
+### `GetExtension`
+
+```csharp
+public static string? GetExtension([NotNull] string fileNameWithExtension)
+{
+    Check.NotNull(fileNameWithExtension, nameof(fileNameWithExtension));
+    var lastDotIndex = fileNameWithExtension.LastIndexOf('.');
+    if (lastDotIndex < 0) return null;
+    return fileNameWithExtension.Substring(lastDotIndex + 1);
+}
+```
+
+**Without the leading dot** — `Path.GetExtension(".gitignore")` returns `".gitignore"` and
+`Path.GetExtension("foo")` returns `""`. ABP's variant returns `"gitignore"` and `null`
+respectively, which is more useful when looking up `MimeTypes.GetByExtension(ext)`.
+
+### `ReadAllBytesAsync`
+
+```csharp
+public static async Task<byte[]> ReadAllBytesAsync(string path)
+{
+    using (var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+    {
+        var result = new byte[stream.Length];
+        await stream.ReadAsync(result, 0, (int)stream.Length);
+        return result;
+    }
+}
+```
+
+Two subtle differences from `File.ReadAllBytesAsync` in older TFMs:
+
+- Explicit `FileShare.Read` so the call doesn't fail on files concurrently being written to in
+  a "shared read" mode.
+- Single-shot `ReadAsync` sized to `stream.Length`. The cast `(int)stream.Length` means this
+  helper is **not safe** for files larger than `int.MaxValue` (~2 GB) — for those, use streamed
+  consumption directly.
+
+### `ReadAllLinesAsync`
+
+```csharp
+public static async Task<string[]> ReadAllLinesAsync(string path,
+    Encoding? encoding = null,
+    FileMode fileMode = FileMode.Open,
+    FileAccess fileAccess = FileAccess.Read,
+    FileShare fileShare = FileShare.Read,
+    int bufferSize = 4096,
+    FileOptions fileOptions = FileOptions.Asynchronous | FileOptions.SequentialScan)
+{
+    encoding ??= Encoding.UTF8;
+    var lines = new List<string>();
+
+    using (var stream = new FileStream(path, fileMode, fileAccess, fileShare, bufferSize, fileOptions))
+    using (var reader = new StreamReader(stream, encoding))
+    {
+        string? line;
+        while ((line = await reader.ReadLineAsync()) != null) lines.Add(line);
+    }
+    return lines.ToArray();
+}
+```
+
+The default `FileOptions.Asynchronous | FileOptions.SequentialScan` tells Windows to use
+overlapped IO and predict-forward caching. Use the parameter to opt back into random-access
+defaults when needed.
+
+### `ReadFileWithoutBomAsync`
+
+Sometimes a tooling-produced YAML/JSON file has a UTF-8 BOM. ABP's helper strips it:
+
+```csharp
+public static async Task<string> ReadFileWithoutBomAsync(string path)
+{
+    var content = await ReadAllBytesAsync(path);
+    return StringHelper.ConvertFromBytesWithoutBom(content)!;
+}
+```
+
+The work is delegated to `Volo.Abp.Text.StringHelper`:
+
+```csharp Volo/Abp/Text/StringHelper.cs
+public static string? ConvertFromBytesWithoutBom(byte[]? bytes, Encoding? encoding = null)
+{
+    if (bytes == null) return null;
+    encoding ??= Encoding.UTF8;
+    var hasBom = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
+    return hasBom
+        ? encoding.GetString(bytes, 3, bytes.Length - 3)
+        : encoding.GetString(bytes);
+}
+```
+
+A literal three-byte check for `EF BB BF` followed by a slice if present.
+
+## `DirectoryHelper`
+
+```csharp Volo/Abp/IO/DirectoryHelper.cs
+public static class DirectoryHelper
+{
+    public static void CreateIfNotExists(string directory) { if (!Directory.Exists(directory)) Directory.CreateDirectory(directory); }
+    public static void CreateIfNotExists(DirectoryInfo directory) { if (!directory.Exists) directory.Create(); }
+    public static void DeleteIfExists(string directory) { ... }
+    public static void DeleteIfExists(string directory, bool recursive) { ... }
+
+    public static bool IsSubDirectoryOf(string parentDirectoryPath, string childDirectoryPath) { ... }
+    public static bool IsSubDirectoryOf(DirectoryInfo parentDirectory, DirectoryInfo childDirectory) { ... }
+
+    public static IDisposable ChangeCurrentDirectory(string targetDirectory);
+}
+```
+
+### `IsSubDirectoryOf`
+
+```csharp
+public static bool IsSubDirectoryOf(DirectoryInfo parentDirectory, DirectoryInfo childDirectory)
+{
+    if (parentDirectory.FullName == childDirectory.FullName) return true;
+    var parentOfChild = childDirectory.Parent;
+    if (parentOfChild == null) return false;
+    return IsSubDirectoryOf(parentDirectory, parentOfChild);
+}
+```
+
+A recursive walk up the parent chain. `parent == child` returns true — useful when the rule is
+"this path must live *inside or equal to* X".
+
+### `ChangeCurrentDirectory`
+
+```csharp
+public static IDisposable ChangeCurrentDirectory(string targetDirectory)
+{
+    var currentDirectory = Directory.GetCurrentDirectory();
+    if (currentDirectory.Equals(targetDirectory, StringComparison.OrdinalIgnoreCase))
+        return NullDisposable.Instance;
+
+    Directory.SetCurrentDirectory(targetDirectory);
+    return new DisposeAction<string>(Directory.SetCurrentDirectory, currentDirectory);
+}
+```
+
+The classic "set, return token that restores on dispose" pattern, with two small wins:
+
+- **No-op disposable** when the directory is already the target — avoids creating a closure
+  for nothing.
+- The `DisposeAction<string>` overload captures the previous path as state (rather than as a
+  closure variable), so the returned disposable is a struct that allocates only once.
+
+The ABP CLI uses this when generating files into a sub-directory and then continuing work
+in the original cwd.
+
+## `IRemoteStreamContent`
+
+```csharp Volo/Abp/Content/IRemoteStreamContent.cs
+public interface IRemoteStreamContent : IDisposable
+{
+    string? FileName { get; }
+    string ContentType { get; }
+    long? ContentLength { get; }
+    Stream GetStream();
+}
+```
+
+Four read-only metadata fields and a `GetStream()` accessor. The default implementation:
+
+```csharp Volo/Abp/Content/RemoteStreamContent.cs
+public class RemoteStreamContent : IRemoteStreamContent
+{
+    private readonly Stream _stream;
+    private readonly bool _disposeStream;
+    private bool _disposed;
+
+    public virtual string? FileName { get; }
+    public virtual string ContentType { get; } = "application/octet-stream";
+    public virtual long? ContentLength { get; }
+
+    public RemoteStreamContent(Stream stream,
+        string? fileName = null,
+        string? contentType = null,
+        long? readOnlyLength = null,
+        bool disposeStream = true)
+    {
+        _stream = stream;
+        FileName = fileName;
+        if (contentType != null) ContentType = contentType;
+        ContentLength = readOnlyLength ?? (_stream.CanSeek ? _stream.Length - _stream.Position : null);
+        _disposeStream = disposeStream;
+    }
+
+    public virtual Stream GetStream() => _stream;
+
+    public virtual void Dispose()
+    {
+        if (_disposed) return;
+        if (_disposeStream) _stream.Dispose();
+        _disposed = true;
+    }
+}
+```
+
+Things to notice:
+
+- **Default content type** is `application/octet-stream`. Override via the constructor (or by
+  setting `MimeTypes.Image.Png`, etc.).
+- **`ContentLength` is best-effort**: provide it explicitly via `readOnlyLength` when known;
+  otherwise the constructor inspects `_stream.CanSeek` and computes `Length - Position`. For
+  non-seekable streams the property is `null` and downstream code must fall back to chunked
+  transfer.
+- **Ownership control**: pass `disposeStream: false` if the underlying stream is owned by the
+  caller (e.g. it's a borrowed `HttpResponseMessage` body).
+
+### Where it shows up in the framework
+
+`IRemoteStreamContent` is the **canonical parameter / return type** for binary HTTP endpoints:
+
+| API | Direction | Type |
+| --- | --- | --- |
+| `IBlobContainer.SaveAsync(string, Stream, bool, CancellationToken)` | input | raw `Stream` |
+| `IFileAppService.UploadAsync(IRemoteStreamContent)` | input | from MVC binder/`MultipartFormData` |
+| `IBlobContainer.GetAsync(string, CancellationToken)` | output | raw `Stream` |
+| `IFileAppService.GetDownloadAsync(...)` | output | `IRemoteStreamContent` |
+
+The MVC integration in `Volo.Abp.AspNetCore.Mvc` knows to bind incoming form-file parts into
+`RemoteStreamContent` and to write outgoing `IRemoteStreamContent` directly to the response
+body, including `Content-Disposition: attachment; filename=...` when `FileName` is set.
+
+### Combination with `MimeTypes`
+
+`MimeTypes.GetByExtension(string)` returns the IANA media type for a file extension:
+
+```csharp Volo/Abp/Http/MimeTypes.cs
+public static string GetByExtension(string extension)
+{
+    extension = extension.RemovePreFix(".").ToLowerInvariant();
+    switch (extension)
+    {
+        case "png":  return Image.Png;
+        case "gif":  return Image.Gif;
+        case "jpg":  // ...
+        // ...
+    }
+}
+```
+
+A typical "upload-then-store" sequence:
+
+```csharp
+public async Task<string> UploadAsync(IRemoteStreamContent input)
+{
+    var name = Guid.NewGuid().ToString("N");
+    var ext = FileHelper.GetExtension(input.FileName ?? "");
+    var contentType = ext is null ? MimeTypes.Application.OctetStream : MimeTypes.GetByExtension(ext);
+
+    using var stream = input.GetStream();
+    await _blobContainer.SaveAsync(name, stream, overrideExisting: true);
+    return name;
+}
+```
+
+## Practical recipes
+
+### Idempotent "create-if-missing" directory
+
+```csharp
+DirectoryHelper.CreateIfNotExists(Path.Combine(AppContext.BaseDirectory, "Uploads"));
+```
+
+### Safely scope a working directory
+
+```csharp
+using (DirectoryHelper.ChangeCurrentDirectory(projectPath))
+{
+    Process.Start("dotnet", "build").WaitForExit();   // runs in projectPath
+}
+// current directory restored
+```
+
+### Read a JSON config without BOM
+
+```csharp
+var text = await FileHelper.ReadFileWithoutBomAsync(Path.Combine(root, "abp.json"));
+var doc = JsonSerializer.Deserialize<AbpJson>(text);
+```
+
+### Build a download response from a stream
+
+```csharp
+public async Task<IRemoteStreamContent> ExportAsync()
+{
+    var ms = new MemoryStream();
+    await WriteCsvAsync(ms);
+    ms.Position = 0;
+    return new RemoteStreamContent(ms,
+        fileName: $"report-{DateTime.UtcNow:yyyyMMdd}.csv",
+        contentType: MimeTypes.Text.Csv);
+}
+```
+
+### Borrowed stream — disable ownership
+
+```csharp
+// _httpResponse is owned by HttpClient; don't dispose its stream here.
+var stream = await _httpResponse.Content.ReadAsStreamAsync();
+return new RemoteStreamContent(stream,
+    fileName: extractFileName(_httpResponse),
+    disposeStream: false);
+```
+
+## Boundary cases worth knowing
+
+| Pitfall | What happens | What to do |
+| --- | --- | --- |
+| Reading a > 2 GB file with `ReadAllBytesAsync` | `(int)stream.Length` overflows; the byte buffer is undersized. | Stream the file in chunks; do not buffer fully. |
+| Calling `RemoteStreamContent.GetStream()` after dispose | The underlying stream is disposed and reads throw. | Treat `IRemoteStreamContent` as a single-use envelope; copy if you need to re-read. |
+| Setting `ContentType = null` in the constructor | The default `application/octet-stream` is **kept** — the constructor only overwrites if non-null. | Pass `MimeTypes.Application.Json` explicitly if you want JSON. |
+| `IsSubDirectoryOf` with case-sensitive paths on Linux | The comparison uses `FullName ==`, which is case-sensitive. | Normalise paths before comparing if your app must be case-insensitive. |
+| `ChangeCurrentDirectory` from multiple threads | Process-wide global cwd; later threads' changes leak. | Avoid in libraries; prefer absolute paths. |
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Volo.Abp.Core" icon="cube" href="./volo-abp-core">
+    The DisposeAction primitive used by ChangeCurrentDirectory.
+  </Card>
+  <Card title="Exception Handling" icon="triangle-exclamation" href="./exception-handling">
+    BusinessException.WithData for surfacing IO failures to clients.
+  </Card>
+  <Card title="Threading & Async" icon="microchip" href="./threading-and-async">
+    The async patterns FileHelper builds on.
+  </Card>
+  <Card title="Reflection" icon="magnifying-glass" href="./reflection-and-collections">
+    TypeHelper.IsPrimitiveExtended — used by the model binder that materialises RemoteStreamContent.
+  </Card>
+</CardGroup>

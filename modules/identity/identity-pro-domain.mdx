@@ -1,0 +1,561 @@
+---
+title: "Identity Domain — Advanced Surface (OSS \"Pro\" Types)"
+sidebarTitle: "Identity Domain (advanced)"
+description: "Reference for the advanced types in the open-source Volo.Abp.Identity.Domain — two-factor authentication, lockout, OrganizationUnit extras, IdentitySecurityLog, dynamic claims, external login providers, sessions, delegations, passkeys, and link-users."
+---
+
+## Scope of this page
+
+<Info>
+This page documents the **advanced (commonly called "Pro") surface that already ships in
+the OSS `Volo.Abp.Identity.Domain`**. The companion `Volo.Abp.Identity.Pro.Domain`
+package — distributed with commercial ABP — extends a few of these types but does
+**not** appear in the public abpframework/abp repository. Everything below is the
+authoritative, real implementation found in
+[`modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/`](https://github.com/abpframework/abp/tree/dev/modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity).
+</Info>
+
+The features we cover:
+
+- **Two-factor authentication** — fields on `IdentityUser`, store hooks, options.
+- **Lockout** — managed by `IdentityUserManager`, configured by `IdentitySettingNames.Lockout`.
+- **Organization Units** — the `OrganizationUnit` aggregate, `OrganizationUnitManager`,
+  the membership table, role-OU joins.
+- **IdentitySecurityLog** — the aggregate, manager, context, and store.
+- **Identity Sessions** — `IdentitySession` + repository.
+- **Identity User Delegation** — `IdentityUserDelegation` + manager.
+- **Passkeys (WebAuthn)** — `IdentityUserPasskey`, extensions, `IdentityPasskeyData`.
+- **Link-users** — `IdentityLinkUser`, `IdentityLinkUserManager`, repository.
+- **External login providers** — `IExternalLoginProvider`, base classes, dictionary.
+- **Dynamic claims** — `IdentityDynamicClaimsPrincipalContributor` and its cache.
+- **Identity claim types** — `IdentityClaimType`, `IdentityClaimTypeManager`.
+
+## Bootstrap
+
+```csharp modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/AbpIdentityDomainModule.cs
+[DependsOn(
+    typeof(AbpDddDomainModule),
+    typeof(AbpIdentityDomainSharedModule),
+    typeof(AbpUsersDomainModule),
+    typeof(AbpMapperlyModule)
+    )]
+public class AbpIdentityDomainModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMapperlyObjectMapper<AbpIdentityDomainModule>();
+
+        Configure<AbpDistributedEntityEventOptions>(options =>
+        {
+            options.EtoMappings.Add<IdentityUser, UserEto>(typeof(AbpIdentityDomainModule));
+            options.EtoMappings.Add<IdentityClaimType, IdentityClaimTypeEto>(typeof(AbpIdentityDomainModule));
+            options.EtoMappings.Add<IdentityRole, IdentityRoleEto>(typeof(AbpIdentityDomainModule));
+            options.EtoMappings.Add<OrganizationUnit, OrganizationUnitEto>(typeof(AbpIdentityDomainModule));
+
+            options.AutoEventSelectors.Add<IdentityUser>();
+            options.AutoEventSelectors.Add<IdentityRole>();
+        });
+
+        var identityBuilder = context.Services.AddAbpIdentity(options =>
+        {
+            options.User.RequireUniqueEmail = true;
+        });
+
+        context.Services.AddObjectAccessor(identityBuilder);
+        context.Services.ExecutePreConfiguredActions(identityBuilder);
+
+        Configure<IdentityOptions>(options =>
+        {
+            options.ClaimsIdentity.UserIdClaimType  = AbpClaimTypes.UserId;
+            options.ClaimsIdentity.UserNameClaimType = AbpClaimTypes.UserName;
+            options.ClaimsIdentity.RoleClaimType    = AbpClaimTypes.Role;
+            options.ClaimsIdentity.EmailClaimType   = AbpClaimTypes.Email;
+        });
+
+        context.Services.AddAbpDynamicOptions<IdentityOptions, AbpIdentityOptionsManager>();
+    }
+}
+```
+
+Two facts worth highlighting:
+
+1. **`AddAbpIdentity`** is the public extension that registers `UserManager`,
+   `SignInManager`, `RoleManager`, all the ABP-flavoured stores (`IdentityUserStore`,
+   `IdentityRoleStore`, `IdentitySecurityLogStore`), and the password / lockout / sign-in
+   options.
+2. **`AbpIdentityOptionsManager`** turns Microsoft Identity's static `IdentityOptions`
+   into ABP *dynamic options* so any change in the `Abp.Identity.Password.*`,
+   `Abp.Identity.Lockout.*`, `Abp.Identity.SignIn.*`, or `Abp.Identity.User.*`
+   settings is hot-applied via `IdentityOptions.SetAsync()` without restarting the host.
+
+## Two-factor authentication
+
+### Where 2FA lives on the user
+
+```csharp modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/IdentityUser.cs
+public virtual bool TwoFactorEnabled { get; protected internal set; }
+```
+
+The flag is part of the `IdentityUser` aggregate root. It is set through the
+Microsoft.Identity public API — `UserManager.SetTwoFactorEnabledAsync(user, true)` — which
+in turn delegates to `IdentityUserStore`.
+
+### Store hooks
+
+```csharp modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/IdentityUserStore.cs
+public class IdentityUserStore :
+    IUserLoginStore<IdentityUser>,
+    IUserRoleStore<IdentityUser>,
+    IUserClaimStore<IdentityUser>,
+    IUserPasswordStore<IdentityUser>,
+    IUserSecurityStampStore<IdentityUser>,
+    IUserEmailStore<IdentityUser>,
+    IUserLockoutStore<IdentityUser>,
+    IUserPhoneNumberStore<IdentityUser>,
+    IQueryableUserStore<IdentityUser>,
+    IUserTwoFactorStore<IdentityUser>,
+    IUserAuthenticationTokenStore<IdentityUser>,
+    IUserAuthenticatorKeyStore<IdentityUser>,
+    IUserTwoFactorRecoveryCodeStore<IdentityUser>,
+    ITransientDependency
+{
+    public virtual Task SetTwoFactorEnabledAsync(IdentityUser user, bool enabled,
+        CancellationToken cancellationToken = default)
+    {
+        user.TwoFactorEnabled = enabled;
+        return Task.CompletedTask;
+    }
+
+    public virtual Task<bool> GetTwoFactorEnabledAsync(IdentityUser user,
+        CancellationToken cancellationToken = default)
+    {
+        return Task.FromResult(user.TwoFactorEnabled);
+    }
+}
+```
+
+The store also implements `IUserAuthenticatorKeyStore<>` (TOTP secret) and
+`IUserTwoFactorRecoveryCodeStore<>` (one-time backup codes) — i.e. an OSS Identity host
+already supports the full authenticator-app flow.
+
+### Settings + options binding
+
+Microsoft's static `IdentityOptions.SignIn`, `.Lockout`, `.Password` come from the ABP
+dynamic-options pipeline. The bindings are declared in
+`AbpIdentitySettingDefinitionProvider`:
+
+```csharp modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/AbpIdentitySettingDefinitionProvider.cs
+new SettingDefinition(IdentitySettingNames.Lockout.AllowedForNewUsers, true.ToString(), …),
+new SettingDefinition(IdentitySettingNames.Lockout.LockoutDuration, (5 * 60).ToString(), …),
+new SettingDefinition(IdentitySettingNames.Lockout.MaxFailedAccessAttempts, 5.ToString(), …),
+new SettingDefinition(IdentitySettingNames.SignIn.RequireConfirmedEmail, false.ToString(), …),
+new SettingDefinition(IdentitySettingNames.SignIn.EnablePhoneNumberConfirmation, true.ToString(), …),
+new SettingDefinition(IdentitySettingNames.SignIn.RequireConfirmedPhoneNumber, false.ToString(), …),
+```
+
+## Lockout
+
+`IdentityUserManager` (subclass of `Microsoft.AspNetCore.Identity.UserManager<IdentityUser>`)
+honours the standard lockout flow:
+
+| Operation | Source |
+| --- | --- |
+| `AccessFailedAsync(user)` | Inherited from `UserManager<>` |
+| `IsLockedOutAsync(user)` | Inherited from `UserManager<>` |
+| `ResetAccessFailedCountAsync(user)` | Inherited from `UserManager<>` |
+| Lockout duration / max failures | `Configure<IdentityOptions>(o => o.Lockout.MaxFailedAccessAttempts = …)` |
+
+```csharp modules/identity/src/Volo.Abp.Identity.Domain.Shared/Volo/Abp/Identity/Settings/IdentitySettingNames.cs
+public static class Lockout
+{
+    private const string LockoutPrefix = Prefix + ".Lockout";
+
+    public const string AllowedForNewUsers     = LockoutPrefix + ".AllowedForNewUsers";
+    public const string LockoutDuration        = LockoutPrefix + ".LockoutDuration";
+    public const string MaxFailedAccessAttempts = LockoutPrefix + ".MaxFailedAccessAttempts";
+}
+```
+
+## Organization Units
+
+OUs are a first-class aggregate root with a hierarchical `Code` and a many-to-many bridge
+to `IdentityRole`.
+
+```csharp modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/OrganizationUnit.cs
+public class OrganizationUnit :
+    FullAuditedAggregateRoot<Guid>,
+    IMultiTenant,
+    IHasEntityVersion
+{
+    public virtual Guid? TenantId { get; protected set; }
+
+    public virtual Guid? ParentId { get; internal set; }
+
+    public virtual string Code { get; internal set; }       // e.g. "00001.00042.00005"
+
+    public virtual string DisplayName { get; set; }
+
+    public virtual int EntityVersion { get; set; }
+
+    public virtual ICollection<OrganizationUnitRole> Roles { get; protected set; }
+
+    public static string CreateCode(params int[] numbers) { … }
+}
+```
+
+The `Code` is the materialised path used for fast subtree queries (`LIKE '00001.00042.%'`).
+`OrganizationUnit.CreateCode(...)` and the internal `AppendCode`/`CalculateNextCode`
+helpers preserve uniqueness as you move nodes.
+
+| Type | File | Role |
+| --- | --- | --- |
+| `OrganizationUnit` | `OrganizationUnit.cs` | Aggregate root. |
+| `OrganizationUnitRole` | `OrganizationUnitRole.cs` | Many-to-many between OU and `IdentityRole`. |
+| `IdentityUserOrganizationUnit` | `IdentityUserOrganizationUnit.cs` | Many-to-many between `IdentityUser` and OU. |
+| `OrganizationUnitManager` | `OrganizationUnitManager.cs` | Domain service: create, move, get-children, etc. |
+| `IOrganizationUnitRepository` | `IOrganizationUnitRepository.cs` | Repository contract. |
+| `IdentitySettingNames.OrganizationUnit.MaxUserMembershipCount` | `IdentitySettingNames.cs` | Per-user OU cap. |
+
+`OrganizationUnitManager` is a `DomainService` with `[UnitOfWork]`-annotated mutating
+methods:
+
+```csharp modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/OrganizationUnitManager.cs
+[UnitOfWork]
+public virtual async Task CreateAsync(OrganizationUnit organizationUnit)
+{
+    organizationUnit.Code = await GetNextChildCodeAsync(organizationUnit.ParentId);
+    await ValidateOrganizationUnitAsync(organizationUnit);
+    await OrganizationUnitRepository.InsertAsync(organizationUnit);
+}
+
+public virtual async Task UpdateAsync(OrganizationUnit organizationUnit)
+{
+    await ValidateOrganizationUnitAsync(organizationUnit);
+    await OrganizationUnitRepository.UpdateAsync(organizationUnit);
+    await RemoveDynamicClaimCacheAsync(organizationUnit);
+}
+
+public virtual async Task<string> GetNextChildCodeAsync(Guid? parentId) { … }
+public virtual async Task<OrganizationUnit> GetLastChildOrNullAsync(Guid? parentId) { … }
+```
+
+After every mutation the manager invalidates the `IDistributedCache<AbpDynamicClaimCacheItem>`
+so user claims tied to OU membership rebuild on the next request.
+
+## IdentitySecurityLog
+
+A first-class audit trail for everything authentication-related: logins, lockouts, password
+changes, 2FA setup.
+
+```csharp modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/IdentitySecurityLog.cs
+public class IdentitySecurityLog : AggregateRoot<Guid>, IMultiTenant
+{
+    public virtual Guid?    TenantId         { get; protected set; }
+    public virtual string   ApplicationName  { get; protected set; }
+    public virtual string   Identity         { get; protected set; }
+    public virtual string   Action           { get; protected set; }
+    public virtual Guid?    UserId           { get; protected set; }
+    public virtual string   UserName         { get; protected set; }
+    public virtual string   TenantName       { get; protected set; }
+    public virtual string   ClientId         { get; protected set; }
+    public virtual string   CorrelationId    { get; protected set; }
+    public virtual string   ClientIpAddress  { get; protected set; }
+    public virtual string   BrowserInfo      { get; protected set; }
+    public virtual DateTime CreationTime     { get; protected set; }
+
+    public IdentitySecurityLog(IGuidGenerator guidGenerator, SecurityLogInfo securityLogInfo)
+        : base(guidGenerator.Create())
+    {
+        TenantId         = securityLogInfo.TenantId;
+        ApplicationName  = securityLogInfo.ApplicationName.Truncate(…);
+        Identity         = securityLogInfo.Identity.Truncate(…);
+        Action           = securityLogInfo.Action.Truncate(…);
+        UserId           = securityLogInfo.UserId;
+        UserName         = securityLogInfo.UserName.Truncate(…);
+        ClientIpAddress  = securityLogInfo.ClientIpAddress.Truncate(…);
+        ClientId         = securityLogInfo.ClientId.Truncate(…);
+        CorrelationId    = securityLogInfo.CorrelationId.Truncate(…);
+        BrowserInfo      = securityLogInfo.BrowserInfo.Truncate(…);
+        CreationTime     = securityLogInfo.CreationTime;
+
+        foreach (var property in securityLogInfo.ExtraProperties)
+        {
+            ExtraProperties.Add(property.Key, property.Value);
+        }
+    }
+}
+```
+
+### Writing entries
+
+```csharp modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/IdentitySecurityLogContext.cs
+public class IdentitySecurityLogContext
+{
+    public string Identity { get; set; }
+    public string Action   { get; set; }
+    public string UserName { get; set; }
+    public string ClientId { get; set; }
+    public Dictionary<string, object> ExtraProperties { get; }
+
+    public virtual IdentitySecurityLogContext WithProperty(string key, object value)
+    {
+        ExtraProperties[key] = value;
+        return this;
+    }
+}
+```
+
+```csharp modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/IdentitySecurityLogManager.cs
+public class IdentitySecurityLogManager : ITransientDependency
+{
+    public async Task SaveAsync(IdentitySecurityLogContext context)
+    {
+        Action<SecurityLogInfo> securityLogAction = securityLog =>
+        {
+            securityLog.Identity = context.Identity;
+            securityLog.Action   = context.Action;
+            if (!context.UserName.IsNullOrWhiteSpace()) securityLog.UserName = context.UserName;
+            if (!context.ClientId.IsNullOrWhiteSpace()) securityLog.ClientId = context.ClientId;
+            foreach (var property in context.ExtraProperties)
+                securityLog.ExtraProperties[property.Key] = property.Value;
+        };
+
+        if (CurrentUser.IsAuthenticated)
+        {
+            await SecurityLogManager.SaveAsync(securityLogAction);
+        }
+        else
+        {
+            // …looks up the user by username so the row still carries a UserId
+        }
+    }
+}
+```
+
+### Reading entries
+
+| Type | Role |
+| --- | --- |
+| `IIdentitySecurityLogRepository` | Filtered & paged queries (used by the security-log dashboard). |
+| `IdentitySecurityLogStore` | Implements `ISecurityLogStore` so the framework's `ISecurityLogManager` knows where to persist the row. |
+
+## Identity Sessions
+
+`IdentitySession` lets you list and revoke active sessions per user — the foundation for
+*Sign out everywhere* and concurrent-login policies.
+
+| Type | File | Role |
+| --- | --- | --- |
+| `IdentitySession` | `IdentitySession.cs` | Aggregate root: `SessionId`, `Device`, `IpAddresses`, `SignedIn`, `LastAccessed`, `ExpirationTime`. |
+| `IIdentitySessionRepository` | `IIdentitySessionRepository.cs` | Query, revoke, count. |
+
+The `Volo.Abp.Identity.AspNetCore` package writes a session row on sign-in and a session
+manager is responsible for trimming the active set.
+
+## Identity User Delegation
+
+Lets one user temporarily impersonate another with auditing.
+
+| Type | File | Role |
+| --- | --- | --- |
+| `IdentityUserDelegation` | `IdentityUserDelegation.cs` | Aggregate root binding `SourceUserId`, `TargetUserId`, `StartTime`, `EndTime`. |
+| `IdentityUserDelegationManager` | `IdentityUserDelegationManager.cs` | Domain service: `DelegateNewUserAsync`, `IsActiveAsync`, `GetActiveAsync`. |
+| `IIdentityUserDelegationRepository` | `IIdentityUserDelegationRepository.cs` | Repository. |
+
+## Passkeys (WebAuthn)
+
+The OSS domain models passkeys as a related aggregate so a single user can hold many
+credentials across devices.
+
+| Type | File | Role |
+| --- | --- | --- |
+| `IdentityUserPasskey` | `IdentityUserPasskey.cs` | Public key, sign-count, attestation type, transports. |
+| `IdentityPasskeyData` | `IdentityPasskeyData.cs` | The serialized credential blob exchanged with the browser/OS. |
+| `IdentityUserPasskeyExtensions` | `IdentityUserPasskeyExtensions.cs` | Helpers to read / mutate the credential set on `IdentityUser`. |
+
+## Identity Link Users
+
+Multi-tenant identity link: a single individual can have multiple accounts in different
+tenants. The link table lets the sign-in flow pivot between them without re-authenticating.
+
+| Type | File | Role |
+| --- | --- | --- |
+| `IdentityLinkUser` | `IdentityLinkUser.cs` | Aggregate: source/target user-id + tenant-id pairs. |
+| `IdentityLinkUserInfo` | `IdentityLinkUserInfo.cs` | DTO used by `IdentityLinkUserManager`. |
+| `IdentityLinkUserManager` | `IdentityLinkUserManager.cs` | Create / verify / break links. |
+| `IIdentityLinkUserRepository` | `IIdentityLinkUserRepository.cs` | Repository contract. |
+
+## External Login Providers
+
+| Type | File | Role |
+| --- | --- | --- |
+| `IExternalLoginProvider` | `IExternalLoginProvider.cs` | Required contract: `TryAuthenticateAsync`, `CreateUserAsync`, `UpdateUserAsync`. |
+| `IExternalLoginProviderWithPassword` | `IExternalLoginProviderWithPassword.cs` | Adds `IsCompatibleWithUserAsync` for password-bearing providers (e.g. LDAP). |
+| `ExternalLoginProviderBase` | `ExternalLoginProviderBase.cs` | Convenience base — handles `IdentityUser` creation + sync of name / surname / email / 2FA flags. |
+| `ExternalLoginProviderWithPasswordBase` | `ExternalLoginProviderWithPasswordBase.cs` | As above but with the password-compat hook. |
+| `ExternalLoginUserInfo` | `ExternalLoginUserInfo.cs` | The DTO an `IExternalLoginProvider` returns (`UserName`, `Email`, `Name`, `Surname`, `TwoFactorEnabled?`). |
+| `ExternalLoginProviderInfo` | `ExternalLoginProviderInfo.cs` | Internal registration record (`Name`, `Type`). |
+| `ExternalLoginProviderDictionary` | `ExternalLoginProviderDictionary.cs` | `Dictionary<string, ExternalLoginProviderInfo>` stored on `AbpIdentityOptions`. |
+| `AbpIdentityOptions` | `AbpIdentityOptions.cs` | Top-level options bag (just exposes the dictionary today). |
+
+```csharp modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/ExternalLoginProviderBase.cs
+public abstract class ExternalLoginProviderBase : IExternalLoginProvider
+{
+    public abstract Task<bool> TryAuthenticateAsync(string userName, string plainPassword);
+    public abstract Task<bool> IsEnabledAsync();
+
+    public virtual async Task<IdentityUser> CreateUserAsync(string userName, string providerName)
+    {
+        await IdentityOptions.SetAsync();
+        var externalUser = await GetUserInfoAsync(userName);
+        return await CreateUserAsync(externalUser, userName, providerName);
+    }
+}
+```
+
+Wire a provider in by name:
+
+```csharp
+Configure<AbpIdentityOptions>(options =>
+{
+    options.ExternalLoginProviders.Add<MyLdapProvider>("LDAP");
+});
+```
+
+## Dynamic claims
+
+Dynamic claims let you mutate a user's claim set (roles, permissions, custom flags) and
+have every active session pick the change up on the *next* request without forcing a
+sign-out.
+
+| Type | File | Role |
+| --- | --- | --- |
+| `IdentityDynamicClaimsPrincipalContributor` | `IdentityDynamicClaimsPrincipalContributor.cs` | Plugged into `IAbpClaimsPrincipalFactory`. Reads the cache, applies claims to the identity. |
+| `IdentityDynamicClaimsPrincipalContributorCache` | `IdentityDynamicClaimsPrincipalContributorCache.cs` | `IDistributedCache<AbpDynamicClaimCacheItem>` wrapper with explicit `GetAsync`/`ClearAsync`. |
+| `IdentityDynamicClaimsPrincipalContributorCacheOptions` | `IdentityDynamicClaimsPrincipalContributorCacheOptions.cs` | TTL configuration. |
+
+```csharp modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/IdentityDynamicClaimsPrincipalContributor.cs
+public class IdentityDynamicClaimsPrincipalContributor : AbpDynamicClaimsPrincipalContributorBase
+{
+    public async override Task ContributeAsync(AbpClaimsPrincipalContributorContext context)
+    {
+        var identity = context.ClaimsPrincipal.Identities.FirstOrDefault();
+        var userId = identity?.FindUserId();
+        if (userId == null) return;
+
+        var dynamicClaimsCache = context.GetRequiredService<IdentityDynamicClaimsPrincipalContributorCache>();
+        var dynamicClaims = await dynamicClaimsCache.GetAsync(userId.Value, identity.FindTenantId());
+
+        if (!dynamicClaims.Claims.IsNullOrEmpty())
+            await AddDynamicClaimsAsync(context, identity, dynamicClaims.Claims);
+    }
+}
+```
+
+Helpers around the cache (in `OrganizationUnitManager`, `IdentityUserManager`, etc.) call
+`ClearAsync(userId, tenantId)` whenever a relevant change occurs.
+
+## Identity Claim Types
+
+A claim type catalog so administrators can define new claim names (e.g. *Department*,
+*EmployeeId*) and have them surface in the user-edit UI.
+
+| Type | File | Role |
+| --- | --- | --- |
+| `IdentityClaimType` | `IdentityClaimType.cs` | Aggregate root: `Name`, `Required`, `Regex`, `Description`, `ValueType`. |
+| `IdentityClaim` | `IdentityClaim.cs` | Per-user/per-role claim entity. |
+| `IdentityClaimTypeManager` | `IdentityClaimTypeManager.cs` | Domain service: create / update / validate. |
+| `IIDentityClaimTypeRepository` | `IIDentityClaimTypeRepository.cs` | Repository contract. |
+
+## Other notable aggregates and managers
+
+| Type | File | Role |
+| --- | --- | --- |
+| `IdentityUser` | `IdentityUser.cs` | Aggregate root. Holds claims, roles, logins, tokens, OU memberships, passkeys, password history, `IsExternal`, `IsActive`, `EntityVersion`, `LastModifierUtcTime`. |
+| `IdentityUserClaim` / `IdentityUserLogin` / `IdentityUserRole` / `IdentityUserToken` | Child collections of `IdentityUser`. |
+| `IdentityUserPasswordHistory` | `IdentityUserPasswordHistory.cs` | Drives `EnablePreventPasswordReuse` setting. |
+| `IdentityUserManager` | `IdentityUserManager.cs` | Subclass of `UserManager<IdentityUser>`: organisation-unit support, dynamic-claim cache invalidation, role lookups by name, default-role enforcement. |
+| `IdentityRole` / `IdentityRoleClaim` | Aggregate + child. |
+| `IdentityRoleManager` | `IdentityRoleManager.cs` | Subclass of `RoleManager<IdentityRole>`: validates uniqueness against `IdentityRoleStore`. |
+| `IdentityRoleNameChangedEvent` | Local domain event fired when a role is renamed. |
+| `IdentityRoleWithUserCount` | Query DTO used by the role grid. |
+| `IdentityDataSeeder` / `IdentityDataSeedContributor` / `IdentityDataSeedResult` / `IIdentityDataSeeder` | Bootstrapping admin user/role on first start. |
+| `AbpUserClaimsPrincipalFactory` | Adds ABP-specific claims (`TenantId`, `EditionId`, `ImpersonatorUserId`, …) to the principal. |
+| `AbpIdentityUserValidator` | Replaces Microsoft's default validator to honour ABP settings (e.g. allow leading digits in usernames). |
+| `AbpIdentityErrorDescriber` | Localised version of `IdentityErrorDescriber`. |
+| `AbpIdentityResultException` | Wraps a failing `IdentityResult` as an exception with `Errors`. |
+| `IdentityUserIdWithRoleNames` | Tuple DTO returned by `UserRoleFinder`. |
+| `UserRoleFinder` | Cached lookup of role names by user-id. |
+| `IdentityUserRepositoryExternalUserLookupServiceProvider` | Plugs `IIdentityUserRepository` behind `IExternalUserLookupServiceProvider` so other modules can resolve users by tenant. |
+| `UserEntityUpdatedOrDeletedEventHandler` | Invalidates caches when a user changes / is deleted. |
+
+## Distributed events
+
+```csharp modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/AbpIdentityDomainModule.cs
+Configure<AbpDistributedEntityEventOptions>(options =>
+{
+    options.EtoMappings.Add<IdentityUser, UserEto>(typeof(AbpIdentityDomainModule));
+    options.EtoMappings.Add<IdentityClaimType, IdentityClaimTypeEto>(typeof(AbpIdentityDomainModule));
+    options.EtoMappings.Add<IdentityRole, IdentityRoleEto>(typeof(AbpIdentityDomainModule));
+    options.EtoMappings.Add<OrganizationUnit, OrganizationUnitEto>(typeof(AbpIdentityDomainModule));
+
+    options.AutoEventSelectors.Add<IdentityUser>();
+    options.AutoEventSelectors.Add<IdentityRole>();
+});
+```
+
+Other services consume these `UserEto` / `IdentityRoleEto` distributed events to maintain
+projections in their own bounded contexts.
+
+## Object extensions
+
+```csharp modules/identity/src/Volo.Abp.Identity.Domain/Volo/Abp/Identity/AbpIdentityDomainModule.cs
+public override void PostConfigureServices(ServiceConfigurationContext context)
+{
+    OneTimeRunner.Run(() =>
+    {
+        ModuleExtensionConfigurationHelper.ApplyEntityConfigurationToEntity(
+            IdentityModuleExtensionConsts.ModuleName,
+            IdentityModuleExtensionConsts.EntityNames.User,
+            typeof(IdentityUser)
+        );
+        // …same for Role.
+    });
+}
+```
+
+That is what makes the `ObjectExtensionManager.Instance.Modules().ConfigureIdentity(...)`
+pattern from your `Domain.Shared` project actually take effect on the EF / Mongo schema.
+
+## Comparison with the commercial "Identity Pro" domain
+
+The commercial package adds:
+
+- `IdentityProUser` with extra navigation properties (concurrent sessions, security-question
+  set, login attempt history) — built on top of the same `IdentityUser` aggregate.
+- More aggressive `IdentitySecurityLog` queries and a dedicated reporting service.
+- A managed *Password Complexity Policy* settings page.
+
+Everything in this OSS surface — 2FA, lockout, OUs, security log, sessions, delegation,
+passkeys, link-users, external providers, dynamic claims, claim types — is the **same
+underlying domain model**; the Pro package adds UI / reporting / policy services on top
+without forking the aggregates.
+
+## Related types & namespaces
+
+- `Volo.Abp.Identity.Settings` (`Domain.Shared`) — the setting-name constants.
+- `Volo.Abp.SecurityLog` — `ISecurityLogManager` and `SecurityLogInfo` consumed by
+  `IdentitySecurityLogManager`.
+- `Volo.Abp.Security.Claims` — `ICurrentUser`, `IAbpClaimsPrincipalFactory`, base
+  contributors for dynamic claims.
+- `Volo.Abp.Users` — `UserEto`, `IExternalUserLookupServiceProvider`.
+
+## Takeaways
+
+<Card title="The 'Pro' features are mostly already here" icon="key">
+The features people associate with *Identity Pro* — two-factor authentication, lockout,
+organisation units, security log, sessions, delegation, passkeys, dynamic claims,
+external login providers, link-users — are all implemented as first-class types in the
+OSS `Volo.Abp.Identity.Domain`. The commercial package adds UI flows, reports, and
+policy services around these existing aggregates rather than replacing them.
+</Card>

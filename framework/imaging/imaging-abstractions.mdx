@@ -1,0 +1,381 @@
+---
+title: "Imaging Abstractions — Resizer, Compressor, and Contributors"
+sidebarTitle: "Imaging Abs"
+description: "How Volo.Abp.Imaging.Abstractions defines IImageResizer, IImageCompressor, the contributor pattern that swaps providers, ImageResizeArgs, ImageResizeMode and the ImageProcessState result enum."
+---
+
+## Purpose
+
+`Volo.Abp.Imaging.Abstractions` defines the **provider-neutral surface** for
+image processing in ABP. Application code depends only on two interfaces —
+[`IImageResizer`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Imaging.Abstractions/Volo/Abp/Imaging/IImageResizer.cs)
+and [`IImageCompressor`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Imaging.Abstractions/Volo/Abp/Imaging/IImageCompressor.cs)
+— and the actual decoding is delegated to a chain of *contributors* registered
+by the provider package you pick:
+
+* [`Volo.Abp.Imaging.ImageSharp`](/framework/imaging/imagesharp-provider) — pure
+  managed (SixLabors.ImageSharp).
+* [`Volo.Abp.Imaging.SkiaSharp`](/framework/imaging/skiasharp-provider) — native
+  Skia, fastest on Linux containers.
+* [`Volo.Abp.Imaging.MagickNet`](/framework/imaging/magicknet-provider) —
+  Magick.NET on top of ImageMagick.
+
+The abstractions package itself contains **no** image library reference — only
+contracts, value objects and the default `ImageResizer` / `ImageCompressor`
+orchestrators that walk the contributor list.
+
+> The abstractions package does not define an `IImageFormatConverter` interface
+> or `ImageFormatConvertArgs` type. Only resize and compress flows ship in
+> `Volo.Abp.Imaging.Abstractions`. Format conversion is performed implicitly by
+> the provider contributors when they re-encode an image.
+
+## File inventory
+
+| File | Type | Role |
+| --- | --- | --- |
+| `IImageResizer.cs` | interface | Public contract — `ResizeAsync(stream/bytes, args)`. |
+| `IImageResizerContributor.cs` | interface | Provider-side hook — `TryResizeAsync` returns `Unsupported` to defer. |
+| `ImageResizer.cs` | class | Default orchestrator walking the contributor chain. |
+| `ImageResizeArgs.cs` | class | Target `Width`, `Height`, `Mode`. |
+| `ImageResizeMode.cs` | enum | `None`, `Stretch`, `BoxPad`, `Min`, `Max`, `Crop`, `Pad`, `Default`. |
+| `ImageResizeOptions.cs` | class | `DefaultResizeMode` — substituted when args ask for `Default`. |
+| `ImageResizeResult.cs` | class | `ImageProcessResult<T>` specialisation for resize. |
+| `IImageCompressor.cs` | interface | Public contract — `CompressAsync(stream/bytes)`. |
+| `IImageCompressorContributor.cs` | interface | Provider-side hook for compression. |
+| `ImageCompressor.cs` | class | Default orchestrator walking the contributor chain. |
+| `ImageCompressResult.cs` | class | `ImageProcessResult<T>` specialisation for compress. |
+| `ImageProcessResult.cs` | abstract class | `{ T Result; ImageProcessState State; }`. |
+| `ImageProcessState.cs` | enum | `Done`, `Canceled`, `Unsupported`. |
+| `AbpImagingAbstractionsModule.cs` | `AbpModule` | Depends on `AbpThreadingModule`. |
+
+## `IImageResizer`
+
+```csharp
+public interface IImageResizer
+{
+    Task<ImageResizeResult<Stream>> ResizeAsync(
+        Stream stream,
+        ImageResizeArgs resizeArgs,
+        string? mimeType = null,
+        CancellationToken cancellationToken = default);
+
+    Task<ImageResizeResult<byte[]>> ResizeAsync(
+        byte[] bytes,
+        ImageResizeArgs resizeArgs,
+        string? mimeType = null,
+        CancellationToken cancellationToken = default);
+}
+```
+
+Two flavours of the same operation — Stream-in/Stream-out for streaming upload
+pipelines, byte-array for in-memory transformations (CMS thumbnails, blob
+storage). `mimeType` is optional; if you pass it, contributors short-circuit
+before decoding when they cannot handle that MIME.
+
+## `IImageCompressor`
+
+```csharp
+public interface IImageCompressor
+{
+    Task<ImageCompressResult<Stream>> CompressAsync(
+        Stream stream,
+        string? mimeType = null,
+        CancellationToken cancellationToken = default);
+
+    Task<ImageCompressResult<byte[]>> CompressAsync(
+        byte[] bytes,
+        string? mimeType = null,
+        CancellationToken cancellationToken = default);
+}
+```
+
+Compression is intentionally simpler than resizing — no `args` parameter, no
+geometric decisions. The provider chooses quality based on its own options
+(`ImageSharpCompressOptions`, `MagickNetCompressOptions`).
+
+## Process result envelopes
+
+Every operation returns an `ImageProcessResult<T>`:
+
+```csharp
+public abstract class ImageProcessResult<T>
+{
+    public T Result { get; }
+    public ImageProcessState State { get; }
+
+    protected ImageProcessResult(T result, ImageProcessState state)
+    {
+        Result = result;
+        State  = state;
+    }
+}
+
+public enum ImageProcessState : byte
+{
+    Done        = 1,
+    Canceled    = 2,
+    Unsupported = 3,
+}
+```
+
+| State | Meaning | `Result` value |
+| --- | --- | --- |
+| `Done` | Successfully resized / compressed. | New stream or byte array. |
+| `Canceled` | Operation ran but produced no improvement (e.g. compressed bytes longer than the source). | The original input, untouched. |
+| `Unsupported` | No contributor accepted the MIME type. | The original input, untouched. |
+
+The caller always gets a usable value back — `Result` is the original input on
+non-`Done` states so you never have to null-check. The state lets you decide
+whether to overwrite blob storage or skip the write entirely.
+
+`ImageResizeResult<T>` and `ImageCompressResult<T>` are trivial concrete
+subclasses that exist only for type clarity and future extension.
+
+## `ImageResizeArgs`
+
+```csharp
+public class ImageResizeArgs
+{
+    private uint _width;
+    public uint Width { get => _width; set { if (value < 0) throw new ArgumentException(...); _width = value; } }
+
+    private uint _height;
+    public uint Height { get => _height; set { ... } }
+
+    public ImageResizeMode Mode { get; set; } = ImageResizeMode.Default;
+
+    public ImageResizeArgs(uint? width = null, uint? height = null, ImageResizeMode? mode = null)
+    {
+        if (mode.HasValue) Mode = mode.Value;
+        Width  = width  ?? 0;
+        Height = height ?? 0;
+    }
+}
+```
+
+| Property | Type | Default | Semantic |
+| --- | --- | --- | --- |
+| `Width` | `uint` | `0` | `0` means "compute from `Height` to preserve aspect ratio". |
+| `Height` | `uint` | `0` | `0` means "compute from `Width` to preserve aspect ratio". |
+| `Mode` | `ImageResizeMode` | `Default` | See [Resize modes](#resize-modes); `Default` gets rewritten to `ImageResizeOptions.DefaultResizeMode`. |
+
+Aspect-ratio derivation is handled inside the contributor — for example
+[`MagickImageResizerContributor.GetTargetHeight`](/framework/imaging/magicknet-provider)
+recomputes the missing dimension from the source ratio.
+
+### Resize modes
+
+```csharp
+public enum ImageResizeMode : byte
+{
+    None    = 0,
+    Stretch = 1,
+    BoxPad  = 2,
+    Min     = 3,
+    Max     = 4,
+    Crop    = 5,
+    Pad     = 6,
+    Default = 7
+}
+```
+
+| Mode | Behaviour |
+| --- | --- |
+| `None` | Plain resize to `(Width, Height)`; missing dimension preserves aspect. |
+| `Stretch` | Resize to exact `(Width, Height)` ignoring aspect ratio. |
+| `BoxPad` | Centre the source inside an outer `(Width, Height)` box; pad with transparent pixels only if the source is smaller. |
+| `Min` | Fit so that the larger output dimension matches the constraint; never enlarge. |
+| `Max` | Resize so neither dimension exceeds the constraint; preserves aspect ratio. |
+| `Crop` | Resize and centre-crop to exactly `(Width, Height)`. |
+| `Pad` | Resize to fit `(Width, Height)` preserving aspect; pad remaining area transparent. |
+| `Default` | Sentinel — replaced by `ImageResizeOptions.DefaultResizeMode` inside the orchestrator. |
+
+The same enum value is mapped onto each provider's native mode — see
+[`ImageSharpImageResizerContributor`'s `ResizeModeMap`](/framework/imaging/imagesharp-provider)
+and [`MagickImageResizerContributor.ApplyResizeMode`](/framework/imaging/magicknet-provider).
+
+### `ImageResizeOptions`
+
+```csharp
+public class ImageResizeOptions
+{
+    public ImageResizeMode DefaultResizeMode { get; set; } = ImageResizeMode.None;
+}
+```
+
+Configure once at startup:
+
+```csharp
+Configure<ImageResizeOptions>(o => o.DefaultResizeMode = ImageResizeMode.Max);
+```
+
+Now any `ImageResizeArgs` that does not specify a mode (or explicitly passes
+`Mode = Default`) resizes with `Max` semantics.
+
+## The contributor chain
+
+`ImageResizer` and `ImageCompressor` do not know how to decode images. They walk
+an injected `IEnumerable<IImageResizerContributor>` (or `IImageCompressorContributor`)
+in **reverse order** and return the first result whose `State != Unsupported`.
+
+```csharp
+public ImageResizer(
+    IEnumerable<IImageResizerContributor> imageResizerContributors,
+    IOptions<ImageResizeOptions> imageResizeOptions,
+    ICancellationTokenProvider cancellationTokenProvider)
+{
+    ImageResizerContributors    = imageResizerContributors.Reverse();
+    CancellationTokenProvider   = cancellationTokenProvider;
+    ImageResizeOptions          = imageResizeOptions.Value;
+}
+```
+
+The orchestrator's contract:
+
+```csharp
+public virtual async Task<ImageResizeResult<Stream>> ResizeAsync(
+    [NotNull] Stream stream,
+    ImageResizeArgs resizeArgs,
+    string? mimeType = null,
+    CancellationToken cancellationToken = default)
+{
+    Check.NotNull(stream, nameof(stream));
+    ChangeDefaultResizeMode(resizeArgs);
+
+    if (!stream.CanRead) return new ImageResizeResult<Stream>(stream, ImageProcessState.Unsupported);
+
+    if (!stream.CanSeek)
+    {
+        var memoryStream = new MemoryStream();
+        await stream.CopyToAsync(memoryStream, CancellationTokenProvider.FallbackToProvider(cancellationToken));
+        SeekToBegin(memoryStream);
+        stream = memoryStream;
+    }
+
+    foreach (var contributor in ImageResizerContributors.Reverse())
+    {
+        var result = await contributor.TryResizeAsync(stream, resizeArgs, mimeType,
+                                                      CancellationTokenProvider.FallbackToProvider(cancellationToken));
+        SeekToBegin(stream);
+        if (result.State == ImageProcessState.Unsupported) continue;
+        return result;
+    }
+
+    return new ImageResizeResult<Stream>(stream, ImageProcessState.Unsupported);
+}
+```
+
+Three notable behaviours:
+
+* **Default-mode rewriting** — `ChangeDefaultResizeMode` substitutes
+  `ImageResizeOptions.DefaultResizeMode` whenever the args say `Default`.
+* **Auto-buffer for non-seekable streams** — HTTP request streams are read into
+  a `MemoryStream` before contributors get a crack at decoding, otherwise the
+  first contributor would drain the stream for the rest of the chain.
+* **Stream rewinding between contributors** — `SeekToBegin(stream)` rolls the
+  stream back to position 0 after each `TryResizeAsync` so the next contributor
+  starts fresh.
+
+`ImageCompressor` follows the same pattern minus `ChangeDefaultResizeMode`.
+
+### Contributor contracts
+
+```csharp
+public interface IImageResizerContributor
+{
+    Task<ImageResizeResult<Stream>> TryResizeAsync(
+        Stream stream, ImageResizeArgs resizeArgs,
+        string? mimeType = null, CancellationToken cancellationToken = default);
+
+    Task<ImageResizeResult<byte[]>> TryResizeAsync(
+        byte[] bytes, ImageResizeArgs resizeArgs,
+        string? mimeType = null, CancellationToken cancellationToken = default);
+}
+
+public interface IImageCompressorContributor
+{
+    Task<ImageCompressResult<Stream>> TryCompressAsync(
+        Stream stream, string? mimeType = null,
+        CancellationToken cancellationToken = default);
+
+    Task<ImageCompressResult<byte[]>> TryCompressAsync(
+        byte[] bytes, string? mimeType = null,
+        CancellationToken cancellationToken = default);
+}
+```
+
+The contributor's **only** way to defer is to return `ImageProcessState.Unsupported`
+— exceptions bubble out and abort the orchestration, so contributors should
+swallow expected decoding errors and return `Unsupported` instead of throwing.
+
+### Why reverse order?
+
+`Reverse()` ensures the most recently registered contributor wins. If you load
+both ImageSharp and MagickNet for some unusual reason, the **last** one in the
+DI registration order is tried first. In practice you load one provider package
+and the question is moot.
+
+## Cancellation
+
+Both orchestrators take a `CancellationToken` and pipe it through
+`ICancellationTokenProvider.FallbackToProvider(...)` — this fuses the caller's
+token with ABP's ambient token (HTTP request abort, background-job timeout,
+etc.), so an aborted request transparently cancels the underlying decoder.
+
+If a contributor honours cancellation it should return
+`ImageProcessState.Canceled` rather than throw `OperationCanceledException`. The
+shipped contributors generally bubble the exception — caller-side `try/catch`
+is fine.
+
+## `AbpImagingAbstractionsModule`
+
+```csharp
+[DependsOn(typeof(AbpThreadingModule))]
+public class AbpImagingAbstractionsModule : AbpModule
+{
+}
+```
+
+The dependency on `AbpThreadingModule` exists for `ICancellationTokenProvider`.
+`ImageResizer` and `ImageCompressor` are annotated `ITransientDependency` so no
+explicit `services.AddTransient(...)` is needed.
+
+## Resolving a resizer / compressor
+
+```csharp
+public class ThumbnailService : ITransientDependency
+{
+    private readonly IImageResizer _resizer;
+    private readonly IImageCompressor _compressor;
+
+    public ThumbnailService(IImageResizer resizer, IImageCompressor compressor)
+    {
+        _resizer = resizer;
+        _compressor = compressor;
+    }
+
+    public async Task<byte[]> MakeThumbnailAsync(byte[] bytes, string mimeType)
+    {
+        var resized = await _resizer.ResizeAsync(
+            bytes,
+            new ImageResizeArgs(width: 240, height: 240, mode: ImageResizeMode.Crop),
+            mimeType);
+
+        if (resized.State != ImageProcessState.Done) return bytes;
+
+        var compressed = await _compressor.CompressAsync(resized.Result, mimeType);
+        return compressed.Result;       // safe: original bytes if compression couldn't shrink
+    }
+}
+```
+
+## Related pages
+
+* [ImageSharp provider](/framework/imaging/imagesharp-provider) — managed
+  contributors and `ImageSharpCompressOptions`.
+* [SkiaSharp provider](/framework/imaging/skiasharp-provider) — native
+  contributors and `SkiaSharpResizerOptions`.
+* [Magick.NET provider](/framework/imaging/magicknet-provider) — ImageMagick
+  contributors and `MagickNetCompressOptions`.
+* [ASP.NET Core integration](/framework/imaging/imaging-aspnetcore) —
+  `[ResizeImage]` / `[CompressImage]` action filters.

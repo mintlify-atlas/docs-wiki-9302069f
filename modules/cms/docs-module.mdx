@@ -1,0 +1,378 @@
+---
+title: "Volo Docs Module Architecture Reference"
+sidebarTitle: "Docs Module"
+description: "Reference for the Volo.Docs module — Project and Document aggregates, GitHub and FileSystem document sources, EF Core and MongoDB persistence, and the docs Razor UI."
+---
+
+The **`Volo.Docs`** module is the technical-documentation engine that drives `docs.abp.io` and the docs portals of solution templates that opt in. It models documentation as **Projects** that pull **Documents** from a pluggable **Document Source** (GitHub, file system, or a custom store), caches the rendered output in the docs database, and exposes the result through Razor pages and a search endpoint.
+
+The module ships nine packages — domain, application, EF Core, MongoDB, web, plus matching admin / contracts assemblies — but they all revolve around three concepts:
+
+* **Project** — a configured document repository (name, short URL, store type, navigation document, …).
+* **Document** — a single file pulled from a project at a specific `(version, languageCode)`.
+* **IDocumentSource** — a `DomainService` strategy that knows how to fetch documents for a given store type (GitHub, FileSystem, …).
+
+<Info>
+The CMS Kit module ([CMS Kit Domain](./cms-kit-domain.mdx)) handles editorial content with full WYSIWYG editing. Volo.Docs is for *developer documentation* sourced from a markdown repository — they complement each other in templates that ship with both.
+</Info>
+
+## Package layout
+
+| Package | Purpose |
+| --- | --- |
+| `Volo.Docs.Domain.Shared` | Constants, enums (`GithubVersionProviderSource`), `DocsResource` localization. |
+| `Volo.Docs.Domain` | `Project`, `Document`, `DocumentSource` strategies, repository contracts, `DocsDomainModule`. |
+| `Volo.Docs.Application.Contracts` | DTOs and `IDocumentAppService`. |
+| `Volo.Docs.Application` | `DocumentAppService`, table-of-contents generator. |
+| `Volo.Docs.Admin.*` | Admin app services for managing `Project` rows. |
+| `Volo.Docs.EntityFrameworkCore` | `DocsDbContext`, EF Core mapping, EF Core repositories. |
+| `Volo.Docs.MongoDB` | `DocsMongoDbContext`, Mongo collections, Mongo repositories. |
+| `Volo.Docs.Web` | Razor pages, controllers, view components for the public docs site. |
+
+## Module wiring
+
+```csharp
+[DependsOn(
+    typeof(DocsDomainSharedModule),
+    typeof(AbpDddDomainModule),
+    typeof(AbpMapperlyModule),
+    typeof(AbpBlobStoringModule),
+    typeof(AbpCachingModule))]
+public class DocsDomainModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMapperlyObjectMapper<DocsDomainModule>();
+
+        Configure<AbpDistributedEntityEventOptions>(options =>
+        {
+            options.EtoMappings.Add<Document, DocumentEto>(typeof(DocsDomainModule));
+            options.EtoMappings.Add<Project, ProjectEto>(typeof(DocsDomainModule));
+        });
+
+        Configure<DocumentSourceOptions>(options =>
+        {
+            options.Sources[GithubDocumentSource.Type]     = typeof(GithubDocumentSource);
+            options.Sources[FileSystemDocumentSource.Type] = typeof(FileSystemDocumentSource);
+        });
+
+        Configure<DocsGithubLanguageOptions>(options =>
+        {
+            options.DefaultLanguage = new LanguageConfigElement
+            {
+                Code = "en", DisplayName = "English", IsDefault = true
+            };
+        });
+
+        context.Services.AddHttpClient(GithubRepositoryManager.HttpClientName, client =>
+            client.Timeout = TimeSpan.FromMilliseconds(15000));
+
+        Configure<DocumentToHtmlConverterOptions>(options =>
+        {
+            options.Converters[
+                DocsDomainConsts.PdfDocumentToHtmlConverterPrefix +
+                MarkdigPdfDocumentToHtmlConverter.Type] = typeof(MarkdigPdfDocumentToHtmlConverter);
+        });
+    }
+}
+```
+
+The two `EtoMappings.Add` lines emit distributed events whenever a `Document` or `Project` row changes, so a downstream Elasticsearch indexer can keep the search index hot. `DocumentSourceOptions` is the registration point for source strategies — keyed by a string name that `Project.DocumentStoreType` later resolves through `DocumentSourceFactory`.
+
+## Aggregates
+
+### Project
+
+`Project` is a plain `AggregateRoot<Guid>` (not multi-tenant — docs sites are typically single-tenant). It captures every knob needed to fetch and render a doc set:
+
+```csharp
+public class Project : AggregateRoot<Guid>
+{
+    public virtual string Name { get; protected set; }
+
+    /// <summary>A short name of the project to be seen in URLs.</summary>
+    public virtual string ShortName { get; protected set; }
+
+    /// <summary>The format of the document (e.g. "md", "html").</summary>
+    public virtual string Format { get; protected set; }
+
+    /// <summary>The document for the initial page.</summary>
+    public virtual string DefaultDocumentName { get; protected set; }
+
+    /// <summary>Document used for the navigation menu (index).</summary>
+    public virtual string NavigationDocumentName { get; protected set; }
+
+    /// <summary>Document used for the parameters file (index).</summary>
+    public virtual string ParametersDocumentName { get; protected set; }
+
+    public virtual string MinimumVersion { get; set; }
+
+    /// <summary>The source of the documents (e.g. "GitHub", "FileSystem").</summary>
+    public virtual string DocumentStoreType { get; protected set; }
+
+    public virtual string MainWebsiteUrl { get; set; }
+    public virtual string LatestVersionBranchName { get; set; }
+    public virtual List<ProjectPdfFile> PdfFiles { get; set; }
+
+    public Project(Guid id, string name, string shortName, string documentStoreType,
+        string format, string defaultDocumentName = "Index",
+        string navigationDocumentName = "docs-nav.json",
+        string parametersDocumentName = "docs-params.json") : base(id) { /* … */ }
+}
+```
+
+`ExtraProperties` then hold source-specific configuration — for example a GitHub project stores `GitHubRootUrl`, `GitHubAccessToken`, `GitHubVersionProviderSource` and `GitHubUserAgent` as extra properties, surfaced through extension methods such as `ProjectGithubExtensions.GetGitHubUrl(version)`.
+
+### Document
+
+`Document` is the cached copy of a single rendered file:
+
+```csharp
+public class Document : AggregateRoot<Guid>
+{
+    public virtual Guid    ProjectId       { get; protected set; }
+    public virtual string  Name            { get; protected set; }   // e.g. "Tutorials/Index.md"
+    public virtual string  Version         { get; protected set; }
+    public virtual string  LanguageCode    { get; protected set; }
+    public virtual string  FileName        { get; set; }
+    public virtual string  Content         { get; set; }              // raw markdown / html
+    public virtual string  Format          { get; set; }
+    public virtual string  EditLink        { get; set; }
+    public virtual string  RootUrl         { get; set; }
+    public virtual string  RawRootUrl      { get; set; }
+    public virtual string  LocalDirectory  { get; set; }
+    public virtual DateTime CreationTime         { get; set; }
+    public virtual DateTime LastUpdatedTime      { get; set; }
+    public virtual DateTime? LastSignificantUpdateTime { get; set; }
+    public virtual DateTime LastCachedTime       { get; set; }
+    public virtual List<DocumentContributor> Contributors { get; set; }
+}
+```
+
+A document is *cached* — the source store is the source of truth, but every read goes through the database so the docs site is resilient to GitHub outages.
+
+| Companion type | Purpose |
+| --- | --- |
+| `DocumentContributor` | Author name + URL, joined to a `Document`. |
+| `DocumentInfo` | Lightweight `(Name, LanguageCode, Version)` triple used by `GetUniqueListDocumentInfoAsync`. |
+| `DocumentWithoutDetails` / `DocumentWithoutContent` | Projections that skip the heavy `Content` column. |
+| `DocumentResource` | Raw bytes for non-markdown files (images, etc.). |
+| `VersionInfo` / `LanguageConfig` | Lists of available versions / languages for a project. |
+| `ProjectPdfFile` | Generated PDF artifact stored next to a project. |
+
+## Document sources
+
+`IDocumentSource` is the strategy contract:
+
+```csharp
+public interface IDocumentSource : IDomainService
+{
+    Task<Document> GetDocumentAsync(Project project, string documentName,
+        string languageCode, string version,
+        DateTime? lastKnownSignificantUpdateTime = null);
+
+    Task<List<VersionInfo>> GetVersionsAsync(Project project);
+    Task<DocumentResource> GetResource(Project project, string resourceName,
+        string languageCode, string version);
+    Task<LanguageConfig> GetLanguageListAsync(Project project, string version);
+}
+```
+
+`DocumentSourceFactory` resolves the implementation for a project at runtime:
+
+```csharp
+public class DocumentSourceFactory : IDocumentSourceFactory, ITransientDependency
+{
+    protected DocumentSourceOptions Options { get; }
+    protected IServiceProvider ServiceProvider { get; }
+
+    public virtual IDocumentSource Create(string sourceType)
+    {
+        var serviceType = Options.Sources.GetOrDefault(sourceType);
+        if (serviceType == null)
+            throw new ApplicationException($"Unknown document store: {sourceType}");
+
+        return (IDocumentSource) ServiceProvider.GetRequiredService(serviceType);
+    }
+}
+```
+
+### GithubDocumentSource
+
+`GithubDocumentSource` (`Type = "GitHub"`) pulls files through `IGithubRepositoryManager`. It computes the raw GitHub URL from the project's `GitHubRootUrl`, downloads the markdown, infers the edit link by rewriting `/tree/` to `/blob/`, and resolves available versions through `IGithubVersionProvider` (`Branch` or `Release` based, selectable via `GithubVersionProviderSource`):
+
+```csharp
+public class GithubDocumentSource : DomainService, IDocumentSource
+{
+    public const string Type = "GitHub";
+
+    public virtual async Task<Document> GetDocumentAsync(Project project,
+        string documentName, string languageCode, string version,
+        DateTime? lastKnownSignificantUpdateTime = null)
+    {
+        var rootUrl    = project.GetGitHubUrl(version);
+        var rawRootUrl = CalculateRawRootUrlWithLanguageCode(rootUrl, languageCode);
+        var editLink   = rootUrl.ReplaceFirst("/tree/", "/blob/")
+                                 .EnsureEndsWith('/') + languageCode + "/" + documentName;
+        var content    = await DownloadWebContentAsStringAsync(
+            project, documentName, languageCode, version);
+        /* …compose Document… */
+    }
+}
+```
+
+`GithubRepositoryManager` is the HTTP layer — it uses a typed `HttpClient` registered under the named client `GithubRepositoryManager.HttpClientName` (15-second timeout) and falls back to Octokit when authenticated REST calls are needed (e.g. fetching commit history for the contributors list). `GithubPatchAnalyzer` parses unified-diff patches to decide whether an update touched the rendered prose, driving `LastSignificantUpdateTime`.
+
+### FileSystemDocumentSource
+
+`FileSystemDocumentSource` (`Type = "FileSystem"`) reads from a local directory configured through `Project` extension properties:
+
+```csharp
+public class FileSystemDocumentSource : DomainService, IDocumentSource
+{
+    public const string Type = "FileSystem";
+
+    public async Task<Document> GetDocumentAsync(Project project, string documentName,
+        string languageCode, string version, DateTime? lastKnownSignificantUpdateTime = null)
+    {
+        var projectFolder = project.GetFileSystemPath();
+        var path          = Path.Combine(projectFolder, languageCode, documentName);
+
+        CheckDirectorySecurity(projectFolder, path);
+
+        var content        = await FileHelper.ReadAllTextAsync(path);
+        var localDirectory = documentName.Contains("/")
+            ? documentName.Substring(0, documentName.LastIndexOf('/'))
+            : "";
+
+        // The version is intentionally fixed for file-system documents.
+        version = "1.0.0";
+
+        return new Document(GuidGenerator.Create(), project.Id,
+            documentName, version, languageCode,
+            Path.GetFileName(path), content, project.Format,
+            editLink: null,
+            rootUrl: "/",
+            rawRootUrl:
+                $"/document-resources?projectId={project.Id}&version={version}" +
+                $"&languageCode={languageCode}&name=",
+            localDirectory,
+            File.GetCreationTime(path), File.GetLastWriteTime(path), DateTime.Now);
+    }
+}
+```
+
+`CheckDirectorySecurity` rejects any `documentName` that escapes the project folder (path-traversal protection). Versioning is collapsed to `"1.0.0"` because the file system is assumed to be the single source.
+
+Adding a custom source is one line:
+
+```csharp
+Configure<DocumentSourceOptions>(options =>
+{
+    options.Sources["Confluence"] = typeof(ConfluenceDocumentSource);
+});
+```
+
+…and a `ConfluenceDocumentSource : DomainService, IDocumentSource` registered in DI.
+
+## Repositories
+
+| Interface | Key methods |
+| --- | --- |
+| `IProjectRepository` | `GetByShortNameAsync(shortName)`, `ShortNameExistsAsync(shortName)`, `GetListAsync(sorting, max, skip, includeDetails)`, `GetListWithoutDetailsAsync()` |
+| `IDocumentRepository` | `FindAsync(projectId, name, languageCode, version, includeDetails)`, `FindAsync(projectId, possibleNames, …)`, `GetListByProjectId(projectId)`, `GetListWithoutDetailsByProjectId(projectId)`, `GetUniqueDocumentsByProjectIdPagedAsync`, `UpdateProjectLastCachedTimeAsync(projectId, cachedTime)`, `GetAllAsync(filters)` |
+
+EF Core implementations live in `EFCoreDocumentRepository` and `EfCoreProjectRepository`; Mongo implementations in `MongoDocumentRepository` and `MongoProjectRepository`. Both back-ends use the conventional `[ConnectionStringName(AbpDocsDbProperties.ConnectionStringName)]` so the host can route docs data to a dedicated database.
+
+## Persistence
+
+### EF Core
+
+```csharp
+[IgnoreMultiTenancy]
+[ConnectionStringName(AbpDocsDbProperties.ConnectionStringName)]
+public class DocsDbContext : AbpDbContext<DocsDbContext>, IDocsDbContext
+{
+    public DbSet<Project> Projects { get; set; }
+    public DbSet<Document> Documents { get; set; }
+    public DbSet<DocumentContributor> DocumentContributors { get; set; }
+    public DbSet<ProjectPdfFile> ProjectPdfFiles { get; set; }
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        base.OnModelCreating(builder);
+        builder.ConfigureDocs();
+    }
+}
+```
+
+`ConfigureDocs` maps `Project` to `DocsProjects`, `Document` to `DocsDocuments` (with `Project` → `PdfFiles` owned collection and `Document` → `Contributors` value-object collection) and configures the standard ABP extension hooks.
+
+| Table | Notable fields |
+| --- | --- |
+| `DocsProjects` | `Name`, `ShortName`, `Format`, `DefaultDocumentName`, `NavigationDocumentName`, `ParametersDocumentName`, `MinimumVersion`, `DocumentStoreType`, `MainWebsiteUrl`, `LatestVersionBranchName` |
+| `DocsDocuments` | `ProjectId`, `Name`, `Version`, `LanguageCode`, `FileName`, `Content`, `Format`, `EditLink`, `RootUrl`, `RawRootUrl`, `LocalDirectory`, `CreationTime`, `LastUpdatedTime`, `LastSignificantUpdateTime`, `LastCachedTime` |
+| `DocsDocumentContributors` | Author rows joined to `Document`. |
+| `DocsProjectPdfFiles` | Generated PDF binaries / metadata. |
+
+### MongoDB
+
+```csharp
+[IgnoreMultiTenancy]
+[ConnectionStringName(AbpDocsDbProperties.ConnectionStringName)]
+public class DocsMongoDbContext : AbpMongoDbContext, IDocsMongoDbContext
+{
+    public IMongoCollection<Project>  Projects  => Collection<Project>();
+    public IMongoCollection<Document> Documents => Collection<Document>();
+}
+```
+
+`DocsMongoDbContextExtensions.ConfigureDocs` assigns collections (`DocsProjects`, `DocsDocuments`) and stores contributors as an embedded array on each document.
+
+## Application services
+
+`DocumentAppService : DocsAppServiceBase, IDocumentAppService` is the only service end users call. It composes the repositories with the resolved `IDocumentSource` to deliver fresh-but-cached pages:
+
+```csharp
+public DocumentAppService(
+    IProjectRepository projectRepository,
+    IDocumentRepository documentRepository,
+    IDocumentSourceFactory documentStoreFactory,
+    IDistributedCache<DocumentResource>   resourceCache,
+    IDistributedCache<DocumentUpdateInfo> documentUpdateCache,
+    IHostEnvironment hostEnvironment,
+    IDocumentFullSearch documentFullSearch,
+    IOptions<DocsElasticSearchOptions> docsElasticSearchOptions,
+    IConfiguration configuration) { … }
+```
+
+Public endpoints typically include `GetAsync(name, projectShortName, version, languageCode)`, `GetDefaultAsync(projectShortName, languageCode)`, `GetNavigationAsync`, `GetParametersAsync`, `GetVersionsAsync(projectShortName)`, `GetLanguageListAsync(projectShortName, version)`, `GetResourceAsync(projectId, resourceName, …)` and a `SearchAsync(input)` that delegates to `IDocumentFullSearch` (Elasticsearch-backed when `DocsElasticSearchOptions.Enable` is true).
+
+`TocGeneratorService` parses the project's `NavigationDocumentName` into a tree of nodes the Razor UI renders as a sidebar table-of-contents. `INavigationTreePostProcessor` is an extension point a host can implement to mutate the TOC (e.g. inject sponsor links).
+
+## Web layer
+
+`Volo.Docs.Web` ships the public docs site:
+
+| Page | Purpose |
+| --- | --- |
+| `/docs` (`Pages/Documents/Index.cshtml`) | Project chooser. |
+| `/docs/{projectName}/{version?}/{languageCode?}/{**documentName?}` (`Pages/Documents/Project/Index.cshtml`) | Renders a document. |
+| `Pages/Documents/Project/TableOfContents.cshtml` | TOC partial. |
+| `Pages/Documents/Search.cshtml` | Full-text search results. |
+
+Controllers under `Areas/Documents/` expose `DocumentResourceController` (streams images and other binary resources) and `DocumentNavigationController` (JSON TOC endpoint used by client-side scripts). Tag helpers in `Areas/Documents/TagHelpers/` render `<abp-document-link>` / `<abp-document-image>` style elements.
+
+## Elasticsearch integration
+
+When `DocsElasticSearchOptions.Enable = true`:
+
+* `ElasticDocumentFullSearch : IDocumentFullSearch` is registered and `DocumentAppService.SearchAsync` delegates to it.
+* `DocumentChangedEventHandler` listens for distributed `EntityChangedEto<DocumentEto>` events and upserts `EsDocument` rows.
+* `DefaultElasticClientProvider` builds the `IElasticClient` from `DocsElasticSearchOptions.Url`.
+
+## See also
+
+* [CMS Kit Domain](./cms-kit-domain.mdx) — editorial CMS counterpart used alongside Volo.Docs in many ABP templates.
+* [Users module](./users-module.mdx) — same `IUserRepository<TUser>` style mirror pattern used by `CmsUser`, used here only for admin auditing.
+* [ABP Object Extension System](../../framework/infrastructure/object-extension-system.mdx) — how `Project` stores GitHub configuration.

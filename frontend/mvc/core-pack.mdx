@@ -1,0 +1,436 @@
+---
+title: "@abp/core — Core Client Pack"
+sidebarTitle: "@abp/core"
+description: "Reference for the @abp/core npm package: the abp global, abp.utils helpers, localization, authorization, settings, event bus, UI block, clock and feature/global-feature flag APIs."
+---
+
+[`@abp/core`](https://github.com/abpframework/abp/tree/dev/npm/packs/core) is the root of the
+MVC / Razor Pages JavaScript stack. It defines the `abp` global, the localization API, the auth
+token cookie, the event bus, the UI block / busy helpers, the clock and the feature flag
+accessors. It has **no** runtime dependency on jQuery — pure browser JS — so it can also be
+loaded by Blazor Server and even by Angular hosts (which ship their own wrapper inside
+`@abp/ng.core`).
+
+## Package layout
+
+[`npm/packs/core`](https://github.com/abpframework/abp/tree/dev/npm/packs/core) is one of the
+few packs that ships actual source. The folder is intentionally small:
+
+| Path | Purpose |
+| --- | --- |
+| [`package.json`](https://github.com/abpframework/abp/blob/dev/npm/packs/core/package.json) | Declares `@abp/core` and the `@abp/utils` peer dependency. |
+| [`src/abp.js`](https://github.com/abpframework/abp/blob/dev/npm/packs/core/src/abp.js) | 882 lines — the entire `abp.*` API surface. |
+| [`src/abp.css`](https://github.com/abpframework/abp/blob/dev/npm/packs/core/src/abp.css) | The `.abp-block-area` overlay styles used by `abp.ui.block`. |
+| [`abp.resourcemapping.js`](https://github.com/abpframework/abp/blob/dev/npm/packs/core/abp.resourcemapping.js) | Tells the bundler to copy `src/*` into `wwwroot/libs/abp/core/`. |
+
+```json packs/core/package.json
+{
+  "version": "10.1.0",
+  "name": "@abp/core",
+  "dependencies": {
+    "@abp/utils": "~10.1.0"
+  }
+}
+```
+
+```js packs/core/abp.resourcemapping.js
+module.exports = {
+    mappings: {
+        "@node_modules/@abp/core/src/*": "@libs/abp/core/"
+    }
+}
+```
+
+After the gulp run, MVC hosts reference the script as `/libs/abp/core/abp.js`.
+
+## The `abp` global
+
+`src/abp.js` is wrapped in an IIFE that augments an existing `abp` object if present, or
+creates one if not:
+
+```js packs/core/src/abp.js (top)
+var abp = abp || {};
+(function () {
+
+    /* Application paths *****************************************/
+
+    //Current application root path (including virtual directory if exists).
+    var baseElement = document.querySelector('base');
+    var baseHref    = baseElement ? baseElement.getAttribute('href') : null;
+    abp.appPath     = baseHref || abp.appPath || '/';
+
+    abp.pageLoadTime = new Date();
+
+    //Converts given path to absolute path using abp.appPath variable.
+    abp.toAbsAppPath = function (path) {
+        if (path.indexOf('/') == 0) {
+            path = path.substring(1);
+        }
+        return abp.appPath + path;
+    };
+```
+
+`abp.appPath` is set from the `<base href="...">` tag the ABP layout writes. This lets every
+later call (`abp.utils.setCookieValue`, `abp.auth.setToken`, `abp.toAbsAppPath`, …) know the
+virtual directory of the host application — important when the app is hosted under e.g.
+`/admin/`.
+
+## API surface
+
+The file is intentionally flat — one big IIFE that attaches a handful of namespaces to `abp`.
+Each section is delimited by a banner comment. The table below maps comment banner → public API.
+
+| Namespace | Methods |
+| --- | --- |
+| `abp.log` | `levels`, `level`, `log(o, l)`, `debug`, `info`, `warn`, `error`, `fatal` |
+| `abp.localization` | `localize`, `isLocalized`, `getResource`, `defaultResourceName`, `currentCulture`, `getLanguagesMap`, `getLanguageFilesMap` |
+| `abp.localization.internal` | `getResource`, `localize` (recursive base-resource resolution) |
+| `abp.auth` | `isGranted`, `isAnyGranted`, `areAllGranted`, `setToken`, `getToken`, `clearToken`, `tokenCookieName` |
+| `abp.setting` | `get`, `getBoolean`, `getInt`, `values` |
+| `abp.notify` | `success`, `info`, `warn`, `error` (no-op stubs; overridden by theme packs) |
+| `abp.message` | `info`, `success`, `warn`, `error`, `confirm`, `prompt` (no-op stubs) |
+| `abp.ui` | `block`, `unblock`, `setBusy`, `clearBusy` |
+| `abp.event` | `on(name, cb)`, `off(name, cb)`, `trigger(name, ...args)` |
+| `abp.utils` | `createNamespace`, `replaceAll`, `formatString`, `toPascalCase`, `toCamelCase`, `truncateString`, `truncateStringWithPostfix`, `isFunction`, `buildQueryString`, `setCookieValue`, `getCookieValue`, `deleteCookie`, `htmlEscape` |
+| `abp.security.antiForgery` | `getToken`, `tokenCookieName`, `tokenHeaderName` |
+| `abp.clock` | `kind`, `supportsMultipleTimezone`, `timeZone`, `browserTimeZone`, `normalizeToString`, `normalizeToLocaleString`, `setBrowserTimeZoneToCookie` |
+| `abp.features` | `isEnabled`, `get`, `values` |
+| `abp.globalFeatures` | `isEnabled`, `enabledFeatures` |
+
+## Localization
+
+The localization API supports nested resources via a `baseResources` array — a child resource
+can fall back to its parent if a key is missing. This is the core of ABP's localization
+inheritance.
+
+```js packs/core/src/abp.js (localization)
+abp.localization.internal.localize = function (key, sourceName) {
+    var resource = abp.localization.internal.getResource(sourceName);
+    if (!resource){
+        return { value: key, found: false };
+    }
+
+    var value = resource.texts[key];
+    if (value === undefined) {
+        for (var i = 0; i < resource.baseResources.length; i++){
+            var basedArguments = Array.prototype.slice.call(arguments, 0);
+            basedArguments[1]  = resource.baseResources[i];
+
+            var result = abp.localization.internal.localize.apply(this, basedArguments);
+            if (result.found){
+                return result;
+            }
+        }
+        return { value: key, found: false };
+    }
+    // C#-style format-string substitution
+    var copiedArguments = Array.prototype.slice.call(arguments, 0);
+    copiedArguments.splice(1, 1);
+    copiedArguments[0] = value;
+
+    return { value: abp.utils.formatString.apply(this, copiedArguments), found: true };
+};
+```
+
+`abp.localization.localize('Welcome', 'MyApp', 'Tuana')` first looks for `Welcome` in
+`MyApp.texts`, then walks `baseResources` (typically `['AbpUi', 'Default']`), then formats the
+result with the C#-style `{0}`-substitution provided by `abp.utils.formatString`.
+
+A handy shortcut creates a curried helper bound to a single resource:
+
+```js packs/core/src/abp.js
+abp.localization.getResource = function (name) {
+    return function () {
+        var copiedArguments = Array.prototype.slice.call(arguments, 0);
+        copiedArguments.splice(1, 0, name);
+        return abp.localization.localize.apply(this, copiedArguments);
+    };
+};
+```
+
+This is the pattern every theme/module bootstrap uses:
+
+```js
+var l = abp.localization.getResource('CmsKit');
+l('JustNow');                 // → "Just now"
+l('MinutesAgo', 12);          // → "12 minutes ago"
+```
+
+## Current culture
+
+`abp.localization.currentCulture` is populated by the server-rendered
+`ApplicationConfiguration` payload (`<abp-script type="abp-config" />`). The default is just a
+shell:
+
+```js packs/core/src/abp.js
+abp.localization.defaultResourceName = undefined;
+abp.localization.currentCulture = {
+    cultureName: undefined
+};
+```
+
+The clock helpers (see below) read `currentCulture.cultureName` to format timestamps.
+
+## Authorization & auth token
+
+`abp.auth` is built around the `Abp.AuthToken` cookie — written, read and cleared by helpers
+that delegate to `abp.utils.setCookieValue` / `getCookieValue`:
+
+```js packs/core/src/abp.js
+abp.auth.tokenCookieName = 'Abp.AuthToken';
+
+abp.auth.setToken = function (authToken, expireDate) {
+    abp.utils.setCookieValue(abp.auth.tokenCookieName, authToken, expireDate, abp.appPath, abp.domain);
+};
+
+abp.auth.getToken   = function () { return abp.utils.getCookieValue(abp.auth.tokenCookieName); }
+abp.auth.clearToken = function () { abp.auth.setToken(); }
+```
+
+Policy checks come straight off the `grantedPolicies` map the server publishes:
+
+```js packs/core/src/abp.js
+abp.auth.grantedPolicies = abp.auth.grantedPolicies || {};
+
+abp.auth.isGranted = function (policyName) {
+    return abp.auth.grantedPolicies[policyName] != undefined;
+};
+
+abp.auth.isAnyGranted  = function () { /* OR  over the args */ };
+abp.auth.areAllGranted = function () { /* AND over the args */ };
+```
+
+The actual policy values are filled in by the same `<abp-script type="abp-config" />` payload —
+i.e. they are baked in at page render time, not fetched separately.
+
+## Settings & feature flags
+
+Settings, feature flags and global feature flags all follow the same
+"map of strings published by the server" pattern.
+
+```js packs/core/src/abp.js
+abp.setting.get        = function (name) { return abp.setting.values[name]; };
+abp.setting.getBoolean = function (name) { var value = abp.setting.get(name); return value == 'true' || value == 'True'; };
+abp.setting.getInt     = function (name) { return parseInt(abp.setting.values[name]); };
+
+abp.features.isEnabled = function(name){ var value = abp.features.get(name); return value == 'true' || value == 'True'; }
+abp.features.get       = function (name){ return abp.features.values[name]; };
+
+abp.globalFeatures.isEnabled = function(name){ return abp.globalFeatures.enabledFeatures.indexOf(name) != -1; }
+```
+
+`abp.setting.values`, `abp.features.values`, `abp.globalFeatures.enabledFeatures` are arrays /
+maps populated by the `ApplicationConfiguration` payload — the same channel localization uses.
+
+## UI block / busy
+
+`@abp/core` defines a tiny but complete "block this element" overlay. It does **not** need
+jQuery — it builds a `<div class="abp-block-area">` and appends it to the target element.
+
+```js packs/core/src/abp.js
+var $abpBlockArea = document.createElement('div');
+$abpBlockArea.classList.add('abp-block-area');
+
+abp.ui.block = function (opts) {
+    if (!opts) {
+        opts = {};
+    } else if (typeof opts == 'string') {
+        opts = { elm: opts };
+    }
+
+    var $elm = document.querySelector(opts.elm) || document.body;
+
+    if (opts.busy) { $abpBlockArea.classList.add('abp-block-area-busy'); }
+    else           { $abpBlockArea.classList.remove('abp-block-area-busy'); }
+
+    if (document.querySelector(opts.elm)) { $abpBlockArea.style.position = 'absolute'; }
+    else                                  { $abpBlockArea.style.position = 'fixed'; }
+
+    $elm.appendChild($abpBlockArea);
+
+    if (opts.promise) {
+        if (opts.promise.always)          { opts.promise.always(function () { abp.ui.unblock({ $elm: opts.elm }); }); }
+        else if (opts.promise['finally']) { opts.promise['finally'](function () { abp.ui.unblock({ $elm: opts.elm }); }); }
+    }
+};
+```
+
+The matching `abp.ui.unblock` removes the overlay with a 250 ms disappearing animation. The
+`opts.promise` shortcut is a convenience for `$.ajax`-style and `Q`-style promises — pass either
+and the overlay clears automatically when the promise settles.
+
+`abp.ui.setBusy` / `clearBusy` are aliases that pass `{ busy: true }` through.
+
+## Event bus
+
+The event bus is a 30-line in-memory pub/sub. Closures hold the `_callbacks` map and only
+expose `on / off / trigger`.
+
+```js packs/core/src/abp.js
+abp.event = (function () {
+    var _callbacks = {};
+
+    var on = function (eventName, callback) {
+        if (!_callbacks[eventName]) { _callbacks[eventName] = []; }
+        _callbacks[eventName].push(callback);
+    };
+
+    var off = function (eventName, callback) {
+        var callbacks = _callbacks[eventName];
+        if (!callbacks) return;
+        var index = callbacks.indexOf(callback);
+        if (index < 0) return;
+        callbacks.splice(index, 1);
+    };
+
+    var trigger = function (eventName) {
+        var callbacks = _callbacks[eventName];
+        if (!callbacks || !callbacks.length) return;
+
+        var args = Array.prototype.slice.call(arguments, 1);
+        for (var i = 0; i < callbacks.length; i++) {
+            try { callbacks[i].apply(this, args); }
+            catch(e) { console.error(e); }
+        }
+    };
+
+    return { on: on, off: off, trigger: trigger };
+})();
+```
+
+The framework itself triggers `abp.configurationInitialized` once the
+`ApplicationConfiguration` payload is in scope — `@abp/core`'s own clock helper subscribes to
+that event to push the browser time zone into a cookie:
+
+```js packs/core/src/abp.js (bottom of CLOCK section)
+abp.event.on('abp.configurationInitialized', function () {
+    abp.clock.setBrowserTimeZoneToCookie();
+});
+```
+
+## Utility helpers
+
+`abp.utils` is the most-used surface. Tabulated reference of every exported helper:
+
+| Helper | Signature | Behaviour |
+| --- | --- | --- |
+| `createNamespace` | `(root, "a.b.c")` | Creates `root.a.b.c = {}` if missing. Returns the leaf. |
+| `replaceAll` | `(str, search, replacement)` | RegExp-escaped global replace. |
+| `formatString` | `(template, ...args)` | C#-style `{0}` `{1}` substitution. |
+| `toPascalCase` | `(str)` | First char uppercased. |
+| `toCamelCase` | `(str)` | First char lowercased. |
+| `truncateString` | `(str, maxLength)` | Cuts to `maxLength`. |
+| `truncateStringWithPostfix` | `(str, maxLength, postfix='...')` | Adds an ellipsis. |
+| `isFunction` | `(obj)` | Duck check on `.call` / `.apply`. |
+| `buildQueryString` | `(parameterInfos, includeQuestionMark=true)` | Walks `[{name, value}, ...]`, supports arrays as `name[0]=`, calls `value.toJSON()` if defined. |
+| `setCookieValue` | `(key, value, expireDate, path)` | Simple cookie writer; URL-encodes both key & value. |
+| `getCookieValue` | `(key)` | Decodes the matching cookie or returns `null`. |
+| `deleteCookie` | `(key, path)` | Sets an expired cookie. |
+| `htmlEscape` | `(html)` | XSS-safe replacement of `& < > "`. |
+
+### Query string example
+
+```js
+abp.utils.buildQueryString([
+    { name: 'filter', value: 'active' },
+    { name: 'ids',    value: [1,2,3] },
+    { name: 'from',   value: new Date('2024-01-01') }   // serialised via toJSON
+]);
+// → "?filter=active&ids[0]=1&ids[1]=2&ids[2]=3&from=2024-01-01T00%3A00%3A00.000Z"
+```
+
+## Anti-forgery
+
+```js packs/core/src/abp.js
+abp.security.antiForgery.tokenCookieName = 'XSRF-TOKEN';
+abp.security.antiForgery.tokenHeaderName = 'RequestVerificationToken';
+
+abp.security.antiForgery.getToken = function () {
+    return abp.utils.getCookieValue(abp.security.antiForgery.tokenCookieName);
+};
+```
+
+This pair is what every AJAX wrapper later reads to set the
+`RequestVerificationToken` header — the MVC pack adds the `$.ajaxSetup({ beforeSend: ... })`
+glue on top.
+
+## Clock
+
+The clock helpers normalise dates between the browser's local time and the server's `Utc` /
+`Unspecified` clock kind. The kind is supplied by `ApplicationConfiguration`.
+
+```js packs/core/src/abp.js
+abp.clock.kind = 'Unspecified';
+
+abp.clock.supportsMultipleTimezone = function () { return abp.clock.kind === 'Utc'; }
+
+abp.clock.timeZone = function () {
+    return abp.setting.get('Abp.Timing.TimeZone') || abp.clock.browserTimeZone();
+}
+
+abp.clock.browserTimeZone = function () {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone;
+}
+```
+
+`normalizeToString` produces a `yyyy-MM-ddTHH:mm:ss` string and appends `Z` when the clock kind
+is `Utc`. `normalizeToLocaleString` is the inverse — it formats an ISO string with
+`Date.prototype.toLocaleString`, parameterised by `abp.localization.currentCulture.cultureName`
+and a default options object that you can override:
+
+```js packs/core/src/abp.js
+abp.clock.toLocaleStringOptions = abp.clock.toLocaleStringOptions || {
+    "year":   "numeric",
+    "month":  "long",
+    "day":    "numeric",
+    "hour":   "numeric",
+    "minute": "numeric",
+    "second": "numeric"
+};
+```
+
+`abp.clock.setBrowserTimeZoneToCookie` writes a one-year cookie named `__timezone` with the
+browser's IANA time zone — but only when `supportsMultipleTimezone()` returns true
+(i.e. the server clock kind is `Utc`). The cookie hand-off lets the server respect the user's
+timezone on subsequent requests without query-string round-trips.
+
+## Notify / message stubs
+
+`abp.notify.*` and `abp.message.*` are intentionally implemented as `abp.log.warn` placeholders
+in `@abp/core`. The contract is "if no theme has been loaded, complain so the dev knows to add
+one":
+
+```js packs/core/src/abp.js
+abp.notify.success = function (message, title, options) {
+    abp.log.warn('abp.notify.success is not implemented!');
+};
+```
+
+The Theme Shared pack later replaces these stubs with the SweetAlert2 / Toast implementations —
+see [Theme Shared Pack](/frontend/mvc/theme-shared).
+
+## Load order
+
+`@abp/core` is the first script ABP MVC layouts include. The full chain looks like this:
+
+```text
+1. /libs/jquery/jquery.js                       — vendored
+2. /libs/abp/core/abp.js                        — @abp/core (this pack)
+3. /libs/abp/jquery/abp.jquery.js               — @abp/jquery overrides abp.message
+4. /libs/abp/aspnetcore-mvc-ui-theme-shared/    — SweetAlert2 / Toast / Modal manager
+5. <inline script type="abp-config">{...}</...> — server-rendered ApplicationConfiguration
+6. abp.event.trigger('abp.configurationInitialized')
+```
+
+Steps 3–4 progressively replace the no-op stubs from `@abp/core`. Step 5 fills in
+`abp.localization.values`, `abp.auth.grantedPolicies`, `abp.setting.values`, `abp.features.values`,
+`abp.localization.currentCulture`, `abp.clock.kind`. Step 6 triggers `setBrowserTimeZoneToCookie`
+and lets module-level subscribers run.
+
+## See also
+
+- [MVC UI Pack](/frontend/mvc/aspnetcore-mvc-ui) — the meta-package that pulls `@abp/core`.
+- [Theme Shared Pack](/frontend/mvc/theme-shared) — replaces the `abp.message.*` /
+  `abp.notify.*` stubs.
+- [Server Pack](/frontend/mvc/components-server-pack) — the Blazor-Server companion
+  `abp.js` (a stripped-down sibling of `@abp/core`).

@@ -1,0 +1,328 @@
+---
+title: "ABP Background Jobs Database Store Domain Reference"
+sidebarTitle: "BGJobs Domain"
+description: "Reference for Volo.Abp.BackgroundJobs.Domain — BackgroundJobRecord entity, IBackgroundJobRepository, and the IBackgroundJobStore implementation."
+---
+
+The **`Volo.Abp.BackgroundJobs.Domain`** package provides the persistent store that the ABP [Background Jobs](https://docs.abp.io/en/abp/latest/Background-Jobs) framework uses when you choose the database-backed `BackgroundJobWorker`. It ships:
+
+* `BackgroundJobRecord` — the aggregate root persisted for every queued job.
+* `IBackgroundJobRepository` — the repository contract with the waiting-list query.
+* `BackgroundJobStore` — the `IBackgroundJobStore` implementation that maps `BackgroundJobInfo` ⇄ `BackgroundJobRecord` and proxies the repository.
+* Mapperly-generated mappers for the round trip between the framework DTO and the entity.
+
+It depends on `Volo.Abp.BackgroundJobs` (the framework abstractions), `Volo.Abp.BackgroundJobs.Domain.Shared` (constants), and `Volo.Abp.Mapperly`.
+
+<Info>
+Pair this module with [`Volo.Abp.BackgroundJobs.EntityFrameworkCore`](./background-jobs-ef-core.mdx) or [`Volo.Abp.BackgroundJobs.MongoDB`](./background-jobs-mongodb.mdx) for the data-access implementation.
+</Info>
+
+## Package layout
+
+| Package | Purpose |
+| --- | --- |
+| `Volo.Abp.BackgroundJobs.Domain.Shared` | `BackgroundJobRecordConsts` (length limits), `AbpBackgroundJobsDomainSharedModule`. |
+| `Volo.Abp.BackgroundJobs.Domain` | `BackgroundJobRecord`, `BackgroundJobStore`, `IBackgroundJobRepository`, Mapperly mappers, DB property constants. |
+| `Volo.Abp.BackgroundJobs.EntityFrameworkCore` | EF Core `DbContext`, mappings and repository. |
+| `Volo.Abp.BackgroundJobs.MongoDB` | MongoDB `DbContext`, collection mapping and repository. |
+| `Volo.Abp.BackgroundJobs.Installer` | NuGet metadata module used by the ABP installer/CLI. |
+
+## Module: `AbpBackgroundJobsDomainModule`
+
+```csharp
+[DependsOn(
+    typeof(AbpBackgroundJobsDomainSharedModule),
+    typeof(AbpBackgroundJobsModule),
+    typeof(AbpMapperlyModule)
+    )]
+public class AbpBackgroundJobsDomainModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMapperlyObjectMapper<AbpBackgroundJobsDomainModule>();
+    }
+}
+```
+
+`AddMapperlyObjectMapper` registers the compile-time generated mappers (see [Mapper definitions](#mapper-definitions)) under `IObjectMapper<AbpBackgroundJobsDomainModule>`.
+
+The dependent `AbpBackgroundJobsModule` brings the framework-level abstractions:
+
+* `IBackgroundJobManager` — the public API used by application code (`EnqueueAsync`).
+* `IBackgroundJobStore` — the persistence contract this module implements via `BackgroundJobStore`.
+* `BackgroundJobWorker` — the worker that polls the store and dispatches waiting jobs.
+
+## Database properties
+
+`AbpBackgroundJobsDbProperties` exposes the conventions consumed by the EF Core and MongoDB integrations:
+
+```csharp
+public static class AbpBackgroundJobsDbProperties
+{
+    public static string DbTablePrefix { get; set; } = AbpCommonDbProperties.DbTablePrefix;
+
+    public static string DbSchema { get; set; } = AbpCommonDbProperties.DbSchema;
+
+    public const string ConnectionStringName = "AbpBackgroundJobs";
+}
+```
+
+| Property | Default | Used for |
+| --- | --- | --- |
+| `DbTablePrefix` | `AbpCommonDbProperties.DbTablePrefix` (`"Abp"`) | Prefix for the `AbpBackgroundJobs` table / collection. |
+| `DbSchema` | `AbpCommonDbProperties.DbSchema` | EF Core schema. |
+| `ConnectionStringName` | `"AbpBackgroundJobs"` | Resolved by `[ConnectionStringName]` on the contexts. |
+
+## `BackgroundJobRecord`
+
+The aggregate root mirrors the framework-level `BackgroundJobInfo` and is the document/row that is enqueued, polled and updated.
+
+```csharp
+public class BackgroundJobRecord : AggregateRoot<Guid>, IHasCreationTime
+{
+    /// <summary>Application name that scheduled this job.</summary>
+    public virtual string ApplicationName { get; set; }
+
+    /// <summary>Type of the job. AssemblyQualifiedName of job type.</summary>
+    public virtual string JobName { get; set; }
+
+    /// <summary>Job arguments as serialized string.</summary>
+    public virtual string JobArgs { get; set; }
+
+    /// <summary>Try count of this job. A job is re-tried if it fails.</summary>
+    public virtual short TryCount { get; set; }
+
+    /// <summary>Creation time of this job.</summary>
+    public virtual DateTime CreationTime { get; set; }
+
+    /// <summary>Next try time of this job.</summary>
+    public virtual DateTime NextTryTime { get; set; }
+
+    /// <summary>Last try time of this job.</summary>
+    public virtual DateTime? LastTryTime { get; set; }
+
+    /// <summary>True if this job is continuously failed and will not be executed again.</summary>
+    public virtual bool IsAbandoned { get; set; }
+
+    /// <summary>Priority of this job.</summary>
+    public virtual BackgroundJobPriority Priority { get; set; }
+
+    public BackgroundJobRecord(Guid id) : base(id) { }
+}
+```
+
+| Property | Type | Notes |
+| --- | --- | --- |
+| `Id` | `Guid` | Provided by the caller (typically `IGuidGenerator`). |
+| `ApplicationName` | `string` | Scopes jobs to a deployment so a worker only picks up its own jobs. |
+| `JobName` | `string` | `AssemblyQualifiedName` of the job class. |
+| `JobArgs` | `string` | JSON-serialized arguments. |
+| `TryCount` | `short` | Incremented after every failure. |
+| `CreationTime` | `DateTime` | Auto-populated. |
+| `NextTryTime` | `DateTime` | Used by the worker query. |
+| `LastTryTime` | `DateTime?` | Last attempt timestamp. |
+| `IsAbandoned` | `bool` | `true` after the configured retry budget is exhausted. |
+| `Priority` | `BackgroundJobPriority` | `Low`, `BelowNormal`, `Normal` (default), `AboveNormal`, `High`. |
+
+### Length limits
+
+`BackgroundJobRecordConsts` declares the column lengths that the EF Core / MongoDB mappings consume:
+
+```csharp
+public static class BackgroundJobRecordConsts
+{
+    public static int MaxApplicationNameLength { get; set; } = 96;
+    public static int MaxJobNameLength { get; set; } = 128;
+    public static int MaxJobArgsLength { get; set; } = 1024 * 1024; // 1 MB
+}
+```
+
+Override them before module initialization in your host:
+
+```csharp
+BackgroundJobRecordConsts.MaxJobArgsLength = 4 * 1024 * 1024; // 4 MB
+```
+
+## Repository: `IBackgroundJobRepository`
+
+```csharp
+public interface IBackgroundJobRepository
+    : IBasicRepository<BackgroundJobRecord, Guid>
+{
+    Task<List<BackgroundJobRecord>> GetWaitingListAsync(
+        [CanBeNull] string applicationName,
+        int maxResultCount,
+        CancellationToken cancellationToken = default);
+}
+```
+
+| Method | Purpose |
+| --- | --- |
+| `IBasicRepository<TEntity, TKey>` methods | `InsertAsync`, `UpdateAsync`, `DeleteAsync`, `FindAsync(Guid)`, `GetAsync(Guid)`, `GetCountAsync`. |
+| `GetWaitingListAsync` | Returns jobs that are due for execution for the given application, ordered by priority then `NextTryTime`. |
+
+The waiting list query is shared by both the EF Core and MongoDB implementations:
+
+```csharp
+.Where(t => t.ApplicationName == applicationName)
+.Where(t => !t.IsAbandoned && t.NextTryTime <= now)
+.OrderByDescending(t => t.Priority)
+.ThenBy(t => t.TryCount)
+.ThenBy(t => t.NextTryTime)
+.Take(maxResultCount);
+```
+
+* `applicationName == null` filters to host-only jobs.
+* Abandoned jobs are excluded.
+* The `(IsAbandoned, NextTryTime)` index defined in the EF Core mappings keeps this query fast under load.
+
+## `BackgroundJobStore`
+
+`BackgroundJobStore` implements `IBackgroundJobStore` — the contract the framework's `BackgroundJobManager` and `BackgroundJobWorker` consume. It is registered as `ITransientDependency` so it participates in the ambient UoW.
+
+```csharp
+public class BackgroundJobStore : IBackgroundJobStore, ITransientDependency
+{
+    protected IBackgroundJobRepository BackgroundJobRepository { get; }
+    protected IObjectMapper<AbpBackgroundJobsDomainModule> ObjectMapper { get; }
+
+    public BackgroundJobStore(
+        IBackgroundJobRepository backgroundJobRepository,
+        IObjectMapper<AbpBackgroundJobsDomainModule> objectMapper)
+    {
+        ObjectMapper = objectMapper;
+        BackgroundJobRepository = backgroundJobRepository;
+    }
+
+    public virtual async Task<BackgroundJobInfo> FindAsync(Guid jobId)
+    {
+        return ObjectMapper.Map<BackgroundJobRecord, BackgroundJobInfo>(
+            await BackgroundJobRepository.FindAsync(jobId)
+        );
+    }
+
+    public virtual async Task InsertAsync(BackgroundJobInfo jobInfo)
+    {
+        await BackgroundJobRepository.InsertAsync(
+            ObjectMapper.Map<BackgroundJobInfo, BackgroundJobRecord>(jobInfo)
+        );
+    }
+
+    public virtual async Task<List<BackgroundJobInfo>> GetWaitingJobsAsync(
+        string applicationName, int maxResultCount)
+    {
+        return ObjectMapper.Map<List<BackgroundJobRecord>, List<BackgroundJobInfo>>(
+            await BackgroundJobRepository.GetWaitingListAsync(applicationName, maxResultCount)
+        );
+    }
+
+    public virtual async Task DeleteAsync(Guid jobId)
+    {
+        await BackgroundJobRepository.DeleteAsync(jobId);
+    }
+
+    public virtual async Task UpdateAsync(BackgroundJobInfo jobInfo)
+    {
+        var backgroundJobRecord = await BackgroundJobRepository.FindAsync(jobInfo.Id);
+        if (backgroundJobRecord == null)
+        {
+            return;
+        }
+
+        ObjectMapper.Map(jobInfo, backgroundJobRecord);
+        await BackgroundJobRepository.UpdateAsync(backgroundJobRecord);
+    }
+}
+```
+
+| Method | Behaviour |
+| --- | --- |
+| `FindAsync(jobId)` | Returns the mapped `BackgroundJobInfo` or `null` when the entity is missing. |
+| `InsertAsync(jobInfo)` | Maps to `BackgroundJobRecord` (the `ObjectFactory` ensures the `Id` is honoured) and inserts. |
+| `GetWaitingJobsAsync` | Delegates to `IBackgroundJobRepository.GetWaitingListAsync` and projects the results. |
+| `DeleteAsync(jobId)` | Removes the entity by primary key. |
+| `UpdateAsync(jobInfo)` | Loads the entity, projects the mutated DTO onto it, then persists. A missing entity is a no-op. |
+
+`BackgroundJobWorker` polls the store every `JobPollPeriod` and dispatches jobs:
+
+```csharp
+Configure<AbpBackgroundJobOptions>(options =>
+{
+    options.JobPollPeriod = 5000;     // ms
+    options.IsJobExecutionEnabled = true;
+});
+```
+
+## Mapper definitions
+
+The mappers are generated by [Mapperly](https://mapperly.riok.app) at compile time, so the round-trip between `BackgroundJobInfo` and `BackgroundJobRecord` has zero runtime reflection cost.
+
+```csharp
+[Mapper(RequiredMappingStrategy = RequiredMappingStrategy.Target)]
+public partial class BackgroundJobInfoToBackgroundJobRecordMapper
+    : MapperBase<BackgroundJobInfo, BackgroundJobRecord>
+{
+    [MapperIgnoreTarget(nameof(BackgroundJobRecord.ConcurrencyStamp))]
+    [MapperIgnoreTarget(nameof(BackgroundJobRecord.ExtraProperties))]
+    public override partial BackgroundJobRecord Map(BackgroundJobInfo source);
+
+    [MapperIgnoreTarget(nameof(BackgroundJobRecord.ConcurrencyStamp))]
+    [MapperIgnoreTarget(nameof(BackgroundJobRecord.ExtraProperties))]
+    public override partial void Map(BackgroundJobInfo source, BackgroundJobRecord destination);
+
+    [ObjectFactory]
+    protected BackgroundJobRecord CreateBackgroundJobRecord(BackgroundJobInfo source)
+    {
+        return new BackgroundJobRecord(source.Id);
+    }
+}
+
+[Mapper(RequiredMappingStrategy = RequiredMappingStrategy.Target)]
+public partial class BackgroundJobRecordToBackgroundJobInfoMapper
+    : MapperBase<BackgroundJobRecord, BackgroundJobInfo>
+{
+    public override partial BackgroundJobInfo Map(BackgroundJobRecord source);
+
+    public override partial void Map(BackgroundJobRecord source, BackgroundJobInfo destination);
+}
+```
+
+* `[ObjectFactory]` returns a new `BackgroundJobRecord` with the source `Id` so the framework-controlled primary key is preserved.
+* `ConcurrencyStamp` and `ExtraProperties` are ignored intentionally — they belong to the entity infrastructure and must not be overwritten by a DTO.
+
+## Enqueueing a job
+
+End users normally call `IBackgroundJobManager`; the `BackgroundJobStore` runs underneath:
+
+```csharp
+public class SendEmailJob : AsyncBackgroundJob<SendEmailArgs>, ITransientDependency
+{
+    private readonly IEmailSender _emailSender;
+    public SendEmailJob(IEmailSender emailSender) => _emailSender = emailSender;
+
+    public override Task ExecuteAsync(SendEmailArgs args)
+        => _emailSender.SendAsync(args.To, args.Subject, args.Body);
+}
+
+public class WelcomeAppService : ApplicationService
+{
+    private readonly IBackgroundJobManager _jobs;
+    public WelcomeAppService(IBackgroundJobManager jobs) => _jobs = jobs;
+
+    public Task SendWelcomeAsync(string email)
+        => _jobs.EnqueueAsync(new SendEmailArgs { To = email, Subject = "Hi", Body = "..." });
+}
+```
+
+`EnqueueAsync` ultimately calls `BackgroundJobStore.InsertAsync`, which writes a `BackgroundJobRecord` through the repository.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="EF Core integration" icon="database" href="./background-jobs-ef-core.mdx">
+    `BackgroundJobsDbContext`, mappings, EF Core repository.
+  </Card>
+  <Card title="MongoDB integration" icon="leaf" href="./background-jobs-mongodb.mdx">
+    `BackgroundJobsMongoDbContext` and Mongo repository.
+  </Card>
+</CardGroup>

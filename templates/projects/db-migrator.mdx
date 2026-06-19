@@ -1,0 +1,321 @@
+---
+title: "DbMigrator"
+description: "Reference for the DbMigrator console — the bootstrapping tool that creates the database, applies EF Core migrations, and seeds initial data (admin user, tenants, OpenIddict clients, default settings)."
+icon: "database"
+keywords: ["abp", "DbMigrator", "ef core migrations", "seeding", "OpenIddict applications", "IDataSeeder"]
+---
+
+`DbMigrator` is the small **console application** that every ABP solution ships with. Its job is to bring the database from "empty" or "previous version" to "current version" *and* seed all the data required for the rest of the solution to boot — the host admin user, the host tenant, the OpenIddict applications and scopes that clients use to obtain tokens, default permissions, default settings, and any business seed records you add.
+
+It is the **single source of truth for database state** in development and in deployment pipelines. Every other host (`Web`, `HttpApi.Host`, `AuthServer`, `Blazor.*`) assumes the DbMigrator has been run.
+
+<Info>
+Source: `templates/app/aspnet-core/src/MyCompanyName.MyProjectName.DbMigrator/`. The migration *service* itself (`MyProjectNameDbMigrationService`) lives in the `EntityFrameworkCore` (or `MongoDB`) project and is invoked from the hosted service in this project.
+</Info>
+
+## When you get this project
+
+Always. Every ABP application template generates a DbMigrator. There is no `--no-dbmigrator` flag.
+
+## Project file
+
+```xml MyCompanyName.MyProjectName.DbMigrator.csproj
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Remove="appsettings.json" />
+    <Content Include="appsettings.json">
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Serilog.Extensions.Logging" Version="9.0.2" />
+    <PackageReference Include="Serilog.Sinks.Async" Version="2.1.0" />
+    <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
+    <PackageReference Include="Serilog.Sinks.Console" Version="6.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Autofac\Volo.Abp.Autofac.csproj" />
+    <!-- Only added when the application is TIERED -->
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Caching.StackExchangeRedis\Volo.Abp.Caching.StackExchangeRedis.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Application.Contracts\MyCompanyName.MyProjectName.Application.Contracts.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.EntityFrameworkCore\MyCompanyName.MyProjectName.EntityFrameworkCore.csproj" />
+  </ItemGroup>
+
+</Project>
+```
+
+Key points:
+
+- `Sdk="Microsoft.NET.Sdk"` + `<OutputType>Exe</OutputType>` — this is a **console application**, not an ASP.NET Core web host.
+- `appsettings.json` is marked `CopyToPublishDirectory=PreserveNewest` so the file makes it into the publish folder (containers and zip-based deploys depend on this).
+- The `Volo.Abp.Caching.StackExchangeRedis` reference is only added in **tiered** templates — there, the seeders may need to invalidate cache entries that other tiered hosts hold.
+- Application **contracts** are referenced (not `Application`), because seeders use repository interfaces and DTOs but no app service implementations.
+
+| Reference | Why it's here |
+| --- | --- |
+| `Volo.Abp.Autofac` | Same DI container used by every other host. |
+| `Volo.Abp.Caching.StackExchangeRedis` *(tiered only)* | Lets seeders clear caches the hosts share. |
+| `…Application.Contracts` | Permission / setting / feature definitions live here. |
+| `…EntityFrameworkCore` | The `DbContext` and `IDbContextFactory` plus `MyProjectNameDbMigrationService`. |
+
+## Program.cs
+
+```csharp Program.cs
+class Program
+{
+    static async Task Main(string[] args)
+    {
+        Log.Logger = new LoggerConfiguration()
+            .MinimumLevel.Information()
+            .MinimumLevel.Override("Microsoft", LogEventLevel.Warning)
+            .MinimumLevel.Override("Volo.Abp", LogEventLevel.Warning)
+#if DEBUG
+            .MinimumLevel.Override("MyCompanyName.MyProjectName", LogEventLevel.Debug)
+#else
+            .MinimumLevel.Override("MyCompanyName.MyProjectName", LogEventLevel.Information)
+#endif
+            .Enrich.FromLogContext()
+            .WriteTo.Async(c => c.File("Logs/logs.txt"))
+            .WriteTo.Async(c => c.Console())
+            .CreateLogger();
+
+        await CreateHostBuilder(args).RunConsoleAsync();
+    }
+
+    public static IHostBuilder CreateHostBuilder(string[] args) =>
+        Host.CreateDefaultBuilder(args)
+            .AddAppSettingsSecretsJson()
+            .ConfigureLogging((context, logging) => logging.ClearProviders())
+            .ConfigureServices((hostContext, services) =>
+            {
+                services.AddHostedService<DbMigratorHostedService>();
+            });
+}
+```
+
+Two notable details:
+
+- The generic console host overrides logging providers and replaces them with Serilog only — there is no `UseSerilog()` call because `Host.CreateDefaultBuilder` did not add ABP's Web host extensions.
+- `RunConsoleAsync()` blocks until the hosted service stops the application. Because `DbMigratorHostedService` calls `_hostApplicationLifetime.StopApplication()` after seeding completes, the process exits cleanly with code 0.
+
+## The hosted service
+
+```csharp DbMigratorHostedService.cs
+public class DbMigratorHostedService : IHostedService
+{
+    private readonly IHostApplicationLifetime _hostApplicationLifetime;
+    private readonly IConfiguration _configuration;
+
+    public DbMigratorHostedService(
+        IHostApplicationLifetime hostApplicationLifetime,
+        IConfiguration configuration)
+    {
+        _hostApplicationLifetime = hostApplicationLifetime;
+        _configuration = configuration;
+    }
+
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        using (var application = await AbpApplicationFactory.CreateAsync<MyProjectNameDbMigratorModule>(options =>
+        {
+            options.Services.ReplaceConfiguration(_configuration);
+            options.UseAutofac();
+            options.Services.AddLogging(c => c.AddSerilog());
+            options.AddDataMigrationEnvironment();
+        }))
+        {
+            await application.InitializeAsync();
+
+            await application
+                .ServiceProvider
+                .GetRequiredService<MyProjectNameDbMigrationService>()
+                .MigrateAsync();
+
+            await application.ShutdownAsync();
+
+            _hostApplicationLifetime.StopApplication();
+        }
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+```
+
+Step by step:
+
+1. `AbpApplicationFactory.CreateAsync<TStartupModule>(…)` creates a non-web ABP application graph. Compared to `WebApplication.CreateBuilder(…).AddApplicationAsync(…)`, this skips middleware/hosting concerns — pure DI + module lifecycle.
+2. `options.AddDataMigrationEnvironment()` toggles ABP's data-seed environment flag, which suppresses background workers, multi-tenancy guard rails, and other side-effects during seeding.
+3. `await application.InitializeAsync()` runs every module's `OnApplicationInitialization` (in this graph there is no middleware to add, but seeders register themselves).
+4. `MyProjectNameDbMigrationService.MigrateAsync()` does the real work — see below.
+5. `application.ShutdownAsync()` runs `OnApplicationShutdown`.
+6. `_hostApplicationLifetime.StopApplication()` returns control to `RunConsoleAsync`, the process exits.
+
+## The migration module
+
+```csharp MyProjectNameDbMigratorModule.cs
+[DependsOn(
+    typeof(AbpAutofacModule),
+    // Only in TIERED templates:
+    typeof(AbpCachingStackExchangeRedisModule),
+    typeof(MyProjectNameEntityFrameworkCoreModule),
+    typeof(MyProjectNameApplicationContractsModule)
+)]
+public class MyProjectNameDbMigratorModule : AbpModule
+{
+    // Only in TIERED templates:
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpDistributedCacheOptions>(options =>
+        {
+            options.KeyPrefix = "MyProjectName:";
+        });
+    }
+}
+```
+
+The module is intentionally tiny: it pulls in the EF Core module (which registers the DbContext and the migration service), application contracts (which register permission / setting / feature definitions), Autofac, and — only in tiered builds — Redis cache configured with the same key prefix the other hosts use.
+
+## What `MigrateAsync` actually does
+
+`MyProjectNameDbMigrationService` lives in the EntityFrameworkCore project. Its job is:
+
+1. **Run `Database.MigrateAsync()` on the host DbContext** to create/upgrade the database schema.
+2. For each tenant in the system, **run a per-tenant migration** so tenant-specific data is up to date.
+3. **Iterate every `IDataSeedContributor`** registered in the container and call its `SeedAsync`. The contributors that ship with ABP include:
+
+| Contributor | Source | Seeds |
+| --- | --- | --- |
+| `IdentityDataSeedContributor` | `Volo.Abp.Identity.Domain` | Admin role with all permissions, admin user, default password. |
+| `IdentityServerDataSeedContributor` / `OpenIddictDataSeedContributor` | `Volo.Abp.OpenIddict` | Scopes (`MyProjectName`), the applications listed in `appsettings.json`. |
+| `TenantManagementDataSeedContributor` | `Volo.Abp.TenantManagement.Domain` | None by default — extension point. |
+| `SettingManagementDataSeedContributor` | `Volo.Abp.SettingManagement.Domain` | Default global settings. |
+| `MyProjectNameDataSeedContributor` | Your `…Domain` project | Application-specific seed data (you write this). |
+
+You can add your own seed by implementing `IDataSeedContributor` and dropping it in `Domain` or `Domain.Shared` — ABP picks it up automatically.
+
+## appsettings.json
+
+```json appsettings.json
+{
+  "ConnectionStrings": {
+    "Default": "Server=(LocalDb)\\MSSQLLocalDB;Database=MyProjectName;Trusted_Connection=True;TrustServerCertificate=True"
+  },
+  "Redis": {
+    "Configuration": "127.0.0.1"
+  },
+  "OpenIddict": {
+    "Applications": {
+      "MyProjectName_Web": {
+        "ClientId": "MyProjectName_Web",
+        "ClientSecret": "1q2w3e*",
+        "RootUrl": "https://localhost:44302"
+      },
+      "MyProjectName_Blazor": {
+        "ClientId": "MyProjectName_Blazor",
+        "RootUrl": "https://localhost:44307"
+      },
+      "MyProjectName_App": {
+        "ClientId": "MyProjectName_App",
+        "RootUrl": "http://localhost:4200"
+      },
+      "MyProjectName_BlazorServerTiered": {
+        "ClientId": "MyProjectName_BlazorServerTiered",
+        "ClientSecret": "1q2w3e*",
+        "RootUrl": "https://localhost:44309"
+      },
+      "MyProjectName_BlazorWebAppTiered": {
+        "ClientId": "MyProjectName_BlazorWebAppTiered",
+        "ClientSecret": "1q2w3e*",
+        "RootUrl": "https://localhost:44309"
+      },
+      "MyProjectName_Swagger": {
+        "ClientId": "MyProjectName_Swagger",
+        "RootUrl": "https://localhost:44305"
+      }
+    }
+  }
+}
+```
+
+The exact list of clients written to `OpenIddict_Applications` depends on the template flavor:
+
+| Client | When seeded | Used by |
+| --- | --- | --- |
+| `MyProjectName_Web` | MVC templates | [`Web.Host`](./web-host) (tiered) or [`Web`](./web-mvc) (non-tiered) for OIDC. |
+| `MyProjectName_App` | Angular templates | Angular SPA on `localhost:4200`. |
+| `MyProjectName_Blazor` | Blazor WebAssembly | [`Blazor`](./blazor) WASM client. |
+| `MyProjectName_BlazorServerTiered` | Blazor Server (tiered) | [`Blazor.Server.Tiered`](./blazor-tiered). |
+| `MyProjectName_BlazorWebAppTiered` | Blazor WebApp (tiered) | `Blazor.WebApp.Tiered`. |
+| `MyProjectName_Swagger` | All templates with Swagger UI | Swagger UI's PKCE auth code flow. |
+
+<Note>
+The template engine strips out the entries that do not apply (e.g. removes `MyProjectName_BlazorServerTiered` when generating an MVC app). The block in source is wrapped in `TEMPLATE-REMOVE` markers so each `abp new` run keeps only the relevant clients.
+</Note>
+
+## File layout
+
+```
+MyCompanyName.MyProjectName.DbMigrator/
+├── appsettings.json
+├── DbMigratorHostedService.cs
+├── MyCompanyName.MyProjectName.DbMigrator.csproj
+├── MyProjectNameDbMigratorModule.cs
+└── Program.cs
+```
+
+## How to run
+
+<CardGroup cols={2}>
+  <Card title="From Visual Studio" icon="microsoft">
+    Right-click the DbMigrator project → **Set as Startup Project** → **F5**. The console attaches, runs migrations and seeders, and exits.
+  </Card>
+  <Card title="From CLI" icon="terminal">
+    ```bash
+    dotnet run --project src/MyCompanyName.MyProjectName.DbMigrator
+    ```
+  </Card>
+  <Card title="In CI/CD" icon="rocket">
+    Publish as a self-contained binary (`dotnet publish -c Release`) and invoke it from your release pipeline before rolling the application hosts.
+  </Card>
+  <Card title="In Kubernetes" icon="cube">
+    Run it as a `Job` (not a `Deployment`). It exits with code 0 on success; the Job completes and other deployments can be rolled.
+  </Card>
+</CardGroup>
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Migrations and seeding completed successfully. |
+| `≠ 0` | An exception was thrown — check the console output or `Logs/logs.txt`. The CI step should fail. |
+
+Errors raised inside seeders propagate out of `MigrateAsync()` and bubble up to `RunConsoleAsync`, which sets the non-zero exit code via the .NET generic host.
+
+## Idempotency
+
+The DbMigrator is designed to be **idempotent**: running it twice in a row is safe and produces no diff. Concretely:
+
+- `Database.MigrateAsync()` is itself idempotent — already-applied EF Core migrations are skipped.
+- The framework's data-seed contributors check existence before inserting (e.g. the admin user is only created if no user exists; OpenIddict applications are inserted with `findByClientId` first).
+- Your custom contributors should follow the same pattern — query first, then insert.
+
+## Related templates
+
+- [Web (non-tiered)](./web-mvc) — uses the seeded `MyProjectName_Web` client.
+- [Web.Host (tiered)](./web-host) — same client, but talks to a separate AuthServer.
+- [AuthServer](./auth-server) — the host whose `OpenIddict_Applications` table this seeder populates.
+- [HttpApi.Host (HostWithIds)](./http-api-host-with-ids) — uses the seeded `MyProjectName_Swagger` and `MyProjectName_App` clients.
+- [Blazor](./blazor), [Blazor.Server](./blazor-server), [Blazor.WebApp](./blazor-webapp), [Blazor.Server.Tiered](./blazor-tiered) — each gets a corresponding OpenIddict client.

@@ -1,0 +1,155 @@
+---
+title: "MAUI Theming — MauiBlazor.Global Bundle Chain"
+sidebarTitle: "MAUI Theming"
+description: "Volo.Abp.AspNetCore.Components.MauiBlazor.Theming wires the MAUI Blazor theming chain by depending on the bundling module, the Web theming abstractions and the MAUI host module so a theme package can target hybrid apps with a single DependsOn."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Components.MauiBlazor.Theming` is the thin **chain module** for MAUI Blazor
+theming, equivalent to `*.WebAssembly.Theming`. It pulls in:
+
+- The MAUI host module (`*.MauiBlazor`).
+- The shared theming abstractions (`*.Web.Theming` — `ITheme`, `IThemeManager`, `PageLayout`,
+  layout hooks, page toolbars).
+- The MAUI bundling module (`*.MauiBlazor.Theming.Bundling`) which defines the `MauiBlazor.Global`
+  bundles and enables the `GlobalAssets` flag.
+
+Source:
+[`framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor.Theming/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor.Theming).
+
+## Module
+
+```csharp
+[DependsOn(
+    typeof(AbpAspNetCoreComponentsMauiBlazorThemingBundlingModule),
+    typeof(AbpAspNetCoreComponentsWebThemingModule),
+    typeof(AbpAspNetCoreComponentsMauiBlazorModule)
+)]
+public class AbpAspNetCoreComponentsMauiBlazorThemingModule : AbpModule
+{
+}
+```
+
+The module body is empty; the whole point is the **DependsOn graph**:
+
+```mermaid
+flowchart LR
+    A[App Theme module] -->|DependsOn| T[MauiBlazor.Theming]
+    T -->|DependsOn| B[MauiBlazor.Theming.Bundling]
+    T -->|DependsOn| W[Web.Theming]
+    T -->|DependsOn| M[MauiBlazor host module]
+    B -->|Configure&lt;AbpBundlingOptions&gt;| BP[Bundle pipeline]
+    BP -->|emits at app start| AppData[(/AppData/wwwroot/global.css and global.js)]
+```
+
+## Legacy bundle contributor
+
+A single legacy contributor lives here for backwards compatibility with the original (per-page)
+WASM-derived bundling strategy:
+
+```csharp
+public class ComponentsComponentsBundleContributor : IBundleContributor
+{
+    public void AddScripts(BundleContext context)
+    {
+        // ABP JS helpers, lang-utils, etc.
+    }
+
+    public void AddStyles(BundleContext context)
+    {
+        // bootstrap, fontawesome, flag-icon, blazorise, abp.css ...
+    }
+}
+```
+
+New projects rely on the **GlobalAssets** pipeline in the bundling sub-module so they receive a
+single merged `global.css` / `global.js` placed under the app's `AppData` directory at startup.
+
+## What this module gives a theme package
+
+By inheriting from this module alone, a theme package gets:
+
+| Inherited | From |
+| --- | --- |
+| `ITheme`, `IThemeManager`, `IThemeSelector`, `AbpThemingOptions` | `*.Web.Theming` |
+| `PageLayout`, `PageHeader`, `BreadcrumbItem`, `PageToolbar`, `LayoutHook`, `DynamicLayoutComponent`, `AbpRouterOptions` | `*.Web.Theming` |
+| `AbpComponentBase`, message/notification/alert/block-ui/exception contracts | `*.Components` (transitive via Web.Theming → BlazoriseUI) |
+| `AbpMauiBlazorClientHttpMessageHandler`, accessor replacements, cached config client, `IMauiBlazorSelectedLanguageProvider` | `*.MauiBlazor` |
+| `MauiBlazor.Global` bundle names + style/script contributors + `GlobalAssets.Enabled = true` | `*.MauiBlazor.Theming.Bundling` |
+| Blazorise UI (`BlazoriseUiMessageService`, `BlazoriseUiNotificationService`, `BlazoriseUiPageProgressService`, `AbpCrudPageBase`, `AbpExtensibleDataGrid`, `PageAlert`, …) | `BlazoriseUI` (via Web.Theming) |
+
+## Theme registration
+
+A theme module that targets MAUI typically registers itself like this:
+
+```csharp
+[DependsOn(typeof(AbpAspNetCoreComponentsMauiBlazorThemingModule))]
+public class MyMauiThemeModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddSingleton<MyMauiTheme>();
+
+        Configure<AbpThemingOptions>(options =>
+        {
+            options.Themes.Add<MyMauiTheme>();
+            options.DefaultThemeName = MyMauiTheme.Name;
+        });
+
+        Configure<AbpRouterOptions>(options =>
+        {
+            options.AdditionalAssemblies.Add(typeof(MyMauiThemeModule).Assembly);
+        });
+    }
+}
+
+[ThemeName(Name)]
+public class MyMauiTheme : ITheme
+{
+    public const string Name = "MyMauiTheme";
+
+    public Type GetLayout(string name, bool fallbackToDefault = true) => name switch
+    {
+        StandardLayouts.Application => typeof(MyMauiAppLayout),
+        StandardLayouts.Account => typeof(MyMauiAccountLayout),
+        _ when fallbackToDefault => typeof(MyMauiAppLayout),
+        _ => throw new AbpException($"No layout: {name}")
+    };
+}
+```
+
+## Differences from WASM theming
+
+| Feature | WASM Theming | MAUI Theming |
+| --- | --- | --- |
+| Bundle output file location | Inside `wwwroot/` of the published static SPA | Inside `AppData/wwwroot/` of the running MAUI app |
+| File provider | Static web assets | `IMauiBlazorContentFileProvider` (custom composite) |
+| `IComponentBundleManager` | Stub (empty lists) | Stub — bundle is loaded by the WebView from AppData |
+| Host script | `blazor.webassembly.js` | `blazor.webview.js` (added by `BlazorWebView` itself) |
+| Auth | OIDC popup/redirect | Native browser → callback URL → token in `SecureStorage` |
+
+## Asset paths
+
+Because MAUI Blazor hosts use file:// URIs into the AppData directory, all asset references must
+stay **relative** (no leading `/`). The MAUI bundle contributors emit references like
+`_content/Volo.Abp.AspNetCore.Components.MauiBlazor.Theming/libs/bootstrap/css/bootstrap.min.css`
+that the `MauiBlazorContentFileProvider` resolves against the assets the bundling module copied
+to AppData at startup.
+
+## Next steps
+
+<CardGroup cols={2}>
+<Card title="MAUI Bundling" icon="package" href="/aspnetcore/components/components-mauiblazor-bundling">
+The MAUI-specific BundleManager and the AppData copy-on-startup logic.
+</Card>
+<Card title="MAUI Blazor" icon="mobile" href="/aspnetcore/components/components-mauiblazor">
+The MAUI Blazor host module that wires the HTTP handler and accessors.
+</Card>
+<Card title="Web Theming" icon="palette" href="/aspnetcore/components/components-web-theming">
+Shared abstractions — `ITheme`, `PageLayout`, layout hooks.
+</Card>
+<Card title="WASM Theming" icon="cube" href="/aspnetcore/components/components-webassembly-theming">
+The WebAssembly equivalent of this chain.
+</Card>
+</CardGroup>

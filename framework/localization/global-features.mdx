@@ -1,0 +1,312 @@
+---
+title: "Volo.Abp.GlobalFeatures — Compile-time / Startup Feature Toggles"
+sidebarTitle: "Global Features"
+description: "Process-wide on/off switches decided at module load time, used by modular monoliths to strip whole subsystems via [RequiresGlobalFeature]."
+---
+
+## Purpose
+
+Where `Volo.Abp.Features` answers *"is this tenant allowed?"*, **Global Features** answer
+*"is this code path even compiled in?"*. A global feature is a static flag toggled once during
+`ConfigureServices` / `PreConfigureServices` (typically by the startup module) and never
+changed afterwards. Application modules use it to expose alternative implementations or remove
+controllers / app-services that are not licensed in the current deployment.
+
+Key differences from `Volo.Abp.Features`:
+
+- **One value for the whole process** — no tenant, edition or claim resolution.
+- **Read from a static `GlobalFeatureManager.Instance`** — so the value can be queried in
+  `RemoveType(...)`-style application-model conventions before DI is fully built.
+- Failure raises **`AbpGlobalFeatureNotEnabledException`** (with HTTP status code 501 by
+  default through the standard exception mapping).
+
+## Module Registration
+
+```csharp
+[DependsOn(typeof(AbpLocalizationModule),
+           typeof(AbpVirtualFileSystemModule),
+           typeof(AbpAuthorizationAbstractionsModule))]
+public class AbpGlobalFeaturesModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.OnRegistered(GlobalFeatureInterceptorRegistrar.RegisterIfNeeded);
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpVirtualFileSystemOptions>(o => o.FileSets.AddEmbedded<AbpGlobalFeatureResource>());
+        Configure<AbpLocalizationOptions>(o => o.Resources
+            .Add<AbpGlobalFeatureResource>("en")
+            .AddVirtualJson("/Volo/Abp/GlobalFeatures/Localization"));
+
+        Configure<AbpExceptionLocalizationOptions>(o =>
+            o.MapCodeNamespace("Volo.GlobalFeature", typeof(AbpGlobalFeatureResource)));
+    }
+}
+```
+
+The interceptor hook is wired during `PreConfigureServices` so that even framework-level
+services can be intercepted.
+
+## Core API
+
+### `GlobalFeatureManager`
+
+A singleton anchored at `GlobalFeatureManager.Instance`. The instance is mutable until your
+application starts up; afterwards it is treated as read-only:
+
+```csharp
+public class GlobalFeatureManager
+{
+    public static GlobalFeatureManager Instance { get; protected set; } = new GlobalFeatureManager();
+
+    public Dictionary<object, object> Configuration { get; }
+    public GlobalModuleFeaturesDictionary Modules { get; }
+
+    public virtual bool IsEnabled<TFeature>();
+    public virtual bool IsEnabled(Type featureType);
+    public virtual bool IsEnabled(string featureName);
+
+    public virtual void Enable<TFeature>();
+    public virtual void Enable(Type featureType);
+    public virtual void Enable(string featureName);
+
+    public virtual void Disable<TFeature>();
+    public virtual void Disable(Type featureType);
+    public virtual void Disable(string featureName);
+
+    public virtual IEnumerable<string> GetEnabledFeatureNames();
+}
+```
+
+A module enables its feature in `PreConfigureServices`:
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    GlobalFeatureManager.Instance.Modules.CmsKit(cms => cms.Enable<BlogsFeature>());
+}
+```
+
+…and then the *Cms Kit* module skips its blog endpoints, entities and dynamic permissions when
+`BlogsFeature` is off.
+
+### `GlobalFeature`
+
+```csharp
+public abstract class GlobalFeature
+{
+    public GlobalModuleFeatures Module { get; }
+    public GlobalFeatureManager FeatureManager { get; }
+    public string FeatureName { get; }
+    public bool IsEnabled { get => FeatureManager.IsEnabled(FeatureName); set => SetEnabled(value); }
+
+    public virtual void Enable()  => FeatureManager.Enable(FeatureName);
+    public virtual void Disable() => FeatureManager.Disable(FeatureName);
+    public void SetEnabled(bool isEnabled);
+}
+```
+
+Each feature is its own class for two reasons: it carries a `[GlobalFeatureName]` attribute
+(used by `GetName()`) and it gives you a discoverable surface for module-specific extension
+methods like `cmsKit.Blogs.Enable()`.
+
+### `GlobalModuleFeatures`
+
+```csharp
+public abstract class GlobalModuleFeatures
+{
+    public GlobalFeatureManager FeatureManager { get; }
+    protected GlobalFeatureDictionary AllFeatures { get; }
+
+    public virtual void Enable<TFeature>() where TFeature : GlobalFeature;
+    public virtual void Disable<TFeature>() where TFeature : GlobalFeature;
+    public virtual void SetEnabled<TFeature>(bool isEnabled) where TFeature : GlobalFeature;
+    public virtual void Enable(string featureName);
+    public virtual void Disable(string featureName);
+    public virtual void EnableAll();
+    public virtual void DisableAll();
+    public virtual GlobalFeature GetFeature(string featureName);
+    protected virtual TFeature AddFeature<TFeature>(TFeature feature) where TFeature : GlobalFeature;
+}
+```
+
+Inherit it once per module and add features in the constructor:
+
+```csharp
+public class CmsKitGlobalFeature : GlobalModuleFeatures
+{
+    public BlogsFeature Blogs { get; }
+    public CommentsFeature Comments { get; }
+
+    public CmsKitGlobalFeature(GlobalFeatureManager featureManager) : base(featureManager)
+    {
+        Blogs    = AddFeature(new BlogsFeature(this));
+        Comments = AddFeature(new CommentsFeature(this));
+    }
+}
+```
+
+The wrapping dictionary `GlobalModuleFeaturesDictionary` exposes typed accessors so callers can
+write `GlobalFeatureManager.Instance.Modules.CmsKit(c => c.Blogs.Enable())`.
+
+`GlobalFeatureDictionary` is a thin `Dictionary<string, GlobalFeature>` for in-memory lookup.
+
+## Naming
+
+### `GlobalFeatureNameAttribute`
+
+Every `GlobalFeature` subclass **must** carry the attribute. The static helper resolves it
+reflectively:
+
+```csharp
+[AttributeUsage(AttributeTargets.Class)]
+public class GlobalFeatureNameAttribute : Attribute
+{
+    public string Name { get; }
+    public GlobalFeatureNameAttribute(string name) => Name = Check.NotNullOrWhiteSpace(name, nameof(name));
+
+    public static string GetName<TFeature>() => GetName(typeof(TFeature));
+    public static string GetName(Type type)
+    {
+        var attribute = type.GetCustomAttributes<GlobalFeatureNameAttribute>().FirstOrDefault();
+        if (attribute == null)
+            throw new AbpException($"{type.AssemblyQualifiedName} should define the {typeof(GlobalFeatureNameAttribute).FullName} atttribute!");
+        return attribute.As<GlobalFeatureNameAttribute>().Name;
+    }
+}
+```
+
+Recommended convention: `"CmsKit.Blogs"`, `"Identity.OrganizationUnits"`, `"Saas.Editions"` —
+*module*.*subsystem*.
+
+## Declarative Enforcement
+
+### `RequiresGlobalFeatureAttribute`
+
+```csharp
+[AttributeUsage(AttributeTargets.Class)]
+public class RequiresGlobalFeatureAttribute : Attribute
+{
+    public Type? Type { get; }
+    public string? Name { get; }
+    public RequiresGlobalFeatureAttribute(Type type)    { Type = type; }
+    public RequiresGlobalFeatureAttribute(string name)  { Name = name; }
+    public virtual string GetFeatureName() => Name ?? GlobalFeatureNameAttribute.GetName(Type!);
+}
+```
+
+Decorate any class — controller, app service, entity, page model — that should be hidden when
+the feature is off:
+
+```csharp
+[RequiresGlobalFeature(typeof(BlogsFeature))]
+public class BlogAppService : ApplicationService, IBlogAppService { ... }
+```
+
+### `GlobalFeatureHelper`
+
+```csharp
+public static class GlobalFeatureHelper
+{
+    public static bool IsGlobalFeatureEnabled(Type type, out RequiresGlobalFeatureAttribute? attribute)
+    {
+        attribute = ReflectionHelper.GetSingleAttributeOrDefault<RequiresGlobalFeatureAttribute>(type);
+        return attribute == null
+            || GlobalFeatureManager.Instance.IsEnabled(attribute.GetFeatureName());
+    }
+}
+```
+
+This single helper is consumed by:
+
+- `GlobalFeatureActionFilter` (MVC) — short-circuits HTTP requests with a 501.
+- `GlobalFeaturePageFilter` (Razor Pages) — same, for Razor Pages.
+- `GlobalFeatureInterceptor` — DDD interception so domain-service calls fail fast.
+- The conventional controller / app-service registrars — exclude the type from the
+  `ApplicationPart` list entirely when the feature is off.
+
+### `GlobalFeatureInterceptor` / Registrar
+
+```csharp
+context.Services.OnRegistered(GlobalFeatureInterceptorRegistrar.RegisterIfNeeded);
+```
+
+`GlobalFeatureInterceptorRegistrar` only registers the interceptor on types that carry
+`[RequiresGlobalFeature]` and implement `IGlobalFeatureCheckingEnabled` (a marker interface).
+Inside `InterceptAsync`, if the feature is disabled, an `AbpGlobalFeatureNotEnabledException` is
+thrown with a localized message.
+
+### `IGlobalFeatureCheckingEnabled`
+
+```csharp
+public interface IGlobalFeatureCheckingEnabled { }
+```
+
+A pure marker interface. Add it to any class that should be intercepted regardless of
+conventional-registration rules — useful for services that are added by hand.
+
+## Exceptions
+
+### `AbpGlobalFeatureNotEnabledException`
+
+```csharp
+[Serializable]
+public class AbpGlobalFeatureNotEnabledException : AbpException, IHasErrorCode
+{
+    public string? Code { get; }
+    public AbpGlobalFeatureNotEnabledException WithData(string name, object value);
+}
+```
+
+`AbpGlobalFeatureErrorCodes` enumerates the codes that the module uses; they are mapped to the
+`Volo.GlobalFeature` localization namespace in `ConfigureServices`, so HTTP responses contain
+already-translated text.
+
+## Simple State Checker Integration
+
+`RequireGlobalFeaturesSimpleStateChecker<TState>` makes any object that participates in the
+simple-state-checking system depend on one or more global features:
+
+```csharp
+permissionDefinition.RequireGlobalFeature<BlogsFeature>();
+```
+
+A serializer contributor — `GlobalFeaturesSimpleStateCheckerSerializerContributor` — pushes the
+same gates over the wire so SPA / mobile clients receive a consistent view of what is enabled.
+
+## Typical Wiring Recipe
+
+```csharp
+[DependsOn(typeof(CmsKitDomainModule))]
+public class MyHostModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        // Enable Blogs and Comments, leave Reactions off
+        GlobalFeatureManager.Instance.Modules.CmsKit(cms =>
+        {
+            cms.Blogs.Enable();
+            cms.Comments.Enable();
+        });
+    }
+}
+```
+
+Side-effects you should expect when a feature is off:
+
+- All `[RequiresGlobalFeature(typeof(BlogsFeature))]` controllers are removed from the
+  `ApplicationPartManager` and never appear in Swagger.
+- Their dynamic permissions, settings and entity-handlers stay registered but throw a 501
+  when reached through any non-controller code path (DI factories, background workers, etc.).
+- `ApplicationConfigurationDto.GlobalFeatures.EnabledFeatures` exposes the resolved list so SPA
+  layers can hide menus accordingly.
+
+## Related
+
+- [Features (per-tenant)](features-module.mdx) — for runtime-changeable flags.
+- [AspNetCore MVC](../../aspnetcore/core/aspnetcore-mvc.mdx) — `GlobalFeatureActionFilter`
+  implementation details.
+- [Modularity](../modularity/modularity.mdx) — when global features should be set during the
+  module lifecycle.

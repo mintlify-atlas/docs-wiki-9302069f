@@ -1,0 +1,463 @@
+---
+title: "Volo.Abp.TenantManagement.Application"
+sidebarTitle: "Tenant Application"
+description: "TenantAppService, the ICrudAppService implementation for managing tenants, with TenantDto / TenantCreateDto / TenantUpdateDto, default-connection-string endpoints and the AbpTenantManagement permission model."
+keywords: ["ITenantAppService", "TenantAppService", "TenantDto", "TenantCreateDto", "TenantUpdateDto", "ABP tenant CRUD", "TenantManagementPermissions"]
+---
+
+## What this package provides
+
+`Volo.Abp.TenantManagement.Application` is the host-side application layer that orchestrates
+`Tenant` CRUD on top of `TenantManager`, `ITenantRepository` and the data-seeder. It contains
+two assemblies:
+
+- **`Volo.Abp.TenantManagement.Application.Contracts`** — the public DTOs
+  (`TenantDto`, `TenantCreateDto`, `TenantUpdateDto`, `GetTenantsInput`), the
+  `ITenantAppService` interface and the `AbpTenantManagement` permission definitions. This is
+  the assembly your client side (Blazor, MAUI, dynamic proxies) consumes.
+- **`Volo.Abp.TenantManagement.Application`** — the concrete `TenantAppService`, the
+  `TenantManagementAppServiceBase`, and the Mapperly object-mapper that converts
+  `Tenant ↔ TenantDto`.
+
+The base class wires the localization resource and object-mapper context so every derived
+service shares the same `AbpTenantManagementResource`:
+
+```csharp Volo/Abp/TenantManagement/TenantManagementAppServiceBase.cs
+public abstract class TenantManagementAppServiceBase : ApplicationService
+{
+    protected TenantManagementAppServiceBase()
+    {
+        ObjectMapperContext = typeof(AbpTenantManagementApplicationModule);
+        LocalizationResource = typeof(AbpTenantManagementResource);
+    }
+}
+```
+
+<Tip>
+Looking for the rich domain side? See [Tenant Management Domain](/modules/tenant/tenant-management-domain).
+The application layer here is intentionally thin — it delegates aggregate construction and
+renaming to `TenantManager` and persistence to `ITenantRepository`.
+</Tip>
+
+## `ITenantAppService` contract
+
+`ITenantAppService` extends the generic `ICrudAppService` so that all standard CRUD operations
+get a dynamic HTTP API and dynamic client proxies for free, then adds three custom endpoints
+to manage the default connection string:
+
+```csharp Volo/Abp/TenantManagement/ITenantAppService.cs
+public interface ITenantAppService
+    : ICrudAppService<TenantDto, Guid, GetTenantsInput, TenantCreateDto, TenantUpdateDto>
+{
+    Task<string> GetDefaultConnectionStringAsync(Guid id);
+
+    Task UpdateDefaultConnectionStringAsync(Guid id, string defaultConnectionString);
+
+    Task DeleteDefaultConnectionStringAsync(Guid id);
+}
+```
+
+| Inherited from `ICrudAppService` | Verb mapping | Permission |
+| --- | --- | --- |
+| `Task<TenantDto> GetAsync(Guid id)` | `GET /api/multi-tenancy/tenants/{id}` | `AbpTenantManagement.Tenants` |
+| `Task<PagedResultDto<TenantDto>> GetListAsync(GetTenantsInput input)` | `GET /api/multi-tenancy/tenants` | `AbpTenantManagement.Tenants` |
+| `Task<TenantDto> CreateAsync(TenantCreateDto input)` | `POST /api/multi-tenancy/tenants` | `…Tenants.Create` |
+| `Task<TenantDto> UpdateAsync(Guid id, TenantUpdateDto input)` | `PUT /api/multi-tenancy/tenants/{id}` | `…Tenants.Update` |
+| `Task DeleteAsync(Guid id)` | `DELETE /api/multi-tenancy/tenants/{id}` | `…Tenants.Delete` |
+| `Task<string> GetDefaultConnectionStringAsync(Guid id)` | `GET /api/multi-tenancy/tenants/{id}/default-connection-string` | `…Tenants.ManageConnectionStrings` |
+| `Task UpdateDefaultConnectionStringAsync(Guid id, string)` | `PUT /api/multi-tenancy/tenants/{id}/default-connection-string` | `…Tenants.ManageConnectionStrings` |
+| `Task DeleteDefaultConnectionStringAsync(Guid id)` | `DELETE /api/multi-tenancy/tenants/{id}/default-connection-string` | `…Tenants.ManageConnectionStrings` |
+
+## DTOs
+
+### `TenantDto`
+
+`TenantDto` derives from `ExtensibleEntityDto<Guid>` so any `ObjectExtensionManager`-declared
+property on `Tenant` flows out to the wire automatically. The `IHasConcurrencyStamp` interface
+makes it round-trip the stamp used for optimistic concurrency on update.
+
+```csharp Volo/Abp/TenantManagement/TenantDto.cs
+public class TenantDto : ExtensibleEntityDto<Guid>, IHasConcurrencyStamp
+{
+    public string Name { get; set; }
+
+    public string ConcurrencyStamp { get; set; }
+}
+```
+
+### `TenantCreateOrUpdateDtoBase`
+
+Both create and update DTOs share a common base. The `[DynamicStringLength]` attribute reads
+the max length from `TenantConsts.MaxNameLength` *at validation time* so changing the constant
+in your host module instantly relaxes the input validation:
+
+```csharp Volo/Abp/TenantManagement/TenantCreateOrUpdateDtoBase.cs
+public abstract class TenantCreateOrUpdateDtoBase : ExtensibleObject
+{
+    [Required]
+    [DynamicStringLength(typeof(TenantConsts), nameof(TenantConsts.MaxNameLength))]
+    [Display(Name = "TenantName")]
+    public string Name { get; set; }
+
+    public TenantCreateOrUpdateDtoBase() : base(false) { }
+}
+```
+
+The `base(false)` call tells `ExtensibleObject` not to seed default values for extra
+properties, because a DTO posted from the client should only carry the values that the client
+explicitly set.
+
+### `TenantCreateDto`
+
+Creating a tenant also seeds a host-defined admin user, so the create DTO collects the email
+and password and marks the password as audit-disabled:
+
+```csharp Volo/Abp/TenantManagement/TenantCreateDto.cs
+public class TenantCreateDto : TenantCreateOrUpdateDtoBase
+{
+    [Required]
+    [EmailAddress]
+    [MaxLength(256)]
+    public virtual string AdminEmailAddress { get; set; }
+
+    [Required]
+    [MaxLength(128)]
+    [DisableAuditing]
+    public virtual string AdminPassword { get; set; }
+}
+```
+
+`[DisableAuditing]` prevents `AdminPassword` from being captured in audit logs even when the
+property is part of an audited action — see [Audit Logging Domain](/modules/audit/audit-logging-domain)
+for the runtime that honours this attribute.
+
+### `TenantUpdateDto`
+
+`TenantUpdateDto` carries the concurrency stamp the server originally returned, but **not**
+the admin credentials — they only matter on create:
+
+```csharp Volo/Abp/TenantManagement/TenantUpdateDto.cs
+public class TenantUpdateDto : TenantCreateOrUpdateDtoBase, IHasConcurrencyStamp
+{
+    public string ConcurrencyStamp { get; set; }
+}
+```
+
+### `GetTenantsInput`
+
+The list input is a vanilla paged/sorted DTO with an optional free-text `Filter` translated
+into a `Name.Contains(filter)` query by the repository:
+
+```csharp Volo/Abp/TenantManagement/GetTenantsInput.cs
+public class GetTenantsInput : PagedAndSortedResultRequestDto
+{
+    public string Filter { get; set; }
+}
+```
+
+## `TenantAppService`
+
+`TenantAppService` is gated by the **module-level** policy and uses finer-grained policies for
+mutating endpoints. Every method follows a small, predictable pattern: ask the manager to
+mutate or build the aggregate, persist through the repository, then publish a distributed
+event when the change needs to ripple to other modules.
+
+```csharp Volo/Abp/TenantManagement/TenantAppService.cs
+[Authorize(TenantManagementPermissions.Tenants.Default)]
+public class TenantAppService : TenantManagementAppServiceBase, ITenantAppService
+{
+    protected IDataSeeder DataSeeder { get; }
+    protected ITenantRepository TenantRepository { get; }
+    protected ITenantManager TenantManager { get; }
+    protected IDistributedEventBus DistributedEventBus { get; }
+    protected ILocalEventBus LocalEventBus { get; }
+
+    public TenantAppService(
+        ITenantRepository tenantRepository,
+        ITenantManager tenantManager,
+        IDataSeeder dataSeeder,
+        IDistributedEventBus distributedEventBus,
+        ILocalEventBus localEventBus)
+    {
+        DataSeeder = dataSeeder;
+        TenantRepository = tenantRepository;
+        TenantManager = tenantManager;
+        DistributedEventBus = distributedEventBus;
+        LocalEventBus = localEventBus;
+    }
+}
+```
+
+### Read endpoints
+
+```csharp Volo/Abp/TenantManagement/TenantAppService.cs
+public virtual async Task<TenantDto> GetAsync(Guid id)
+{
+    return ObjectMapper.Map<Tenant, TenantDto>(
+        await TenantRepository.GetAsync(id)
+    );
+}
+
+public virtual async Task<PagedResultDto<TenantDto>> GetListAsync(GetTenantsInput input)
+{
+    if (input.Sorting.IsNullOrWhiteSpace())
+    {
+        input.Sorting = nameof(Tenant.Name);
+    }
+
+    var count = await TenantRepository.GetCountAsync(input.Filter);
+    var list = await TenantRepository.GetListAsync(
+        input.Sorting,
+        input.MaxResultCount,
+        input.SkipCount,
+        input.Filter
+    );
+
+    return new PagedResultDto<TenantDto>(
+        count,
+        ObjectMapper.Map<List<Tenant>, List<TenantDto>>(list)
+    );
+}
+```
+
+`GetListAsync` falls back to ordering by `Name` whenever the caller did not provide an explicit
+sort expression — the underlying `EfCoreTenantRepository` defers to `System.Linq.Dynamic.Core`
+to translate sort strings such as `"name desc"` into a real `OrderBy` call.
+
+### `CreateAsync`
+
+Creating a tenant is the most interesting flow because it spans three concerns: aggregate
+construction, persistence and **per-tenant data seeding** (which typically runs the Identity
+module's `AdminDataSeedContributor` against the new tenant's database).
+
+```csharp Volo/Abp/TenantManagement/TenantAppService.cs
+[Authorize(TenantManagementPermissions.Tenants.Create)]
+public virtual async Task<TenantDto> CreateAsync(TenantCreateDto input)
+{
+    var tenant = await TenantManager.CreateAsync(input.Name);
+    input.MapExtraPropertiesTo(tenant);
+
+    await TenantRepository.InsertAsync(tenant);
+
+    await CurrentUnitOfWork.SaveChangesAsync();
+
+    await DistributedEventBus.PublishAsync(
+        new TenantCreatedEto
+        {
+            Id = tenant.Id,
+            Name = tenant.Name,
+            Properties =
+            {
+                { "AdminEmail", input.AdminEmailAddress },
+                { "AdminPassword", input.AdminPassword }
+            }
+        });
+
+    using (CurrentTenant.Change(tenant.Id, tenant.Name))
+    {
+        await DataSeeder.SeedAsync(
+            new DataSeedContext(tenant.Id)
+                .WithProperty("AdminEmail", input.AdminEmailAddress)
+                .WithProperty("AdminPassword", input.AdminPassword)
+        );
+    }
+
+    return ObjectMapper.Map<Tenant, TenantDto>(tenant);
+}
+```
+
+Five things to notice:
+
+1. **Aggregate first** — `TenantManager.CreateAsync` runs validation before persistence.
+2. **`MapExtraPropertiesTo`** copies any object-extension properties from the DTO into the
+   aggregate's `ExtraProperties`.
+3. **`CurrentUnitOfWork.SaveChangesAsync()`** flushes the insert *inside* the same UoW so
+   subscribers see the tenant row in the database even before the outer transaction commits.
+4. **`TenantCreatedEto`** is broadcast over the distributed bus. The admin email/password are
+   carried in `Properties` so subscribers in other services can provision their own per-tenant
+   admin without re-asking the user.
+5. **`CurrentTenant.Change(tenant.Id, ...)`** switches the ambient tenant before seeding so
+   that any `IMultiTenant` entity inserted by the seeder is correctly tagged.
+
+### `UpdateAsync`
+
+```csharp Volo/Abp/TenantManagement/TenantAppService.cs
+[Authorize(TenantManagementPermissions.Tenants.Update)]
+public virtual async Task<TenantDto> UpdateAsync(Guid id, TenantUpdateDto input)
+{
+    var tenant = await TenantRepository.GetAsync(id);
+
+    await TenantManager.ChangeNameAsync(tenant, input.Name);
+
+    tenant.SetConcurrencyStampIfNotNull(input.ConcurrencyStamp);
+    input.MapExtraPropertiesTo(tenant);
+
+    await TenantRepository.UpdateAsync(tenant);
+
+    return ObjectMapper.Map<Tenant, TenantDto>(tenant);
+}
+```
+
+`SetConcurrencyStampIfNotNull` opts the update into optimistic concurrency only when the
+client actually round-tripped the stamp — older clients (or scripted callers) that omit it
+still get a working update.
+
+### `DeleteAsync`
+
+```csharp Volo/Abp/TenantManagement/TenantAppService.cs
+[Authorize(TenantManagementPermissions.Tenants.Delete)]
+public virtual async Task DeleteAsync(Guid id)
+{
+    var tenant = await TenantRepository.FindAsync(id);
+    if (tenant == null)
+    {
+        return;
+    }
+
+    await TenantRepository.DeleteAsync(tenant);
+}
+```
+
+Because `Tenant` is a `FullAuditedAggregateRoot`, `DeleteAsync` performs a **soft delete** by
+flipping `IsDeleted = true`. The framework's soft-delete query filter then hides the row from
+subsequent queries — a hard delete requires a custom repository call wrapped in
+`IDataFilter<ISoftDelete>.Disable()`.
+
+### Connection-string endpoints
+
+The three custom endpoints follow the same recipe: load the aggregate, mutate it through one
+of the connection-string methods, and publish a local `TenantChangedEvent` so the cache picks
+up the change.
+
+```csharp Volo/Abp/TenantManagement/TenantAppService.cs
+[Authorize(TenantManagementPermissions.Tenants.ManageConnectionStrings)]
+public virtual async Task<string> GetDefaultConnectionStringAsync(Guid id)
+{
+    var tenant = await TenantRepository.GetAsync(id);
+    return tenant?.FindDefaultConnectionString();
+}
+
+[Authorize(TenantManagementPermissions.Tenants.ManageConnectionStrings)]
+public virtual async Task UpdateDefaultConnectionStringAsync(Guid id, string defaultConnectionString)
+{
+    var tenant = await TenantRepository.GetAsync(id);
+    if (tenant.FindDefaultConnectionString() != defaultConnectionString)
+    {
+        await LocalEventBus.PublishAsync(new TenantChangedEvent(tenant.Id, tenant.NormalizedName));
+    }
+    tenant.SetDefaultConnectionString(defaultConnectionString);
+    await TenantRepository.UpdateAsync(tenant);
+}
+
+[Authorize(TenantManagementPermissions.Tenants.ManageConnectionStrings)]
+public virtual async Task DeleteDefaultConnectionStringAsync(Guid id)
+{
+    var tenant = await TenantRepository.GetAsync(id);
+    tenant.RemoveDefaultConnectionString();
+    await LocalEventBus.PublishAsync(new TenantChangedEvent(tenant.Id, tenant.NormalizedName));
+    await TenantRepository.UpdateAsync(tenant);
+}
+```
+
+Publishing `TenantChangedEvent` triggers `TenantConfigurationCacheItemInvalidator` (see the
+domain page) so the next `ITenantStore.FindAsync` call re-reads the connection string from
+the database instead of returning a stale cached copy.
+
+## Permissions
+
+The permission model is declared in two files. The constants live in
+`TenantManagementPermissions` so non-MVC consumers (Blazor menu builders, MAUI shells) can
+reference them without a runtime call:
+
+```csharp Volo/Abp/TenantManagement/TenantManagementPermissions.cs
+public static class TenantManagementPermissions
+{
+    public const string GroupName = "AbpTenantManagement";
+
+    public static class Tenants
+    {
+        public const string Default = GroupName + ".Tenants";
+        public const string Create = Default + ".Create";
+        public const string Update = Default + ".Update";
+        public const string Delete = Default + ".Delete";
+        public const string ManageFeatures = Default + ".ManageFeatures";
+        public const string ManageConnectionStrings = Default + ".ManageConnectionStrings";
+    }
+}
+```
+
+The provider registers them as a group and explicitly restricts the entire feature to the
+**host** side via `MultiTenancySides.Host` — tenants can never see, list or edit other
+tenants:
+
+```csharp Volo/Abp/TenantManagement/AbpTenantManagementPermissionDefinitionProvider.cs
+public override void Define(IPermissionDefinitionContext context)
+{
+    var tenantManagementGroup = context.AddGroup(
+        TenantManagementPermissions.GroupName,
+        L("Permission:TenantManagement"));
+
+    var tenantsPermission = tenantManagementGroup.AddPermission(
+        TenantManagementPermissions.Tenants.Default,
+        L("Permission:TenantManagement"),
+        multiTenancySide: MultiTenancySides.Host);
+
+    tenantsPermission.AddChild(TenantManagementPermissions.Tenants.Create, L("Permission:Create"), multiTenancySide: MultiTenancySides.Host);
+    tenantsPermission.AddChild(TenantManagementPermissions.Tenants.Update, L("Permission:Edit"), multiTenancySide: MultiTenancySides.Host);
+    tenantsPermission.AddChild(TenantManagementPermissions.Tenants.Delete, L("Permission:Delete"), multiTenancySide: MultiTenancySides.Host);
+    tenantsPermission.AddChild(TenantManagementPermissions.Tenants.ManageFeatures, L("Permission:ManageFeatures"), multiTenancySide: MultiTenancySides.Host);
+    tenantsPermission.AddChild(TenantManagementPermissions.Tenants.ManageConnectionStrings, L("Permission:ManageConnectionStrings"), multiTenancySide: MultiTenancySides.Host);
+}
+```
+
+| Permission | Endpoint |
+| --- | --- |
+| `AbpTenantManagement.Tenants` | All read endpoints (covers the class-level `[Authorize]`). |
+| `AbpTenantManagement.Tenants.Create` | `CreateAsync`. |
+| `AbpTenantManagement.Tenants.Update` | `UpdateAsync`. |
+| `AbpTenantManagement.Tenants.Delete` | `DeleteAsync`. |
+| `AbpTenantManagement.Tenants.ManageFeatures` | The `Volo.Abp.FeatureManagement` integration that lets host admins set per-tenant feature values. |
+| `AbpTenantManagement.Tenants.ManageConnectionStrings` | The three default-connection-string endpoints. |
+
+<Warning>
+Every permission in the group is marked `MultiTenancySides.Host`. If you grant any of these
+permissions to a role that exists on a tenant, ABP's permission checker will silently refuse
+the check — that's working as intended. Manage tenants only from the host side.
+</Warning>
+
+## Module wiring
+
+The application module depends on the application contracts, the domain module, AutoMapper
+configuration and the standard `ApplicationService` plumbing. It registers the Mapperly
+profile so `ObjectMapper` can translate `Tenant` to `TenantDto` (with extra-property
+forwarding) and back:
+
+```csharp Volo/Abp/TenantManagement/AbpTenantManagementApplicationModule.cs
+[DependsOn(typeof(AbpDddApplicationModule))]
+[DependsOn(typeof(AbpTenantManagementDomainModule))]
+[DependsOn(typeof(AbpTenantManagementApplicationContractsModule))]
+public class AbpTenantManagementApplicationModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddMapperlyObjectMapper<AbpTenantManagementApplicationModule>();
+    }
+}
+```
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Domain" icon="cube" href="/modules/tenant/tenant-management-domain">
+    `Tenant` aggregate, `TenantManager`, `ITenantRepository`, `TenantStore` caching.
+  </Card>
+  <Card title="HTTP API" icon="server" href="/modules/tenant/tenant-management-http-api">
+    `TenantController` route mappings for the dynamic API.
+  </Card>
+  <Card title="EF Core" icon="database" href="/modules/tenant/tenant-management-ef-core">
+    `TenantManagementDbContext` and `EfCoreTenantRepository`.
+  </Card>
+  <Card title="Multi-Tenancy framework" icon="users-rectangle" href="/framework/multitenancy">
+    `ICurrentTenant`, resolver pipeline and feature integration.
+  </Card>
+</CardGroup>

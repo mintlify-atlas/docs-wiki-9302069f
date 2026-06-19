@@ -1,0 +1,462 @@
+---
+title: "RabbitMQ Jobs — Per-Args Queues with Delayed Delivery"
+sidebarTitle: "RabbitMQ Jobs"
+description: "Reference for Volo.Abp.BackgroundJobs.RabbitMQ: RabbitMqBackgroundJobManager, IJobQueue<TArgs>/JobQueue<TArgs>, IJobQueueManager/JobQueueManager, JobQueueConfiguration, AbpRabbitMqBackgroundJobOptions, dead-letter-based delayed delivery, and consumer wiring."
+---
+
+## Purpose
+
+`Volo.Abp.BackgroundJobs.RabbitMQ` plugs RabbitMQ in as the transport behind `IBackgroundJobManager`. Each `BackgroundJobConfiguration` (one per args type) maps to **two RabbitMQ queues**:
+
+* a *main* queue (e.g. `AbpBackgroundJobs.MyApp.EmailSending`) that the consumer reads;
+* a *delayed* queue (e.g. `AbpBackgroundJobsDelayed.MyApp.EmailSending`) whose `x-dead-letter-exchange="" / x-dead-letter-routing-key=<main>` settings expire messages back into the main queue after `delay.TotalMilliseconds`.
+
+Each application instance runs an `AsyncEventingBasicConsumer` per job queue and drives messages through the same `IBackgroundJobExecuter` documented in [Background Jobs Core](./background-jobs-core).
+
+Source:
+[`framework/src/Volo.Abp.BackgroundJobs.RabbitMQ/Volo/Abp/BackgroundJobs/RabbitMQ/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.BackgroundJobs.RabbitMQ/Volo/Abp/BackgroundJobs/RabbitMQ).
+
+## Key types
+
+| Type | File | Role |
+| --- | --- | --- |
+| `RabbitMqBackgroundJobManager` | `RabbitMqBackgroundJobManager.cs` | `IBackgroundJobManager` that grabs an `IJobQueue<TArgs>` and `EnqueueAsync`'s on it. |
+| `IJobQueue<TArgs>` | `IJobQueue.cs` | `: IRunnable, IDisposable` — per-args queue contract. |
+| `JobQueue<TArgs>` | `JobQueue.cs` | Default implementation: declares queues, publishes, and consumes. |
+| `IJobQueueManager` | `IJobQueueManager.cs` | `: IRunnable` + `GetAsync<TArgs>()` — registry of all live queues. |
+| `JobQueueManager` | `JobQueueManager.cs` | Default implementation: starts a queue per registered job at boot; lazily creates queues on demand. |
+| `JobQueueConfiguration` | `JobQueueConfiguration.cs` | `: QueueDeclareConfiguration` + `DelayedQueueName`, `ConnectionName`. |
+| `AbpRabbitMqBackgroundJobOptions` | `AbpRabbitMqBackgroundJobOptions.cs` | Maps `argsType → JobQueueConfiguration`; default queue prefixes; default prefetch. |
+| `AbpBackgroundJobsRabbitMqModule` | `AbpBackgroundJobsRabbitMqModule.cs` | Registers everything and starts / stops the manager. |
+
+The companion `Volo.Abp.RabbitMQ` module provides `IChannelPool`, `IRabbitMqSerializer`, and connection management — those types are documented in the *Distributed Messaging* section.
+
+## `RabbitMqBackgroundJobManager`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class RabbitMqBackgroundJobManager : IBackgroundJobManager, ITransientDependency
+{
+    private readonly IJobQueueManager _jobQueueManager;
+
+    public RabbitMqBackgroundJobManager(IJobQueueManager jobQueueManager)
+        => _jobQueueManager = jobQueueManager;
+
+    public async Task<string> EnqueueAsync<TArgs>(TArgs args,
+        BackgroundJobPriority priority = BackgroundJobPriority.Normal,
+        TimeSpan? delay = null)
+    {
+        var jobQueue = await _jobQueueManager.GetAsync<TArgs>();
+        return (await jobQueue.EnqueueAsync(args, priority, delay))!;
+    }
+}
+```
+
+The current implementation returns `null` from `JobQueue<TArgs>.EnqueueAsync` (cast through `!`) — RabbitMQ provides no native job id, so callers should not rely on the returned string being a meaningful identifier.
+
+`BackgroundJobPriority` is accepted but **not honoured**: there is a `// TODO: How to handle priority` in `JobQueue<TArgs>.PublishAsync` and the parameter is forwarded but unused. If you need priorities, declare the queue with `x-max-priority` and override `JobQueue<TArgs>` to set `basicProperties.Priority`.
+
+## `IJobQueue<TArgs>` / `JobQueue<TArgs>`
+
+```csharp
+public interface IJobQueue<in TArgs> : IRunnable, IDisposable
+{
+    Task<string?> EnqueueAsync(TArgs args,
+        BackgroundJobPriority priority = BackgroundJobPriority.Normal,
+        TimeSpan? delay = null);
+}
+```
+
+Lifecycle highlights:
+
+```csharp
+public virtual async Task StartAsync(CancellationToken ct = default)
+{
+    if (!AbpBackgroundJobOptions.IsJobExecutionEnabled) return;
+    using (await SyncObj.LockAsync(ct)) await EnsureInitializedAsync();
+}
+
+public virtual Task StopAsync(CancellationToken ct = default)
+{
+    Dispose();
+    return Task.CompletedTask;
+}
+
+public virtual void Dispose()
+{
+    if (IsDiposed) return;
+    IsDiposed = true;
+    ChannelAccessor?.Dispose();
+}
+```
+
+### `EnsureInitializedAsync`
+
+```csharp
+protected virtual async Task EnsureInitializedAsync()
+{
+    if (ChannelAccessor != null && ChannelAccessor.Channel.IsOpen) return;
+
+    ChannelAccessor = await ChannelPool.AcquireAsync(
+        ChannelPrefix + QueueConfiguration.QueueName,
+        QueueConfiguration.ConnectionName);
+
+    var result = await QueueConfiguration.DeclareAsync(ChannelAccessor.Channel);
+    Logger.LogDebug($"RabbitMQ Queue '{QueueConfiguration.QueueName}' has {result.MessageCount} messages and {result.ConsumerCount} consumers.");
+
+    await QueueConfiguration.DeclareDelayedAsync(ChannelAccessor.Channel);
+
+    if (AbpBackgroundJobOptions.IsJobExecutionEnabled)
+    {
+        if (QueueConfiguration.PrefetchCount.HasValue)
+            await ChannelAccessor.Channel.BasicQosAsync(0, QueueConfiguration.PrefetchCount.Value, false);
+
+        Consumer = new AsyncEventingBasicConsumer(ChannelAccessor.Channel);
+        Consumer.ReceivedAsync += MessageReceived;
+
+        await ChannelAccessor.Channel.BasicConsumeAsync(
+            queue: QueueConfiguration.QueueName, autoAck: false, consumer: Consumer);
+    }
+}
+```
+
+A few observations:
+
+* The same channel is used for **publish** *and* **consume**, behind `SemaphoreSlim` synchronisation.
+* `BasicQosAsync(prefetchSize: 0, prefetchCount, global: false)` enforces back-pressure when `QueueConfiguration.PrefetchCount` (or the default `AbpRabbitMqBackgroundJobOptions.PrefetchCount`) is set.
+* When `AbpBackgroundJobOptions.IsJobExecutionEnabled == false`, the queue declares itself but does **not** subscribe — letting a web tier publish into the same queues that a worker tier consumes from.
+
+### `PublishAsync` and delayed delivery
+
+```csharp
+protected virtual async Task PublishAsync(TArgs args,
+    BackgroundJobPriority priority = BackgroundJobPriority.Normal, TimeSpan? delay = null)
+{
+    var routingKey = QueueConfiguration.QueueName;
+    var basicProperties = new BasicProperties { Persistent = true };
+
+    if (delay.HasValue)
+    {
+        routingKey = QueueConfiguration.DelayedQueueName;
+        basicProperties.Expiration = delay.Value.TotalMilliseconds.ToString(CultureInfo.InvariantCulture);
+    }
+
+    if (ChannelAccessor != null)
+    {
+        await ChannelAccessor.Channel.BasicPublishAsync(
+            exchange: "",
+            routingKey: routingKey,
+            mandatory: false,
+            basicProperties: basicProperties,
+            body: Serializer.Serialize(args!));
+    }
+}
+```
+
+The trick: the *delayed* queue is declared with `x-dead-letter-exchange: ""` and `x-dead-letter-routing-key: <main>`. A message published to the delayed queue with `expiration = delay.TotalMilliseconds` sits there for exactly that long; on expiry RabbitMQ dead-letters it into the main queue.
+
+### `MessageReceived` — bridging to `IBackgroundJobExecuter`
+
+```csharp
+protected virtual async Task MessageReceived(object sender, BasicDeliverEventArgs ea)
+{
+    using (var scope = ServiceScopeFactory.CreateScope())
+    {
+        var context = new JobExecutionContext(
+            scope.ServiceProvider,
+            JobConfiguration.JobType,
+            Serializer.Deserialize(ea.Body.ToArray(), typeof(TArgs)));
+
+        try
+        {
+            await JobExecuter.ExecuteAsync(context);
+            await ChannelAccessor!.Channel.BasicAckAsync(ea.DeliveryTag, multiple: false);
+        }
+        catch (BackgroundJobExecutionException)
+        {
+            await ChannelAccessor!.Channel.BasicRejectAsync(ea.DeliveryTag, requeue: true);  // retryable
+        }
+        catch (Exception)
+        {
+            await ChannelAccessor!.Channel.BasicRejectAsync(ea.DeliveryTag, requeue: false); // poison
+        }
+    }
+}
+```
+
+Note the failure handling:
+
+* A `BackgroundJobExecutionException` is treated as **retryable** — the message is requeued. Combine this with an `x-dead-letter-exchange` on the *main* queue if you want to cap retries and route poison messages to a dead-letter queue.
+* Any other exception is treated as **poison** — `BasicReject(requeue: false)`. With no DLX, the message is dropped on the floor; with one configured, it is dead-lettered.
+
+## `IJobQueueManager` / `JobQueueManager`
+
+```csharp
+public interface IJobQueueManager : IRunnable
+{
+    Task<IJobQueue<TArgs>> GetAsync<TArgs>();
+}
+
+public class JobQueueManager : IJobQueueManager, ISingletonDependency
+{
+    public async Task StartAsync(CancellationToken ct = default)
+    {
+        if (!Options.IsJobExecutionEnabled) return;
+
+        foreach (var jobConfiguration in Options.GetJobs())
+        {
+            var jobQueue = (IRunnable)ServiceProvider
+                .GetRequiredService(typeof(IJobQueue<>).MakeGenericType(jobConfiguration.ArgsType));
+            await jobQueue.StartAsync(ct);
+            JobQueues[jobConfiguration.JobName] = jobQueue;
+        }
+    }
+
+    public async Task StopAsync(CancellationToken ct = default)
+    {
+        foreach (var jobQueue in JobQueues.Values) await jobQueue.StopAsync(ct);
+        JobQueues.Clear();
+    }
+
+    public async Task<IJobQueue<TArgs>> GetAsync<TArgs>()
+    {
+        var jobConfiguration = Options.GetJob(typeof(TArgs));
+        if (JobQueues.TryGetValue(jobConfiguration.JobName, out var existing)) return (IJobQueue<TArgs>)existing;
+
+        using (await SyncSemaphore.LockAsync())
+        {
+            if (JobQueues.TryGetValue(jobConfiguration.JobName, out existing)) return (IJobQueue<TArgs>)existing;
+
+            var jobQueue = (IJobQueue<TArgs>)ServiceProvider
+                .GetRequiredService(typeof(IJobQueue<>).MakeGenericType(typeof(TArgs)));
+            await jobQueue.StartAsync();
+            JobQueues.TryAdd(jobConfiguration.JobName, jobQueue);
+            return jobQueue;
+        }
+    }
+}
+```
+
+Behaviour:
+
+* **At application start** the manager scans `AbpBackgroundJobOptions.GetJobs()` (every concrete `IBackgroundJob<>` / `IAsyncBackgroundJob<>` discovered by the abstractions module) and starts a queue per args type.
+* **On enqueue**, `GetAsync<TArgs>` returns the cached queue or, if not yet started, lazily starts and caches it.
+* On application shutdown all queues are stopped (which disposes their channels).
+
+## `JobQueueConfiguration`
+
+```csharp
+public class JobQueueConfiguration : QueueDeclareConfiguration
+{
+    public Type JobArgsType { get; }
+    public string? ConnectionName { get; set; }
+    public string DelayedQueueName { get; set; }
+
+    public JobQueueConfiguration(Type jobArgsType, string queueName, string delayedQueueName,
+        string? connectionName = null, bool durable = true, bool exclusive = false,
+        bool autoDelete = false, ushort? prefetchCount = null)
+        : base(queueName, durable, exclusive, autoDelete, prefetchCount)
+    {
+        JobArgsType      = jobArgsType;
+        ConnectionName   = connectionName;
+        DelayedQueueName = delayedQueueName;
+    }
+
+    public virtual async Task<QueueDeclareOk> DeclareDelayedAsync(IChannel channel)
+    {
+        var delayedArguments = new Dictionary<string, object?>(Arguments)
+        {
+            ["x-dead-letter-routing-key"] = QueueName,
+            ["x-dead-letter-exchange"]    = string.Empty
+        };
+        return await channel.QueueDeclareAsync(
+            queue: DelayedQueueName,
+            durable: Durable, exclusive: Exclusive, autoDelete: AutoDelete,
+            arguments: delayedArguments);
+    }
+}
+```
+
+`Arguments` (inherited from `QueueDeclareConfiguration`) is your hook for custom queue arguments (`x-max-priority`, `x-message-ttl`, `x-dead-letter-exchange`, ...). You can extend it from `AbpRabbitMqBackgroundJobOptions.JobQueues[typeof(TArgs)] = new JobQueueConfiguration(...)`.
+
+## `AbpRabbitMqBackgroundJobOptions`
+
+```csharp
+public class AbpRabbitMqBackgroundJobOptions
+{
+    public Dictionary<Type, JobQueueConfiguration> JobQueues { get; }
+        = new Dictionary<Type, JobQueueConfiguration>();
+
+    public string DefaultQueueNamePrefix       { get; set; } = "AbpBackgroundJobs.";
+    public string DefaultDelayedQueueNamePrefix{ get; set; } = "AbpBackgroundJobsDelayed.";
+    public ushort? PrefetchCount               { get; set; }
+}
+```
+
+| Option | Default | Notes |
+| --- | --- | --- |
+| `JobQueues` | empty | Per-args overrides. When an entry exists it wins over the defaults. |
+| `DefaultQueueNamePrefix` | `"AbpBackgroundJobs."` | Concatenated with `BackgroundJobConfiguration.JobName` for the main queue. |
+| `DefaultDelayedQueueNamePrefix` | `"AbpBackgroundJobsDelayed."` | Same, for the delayed queue. |
+| `PrefetchCount` | `null` | When set, applied to every queue's channel through `BasicQosAsync`. |
+
+### Per-args override
+
+```csharp
+Configure<AbpRabbitMqBackgroundJobOptions>(o =>
+{
+    o.JobQueues[typeof(EmailSendingArgs)] = new JobQueueConfiguration(
+        jobArgsType: typeof(EmailSendingArgs),
+        queueName:        "myapp.email.send",
+        delayedQueueName: "myapp.email.send.delay",
+        connectionName:   "primary",
+        durable: true, exclusive: false, autoDelete: false,
+        prefetchCount: 16);
+
+    o.PrefetchCount = 8; // default for everything else
+});
+```
+
+## `AbpBackgroundJobsRabbitMqModule`
+
+```csharp
+[DependsOn(
+    typeof(AbpBackgroundJobsAbstractionsModule),
+    typeof(AbpRabbitMqModule),
+    typeof(AbpThreadingModule))]
+public class AbpBackgroundJobsRabbitMqModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddSingleton(typeof(IJobQueue<>), typeof(JobQueue<>));
+    }
+
+    public async override Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+        => await context.ServiceProvider.GetRequiredService<IJobQueueManager>().StartAsync();
+
+    public async override Task OnApplicationShutdownAsync(ApplicationShutdownContext context)
+        => await context.ServiceProvider.GetRequiredService<IJobQueueManager>().StopAsync();
+}
+```
+
+Open-generic registration of `IJobQueue<>` → `JobQueue<>` lets the manager resolve a queue per args type. The module starts the manager at initialization and stops it at shutdown.
+
+## `BackgroundJobConsumer` — a note on naming
+
+There is no concrete class literally named `BackgroundJobConsumer` in the current source tree — the *consumer* in this package is `AsyncEventingBasicConsumer` from the RabbitMQ client, attached to a channel inside `JobQueue<TArgs>.EnsureInitializedAsync` and routed through `MessageReceived`. If you are reading older guides that mention `BackgroundJobConsumer`, treat any reference to it as "the `JobQueue<TArgs>` consumer wiring" described above.
+
+## End-to-end example
+
+```csharp
+[DependsOn(
+    typeof(AbpBackgroundJobsRabbitMqModule),
+    typeof(AbpAspNetCoreModule))]
+public class MyWebModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpRabbitMqOptions>(o =>
+        {
+            o.Connections.Default.HostName = "rabbit.example.com";
+            o.Connections.Default.UserName = "abp";
+            o.Connections.Default.Password = "secret";
+        });
+
+        Configure<AbpRabbitMqBackgroundJobOptions>(o =>
+        {
+            o.DefaultQueueNamePrefix        = "myapp.jobs.";
+            o.DefaultDelayedQueueNamePrefix = "myapp.jobs.delayed.";
+            o.PrefetchCount                 = 16;
+        });
+    }
+}
+```
+
+```csharp
+public class CheckoutAppService
+{
+    private readonly IBackgroundJobManager _jobs;
+    public CheckoutAppService(IBackgroundJobManager jobs) => _jobs = jobs;
+
+    public async Task PlaceOrderAsync(...)
+    {
+        await _jobs.EnqueueAsync(new EmailSendingArgs { /* ... */ }); // → myapp.jobs.MyApp.EmailSending
+        await _jobs.EnqueueAsync(new InvoicePdfArgs   { /* ... */ },
+            delay: TimeSpan.FromMinutes(30));                        // → myapp.jobs.delayed.MyApp.InvoicePdf
+    }
+}
+```
+
+Topology:
+
+| Queue | Settings | Routes to |
+| --- | --- | --- |
+| `myapp.jobs.MyApp.EmailSending` | durable, prefetch 16 | Consumed by web/worker hosts; ack on success, requeue on `BackgroundJobExecutionException`, drop otherwise |
+| `myapp.jobs.delayed.MyApp.EmailSending` | durable, `x-dead-letter-exchange=""`, `x-dead-letter-routing-key=myapp.jobs.MyApp.EmailSending` | After `Expiration` ms expires the message dead-letters into the main queue |
+| `myapp.jobs.MyApp.InvoicePdf` | same as above | same |
+| `myapp.jobs.delayed.MyApp.InvoicePdf` | same as above | same |
+
+## Hardening tips
+
+<AccordionGroup>
+<Accordion title="Cap retries with a poison queue">
+
+Set `Arguments["x-dead-letter-exchange"]` on the main queue and configure a max-deliveries policy. The default `MessageReceived` requeues on `BackgroundJobExecutionException`, so without a cap the message stays hot indefinitely.
+
+```csharp
+o.JobQueues[typeof(EmailSendingArgs)] = new JobQueueConfiguration(
+    typeof(EmailSendingArgs),
+    queueName: "email.send",
+    delayedQueueName: "email.send.delay")
+{
+    Arguments =
+    {
+        ["x-dead-letter-exchange"] = "email.send.poison",
+        ["x-delivery-limit"]       = 5      // requires quorum queue
+    }
+};
+```
+
+</Accordion>
+<Accordion title="Use a dedicated connection">
+
+```csharp
+Configure<AbpRabbitMqOptions>(o => o.Connections["jobs"] = new ConnectionFactory { HostName = "..." });
+
+Configure<AbpRabbitMqBackgroundJobOptions>(o =>
+{
+    o.JobQueues[typeof(ImportArgs)] = new JobQueueConfiguration(
+        typeof(ImportArgs),
+        queueName: "imports",
+        delayedQueueName: "imports.delay",
+        connectionName: "jobs"); // resolved via IChannelPool
+});
+```
+
+</Accordion>
+<Accordion title="Enqueue-only host">
+
+```csharp
+Configure<AbpBackgroundJobOptions>(o => o.IsJobExecutionEnabled = false);
+```
+
+`JobQueue<TArgs>.StartAsync` short-circuits if execution is disabled — channels are still acquired so `EnqueueAsync` works, but no consumer is created.
+
+</Accordion>
+<Accordion title="Honour BackgroundJobPriority">
+
+The current `JobQueue<TArgs>.PublishAsync` does not set `basicProperties.Priority`. To enable RabbitMQ priorities, derive a `JobQueue<TArgs>`, set the priority on publish, declare the queue with `x-max-priority`, and override the DI registration:
+
+```csharp
+context.Services.AddSingleton(typeof(IJobQueue<>), typeof(MyPriorityJobQueue<>));
+```
+
+</Accordion>
+</AccordionGroup>
+
+## Related pages
+
+* [Background Jobs Core](./background-jobs-core) — `IBackgroundJobExecuter` and the args/job naming.
+* [Hangfire Jobs](./hangfire-jobs) — alternative provider with persistent retries.
+* [Quartz Jobs](./quartz-jobs) — alternative provider with refire control.
+* [TickerQ Jobs](./tickerq-jobs) — alternative provider with EF-backed storage.

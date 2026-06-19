@@ -1,0 +1,115 @@
+---
+title: "Azure Blob Storage provider"
+sidebarTitle: "Azure"
+description: "Volo.Abp.BlobStoring.Azure stores blobs in Azure Storage containers via Azure.Storage.Blobs, with optional auto‑creation of the container."
+---
+
+`Volo.Abp.BlobStoring.Azure` is the ABP integration for Azure Blob Storage. It wraps the official `Azure.Storage.Blobs` SDK behind the `IBlobProvider` contract so application code keeps using `IBlobContainer<TContainer>` and never sees a `BlobServiceClient` directly.
+
+## Public surface
+
+| Type | Role |
+| --- | --- |
+| `AbpBlobStoringAzureModule` | `[DependsOn(typeof(AbpBlobStoringModule))]` — empty module; `AzureBlobProvider` is registered by convention. |
+| `AzureBlobProvider` | `BlobProviderBase, ITransientDependency` implementation that talks to `BlobServiceClient` / `BlobContainerClient` / `BlobClient`. |
+| `AzureBlobContainerConfigurationExtensions` | `UseAzure(...)` to activate the provider and `GetAzureConfiguration()` to read settings back. |
+| `AzureBlobProviderConfiguration` | Typed view: `ConnectionString`, `ContainerName?`, `CreateContainerIfNotExists`. |
+| `AzureBlobProviderConfigurationNames` | Constants for the keys above (`"Azure.ConnectionString"`, `"Azure.ContainerName"`, `"Azure.CreateContainerIfNotExists"`). |
+| `AzureBlobNamingNormalizer` | `IBlobNamingNormalizer` — enforces Azure container/blob naming rules (lowercase, hyphens, length). |
+| `IAzureBlobNameCalculator` / `DefaultAzureBlobNameCalculator` | Builds the blob path inside the Azure container, prefixing with `host/` or `tenants/{id}/`. |
+
+## NuGet dependencies
+
+| Package | Purpose |
+| --- | --- |
+| `Volo.Abp.BlobStoring` | Core abstractions. |
+| `Azure.Storage.Blobs` | Official Azure Blob Storage SDK. |
+
+## Configuration
+
+```csharp
+public static BlobContainerConfiguration UseAzure(
+    this BlobContainerConfiguration containerConfiguration,
+    Action<AzureBlobProviderConfiguration> azureConfigureAction)
+{
+    containerConfiguration.ProviderType = typeof(AzureBlobProvider);
+    containerConfiguration.NamingNormalizers.TryAdd<AzureBlobNamingNormalizer>();
+
+    azureConfigureAction(new AzureBlobProviderConfiguration(containerConfiguration));
+
+    return containerConfiguration;
+}
+```
+
+| Option | Type | Default | Config key | Notes |
+| --- | --- | --- | --- | --- |
+| `ConnectionString` | `string` | – (required) | `Azure.ConnectionString` | Standard Azure Storage connection string. Throws on null/whitespace. |
+| `ContainerName` | `string?` | `null` | `Azure.ContainerName` | Override the Azure container name. When `null`, the ABP container name from `BlobProviderArgs` is used. Must match Azure rules: lowercase, 3–63 chars, letters/digits/hyphens, no consecutive hyphens. |
+| `CreateContainerIfNotExists` | `bool` | `false` | `Azure.CreateContainerIfNotExists` | When `true`, `SaveAsync` calls `BlobContainerClient.CreateIfNotExistsAsync()` before upload. |
+
+```csharp
+Configure<AbpBlobStoringOptions>(options =>
+{
+    options.Containers.ConfigureDefault(container =>
+    {
+        container.UseAzure(azure =>
+        {
+            azure.ConnectionString = configuration["Azure:Blobs:ConnectionString"];
+            azure.ContainerName = "default";
+            azure.CreateContainerIfNotExists = true;
+        });
+    });
+});
+```
+
+## Container and blob naming
+
+`DefaultAzureBlobNameCalculator` prefixes the blob with the current tenant id so a single Azure container can host every tenant:
+
+```csharp
+public virtual string Calculate(BlobProviderArgs args)
+{
+    return CurrentTenant.Id == null
+        ? $"host/{args.BlobName}"
+        : $"tenants/{CurrentTenant.Id.Value.ToString("D")}/{args.BlobName}";
+}
+```
+
+For a save call with blob `avatar.png` and a multi‑tenant container, the stored object key is:
+
+```
+tenants/00000000-0000-0000-0000-000000000123/avatar.png
+```
+
+`GetContainerName` resolves the Azure container in this order:
+
+1. `AzureBlobProviderConfiguration.ContainerName` (normalised through `BlobNormalizeNamingService` — `AzureBlobNamingNormalizer` lowercases and trims it).
+2. The ABP container name from `BlobProviderArgs.ContainerName` (i.e. the type name of `TContainer`).
+
+## Save / read semantics
+
+```csharp
+public override async Task SaveAsync(BlobProviderSaveArgs args)
+{
+    var blobName = AzureBlobNameCalculator.Calculate(args);
+    var configuration = args.Configuration.GetAzureConfiguration();
+
+    if (!args.OverrideExisting && await BlobExistsAsync(args, blobName))
+        throw new BlobAlreadyExistsException(...);
+
+    if (configuration.CreateContainerIfNotExists)
+        await CreateContainerIfNotExists(args);
+
+    await GetBlobClient(args, blobName).UploadAsync(args.BlobStream, true);
+}
+```
+
+* `GetBlobContainerClient` builds a fresh `BlobServiceClient(connectionString)` per call — there is no static client pool, so connection multiplexing is left to the SDK.
+* `BlobExistsAsync` first checks that the Azure container exists, then `BlobClient.ExistsAsync()`. This means `ExistsAsync` returns `false` (instead of throwing) when the container has not been provisioned.
+* `DeleteAsync` calls `BlobClient.DeleteIfExistsAsync()` and returns its `Value`.
+* `GetOrNullAsync` returns `BlobClient.OpenReadAsync(cancellationToken: args.CancellationToken)` — a forward‑only stream backed by ranged HTTP reads.
+
+## When to use
+
+* You are already deployed on Azure or want soft‑deletes, versioning, lifecycle rules, and event grid integration that Azure Blob Storage provides.
+* You want tenant‑level isolation at the **prefix** level inside a shared Azure container — the default. If you need separate Azure containers per tenant, set `ContainerName` to a value that includes the tenant (typically via your own `IAzureBlobNameCalculator`).

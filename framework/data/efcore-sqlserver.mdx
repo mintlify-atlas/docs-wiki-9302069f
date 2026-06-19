@@ -1,0 +1,260 @@
+---
+title: "EF Core SQL Server provider"
+sidebarTitle: "EF Core – SQL Server"
+description: "Volo.Abp.EntityFrameworkCore.SqlServer enables AbpDbContext on SQL Server: UseSqlServer extension methods, query splitting, sequential GUIDs, DB-function global filters, and a connectivity probe."
+---
+
+`Volo.Abp.EntityFrameworkCore.SqlServer` is a thin adapter on top of `Microsoft.EntityFrameworkCore.SqlServer`. It registers `AbpEntityFrameworkCoreSqlServerModule`, exposes `UseSqlServer` extension methods on both `AbpDbContextConfigurationContext` and `AbpDbContextOptions`, sets sequential-GUID defaults that work well with clustered indexes, and replaces `IConnectionStringChecker` with a SQL-aware probe.
+
+## Package contents
+
+| File | Purpose |
+| --- | --- |
+| `Volo/Abp/EntityFrameworkCore/SqlServer/AbpEntityFrameworkCoreSqlServerModule.cs` | Module registration; sets sequential GUID strategy and turns on `UseDbFunction` for global filters. |
+| `Volo/Abp/EntityFrameworkCore/AbpDbContextConfigurationContextSqlServerExtensions.cs` | `context.UseSqlServer(...)` — applied per `DbContext`. |
+| `Volo/Abp/EntityFrameworkCore/AbpDbContextOptionsSqlServerExtensions.cs` | `options.UseSqlServer(...)` and `options.UseSqlServer<TDbContext>(...)`. |
+| `Microsoft/EntityFrameworkCore/AbpSqlServerModelBuilderExtensions.cs` | `modelBuilder.UseSqlServer()` — marks the model with `EfCoreDatabaseProvider.SqlServer`. |
+| `Volo/Abp/EntityFrameworkCore/ConnectionStrings/SqlServerConnectionStringChecker.cs` | `Microsoft.Data.SqlClient`-based `IConnectionStringChecker`. |
+
+## .NET dependencies
+
+| Package | Why |
+| --- | --- |
+| `Microsoft.EntityFrameworkCore.SqlServer` | Core EF Core SQL Server provider. |
+| `Microsoft.Data.SqlClient` | Used directly by `SqlServerConnectionStringChecker`. |
+| `Volo.Abp.EntityFrameworkCore` | Provides `AbpDbContext<>`, options, modeling extensions. |
+
+## `AbpEntityFrameworkCoreSqlServerModule`
+
+```csharp Volo/Abp/EntityFrameworkCore/SqlServer/AbpEntityFrameworkCoreSqlServerModule.cs
+[DependsOn(typeof(AbpEntityFrameworkCoreModule))]
+public class AbpEntityFrameworkCoreSqlServerModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpSequentialGuidGeneratorOptions>(options =>
+        {
+            if (options.DefaultSequentialGuidType == null)
+                options.DefaultSequentialGuidType = SequentialGuidType.SequentialAtEnd;
+        });
+
+        Configure<AbpEfCoreGlobalFilterOptions>(options =>
+        {
+            options.UseDbFunction = true;
+        });
+    }
+}
+```
+
+Two notable defaults:
+
+- **`SequentialAtEnd`** — SQL Server's clustered indexes work best with GUIDs whose monotonic bytes are at the end (matching `uniqueidentifier` storage). This keeps page splits minimal.
+- **`UseDbFunction = true`** — `AbpDbContext` will install soft-delete and multi-tenant query filters as parameterised user-defined functions (mapped to constants by EF Core). That makes the compiled query plan reusable across filter-state toggles.
+
+## `context.UseSqlServer(...)` — per `DbContext`
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpDbContextConfigurationContextSqlServerExtensions.cs
+public static class AbpDbContextConfigurationContextSqlServerExtensions
+{
+    public static DbContextOptionsBuilder UseSqlServer(
+        this AbpDbContextConfigurationContext context,
+        Action<SqlServerDbContextOptionsBuilder>? sqlServerOptionsAction = null)
+    {
+        if (context.ExistingConnection != null)
+        {
+            return context.DbContextOptions.UseSqlServer(context.ExistingConnection, optionsBuilder =>
+            {
+                optionsBuilder.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+                sqlServerOptionsAction?.Invoke(optionsBuilder);
+            });
+        }
+        else
+        {
+            return context.DbContextOptions.UseSqlServer(context.ConnectionString, optionsBuilder =>
+            {
+                optionsBuilder.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+                sqlServerOptionsAction?.Invoke(optionsBuilder);
+            });
+        }
+    }
+}
+```
+
+Two things happen unconditionally:
+
+1. If the unit of work already opened a `DbConnection` (e.g. another `DbContext` in the same transaction), it's reused — that's how two `DbContext`s on the same database participate in one transaction.
+2. `QuerySplittingBehavior.SplitQuery` becomes the default. Cartesian explosion on `Include` chains is a frequent SQL Server foot-gun, and ABP's module entities (especially Identity) include enough collection navigations to make this matter.
+
+You can still override the splitting behaviour inside the optional `sqlServerOptionsAction` delegate:
+
+```csharp
+options.Configure<MyAppDbContext>(ctx =>
+{
+    ctx.UseSqlServer(b =>
+    {
+        b.UseQuerySplittingBehavior(QuerySplittingBehavior.SingleQuery);
+        b.MigrationsAssembly("MyApp.Migrations");
+        b.CommandTimeout(60);
+        b.EnableRetryOnFailure(maxRetryCount: 5);
+    });
+});
+```
+
+## `options.UseSqlServer(...)` — global / typed
+
+```csharp Volo/Abp/EntityFrameworkCore/AbpDbContextOptionsSqlServerExtensions.cs
+public static class AbpDbContextOptionsSqlServerExtensions
+{
+    public static void UseSqlServer(
+        this AbpDbContextOptions options,
+        Action<SqlServerDbContextOptionsBuilder>? sqlServerOptionsAction = null)
+    {
+        options.Configure(context =>
+        {
+            context.UseSqlServer(sqlServerOptionsAction);
+        });
+    }
+
+    public static void UseSqlServer<TDbContext>(
+        this AbpDbContextOptions options,
+        Action<SqlServerDbContextOptionsBuilder>? sqlServerOptionsAction = null)
+        where TDbContext : AbpDbContext<TDbContext>
+    {
+        options.Configure<TDbContext>(context =>
+        {
+            context.UseSqlServer(sqlServerOptionsAction);
+        });
+    }
+}
+```
+
+The non-generic overload sets the *default* for every `DbContext`; the generic overload targets a single one. Typical layout in a startup module:
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    Configure<AbpDbContextOptions>(options =>
+    {
+        options.UseSqlServer();                  // default
+        options.UseSqlServer<MyReportingDbContext>(b => b.CommandTimeout(300));
+    });
+}
+```
+
+## `modelBuilder.UseSqlServer()`
+
+```csharp Microsoft/EntityFrameworkCore/AbpSqlServerModelBuilderExtensions.cs
+public static class AbpSqlServerModelBuilderExtensions
+{
+    public static void UseSqlServer(this ModelBuilder modelBuilder)
+    {
+        modelBuilder.SetDatabaseProvider(EfCoreDatabaseProvider.SqlServer);
+    }
+}
+```
+
+This is used inside `OnModelCreating` when you want a single `DbContext` to keep one consistent provider stamp regardless of where it was built. `AbpDbContext` already calls `TrySetDatabaseProvider`, so most apps never call this directly — the helper is for design-time tooling and reusable model libraries.
+
+## Connection-string probe
+
+```csharp Volo/Abp/EntityFrameworkCore/ConnectionStrings/SqlServerConnectionStringChecker.cs
+[Dependency(ReplaceServices = true)]
+public class SqlServerConnectionStringChecker : IConnectionStringChecker, ITransientDependency
+{
+    public virtual async Task<AbpConnectionStringCheckResult> CheckAsync(string connectionString)
+    {
+        var result = new AbpConnectionStringCheckResult();
+        try
+        {
+            var connString = new SqlConnectionStringBuilder(connectionString)
+            {
+                ConnectTimeout = 1
+            };
+
+            var oldDatabaseName = connString.InitialCatalog;
+            connString.InitialCatalog = "master";
+
+            await using var conn = new SqlConnection(connString.ConnectionString);
+            await conn.OpenAsync();
+            result.Connected = true;
+            await conn.ChangeDatabaseAsync(oldDatabaseName);
+            result.DatabaseExists = true;
+
+            await conn.CloseAsync();
+
+            return result;
+        }
+        catch (Exception)
+        {
+            return result;
+        }
+    }
+}
+```
+
+The probe is robust to "the target database doesn't exist yet" — it logs in against `master` first, then attempts `ChangeDatabaseAsync`. Setup wizards use the two flags to decide between "show migration UI" and "show create-database UI".
+
+<Note>`Dependency(ReplaceServices = true)` overrides the `DefaultConnectionStringChecker` from `Volo.Abp.Data`. If multiple provider modules are referenced (e.g. SQL Server *and* Sqlite), the last one to register wins for the default — register one per host process.</Note>
+
+## Typical wiring
+
+```csharp Startup module
+[DependsOn(
+    typeof(AbpEntityFrameworkCoreSqlServerModule),
+    typeof(AbpAuditLoggingEntityFrameworkCoreModule),
+    typeof(AbpIdentityEntityFrameworkCoreModule)
+)]
+public class MyAppEntityFrameworkCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddAbpDbContext<MyAppDbContext>(options =>
+        {
+            options.AddDefaultRepositories(includeAllEntities: true);
+        });
+
+        Configure<AbpDbContextOptions>(options =>
+        {
+            options.UseSqlServer();
+        });
+    }
+}
+```
+
+```csharp DbContext
+[ConnectionStringName("Default")]
+public class MyAppDbContext : AbpDbContext<MyAppDbContext>
+{
+    public DbSet<Book> Books { get; set; } = default!;
+
+    public MyAppDbContext(DbContextOptions<MyAppDbContext> options) : base(options) { }
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        base.OnModelCreating(modelBuilder);
+        modelBuilder.ConfigureAuditLogging();
+        modelBuilder.ConfigureIdentity();
+
+        modelBuilder.Entity<Book>(b =>
+        {
+            b.ToTable("AppBooks");
+            b.ConfigureByConvention();
+            b.Property(x => x.Name).HasMaxLength(128).IsRequired();
+        });
+    }
+}
+```
+
+## Provider quirks
+
+- **Sequential GUID strategy** — `SequentialAtEnd` keeps inserts fast on clustered `uniqueidentifier` primary keys. If you store ids as strings or `varbinary`, switch to `SequentialAsString` / `SequentialAsBinary` via `AbpSequentialGuidGeneratorOptions`.
+- **Query splitting** — turned on by default. Watch for ordering semantics: each split query is paged independently; if you need a single `ORDER BY` window, override with `SingleQuery`.
+- **DB-function filters** — `AbpEfCoreGlobalFilterOptions.UseDbFunction = true`. SQL Server natively supports user-defined functions called from `HasQueryFilter`. EF Core 7+ inlines them into the query plan, so there is no per-row callback cost.
+- **Migrations** — `MigrationsAssembly` is a common override. Use `Database.IsRelational()` checks inside seeders that need to skip table creation in `InMemory` tests.
+- **Concurrency** — SQL Server's `rowversion` column maps cleanly to `IHasConcurrencyStamp`. Combine `Property(x => x.ConcurrencyStamp).IsConcurrencyToken()` with the auto-set logic in `AbpDbContext.HandlePropertiesBeforeSave` for free optimistic concurrency.
+
+## Related pages
+
+- [EF Core](/framework/data/entity-framework-core) — what `AbpDbContext` does once `UseSqlServer` is wired up.
+- [Data Module](/framework/data/data-module) — connection string resolution.
+- [Unit of Work](/framework/data/unit-of-work) — how `ExistingConnection` is shared between `DbContext`s.

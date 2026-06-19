@@ -1,0 +1,438 @@
+---
+title: "Virtual File System — Embedded, Physical, and Dynamic Providers"
+sidebarTitle: "VFS"
+description: "How Volo.Abp.VirtualFileSystem composes embedded, physical, manifest-embedded and dynamic file providers into one IVirtualFileProvider via VirtualFileSetList and AbpVirtualFileSystemOptions."
+---
+
+## Purpose
+
+ABP's Virtual File System (VFS) is the unifying read layer behind every
+embedded resource the framework ships — JSON localisation files, Razor pages
+inside packaged modules, MVC views compiled into DLLs, JS / CSS asset bundles,
+and runtime-generated files. Application code resolves a single
+`IVirtualFileProvider` from DI and queries the union of:
+
+* **Embedded resources** in module assemblies (`.resx`-style payloads, or files
+  compiled into the DLL through `<EmbeddedResource>`).
+* **Physical folders** on disk (development hot-reload, file-system extensions).
+* **Manifest-embedded** layouts produced by
+  `Microsoft.Extensions.FileProviders.Embedded.Manifest`.
+* **Runtime dynamic files** registered via `IDynamicFileProvider.AddOrUpdate`.
+
+The unified provider is a [`CompositeFileProvider`](https://learn.microsoft.com/en-us/dotnet/api/microsoft.extensions.fileproviders.compositefileprovider) — the
+first source that has the file wins.
+
+## File inventory
+
+| File | Type | Role |
+| --- | --- | --- |
+| `IVirtualFileProvider.cs` | interface | Marker that extends `IFileProvider`. |
+| `VirtualFileProvider.cs` | class (`ISingletonDependency`) | The default implementation; builds the hybrid `CompositeFileProvider`. |
+| `AbpVirtualFileSystemOptions.cs` | options | Holds the `VirtualFileSetList`. |
+| `VirtualFileSetList.cs` | `List<VirtualFileSetInfo>` | The ordered registry of file sets. |
+| `VirtualFileSetListExtensions.cs` | static | `AddEmbedded<T>()`, `AddPhysical(...)`, `ReplaceEmbeddedByPhysical<T>()`. |
+| `VirtualFileSetInfo.cs` | base class | `IFileProvider FileProvider`. |
+| `Embedded/EmbeddedVirtualFileSetInfo.cs` | class | Adds `Assembly` + `BaseFolder`. |
+| `Embedded/AbpEmbeddedFileProvider.cs` | class | Fallback embedded provider when no manifest is present. |
+| `Embedded/EmbeddedResourceFileInfo.cs` | `IFileInfo` | One embedded resource exposed as a file. |
+| `Physical/PhysicalVirtualFileSetInfo.cs` | class | Adds `Root` path. |
+| `IDynamicFileProvider.cs` / `DynamicFileProvider.cs` | runtime registry | `AddOrUpdate` / `Delete` of `IFileInfo`. |
+| `DictionaryBasedFileProvider.cs` | base | Shared dictionary-style provider. |
+| `VirtualDirectoryFileInfo.cs` / `InMemoryFileInfo.cs` / `EnumerableDirectoryContents.cs` | helpers | `IFileInfo` and `IDirectoryContents` implementations. |
+| `VirtualFilePathHelper.cs` | static | Path normalisation. |
+| `AbpVirtualFileSystemModule.cs` | `AbpModule` | Empty — registrations come from `[ISingletonDependency]` conventions. |
+| `Microsoft/Extensions/FileProviders/AbpFileInfoExtensions.cs` | extensions | `GetVirtualOrPhysicalPathOrNull`, etc. |
+
+## `IVirtualFileProvider`
+
+```csharp
+public interface IVirtualFileProvider : IFileProvider
+{
+}
+```
+
+A marker interface — no additional members. It exists so consumers can request
+the unified provider rather than an arbitrary `IFileProvider`. The standard
+`IFileProvider` API applies:
+
+* `GetFileInfo(string subpath)` — fetch a file by virtual path.
+* `GetDirectoryContents(string subpath)` — list a directory.
+* `Watch(string filter)` — observe changes.
+
+## `AbpVirtualFileSystemOptions`
+
+```csharp
+public class AbpVirtualFileSystemOptions
+{
+    public VirtualFileSetList FileSets { get; }
+
+    public AbpVirtualFileSystemOptions()
+    {
+        FileSets = new VirtualFileSetList();
+    }
+}
+```
+
+`FileSets` is the **ordered** registry of sources. Each module typically adds
+its own embedded set in `ConfigureServices`:
+
+```csharp
+Configure<AbpVirtualFileSystemOptions>(options =>
+{
+    options.FileSets.AddEmbedded<MyModule>();
+});
+```
+
+`VirtualFileSetList` is just `List<VirtualFileSetInfo>` — order matters.
+`VirtualFileProvider` walks it `Reverse()`d so **later additions take
+precedence** over earlier ones. Combined with the dynamic provider at the very
+top, the precedence stack at runtime is:
+
+1. `IDynamicFileProvider` (runtime overrides).
+2. Last-added file set.
+3. … in reverse insertion order …
+4. First-added file set.
+
+## `VirtualFileSetInfo` hierarchy
+
+```csharp
+public class VirtualFileSetInfo
+{
+    public IFileProvider FileProvider { get; }
+
+    public VirtualFileSetInfo([NotNull] IFileProvider fileProvider)
+    {
+        FileProvider = Check.NotNull(fileProvider, nameof(fileProvider));
+    }
+}
+```
+
+Two concrete subclasses carry origin metadata:
+
+### `EmbeddedVirtualFileSetInfo`
+
+```csharp
+public class EmbeddedVirtualFileSetInfo : VirtualFileSetInfo
+{
+    public Assembly Assembly  { get; }
+    public string?  BaseFolder { get; }
+
+    public EmbeddedVirtualFileSetInfo(
+        IFileProvider fileProvider, Assembly assembly, string? baseFolder = null)
+        : base(fileProvider)
+    {
+        Assembly   = assembly;
+        BaseFolder = baseFolder;
+    }
+}
+```
+
+The `Assembly` reference is the marker that
+[`ReplaceEmbeddedByPhysical<T>`](#hot-reloading-embedded-modules) uses to find
+the right entry and swap it for a `PhysicalFileProvider`.
+
+### `PhysicalVirtualFileSetInfo`
+
+```csharp
+public class PhysicalVirtualFileSetInfo : VirtualFileSetInfo
+{
+    public string Root { get; }
+
+    public PhysicalVirtualFileSetInfo([NotNull] IFileProvider fileProvider, [NotNull] string root)
+        : base(fileProvider)
+    {
+        Root = Check.NotNullOrWhiteSpace(root, nameof(root));
+    }
+}
+```
+
+`Root` is the absolute filesystem path that backs the entry.
+
+## `VirtualFileSetListExtensions`
+
+Three fluent helpers cover the common cases.
+
+### `AddEmbedded<T>()`
+
+```csharp
+public static void AddEmbedded<T>(
+    [NotNull] this VirtualFileSetList list,
+    string? baseNamespace = null,
+    string? baseFolder    = null)
+{
+    var assembly     = typeof(T).Assembly;
+    var fileProvider = CreateFileProvider(assembly, baseNamespace, baseFolder);
+    list.Add(new EmbeddedVirtualFileSetInfo(fileProvider, assembly, baseFolder));
+}
+```
+
+The factory inspects the assembly for `Microsoft.Extensions.FileProviders.Embedded.Manifest.xml`:
+
+```csharp
+private static IFileProvider CreateFileProvider(
+    [NotNull] Assembly assembly, string? baseNamespace = null, string? baseFolder = null)
+{
+    var info = assembly.GetManifestResourceInfo(
+        "Microsoft.Extensions.FileProviders.Embedded.Manifest.xml");
+
+    if (info == null)
+        return new AbpEmbeddedFileProvider(assembly, baseNamespace);
+
+    if (baseFolder == null)
+        return new ManifestEmbeddedFileProvider(assembly);
+
+    return new ManifestEmbeddedFileProvider(assembly, baseFolder);
+}
+```
+
+Decision matrix:
+
+| Manifest present? | `baseFolder` | Provider |
+| --- | --- | --- |
+| No | — | `AbpEmbeddedFileProvider(assembly, baseNamespace)` |
+| Yes | `null` | `ManifestEmbeddedFileProvider(assembly)` |
+| Yes | non-null | `ManifestEmbeddedFileProvider(assembly, baseFolder)` |
+
+`AbpEmbeddedFileProvider` is ABP's pre-`ManifestEmbeddedFileProvider` workhorse
+that synthesises a directory hierarchy from the dotted resource names; the
+manifest variant uses the build-time manifest that `<GenerateEmbeddedFilesManifest>true</GenerateEmbeddedFilesManifest>`
+produces in the csproj.
+
+### `AddPhysical(...)`
+
+```csharp
+public static void AddPhysical(
+    [NotNull] this VirtualFileSetList list,
+    [NotNull] string root,
+    ExclusionFilters exclusionFilters = ExclusionFilters.Sensitive)
+{
+    var fileProvider = new PhysicalFileProvider(root, exclusionFilters);
+    list.Add(new PhysicalVirtualFileSetInfo(fileProvider, root));
+}
+```
+
+Use this for content that lives on disk — e.g. a `wwwroot`-style folder under a
+plug-in directory. `ExclusionFilters.Sensitive` hides files prefixed with `.`
+and `_`.
+
+### `ReplaceEmbeddedByPhysical<T>(physicalPath)`
+
+The hot-reload helper for module developers.
+
+```csharp
+public static void ReplaceEmbeddedByPhysical<T>(
+    [NotNull] this VirtualFileSetList fileSets,
+    [NotNull] string physicalPath)
+{
+    var assembly = typeof(T).Assembly;
+
+    for (var i = 0; i < fileSets.Count; i++)
+    {
+        if (fileSets[i] is EmbeddedVirtualFileSetInfo embeddedVirtualFileSet &&
+            embeddedVirtualFileSet.Assembly == assembly)
+        {
+            var thisPath = physicalPath;
+
+            if (!embeddedVirtualFileSet.BaseFolder.IsNullOrEmpty())
+            {
+                thisPath = Path.Combine(thisPath, embeddedVirtualFileSet.BaseFolder!);
+            }
+
+            fileSets[i] = new PhysicalVirtualFileSetInfo(
+                new PhysicalFileProvider(thisPath), thisPath);
+        }
+    }
+}
+```
+
+Effect: the entry that was originally added with `AddEmbedded<TModule>(baseFolder)`
+is replaced **in place** with a `PhysicalVirtualFileSetInfo` pointing at
+`physicalPath + baseFolder`. The replacement preserves precedence ordering.
+
+This is what lets you edit `Pages/Account/Login.cshtml` inside a referenced
+module's source and see changes without rebuilding the DLL — see [Hot-reloading
+embedded modules](#hot-reloading-embedded-modules).
+
+## `VirtualFileProvider` — the composer
+
+```csharp
+public class VirtualFileProvider : IVirtualFileProvider, ISingletonDependency
+{
+    private readonly IFileProvider _hybridFileProvider;
+    private readonly AbpVirtualFileSystemOptions _options;
+
+    public VirtualFileProvider(
+        IOptions<AbpVirtualFileSystemOptions> options,
+        IDynamicFileProvider dynamicFileProvider)
+    {
+        _options            = options.Value;
+        _hybridFileProvider = CreateHybridProvider(dynamicFileProvider);
+    }
+
+    public virtual IFileInfo GetFileInfo(string subpath)
+        => _hybridFileProvider.GetFileInfo(subpath);
+
+    public virtual IDirectoryContents GetDirectoryContents(string subpath)
+    {
+        if (subpath == "") subpath = "/";
+        return _hybridFileProvider.GetDirectoryContents(subpath);
+    }
+
+    public virtual IChangeToken Watch(string filter) => _hybridFileProvider.Watch(filter);
+
+    protected virtual IFileProvider CreateHybridProvider(IDynamicFileProvider dynamicFileProvider)
+    {
+        var fileProviders = new List<IFileProvider>();
+        fileProviders.Add(dynamicFileProvider);                          // dynamic wins
+
+        foreach (var fileSet in _options.FileSets.AsEnumerable().Reverse())
+        {
+            fileProviders.Add(fileSet.FileProvider);                     // then reversed file sets
+        }
+
+        return new CompositeFileProvider(fileProviders);
+    }
+}
+```
+
+The composer puts `IDynamicFileProvider` **first** so runtime overrides beat
+embedded content, then reverses the file-set list so the last-registered set
+beats the earlier ones. `CompositeFileProvider` resolves a path by asking each
+sub-provider in turn and returning the first hit.
+
+## `IDynamicFileProvider` / `DynamicFileProvider`
+
+```csharp
+public interface IDynamicFileProvider : IFileProvider
+{
+    void AddOrUpdate(IFileInfo fileInfo);
+    bool Delete(string filePath);
+}
+```
+
+The default implementation is a singleton dictionary keyed on virtual path:
+
+```csharp
+public class DynamicFileProvider : DictionaryBasedFileProvider, IDynamicFileProvider, ISingletonDependency
+{
+    protected override IDictionary<string, IFileInfo> Files => DynamicFiles;
+    protected ConcurrentDictionary<string, IFileInfo>      DynamicFiles      { get; }
+    protected ConcurrentDictionary<string, ChangeTokenInfo> FilePathTokenLookup { get; }
+
+    public virtual void AddOrUpdate(IFileInfo fileInfo)
+    {
+        var filePath = fileInfo.GetVirtualOrPhysicalPathOrNull();
+        DynamicFiles.AddOrUpdate(filePath!, fileInfo, (key, value) => fileInfo);
+        ReportChange(filePath!);
+    }
+
+    public virtual bool Delete(string filePath)
+    {
+        if (!DynamicFiles.TryRemove(filePath, out _)) return false;
+        ReportChange(filePath);
+        return true;
+    }
+
+    public override IChangeToken Watch(string filter) => GetOrAddChangeToken(filter);
+
+    protected virtual void ReportChange(string filePath)
+    {
+        if (FilePathTokenLookup.TryRemove(filePath, out var tokenInfo))
+        {
+            tokenInfo.TokenSource.Cancel();
+        }
+    }
+}
+```
+
+The source carries the candid TODO:
+
+> Current implementation only supports file watch. Does not support directory
+> or wildcard watches.
+
+So Razor / view engines that watch `Pages/**/*.cshtml` will not be notified of
+dynamic file additions inside a folder — they need to be re-rendered manually.
+
+## `EmbeddedFileSetBuilder` — there isn't one
+
+There is no `EmbeddedFileSetBuilder` class. Embedded sets are constructed
+purely via the static `VirtualFileSetListExtensions.AddEmbedded<T>(...)`
+method. If you came here looking for a fluent builder API, that's the entry
+point — call it inside `Configure<AbpVirtualFileSystemOptions>(...)`.
+
+## Standard module wiring
+
+```csharp
+[DependsOn(typeof(AbpVirtualFileSystemModule))]
+public class MyModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.AddEmbedded<MyModule>();          // resources next to MyModule.cs
+        });
+    }
+}
+```
+
+`AddEmbedded<MyModule>()` registers every file in the assembly marked
+`<EmbeddedResource>` (typically through `<EmbeddedResource Include="**/*.json" />`
+in the csproj). They are now reachable through `IVirtualFileProvider`.
+
+## Hot-reloading embedded modules
+
+For solo development, `ReplaceEmbeddedByPhysical<TModule>` lets you point a
+module's embedded set at its source folder so file changes become visible
+without a rebuild:
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    if (_hostingEnvironment.IsDevelopment())
+    {
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.ReplaceEmbeddedByPhysical<MyModule>(
+                Path.Combine(_hostingEnvironment.ContentRootPath,
+                             "..", "..", "MyModule", "src", "MyModule"));
+        });
+    }
+}
+```
+
+The replacement keeps the **list position** of the original embedded entry, so
+precedence is unchanged. After this, edits to JSON localisation, Razor pages
+and JS assets inside `MyModule` are picked up on the next request.
+
+## Consuming the provider
+
+```csharp
+public class TemplateService : ITransientDependency
+{
+    private readonly IVirtualFileProvider _files;
+
+    public TemplateService(IVirtualFileProvider files) => _files = files;
+
+    public async Task<string> ReadTemplateAsync(string name)
+    {
+        var file = _files.GetFileInfo($"/Templates/{name}.html");
+
+        if (!file.Exists) throw new AbpException($"Template not found: {name}");
+
+        using var stream = file.CreateReadStream();
+        using var reader = new StreamReader(stream);
+        return await reader.ReadToEndAsync();
+    }
+}
+```
+
+## Related modules
+
+* `Volo.Abp.VirtualFileExplorer` — admin UI for browsing the VFS.
+* [`Volo.Abp.Emailing`](/framework/comms/emailing-module) — adds its
+  localisation file set to the VFS in `AbpEmailingModule.ConfigureServices`.
+* [`Volo.Abp.AspNetCore.Serilog`](/framework/vfs/serilog-integration) and
+  [`Volo.Abp.Ldap`](/framework/vfs/ldap-integration) — sibling pages in this
+  section that also depend on `AbpVirtualFileSystemModule` for their embedded
+  resources.

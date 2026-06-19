@@ -1,0 +1,476 @@
+---
+title: "abp login / login-info / logout / suite — authenticated tooling"
+sidebarTitle: "login/suite/studio"
+description: "The auth surface of the ABP CLI: LoginCommand, LogoutCommand, LoginInfoCommand, and the SuiteCommand which installs, updates, removes and launches ABP Suite as a dotnet global tool."
+---
+
+## Overview
+
+Four closely-related commands share one `AuthService` and unlock the commercial side of the
+ABP toolchain:
+
+| Command | Class | Purpose |
+| --- | --- | --- |
+| `abp login` | `LoginCommand` | Sign in to `account.abp.io`, store credentials locally |
+| `abp login-info` | `LoginInfoCommand` | Print the logged-in identity and organization |
+| `abp logout` | `LogoutCommand` | Clear the local credential cache |
+| `abp suite` | `SuiteCommand` | Install / update / remove / launch the ABP Suite designer |
+
+All four live in
+`framework/src/Volo.Abp.Cli.Core/Volo/Abp/Cli/Commands/` and are registered through the
+default convention as `ITransientDependency`.
+
+## `abp login`
+
+```csharp Volo/Abp/Cli/Commands/LoginCommand.cs
+public class LoginCommand : IConsoleCommand, ITransientDependency
+{
+    public const string Name = "login";
+
+    protected AuthService AuthService { get; }
+    public ICancellationTokenProvider CancellationTokenProvider { get; }
+    public IRemoteServiceExceptionHandler RemoteServiceExceptionHandler { get; }
+
+    public LoginCommand(AuthService authService,
+        ICancellationTokenProvider cancellationTokenProvider,
+        IRemoteServiceExceptionHandler remoteServiceExceptionHandler)
+    {
+        AuthService = authService;
+        CancellationTokenProvider = cancellationTokenProvider;
+        RemoteServiceExceptionHandler = remoteServiceExceptionHandler;
+        Logger = NullLogger<LoginCommand>.Instance;
+    }
+}
+```
+
+### Two paths: password vs. device
+
+```csharp
+public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+{
+    if (!commandLineArgs.Options.ContainsKey("device"))
+    {
+        if (commandLineArgs.Target.IsNullOrEmpty())
+        {
+            throw new CliUsageException(
+                "Username name is missing!" + Environment.NewLine + Environment.NewLine + GetUsageInfo()
+            );
+        }
+
+        var organization = commandLineArgs.Options.GetOrNull(Options.Organization.Short, Options.Organization.Long);
+
+        if (await HasMultipleOrganizationAndThisNotSpecified(commandLineArgs, organization))
+        {
+            return;
+        }
+
+        var password = commandLineArgs.Options.GetOrNull(Options.Password.Short, Options.Password.Long);
+        if (password == null)
+        {
+            Console.Write("Password: ");
+            password = ConsoleHelper.ReadSecret();
+            if (password.IsNullOrWhiteSpace())
+            {
+                throw new CliUsageException("Password is missing!" + ...);
+            }
+        }
+
+        try
+        {
+            await AuthService.LoginAsync(commandLineArgs.Target, password, organization);
+        }
+        catch (Exception ex) { LogCliError(ex, commandLineArgs); return; }
+
+        Logger.LogInformation($"Successfully logged in as '{commandLineArgs.Target}'");
+    }
+    else
+    {
+        try { await AuthService.DeviceLoginAsync(); }
+        catch (Exception ex) { LogCliError(ex, commandLineArgs); return; }
+
+        var loginInfo = await AuthService.GetLoginInfoAsync();
+        Logger.LogInformation($"Successfully logged in as '{loginInfo.Username}'");
+    }
+}
+```
+
+Two distinct flows:
+
+1. **Password flow** — `abp login <username>` with `-p <password>` or interactive
+   `ConsoleHelper.ReadSecret()` prompt. The credential is exchanged for an OpenIddict
+   access token against `account.abp.io` and stored under `AppDataPath/abp/cli/`.
+2. **Device flow** — `abp login <user> --device` calls `AuthService.DeviceLoginAsync()`,
+   which kicks off OAuth 2.0 RFC 8628 device authorization. The user opens the printed
+   URL in a browser to complete sign-in. **Required when two-factor authentication is
+   enabled**, as the error handler shows below.
+
+### Multi-organization protection
+
+```csharp
+private async Task<bool> HasMultipleOrganizationAndThisNotSpecified(CommandLineArgs args, string organization)
+{
+    if (string.IsNullOrWhiteSpace(organization) &&
+        await AuthService.CheckMultipleOrganizationsAsync(args.Target))
+    {
+        Logger.LogError("You have multiple organizations, please specify your organization with `--organization` parameter.");
+        return true;
+    }
+    return false;
+}
+```
+
+If your account is attached to more than one organization, you must pass
+`-o <organization>` so the token is scoped to the correct tenant — otherwise license checks
+in `abp suite` and `abp mcp` would be ambiguous.
+
+### Error handling
+
+```csharp
+private void LogCliError(Exception ex, CommandLineArgs args)
+{
+    if (ex.Message.Contains("Invalid username or password"))
+    {
+        Logger.LogError("Invalid username or password!");
+        return;
+    }
+
+    if (ex.Message.Contains("RequiresTwoFactor"))
+    {
+        Logger.LogError("Two factor authentication is enabled for your account. Please use `abp login --device` command to login.");
+        return;
+    }
+
+    if (TryGetErrorMessageFromHtmlPage(ex.Message, out var errorMsg))
+    {
+        Logger.LogError(errorMsg);
+        return;
+    }
+
+    Logger.LogError(ex.Message);
+}
+```
+
+`TryGetErrorMessageFromHtmlPage` scrapes the `error-page-container` block from the HTML
+response when the IDP serves a styled error page rather than a JSON error — typically for
+brute-force lockouts.
+
+### Options
+
+```csharp
+public static class Options
+{
+    public static class Organization { public const string Short = "o"; public const string Long = "organization"; }
+    public static class Password     { public const string Short = "p"; public const string Long = "password"; }
+}
+```
+
+## `abp login-info`
+
+```csharp Volo/Abp/Cli/Commands/LoginInfoCommand.cs
+public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+{
+    if (!AuthService.IsLoggedIn())
+    {
+        Logger.LogError("You are not logged in.");
+        return;
+    }
+
+    var loginInfo = await AuthService.GetLoginInfoAsync();
+    if (loginInfo == null) { Logger.LogError("Unable to get login info."); return; }
+
+    var sb = new StringBuilder();
+    sb.AppendLine("");
+    sb.AppendLine("Login info:");
+    sb.AppendLine($"Name: {loginInfo.Name}");
+    sb.AppendLine($"Surname: {loginInfo.Surname}");
+    sb.AppendLine($"Username: {loginInfo.Username}");
+    sb.AppendLine($"Email Address: {loginInfo.EmailAddress}");
+    sb.AppendLine($"Organization: {loginInfo.Organization}");
+    Logger.LogInformation(sb.ToString());
+}
+```
+
+Reads the cached identity (no network call) and prints the five fields. Useful for
+verifying that you switched organizations correctly before running `suite` or `mcp`.
+
+## `abp logout`
+
+```csharp Volo/Abp/Cli/Commands/LogoutCommand.cs
+public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+{
+    await AuthService.LogoutAsync();
+    Logger.LogInformation("You are logged out.");
+}
+```
+
+Calls `AuthService.LogoutAsync()`, which deletes the local token cache. There is **no
+remote revocation** — the access token simply rolls off when its TTL expires.
+
+## `abp suite`
+
+`SuiteCommand` is the largest of the four (613 lines). It is both a global-tool installer
+and a launcher for ABP Suite, the commercial CRUD-page designer.
+
+### Class shape
+
+```csharp Volo/Abp/Cli/Commands/SuiteCommand.cs
+public class SuiteCommand : IConsoleCommand, ITransientDependency
+{
+    public const string Name = "suite";
+
+    private readonly AbpNuGetIndexUrlService _nuGetIndexUrlService;
+    private readonly PackageVersionCheckerService _packageVersionCheckerService;
+    private readonly AuthService _authService;
+    private readonly CliHttpClientFactory _cliHttpClientFactory;
+    private readonly SuiteAppSettingsService _suiteAppSettingsService;
+
+    private const string SuitePackageName = "Volo.Abp.Suite";
+    private int _abpSuitePort = 3000;
+}
+```
+
+### Subcommand dispatch
+
+```csharp
+public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+{
+#if !DEBUG
+    var loginInfo = await _authService.GetLoginInfoAsync();
+    if (string.IsNullOrEmpty(loginInfo?.Organization))
+    {
+        throw new CliUsageException("Please login with your account.");
+    }
+#endif
+
+    var operationType = NamespaceHelper.NormalizeNamespace(commandLineArgs.Target);
+    var preview = commandLineArgs.Options.ContainsKey(Options.Preview.Short)
+                  || commandLineArgs.Options.ContainsKey(Options.Preview.Long);
+    var version = commandLineArgs.Options.GetOrNull(Options.Version.Short, Options.Version.Long);
+    var currentSuiteVersionAsString = GetCurrentSuiteVersion();
+
+    switch (operationType)
+    {
+        case "":
+        case null:
+            await InstallSuiteIfNotInstalledAsync(currentSuiteVersionAsString);
+            _abpSuitePort = await _suiteAppSettingsService.GetSuitePortAsync(currentSuiteVersionAsString);
+            RunSuite(commandLineArgs);
+            break;
+
+        case "generate":
+            await InstallSuiteIfNotInstalledAsync(currentSuiteVersionAsString);
+            _abpSuitePort = await _suiteAppSettingsService.GetSuitePortAsync(currentSuiteVersionAsString);
+            var suiteProcess = StartSuite();
+            System.Threading.Thread.Sleep(500);
+            await GenerateCrudPageAsync(commandLineArgs);
+            if (suiteProcess != null) { KillSuite(); }
+            break;
+
+        case "install": await InstallSuiteAsync(version, preview); break;
+        case "update":  await UpdateSuiteAsync(version, preview); break;
+        case "remove":  Logger.LogInformation("Removing ABP Suite..."); RemoveSuite(); break;
+
+        default:
+            throw new CliUsageException("Invalid Suite command! Run \"abp help suite\" command to see available Suite commands.");
+    }
+}
+```
+
+Five subcommands plus the default (run):
+
+| Argument | Effect |
+| --- | --- |
+| _(none)_ | Auto-install if missing, then launch the Suite web UI |
+| `install` | `dotnet tool install -g Volo.Abp.Suite` from the ABP NuGet feed |
+| `update`  | `dotnet tool update -g Volo.Abp.Suite` |
+| `remove`  | `dotnet tool uninstall -g Volo.Abp.Suite` |
+| `generate`| Programmatic CRUD-page generation from a `.json` entity definition |
+
+### Install — feed resolution
+
+```csharp
+private async Task InstallSuiteAsync(string version = null, bool preview = false)
+{
+    Logger.LogInformation(/* "Installing ABP Suite..." */);
+
+    var nugetIndexUrl = await _nuGetIndexUrlService.GetAsync();
+    if (nugetIndexUrl == null) { return; }
+
+    var versionOption = string.Empty;
+
+    if (preview)
+    {
+        var latestPreviewVersion = await GetLatestPreviewVersion();
+        if (latestPreviewVersion != null)
+        {
+            versionOption = $" --version {latestPreviewVersion}";
+            Logger.LogInformation("Latest preview version is " + latestPreviewVersion);
+        }
+    }
+    else if (version != null)
+    {
+        versionOption = $" --version {version}";
+    }
+
+    CmdHelper.RunCmd(
+        $"dotnet tool install {SuitePackageName}{versionOption} --add-source {nugetIndexUrl} -g",
+        out int exitCode
+    );
+
+    if (exitCode == 0)
+    {
+        Logger.LogInformation("ABP Suite has been successfully installed.");
+        Logger.LogInformation("You can run it with the CLI command \"abp suite\"");
+    }
+    else
+    {
+        ShowSuiteManualInstallCommand();
+    }
+}
+```
+
+`AbpNuGetIndexUrlService.GetAsync()` returns the URL that includes the user's private API
+key, e.g. `https://nuget.abp.io/<key>/v3/index.json`. The same URL is added with
+`--add-source` so the global-tool installer can resolve the commercial `Volo.Abp.Suite`
+package even without a global `nuget.config` entry.
+
+### Detecting an existing install
+
+```csharp
+private string GetCurrentSuiteVersion()
+{
+    var dotnetToolList = CmdHelper.RunCmdAndGetOutput("dotnet tool list -g", out int exitCode);
+
+    var suiteLine = dotnetToolList.Split(Environment.NewLine)
+        .FirstOrDefault(l => l.ToLower().StartsWith("volo.abp.suite "));
+
+    if (string.IsNullOrEmpty(suiteLine)) { return null; }
+
+    return suiteLine.Split(" ", StringSplitOptions.RemoveEmptyEntries)[1];
+}
+```
+
+The CLI shells out to `dotnet tool list -g`, finds the row starting with `volo.abp.suite`,
+and extracts the version column. A `null` return triggers an auto-install when the user
+runs `abp suite` without arguments.
+
+### Launching the Suite UI
+
+```csharp
+private void RunSuite(CommandLineArgs commandLineArgs)
+{
+    if (!GlobalToolHelper.IsGlobalToolInstalled("abp-suite"))
+    {
+        Logger.LogWarning("ABP Suite is not installed! To install it you can run the command: \"abp suite install\"");
+        return;
+    }
+
+    var targetSolution = GetTargetSolutionOrNull(commandLineArgs);
+    var launchUrl = targetSolution == null
+        ? $"http://localhost:{_abpSuitePort}"
+        : $"http://localhost:{_abpSuitePort}/CrudPageGenerator/Create?targetSolution={targetSolution}";
+
+    if (IsSuiteAlreadyRunning())
+    {
+        Logger.LogInformation("Opening suite...");
+        CmdHelper.Open(launchUrl);
+        return;
+    }
+
+    if (IsPortAlreadyInUse())
+    {
+        Logger.LogError($"Port \"{_abpSuitePort}\" is already in use.");
+        return;
+    }
+
+    if (targetSolution == null)
+    {
+        var args = Environment.GetCommandLineArgs();
+        var suiteArgs = args.Skip(2).JoinAsString(" ");
+        var command = string.Concat("abp-suite ", suiteArgs);
+        CmdHelper.RunCmd(command);
+    }
+    else
+    {
+        new Thread(OpenSuiteInBrowserWithLaunchUrl).Start();
+        CmdHelper.RunCmd("abp-suite --no-browser");
+
+        void OpenSuiteInBrowserWithLaunchUrl()
+        {
+            Thread.Sleep(2500); // needed for suite to be ready.
+            CmdHelper.Open(launchUrl);
+        }
+    }
+}
+```
+
+Three port states are handled:
+
+1. **Process already running** — open the browser to it, do not relaunch.
+2. **Port in use by something else** — bail with an error.
+3. **Free** — fork `abp-suite` (the global tool), wait 2.5s for it to bind, then open the
+   browser. Default port is `3000`, read from Suite's appsettings via
+   `SuiteAppSettingsService`.
+
+### `abp suite generate` — programmatic CRUD
+
+```csharp
+private async Task GenerateCrudPageAsync(CommandLineArgs args)
+{
+    var entityFile = args.Options.GetOrNull(Options.Crud.Entity.Short, Options.Crud.Entity.Long);
+    var solutionFile = args.Options.GetOrNull(Options.Crud.Solution.Short, Options.Crud.Solution.Long);
+
+    if (entityFile.IsNullOrEmpty() || !entityFile.EndsWith(".json") || !File.Exists(entityFile) ||
+        solutionFile.IsNullOrEmpty() || !(solutionFile.EndsWith(".sln") || solutionFile.EndsWith(".slnx")))
+    {
+        throw new UserFriendlyException("Invalid Arguments!");
+    }
+
+    Logger.LogInformation("Generating CRUD Page...");
+
+    var client = _cliHttpClientFactory.CreateClient(false);
+    var solutionId = await GetSolutionIdAsync(client, solutionFile);
+    /* ... POST entity JSON to http://localhost:{port}/api/abpSuite/crudPageGenerator/{id}/save-and-generate-entity ... */
+}
+```
+
+This subcommand spins up Suite headlessly (`--no-browser`), posts the entity JSON to its
+internal HTTP API, and tears it back down. It is the CI-friendly entry point — no
+human-in-the-loop required.
+
+## Usage summary
+
+<CodeGroup>
+```bash Login
+abp login john                              # interactive password prompt
+abp login john -p 1234                      # password inline
+abp login john --device                     # device-flow / 2FA path
+abp login john -o my-org                    # pick an organization
+```
+
+```bash Login info / logout
+abp login-info
+abp logout
+```
+
+```bash Suite lifecycle
+abp suite                                   # install + run
+abp suite install
+abp suite install --preview
+abp suite install --version 8.3.2
+abp suite update
+abp suite update --preview
+abp suite remove
+```
+
+```bash Headless generate
+abp suite generate -s ./Acme.BookStore.sln -e ./Book.json
+```
+</CodeGroup>
+
+## Related
+
+- [`abp mcp`](/tooling/cli/mcp-command) — uses the same `AuthService` and adds API-key
+  license validation before serving Model Context Protocol tools.
+- [`abp update`](/tooling/cli/update-command) — refreshes Volo packages after you have
+  signed in.

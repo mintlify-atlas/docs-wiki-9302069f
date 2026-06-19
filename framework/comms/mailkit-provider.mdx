@@ -1,0 +1,293 @@
+---
+title: "MailKit Provider — MailKitSmtpEmailSender and SecureSocketOptions"
+sidebarTitle: "MailKit"
+description: "How Volo.Abp.MailKit replaces the default SmtpEmailSender with MailKit's modern SMTP client, derives SecureSocketOptions from settings, and integrates with the emailing background queue."
+---
+
+## Why MailKit
+
+The default [`SmtpEmailSender`](/framework/comms/emailing-module#smtpemailsender-the-default-provider)
+wraps `System.Net.Mail.SmtpClient`, which Microsoft itself marks as legacy
+([DE0005](https://github.com/dotnet/platform-compat/blob/master/docs/DE0005.md)). The
+`Volo.Abp.MailKit` package swaps in [MailKit](https://github.com/jstedfast/MailKit)
+— a maintained SMTP client that supports modern TLS, OAuth2 and the full MIME
+specification — without touching application code.
+
+The package is intentionally small. It contains four files:
+
+| File | Role |
+| --- | --- |
+| `AbpMailKitModule.cs` | Module entry, depends on `AbpEmailingModule`. |
+| `AbpMailKitOptions.cs` | Single property: an override for MailKit's `SecureSocketOptions`. |
+| `IMailKitSmtpEmailSender.cs` | Marker interface that extends `IEmailSender` and exposes `BuildClientAsync()`. |
+| `MailKitSmtpEmailSender.cs` | `EmailSenderBase` subclass registered with `[Dependency(ReplaceServices = true)]`. |
+
+The replacement happens automatically as soon as you add `typeof(AbpMailKitModule)`
+to a `[DependsOn(...)]` chain — no `services.AddTransient<IEmailSender, ...>()` call
+is required.
+
+## `AbpMailKitModule`
+
+```csharp
+[DependsOn(typeof(AbpEmailingModule))]
+public class AbpMailKitModule : AbpModule
+{
+}
+```
+
+That is the whole module — no `ConfigureServices` overload. Registration is driven
+purely by the conventional `[Dependency]` attributes on `MailKitSmtpEmailSender`.
+
+## `AbpMailKitOptions`
+
+```csharp
+public class AbpMailKitOptions
+{
+    public SecureSocketOptions? SecureSocketOption { get; set; }
+}
+```
+
+| Property | Type | Default | Used when |
+| --- | --- | --- | --- |
+| `SecureSocketOption` | `MailKit.Security.SecureSocketOptions?` | `null` | Non-null overrides the value derived from `Abp.Mailing.Smtp.EnableSsl`. |
+
+`SecureSocketOptions` is MailKit's enum with values:
+
+| Value | Meaning |
+| --- | --- |
+| `None` | Plain text — no encryption. |
+| `Auto` | MailKit chooses based on the port. |
+| `SslOnConnect` | Implicit TLS from the very first byte (typically port 465). |
+| `StartTls` | Negotiates TLS via the `STARTTLS` SMTP verb (typically port 587). |
+| `StartTlsWhenAvailable` | Sends `STARTTLS` if advertised, otherwise plaintext. |
+
+### Configure the override
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    Configure<AbpMailKitOptions>(options =>
+    {
+        options.SecureSocketOption = SecureSocketOptions.StartTls;
+    });
+}
+```
+
+Set it when your provider mandates a specific mode (Gmail SMTP on `:587` insists on
+`StartTls`). Leave it `null` to let the `Abp.Mailing.Smtp.EnableSsl` setting decide
+per tenant — see [Setting-driven fallback](#setting-driven-fallback) below.
+
+## `IMailKitSmtpEmailSender`
+
+```csharp
+public interface IMailKitSmtpEmailSender : IEmailSender
+{
+    Task<SmtpClient> BuildClientAsync();
+}
+```
+
+The extra `BuildClientAsync` lets advanced callers obtain a fully-configured MailKit
+`SmtpClient` (the `MailKit.Net.Smtp.SmtpClient`, **not** `System.Net.Mail.SmtpClient`)
+— useful when you need to send something the standard `MailMessage` API cannot
+express, for example a calendar invite with a custom MIME `Content-Type`.
+
+`MailKitSmtpEmailSender` exposes this method publicly and registers the
+implementation under both `IEmailSender` and `IMailKitSmtpEmailSender` via ABP's
+conventional service registration.
+
+## `MailKitSmtpEmailSender` — the heart of the package
+
+```csharp
+[Dependency(ServiceLifetime.Transient, ReplaceServices = true)]
+public class MailKitSmtpEmailSender : EmailSenderBase, IMailKitSmtpEmailSender
+{
+    protected AbpMailKitOptions AbpMailKitOptions { get; }
+    protected ISmtpEmailSenderConfiguration SmtpConfiguration { get; }
+
+    public MailKitSmtpEmailSender(
+        ICurrentTenant currentTenant,
+        ISmtpEmailSenderConfiguration smtpConfiguration,
+        IBackgroundJobManager backgroundJobManager,
+        IOptions<AbpMailKitOptions> abpMailKitConfiguration)
+        : base(currentTenant, smtpConfiguration, backgroundJobManager)
+    {
+        AbpMailKitOptions = abpMailKitConfiguration.Value;
+        SmtpConfiguration = smtpConfiguration;
+    }
+```
+
+Two characteristics matter:
+
+1. **`[Dependency(ReplaceServices = true)]`** — when both `AbpEmailingModule` and
+   `AbpMailKitModule` are loaded, this attribute removes the default
+   `SmtpEmailSender` registration and substitutes `MailKitSmtpEmailSender`.
+2. **`ISmtpEmailSenderConfiguration`** — the same settings reader used by the legacy
+   sender is reused, so the `Abp.Mailing.Smtp.Host`, `.Port`, `.UserName`,
+   `.Password`, `.EnableSsl`, `.UseDefaultCredentials` keys keep working unchanged.
+
+### `SendEmailAsync` — `MailMessage` → `MimeMessage`
+
+```csharp
+protected async override Task SendEmailAsync(MailMessage mail)
+{
+    using (var client = await BuildClientAsync())
+    {
+        var message = MimeMessage.CreateFromMailMessage(mail);
+        message.MessageId = MimeUtils.GenerateMessageId();
+        await client.SendAsync(message);
+        await client.DisconnectAsync(true);
+    }
+}
+```
+
+Notes:
+
+* `MimeMessage.CreateFromMailMessage` is MailKit's bridge from `System.Net.Mail`
+  semantics. Encodings, attachments, CC, alternate views — everything that
+  [`EmailSenderBase.NormalizeMailAsync`](/framework/comms/emailing-module#normalizemailasync-from-utf-8)
+  set is preserved.
+* `MimeUtils.GenerateMessageId()` overrides the `Message-Id` header with a
+  RFC-compliant value — `MailMessage` itself does not emit one.
+* `client.DisconnectAsync(true)` issues the SMTP `QUIT` cleanly, then the `using`
+  disposes the socket.
+
+### `BuildClientAsync`
+
+```csharp
+public async Task<SmtpClient> BuildClientAsync()
+{
+    var client = new SmtpClient();
+    try
+    {
+        await ConfigureClient(client);
+        return client;
+    }
+    catch
+    {
+        client.Dispose();
+        throw;
+    }
+}
+```
+
+If `ConfigureClient` throws after the socket is opened, the client is disposed
+before the exception bubbles out — no leaked connection on misconfiguration.
+
+### `ConfigureClient`
+
+```csharp
+protected virtual async Task ConfigureClient(SmtpClient client)
+{
+    await client.ConnectAsync(
+        await SmtpConfiguration.GetHostAsync(),
+        await SmtpConfiguration.GetPortAsync(),
+        await GetSecureSocketOption()
+    );
+
+    if (await SmtpConfiguration.GetUseDefaultCredentialsAsync())
+    {
+        return;
+    }
+
+    await client.AuthenticateAsync(
+        await SmtpConfiguration.GetUserNameAsync(),
+        await SmtpConfiguration.GetPasswordAsync()
+    );
+}
+```
+
+Two semantic differences from the legacy sender:
+
+* MailKit's `ConnectAsync` accepts the `SecureSocketOptions` enum directly — it
+  decides TLS at connect time, which is more accurate than `System.Net.Mail`'s
+  post-connect `EnableSsl` toggle.
+* If `UseDefaultCredentials == true` the client returns without authenticating —
+  the SMTP server is expected to accept the connection based on IP or Windows
+  integrated auth.
+
+### Setting-driven fallback
+
+```csharp
+protected virtual async Task<SecureSocketOptions> GetSecureSocketOption()
+{
+    if (AbpMailKitOptions.SecureSocketOption.HasValue)
+    {
+        return AbpMailKitOptions.SecureSocketOption.Value;
+    }
+
+    return await SmtpConfiguration.GetEnableSslAsync()
+        ? SecureSocketOptions.SslOnConnect
+        : SecureSocketOptions.StartTlsWhenAvailable;
+}
+```
+
+The decision tree:
+
+| `AbpMailKitOptions.SecureSocketOption` | `Abp.Mailing.Smtp.EnableSsl` | Resulting `SecureSocketOptions` |
+| --- | --- | --- |
+| set | — | the value you set |
+| `null` | `true` | `SslOnConnect` |
+| `null` | `false` | `StartTlsWhenAvailable` |
+
+`StartTlsWhenAvailable` is the safest default — MailKit upgrades to TLS if the
+server advertises `STARTTLS`, but does not fail if the server does not. For a
+production provider that does support TLS you should still set
+`SecureSocketOption = SecureSocketOptions.StartTls` to refuse plaintext
+fallback.
+
+## Wiring it into a module
+
+```csharp
+[DependsOn(
+    typeof(AbpEmailingModule),
+    typeof(AbpMailKitModule))]
+public class MyModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpMailKitOptions>(options =>
+        {
+            // Force STARTTLS regardless of the EnableSsl setting.
+            options.SecureSocketOption = SecureSocketOptions.StartTls;
+        });
+    }
+}
+```
+
+Existing calls to `IEmailSender.SendAsync` / `QueueAsync` continue to work
+unchanged — the swap is transparent. If you need direct access to the `SmtpClient`
+instance, resolve `IMailKitSmtpEmailSender` instead of `IEmailSender`:
+
+```csharp
+public class CalendarInviteSender : ITransientDependency
+{
+    private readonly IMailKitSmtpEmailSender _mailKit;
+
+    public CalendarInviteSender(IMailKitSmtpEmailSender mailKit) => _mailKit = mailKit;
+
+    public async Task SendIcsAsync(MimeMessage message)
+    {
+        using var client = await _mailKit.BuildClientAsync();
+        await client.SendAsync(message);
+        await client.DisconnectAsync(true);
+    }
+}
+```
+
+## What MailKit does not change
+
+* `IEmailSender`'s public contract — same six overloads.
+* The settings keys — still `Abp.Mailing.*` from
+  [`EmailSettingNames`](/framework/comms/emailing-module#setting-names).
+* The background queue — `EmailSenderBase.QueueAsync` still routes through
+  `BackgroundEmailSendingJob`.
+* Multi-tenancy — `ICurrentTenant` is captured on enqueue exactly the same way.
+
+The only application-visible behaviour change is the absence of the
+"SmtpClient is not recommended" warning that the default sender logs on every send.
+
+## Related packages
+
+* [`Volo.Abp.Emailing`](/framework/comms/emailing-module) — the base abstractions
+  and SMTP settings.
+* `Volo.Abp.BackgroundJobs.Abstractions` — pulled in transitively for `QueueAsync`.

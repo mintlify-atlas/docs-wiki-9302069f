@@ -1,0 +1,515 @@
+---
+title: "ABP Repository Layout: Folders, Packages, Templates"
+sidebarTitle: "Repo Layout"
+description: "Annotated map of the abpframework/abp monorepo: 169 framework packages, 18 modules, ng-packs, vendor packs, templates and tooling roots."
+---
+
+The `abpframework/abp` monorepo is built around three runtime trees (`framework/`, `modules/`, `npm/`) and four meta-trees (`templates/`, `tools/`, `build/`, `deploy/`). The roots are deliberately shallow: every product surface — NuGet feed, Angular packs, vendor JS, AI rules, samples — corresponds to a single top-level directory whose role is summarised below and then unpacked package-by-package.
+
+<Info>
+  Counts are computed with `ls .../{framework/src,modules,npm/ng-packs/packages,npm/packs} | wc -l`: 169 framework packages, 19 module folders (18 + `README.md`), 14 ng-packs, 55 vendor packs.
+</Info>
+
+## Top-level directories
+
+| Path                    | Role                                                                                                                  |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `abp_io/`               | Localization assets used by abp.io (`AbpIoLocalization/`, `README.md`).                                              |
+| `ai-rules/`             | `.mdc` rule files for AI assistants under `common/`, `template-specific/`, `testing/`, `ui/`, `data/`.               |
+| `apiSpec/`              | Manually authored API spec stubs (`Microsoft_AspNetCore_Routing_AbpEndpointRouterOptions.md`).                       |
+| `build/`                | PowerShell drivers: `build-all.ps1`, `build-all-release.ps1`, `test-all.ps1`, `common.ps1`.                          |
+| `deploy/`               | Eight-step release pipeline (`1-fetch-and-build.ps1` … `8-download-release-zip.ps1`) + `_run_all.ps1`.               |
+| `docs/`                 | Source for the official documentation site (`docs/en/`, `docs-langs.json`).                                          |
+| `framework/`            | The core framework — see `framework/src/` (169 packages) and `framework/test/`.                                      |
+| `modules/`              | First-party application modules — 18 functional modules + `README.md`.                                               |
+| `npm/`                  | JS/TS distribution: `ng-packs/` (Angular libs), `packs/` (vendor JS for MVC), `lerna.json`, `package.json`.          |
+| `nupkg/`                | NuGet packaging scripts (`pack.ps1`, `push-nightly-packages-myget.ps1`, `push_packages.ps1`).                        |
+| `source-code/`          | "Source-code" zips packaged via `SourceCodes.slnx` for premium customers.                                            |
+| `studio/`               | Companion artefacts shipped to ABP Studio (`source-codes/`).                                                         |
+| `templates/`            | Solution templates: `app/`, `app-nolayers/`, `module/`, `console/`, `maui/`, `wpf/`.                                |
+| `test/`                 | Cross-cutting integration test apps (`AbpPerfTest/`, `DistEvents/`).                                                 |
+| `tools/`                | Maintenance binaries: `github-changelog-generator/`, `localization-key-synchronizer/`, `nuget/`, `smtp-prober-email-sender.exe`. |
+
+The repository root also carries `Directory.Build.props`, `Directory.Packages.props` (central package versions), `common.props` (Version=10.1.0, LeptonXVersion=5.1.0), `configureawait.props` (Fody-based `ConfigureAwait` weaving on Release), `global.json` (SDK 10.0.100), `NuGet.Config`, `NuGet.md`, `latest-versions.json`, `LICENSE.md` (LGPL-3.0-only), `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `codecov.yml`, and the dev helper `delete-bin-obj.ps1`.
+
+## `framework/src/` — the 169 packages
+
+Below every package is listed once, grouped by functional surface. Names are the canonical NuGet IDs (the same string is also the folder name and the `csproj` base name).
+
+### Kernel & hosting
+
+| Package                              | Path                                                  |
+| ------------------------------------ | ----------------------------------------------------- |
+| `Volo.Abp.Core`                      | `framework/src/Volo.Abp.Core/`                        |
+| `Volo.Abp`                           | `framework/src/Volo.Abp/`                             |
+| `Volo.Abp.Autofac`                   | `framework/src/Volo.Abp.Autofac/`                     |
+| `Volo.Abp.Autofac.WebAssembly`       | `framework/src/Volo.Abp.Autofac.WebAssembly/`         |
+| `Volo.Abp.Castle.Core`               | `framework/src/Volo.Abp.Castle.Core/`                 |
+| `Volo.Abp.Threading`                 | `framework/src/Volo.Abp.Threading/`                   |
+| `Volo.Abp.Timing`                    | `framework/src/Volo.Abp.Timing/`                      |
+| `Volo.Abp.Guids`                     | `framework/src/Volo.Abp.Guids/`                       |
+| `Volo.Abp.Serialization`             | `framework/src/Volo.Abp.Serialization/`               |
+| `Volo.Abp.VirtualFileSystem`         | `framework/src/Volo.Abp.VirtualFileSystem/`           |
+| `Volo.Abp.TestBase`                  | `framework/src/Volo.Abp.TestBase/`                    |
+
+### Domain-Driven Design
+
+| Package                                       | Path                                                          |
+| --------------------------------------------- | ------------------------------------------------------------- |
+| `Volo.Abp.Ddd.Domain.Shared`                  | `framework/src/Volo.Abp.Ddd.Domain.Shared/`                   |
+| `Volo.Abp.Ddd.Domain`                         | `framework/src/Volo.Abp.Ddd.Domain/`                          |
+| `Volo.Abp.Ddd.Application.Contracts`          | `framework/src/Volo.Abp.Ddd.Application.Contracts/`           |
+| `Volo.Abp.Ddd.Application`                    | `framework/src/Volo.Abp.Ddd.Application/`                     |
+| `Volo.Abp.Specifications`                     | `framework/src/Volo.Abp.Specifications/`                      |
+| `Volo.Abp.ObjectExtending`                    | `framework/src/Volo.Abp.ObjectExtending/`                     |
+| `Volo.Abp.ObjectMapping`                      | `framework/src/Volo.Abp.ObjectMapping/`                       |
+| `Volo.Abp.AutoMapper`                         | `framework/src/Volo.Abp.AutoMapper/`                          |
+| `Volo.Abp.Mapperly`                           | `framework/src/Volo.Abp.Mapperly/`                            |
+
+### Data & Unit of Work
+
+| Package                                          | Path                                                              |
+| ------------------------------------------------ | ----------------------------------------------------------------- |
+| `Volo.Abp.Data`                                  | `framework/src/Volo.Abp.Data/`                                    |
+| `Volo.Abp.Uow`                                   | `framework/src/Volo.Abp.Uow/`                                     |
+
+### Entity Framework Core
+
+| Package                                              | Path                                                                  |
+| ---------------------------------------------------- | --------------------------------------------------------------------- |
+| `Volo.Abp.EntityFrameworkCore`                       | `framework/src/Volo.Abp.EntityFrameworkCore/`                         |
+| `Volo.Abp.EntityFrameworkCore.SqlServer`             | `framework/src/Volo.Abp.EntityFrameworkCore.SqlServer/`               |
+| `Volo.Abp.EntityFrameworkCore.PostgreSql`            | `framework/src/Volo.Abp.EntityFrameworkCore.PostgreSql/`              |
+| `Volo.Abp.EntityFrameworkCore.MySQL`                 | `framework/src/Volo.Abp.EntityFrameworkCore.MySQL/`                   |
+| `Volo.Abp.EntityFrameworkCore.MySQL.Pomelo`          | `framework/src/Volo.Abp.EntityFrameworkCore.MySQL.Pomelo/`            |
+| `Volo.Abp.EntityFrameworkCore.Oracle`                | `framework/src/Volo.Abp.EntityFrameworkCore.Oracle/`                  |
+| `Volo.Abp.EntityFrameworkCore.Oracle.Devart`         | `framework/src/Volo.Abp.EntityFrameworkCore.Oracle.Devart/`           |
+| `Volo.Abp.EntityFrameworkCore.Sqlite`                | `framework/src/Volo.Abp.EntityFrameworkCore.Sqlite/`                  |
+
+### MongoDB, Dapper, in-memory
+
+| Package                  | Path                                          |
+| ------------------------ | --------------------------------------------- |
+| `Volo.Abp.MongoDB`       | `framework/src/Volo.Abp.MongoDB/`             |
+| `Volo.Abp.Dapper`        | `framework/src/Volo.Abp.Dapper/`              |
+| `Volo.Abp.MemoryDb`      | `framework/src/Volo.Abp.MemoryDb/`            |
+
+### Caching, distributed locking
+
+| Package                                       | Path                                                          |
+| --------------------------------------------- | ------------------------------------------------------------- |
+| `Volo.Abp.Caching`                            | `framework/src/Volo.Abp.Caching/`                             |
+| `Volo.Abp.Caching.StackExchangeRedis`         | `framework/src/Volo.Abp.Caching.StackExchangeRedis/`          |
+| `Volo.Abp.DistributedLocking.Abstractions`    | `framework/src/Volo.Abp.DistributedLocking.Abstractions/`     |
+| `Volo.Abp.DistributedLocking`                 | `framework/src/Volo.Abp.DistributedLocking/`                  |
+| `Volo.Abp.DistributedLocking.Dapr`            | `framework/src/Volo.Abp.DistributedLocking.Dapr/`             |
+
+### Auditing, authorization, security, validation
+
+| Package                                       | Path                                                          |
+| --------------------------------------------- | ------------------------------------------------------------- |
+| `Volo.Abp.Auditing.Contracts`                 | `framework/src/Volo.Abp.Auditing.Contracts/`                  |
+| `Volo.Abp.Auditing`                           | `framework/src/Volo.Abp.Auditing/`                            |
+| `Volo.Abp.Authorization.Abstractions`         | `framework/src/Volo.Abp.Authorization.Abstractions/`          |
+| `Volo.Abp.Authorization`                      | `framework/src/Volo.Abp.Authorization/`                       |
+| `Volo.Abp.Security`                           | `framework/src/Volo.Abp.Security/`                            |
+| `Volo.Abp.Validation.Abstractions`            | `framework/src/Volo.Abp.Validation.Abstractions/`             |
+| `Volo.Abp.Validation`                         | `framework/src/Volo.Abp.Validation/`                          |
+| `Volo.Abp.FluentValidation`                   | `framework/src/Volo.Abp.FluentValidation/`                    |
+| `Volo.Abp.ExceptionHandling`                  | `framework/src/Volo.Abp.ExceptionHandling/`                   |
+| `Volo.Abp.Gdpr.Abstractions`                  | `framework/src/Volo.Abp.Gdpr.Abstractions/`                   |
+
+### Localization, settings, features, multi-lingual objects
+
+| Package                                       | Path                                                          |
+| --------------------------------------------- | ------------------------------------------------------------- |
+| `Volo.Abp.Localization.Abstractions`          | `framework/src/Volo.Abp.Localization.Abstractions/`           |
+| `Volo.Abp.Localization`                       | `framework/src/Volo.Abp.Localization/`                        |
+| `Volo.Abp.Settings`                           | `framework/src/Volo.Abp.Settings/`                            |
+| `Volo.Abp.Features`                           | `framework/src/Volo.Abp.Features/`                            |
+| `Volo.Abp.GlobalFeatures`                     | `framework/src/Volo.Abp.GlobalFeatures/`                      |
+| `Volo.Abp.MultiLingualObjects`                | `framework/src/Volo.Abp.MultiLingualObjects/`                 |
+
+### Multi-tenancy
+
+| Package                                       | Path                                                          |
+| --------------------------------------------- | ------------------------------------------------------------- |
+| `Volo.Abp.MultiTenancy.Abstractions`          | `framework/src/Volo.Abp.MultiTenancy.Abstractions/`           |
+| `Volo.Abp.MultiTenancy`                       | `framework/src/Volo.Abp.MultiTenancy/`                        |
+| `Volo.Abp.AspNetCore.MultiTenancy`            | `framework/src/Volo.Abp.AspNetCore.MultiTenancy/`             |
+| `Volo.Abp.AspNetCore.Mvc.UI.MultiTenancy`     | `framework/src/Volo.Abp.AspNetCore.Mvc.UI.MultiTenancy/`      |
+
+### Event bus
+
+| Package                                       | Path                                                          |
+| --------------------------------------------- | ------------------------------------------------------------- |
+| `Volo.Abp.EventBus.Abstractions`              | `framework/src/Volo.Abp.EventBus.Abstractions/`               |
+| `Volo.Abp.EventBus`                           | `framework/src/Volo.Abp.EventBus/`                            |
+| `Volo.Abp.EventBus.RabbitMQ`                  | `framework/src/Volo.Abp.EventBus.RabbitMQ/`                   |
+| `Volo.Abp.EventBus.Kafka`                     | `framework/src/Volo.Abp.EventBus.Kafka/`                      |
+| `Volo.Abp.EventBus.Azure`                     | `framework/src/Volo.Abp.EventBus.Azure/`                      |
+| `Volo.Abp.EventBus.Dapr`                      | `framework/src/Volo.Abp.EventBus.Dapr/`                       |
+| `Volo.Abp.EventBus.Rebus`                     | `framework/src/Volo.Abp.EventBus.Rebus/`                      |
+| `Volo.Abp.RabbitMQ`                           | `framework/src/Volo.Abp.RabbitMQ/`                            |
+| `Volo.Abp.Kafka`                              | `framework/src/Volo.Abp.Kafka/`                               |
+| `Volo.Abp.AzureServiceBus`                    | `framework/src/Volo.Abp.AzureServiceBus/`                     |
+| `Volo.Abp.Dapr`                               | `framework/src/Volo.Abp.Dapr/`                                |
+
+### Background jobs & workers
+
+| Package                                       | Path                                                          |
+| --------------------------------------------- | ------------------------------------------------------------- |
+| `Volo.Abp.BackgroundJobs.Abstractions`        | `framework/src/Volo.Abp.BackgroundJobs.Abstractions/`         |
+| `Volo.Abp.BackgroundJobs`                     | `framework/src/Volo.Abp.BackgroundJobs/`                      |
+| `Volo.Abp.BackgroundJobs.HangFire`            | `framework/src/Volo.Abp.BackgroundJobs.HangFire/`             |
+| `Volo.Abp.BackgroundJobs.Quartz`              | `framework/src/Volo.Abp.BackgroundJobs.Quartz/`               |
+| `Volo.Abp.BackgroundJobs.RabbitMQ`            | `framework/src/Volo.Abp.BackgroundJobs.RabbitMQ/`             |
+| `Volo.Abp.BackgroundJobs.TickerQ`             | `framework/src/Volo.Abp.BackgroundJobs.TickerQ/`              |
+| `Volo.Abp.BackgroundWorkers`                  | `framework/src/Volo.Abp.BackgroundWorkers/`                   |
+| `Volo.Abp.BackgroundWorkers.Hangfire`         | `framework/src/Volo.Abp.BackgroundWorkers.Hangfire/`          |
+| `Volo.Abp.BackgroundWorkers.Quartz`           | `framework/src/Volo.Abp.BackgroundWorkers.Quartz/`            |
+| `Volo.Abp.BackgroundWorkers.TickerQ`          | `framework/src/Volo.Abp.BackgroundWorkers.TickerQ/`           |
+| `Volo.Abp.HangFire`                           | `framework/src/Volo.Abp.HangFire/`                            |
+| `Volo.Abp.Quartz`                             | `framework/src/Volo.Abp.Quartz/`                              |
+| `Volo.Abp.TickerQ`                            | `framework/src/Volo.Abp.TickerQ/`                             |
+
+### BLOB storing
+
+| Package                                       | Path                                                          |
+| --------------------------------------------- | ------------------------------------------------------------- |
+| `Volo.Abp.BlobStoring`                        | `framework/src/Volo.Abp.BlobStoring/`                         |
+| `Volo.Abp.BlobStoring.Aliyun`                 | `framework/src/Volo.Abp.BlobStoring.Aliyun/`                  |
+| `Volo.Abp.BlobStoring.Aws`                    | `framework/src/Volo.Abp.BlobStoring.Aws/`                     |
+| `Volo.Abp.BlobStoring.Azure`                  | `framework/src/Volo.Abp.BlobStoring.Azure/`                   |
+| `Volo.Abp.BlobStoring.Bunny`                  | `framework/src/Volo.Abp.BlobStoring.Bunny/`                   |
+| `Volo.Abp.BlobStoring.FileSystem`             | `framework/src/Volo.Abp.BlobStoring.FileSystem/`              |
+| `Volo.Abp.BlobStoring.Google`                 | `framework/src/Volo.Abp.BlobStoring.Google/`                  |
+| `Volo.Abp.BlobStoring.Memory`                 | `framework/src/Volo.Abp.BlobStoring.Memory/`                  |
+| `Volo.Abp.BlobStoring.Minio`                  | `framework/src/Volo.Abp.BlobStoring.Minio/`                   |
+
+### ASP.NET Core core, MVC & UI
+
+| Package                                                  | Path                                                                      |
+| -------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `Volo.Abp.AspNetCore.Abstractions`                       | `framework/src/Volo.Abp.AspNetCore.Abstractions/`                         |
+| `Volo.Abp.AspNetCore`                                    | `framework/src/Volo.Abp.AspNetCore/`                                      |
+| `Volo.Abp.AspNetCore.Mvc.Contracts`                      | `framework/src/Volo.Abp.AspNetCore.Mvc.Contracts/`                        |
+| `Volo.Abp.AspNetCore.Mvc`                                | `framework/src/Volo.Abp.AspNetCore.Mvc/`                                  |
+| `Volo.Abp.AspNetCore.Mvc.NewtonsoftJson`                 | `framework/src/Volo.Abp.AspNetCore.Mvc.NewtonsoftJson/`                  |
+| `Volo.Abp.AspNetCore.Mvc.Client`                         | `framework/src/Volo.Abp.AspNetCore.Mvc.Client/`                          |
+| `Volo.Abp.AspNetCore.Mvc.Client.Common`                  | `framework/src/Volo.Abp.AspNetCore.Mvc.Client.Common/`                   |
+| `Volo.Abp.AspNetCore.Mvc.Dapr`                           | `framework/src/Volo.Abp.AspNetCore.Mvc.Dapr/`                            |
+| `Volo.Abp.AspNetCore.Mvc.Dapr.EventBus`                  | `framework/src/Volo.Abp.AspNetCore.Mvc.Dapr.EventBus/`                   |
+| `Volo.Abp.AspNetCore.Mvc.UI`                             | `framework/src/Volo.Abp.AspNetCore.Mvc.UI/`                              |
+| `Volo.Abp.AspNetCore.Mvc.UI.Bootstrap`                   | `framework/src/Volo.Abp.AspNetCore.Mvc.UI.Bootstrap/`                    |
+| `Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared`                | `framework/src/Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared/`                 |
+| `Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared.Demo`           | `framework/src/Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared.Demo/`            |
+| `Volo.Abp.AspNetCore.Mvc.UI.Widgets`                     | `framework/src/Volo.Abp.AspNetCore.Mvc.UI.Widgets/`                      |
+| `Volo.Abp.AspNetCore.Mvc.UI.Packages`                    | `framework/src/Volo.Abp.AspNetCore.Mvc.UI.Packages/`                     |
+| `Volo.Abp.AspNetCore.Mvc.UI.Bundling.Abstractions`       | `framework/src/Volo.Abp.AspNetCore.Mvc.UI.Bundling.Abstractions/`        |
+| `Volo.Abp.AspNetCore.Mvc.UI.Bundling`                    | `framework/src/Volo.Abp.AspNetCore.Mvc.UI.Bundling/`                     |
+| `Volo.Abp.AspNetCore.Bundling`                           | `framework/src/Volo.Abp.AspNetCore.Bundling/`                            |
+| `Volo.Abp.AspNetCore.SignalR`                            | `framework/src/Volo.Abp.AspNetCore.SignalR/`                             |
+| `Volo.Abp.AspNetCore.Serilog`                            | `framework/src/Volo.Abp.AspNetCore.Serilog/`                             |
+| `Volo.Abp.AspNetCore.TestBase`                           | `framework/src/Volo.Abp.AspNetCore.TestBase/`                            |
+| `Volo.Abp.AspNetCore.Authentication.JwtBearer`           | `framework/src/Volo.Abp.AspNetCore.Authentication.JwtBearer/`           |
+| `Volo.Abp.AspNetCore.Authentication.OAuth`               | `framework/src/Volo.Abp.AspNetCore.Authentication.OAuth/`               |
+| `Volo.Abp.AspNetCore.Authentication.OpenIdConnect`       | `framework/src/Volo.Abp.AspNetCore.Authentication.OpenIdConnect/`       |
+| `Volo.Abp.ApiVersioning.Abstractions`                    | `framework/src/Volo.Abp.ApiVersioning.Abstractions/`                     |
+| `Volo.Abp.Swashbuckle`                                   | `framework/src/Volo.Abp.Swashbuckle/`                                    |
+
+### Blazor / MAUI / WebAssembly components
+
+| Package                                                                  | Path                                                                                  |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| `Volo.Abp.AspNetCore.Components`                                         | `framework/src/Volo.Abp.AspNetCore.Components/`                                       |
+| `Volo.Abp.AspNetCore.Components.Web`                                     | `framework/src/Volo.Abp.AspNetCore.Components.Web/`                                   |
+| `Volo.Abp.AspNetCore.Components.Web.Theming`                             | `framework/src/Volo.Abp.AspNetCore.Components.Web.Theming/`                           |
+| `Volo.Abp.AspNetCore.Components.Server`                                  | `framework/src/Volo.Abp.AspNetCore.Components.Server/`                                |
+| `Volo.Abp.AspNetCore.Components.Server.Theming`                          | `framework/src/Volo.Abp.AspNetCore.Components.Server.Theming/`                        |
+| `Volo.Abp.AspNetCore.Components.WebAssembly`                             | `framework/src/Volo.Abp.AspNetCore.Components.WebAssembly/`                           |
+| `Volo.Abp.AspNetCore.Components.WebAssembly.Theming`                     | `framework/src/Volo.Abp.AspNetCore.Components.WebAssembly.Theming/`                   |
+| `Volo.Abp.AspNetCore.Components.WebAssembly.Theming.Bundling`            | `framework/src/Volo.Abp.AspNetCore.Components.WebAssembly.Theming.Bundling/`          |
+| `Volo.Abp.AspNetCore.Components.MauiBlazor`                              | `framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor/`                            |
+| `Volo.Abp.AspNetCore.Components.MauiBlazor.Bundling`                     | `framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor.Bundling/`                   |
+| `Volo.Abp.AspNetCore.Components.MauiBlazor.Theming`                      | `framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor.Theming/`                    |
+| `Volo.Abp.AspNetCore.Components.MauiBlazor.Theming.Bundling`             | `framework/src/Volo.Abp.AspNetCore.Components.MauiBlazor.Theming.Bundling/`           |
+| `Volo.Abp.BlazoriseUI`                                                   | `framework/src/Volo.Abp.BlazoriseUI/`                                                 |
+| `Volo.Abp.Maui.Client`                                                   | `framework/src/Volo.Abp.Maui.Client/`                                                 |
+
+### HTTP / remote services / identity model
+
+| Package                                                  | Path                                                                  |
+| -------------------------------------------------------- | --------------------------------------------------------------------- |
+| `Volo.Abp.Http.Abstractions`                             | `framework/src/Volo.Abp.Http.Abstractions/`                          |
+| `Volo.Abp.Http`                                          | `framework/src/Volo.Abp.Http/`                                       |
+| `Volo.Abp.Http.Client`                                   | `framework/src/Volo.Abp.Http.Client/`                                |
+| `Volo.Abp.Http.Client.Dapr`                              | `framework/src/Volo.Abp.Http.Client.Dapr/`                           |
+| `Volo.Abp.Http.Client.IdentityModel`                     | `framework/src/Volo.Abp.Http.Client.IdentityModel/`                  |
+| `Volo.Abp.Http.Client.IdentityModel.MauiBlazor`          | `framework/src/Volo.Abp.Http.Client.IdentityModel.MauiBlazor/`       |
+| `Volo.Abp.Http.Client.IdentityModel.Web`                 | `framework/src/Volo.Abp.Http.Client.IdentityModel.Web/`              |
+| `Volo.Abp.Http.Client.IdentityModel.WebAssembly`         | `framework/src/Volo.Abp.Http.Client.IdentityModel.WebAssembly/`      |
+| `Volo.Abp.Http.Client.Web`                               | `framework/src/Volo.Abp.Http.Client.Web/`                            |
+| `Volo.Abp.IdentityModel`                                 | `framework/src/Volo.Abp.IdentityModel/`                              |
+| `Volo.Abp.RemoteServices`                                | `framework/src/Volo.Abp.RemoteServices/`                             |
+| `Volo.Abp.Ldap.Abstractions`                             | `framework/src/Volo.Abp.Ldap.Abstractions/`                          |
+| `Volo.Abp.Ldap`                                          | `framework/src/Volo.Abp.Ldap/`                                       |
+
+### CLI & tooling code
+
+| Package                  | Path                                          |
+| ------------------------ | --------------------------------------------- |
+| `Volo.Abp.Cli.Core`      | `framework/src/Volo.Abp.Cli.Core/`            |
+| `Volo.Abp.Cli`           | `framework/src/Volo.Abp.Cli/`                 |
+
+### Imaging
+
+| Package                            | Path                                                  |
+| ---------------------------------- | ----------------------------------------------------- |
+| `Volo.Abp.Imaging.Abstractions`    | `framework/src/Volo.Abp.Imaging.Abstractions/`        |
+| `Volo.Abp.Imaging.ImageSharp`      | `framework/src/Volo.Abp.Imaging.ImageSharp/`          |
+| `Volo.Abp.Imaging.MagickNet`       | `framework/src/Volo.Abp.Imaging.MagickNet/`           |
+| `Volo.Abp.Imaging.SkiaSharp`       | `framework/src/Volo.Abp.Imaging.SkiaSharp/`           |
+| `Volo.Abp.Imaging.AspNetCore`      | `framework/src/Volo.Abp.Imaging.AspNetCore/`          |
+
+### Emailing / SMS / Minify / Misc
+
+| Package                          | Path                                              |
+| -------------------------------- | ------------------------------------------------- |
+| `Volo.Abp.Emailing`              | `framework/src/Volo.Abp.Emailing/`                |
+| `Volo.Abp.MailKit`               | `framework/src/Volo.Abp.MailKit/`                 |
+| `Volo.Abp.Sms`                   | `framework/src/Volo.Abp.Sms/`                     |
+| `Volo.Abp.Sms.Aliyun`            | `framework/src/Volo.Abp.Sms.Aliyun/`              |
+| `Volo.Abp.Sms.TencentCloud`      | `framework/src/Volo.Abp.Sms.TencentCloud/`        |
+| `Volo.Abp.Minify`                | `framework/src/Volo.Abp.Minify/`                  |
+| `Volo.Abp.UI`                    | `framework/src/Volo.Abp.UI/`                      |
+| `Volo.Abp.UI.Navigation`         | `framework/src/Volo.Abp.UI.Navigation/`           |
+
+### AI / text templating
+
+| Package                                  | Path                                                      |
+| ---------------------------------------- | --------------------------------------------------------- |
+| `Volo.Abp.AI.Abstractions`               | `framework/src/Volo.Abp.AI.Abstractions/`                |
+| `Volo.Abp.AI`                            | `framework/src/Volo.Abp.AI/`                             |
+| `Volo.Abp.TextTemplating.Core`           | `framework/src/Volo.Abp.TextTemplating.Core/`            |
+| `Volo.Abp.TextTemplating`                | `framework/src/Volo.Abp.TextTemplating/`                 |
+| `Volo.Abp.TextTemplating.Razor`          | `framework/src/Volo.Abp.TextTemplating.Razor/`           |
+| `Volo.Abp.TextTemplating.Scriban`        | `framework/src/Volo.Abp.TextTemplating.Scriban/`         |
+
+### JSON serialization
+
+| Package                                  | Path                                                      |
+| ---------------------------------------- | --------------------------------------------------------- |
+| `Volo.Abp.Json.Abstractions`             | `framework/src/Volo.Abp.Json.Abstractions/`              |
+| `Volo.Abp.Json`                          | `framework/src/Volo.Abp.Json/`                           |
+| `Volo.Abp.Json.Newtonsoft`               | `framework/src/Volo.Abp.Json.Newtonsoft/`                |
+| `Volo.Abp.Json.SystemTextJson`           | `framework/src/Volo.Abp.Json.SystemTextJson/`            |
+
+## `modules/` — application modules
+
+The `modules/` folder ships every first-party functional module. Each entry below is a directory containing `src/`, `test/`, `host/` and (for full-stack modules) a Blazor/Angular UI sub-tree.
+
+| Folder                       | Highlights                                                                                                          |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `modules/account/`           | `Volo.Abp.Account.Application`, `Volo.Abp.Account.Web`, `Volo.Abp.Account.HttpApi`, plus Pro variants in source-code zips. |
+| `modules/audit-logging/`     | `Volo.Abp.AuditLogging.Domain.Shared/.Domain/.EntityFrameworkCore/.MongoDB`.                                       |
+| `modules/background-jobs/`   | `Volo.Abp.BackgroundJobs.Domain.Shared/.Domain/.EntityFrameworkCore/.MongoDB`.                                     |
+| `modules/basic-theme/`       | `Volo.Abp.AspNetCore.Mvc.UI.Theme.Basic` and Blazor counterparts.                                                   |
+| `modules/blob-storing-database/` | `Volo.Abp.BlobStoring.Database.*` packages — blobs in the relational store.                                   |
+| `modules/blogging/`          | Bloging functionality (`Volo.Blogging.*`).                                                                          |
+| `modules/client-simulation/` | `Volo.ClientSimulation.*`.                                                                                          |
+| `modules/cms-kit/`           | Pages, blogs, comments, tags, reactions, polls (`Volo.CmsKit.*`).                                                  |
+| `modules/docs/`              | Markdown documentation portal (`Volo.Docs.*`).                                                                      |
+| `modules/feature-management/`| `Volo.Abp.FeatureManagement.*`.                                                                                     |
+| `modules/identity/`          | `Volo.Abp.Identity.*`, `Volo.Abp.PermissionManagement.Domain.Identity`.                                            |
+| `modules/identityserver/`    | Legacy IdentityServer4-based packages (`Volo.Abp.IdentityServer.*`).                                                |
+| `modules/openiddict/`        | `Volo.Abp.OpenIddict.*`, `Volo.Abp.PermissionManagement.Domain.OpenIddict`.                                        |
+| `modules/permission-management/` | `Volo.Abp.PermissionManagement.*`.                                                                              |
+| `modules/setting-management/`| `Volo.Abp.SettingManagement.*`.                                                                                     |
+| `modules/tenant-management/` | `Volo.Abp.TenantManagement.*`.                                                                                      |
+| `modules/users/`             | `Volo.Abp.Users.Abstractions` shared types (`ICurrentUser`).                                                        |
+| `modules/virtual-file-explorer/` | Diagnostic UI listing virtual filesystem contents (`Volo.Abp.VirtualFileExplorer.*`).                          |
+| `modules/README.md`          | Module index page.                                                                                                  |
+
+## `npm/ng-packs/` — Angular libraries
+
+`npm/ng-packs/packages/` contains the 14 Angular distributions published to npm:
+
+| Package directory                     | npm scope                                  |
+| ------------------------------------- | ------------------------------------------ |
+| `account/`                            | `@abp/ng.account`                          |
+| `account-core/`                       | `@abp/ng.account-core`                     |
+| `components/`                         | `@abp/ng.components`                       |
+| `core/`                               | `@abp/ng.core`                             |
+| `feature-management/`                 | `@abp/ng.feature-management`               |
+| `generators/`                         | `@abp/ng.generators`                       |
+| `identity/`                           | `@abp/ng.identity`                         |
+| `oauth/`                              | `@abp/ng.oauth`                            |
+| `permission-management/`              | `@abp/ng.permission-management`            |
+| `schematics/`                         | `@abp/ng.schematics`                       |
+| `setting-management/`                 | `@abp/ng.setting-management`               |
+| `tenant-management/`                  | `@abp/ng.tenant-management`                |
+| `theme-basic/`                        | `@abp/ng.theme.basic`                      |
+| `theme-shared/`                       | `@abp/ng.theme.shared`                     |
+
+Root-level files: `lerna.json`, `package.json`, `yarn.lock`, `package-lock.json`, `package-update-script.js`, `preview-publish.ps1`, `publish-mvc.ps1`, `publish-ng.ps1`, `publish-utils.js`, `replace-with-tilde.js`, `update-gulp.js`, `verdaccio-containers/`, `scripts/`.
+
+## `npm/packs/` — vendor JS rolled into NuGet content
+
+These 55 folders bundle third-party JS/CSS to be served from the MVC theme:
+
+```
+anchor-js, aspnetcore.components.server.basictheme, aspnetcore.components.server.theming,
+aspnetcore.mvc.ui, aspnetcore.mvc.ui.theme.basic, aspnetcore.mvc.ui.theme.shared,
+blogging, bootstrap, bootstrap-datepicker, bootstrap-daterangepicker, chart.js,
+clipboard, cms-kit, cms-kit.admin, cms-kit.public, codemirror, core, cropperjs,
+datatables.net, datatables.net-bs4, datatables.net-bs5, docs, flag-icon-css, flag-icons,
+font-awesome, highlight.js, jquery, jquery-form, jquery-validation,
+jquery-validation-unobtrusive, jstree, lodash, luxon, malihu-custom-scrollbar-plugin,
+markdown-it, moment, owl.carousel, popper.js, prismjs, qrcode, select2, signalr, slugify,
+star-rating-svg, sweetalert2, timeago, toastr, tui-editor, uppy, utils, vee-validate,
+virtual-file-explorer, vue, zxcvbn
+```
+
+(Plus the helper script `npm-check-updates.ps1`.)
+
+## `templates/` — solution scaffolds
+
+| Template                          | Path                                                                                | Output                                                                |
+| --------------------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `app` (layered DDD)               | `templates/app/aspnet-core/src/` + `templates/app/angular/`                         | 22 projects (Domain.Shared … Blazor.WebApp.Tiered.Client + DbMigrator). |
+| `app-nolayers` (single project)   | `templates/app-nolayers/aspnet-core/` + `templates/app-nolayers/angular/`           | `Host`, `Mvc`, `Blazor.Server`, `Blazor.WebAssembly` variants, with `Mongo` siblings. |
+| `module` (reusable module)        | `templates/module/aspnet-core/src/` + `templates/module/angular/`                   | 14 projects including `Installer`.                                    |
+| `console`                         | `templates/console/src/`                                                            | Single-project console host.                                          |
+| `maui`                            | `templates/maui/src/`                                                               | MAUI client.                                                          |
+| `wpf`                             | `templates/wpf/src/`                                                                | WPF client.                                                           |
+
+The shared root-level `templates/Directory.Packages.props` ensures templated solutions adopt the same central package versions.
+
+### Standard `app/aspnet-core/src/` projects
+
+```
+MyCompanyName.MyProjectName.Application
+MyCompanyName.MyProjectName.Application.Contracts
+MyCompanyName.MyProjectName.AuthServer
+MyCompanyName.MyProjectName.Blazor
+MyCompanyName.MyProjectName.Blazor.Client
+MyCompanyName.MyProjectName.Blazor.Server
+MyCompanyName.MyProjectName.Blazor.Server.Tiered
+MyCompanyName.MyProjectName.Blazor.WebApp
+MyCompanyName.MyProjectName.Blazor.WebApp.Client
+MyCompanyName.MyProjectName.Blazor.WebApp.Tiered
+MyCompanyName.MyProjectName.Blazor.WebApp.Tiered.Client
+MyCompanyName.MyProjectName.DbMigrator
+MyCompanyName.MyProjectName.Domain
+MyCompanyName.MyProjectName.Domain.Shared
+MyCompanyName.MyProjectName.EntityFrameworkCore
+MyCompanyName.MyProjectName.HttpApi
+MyCompanyName.MyProjectName.HttpApi.Client
+MyCompanyName.MyProjectName.HttpApi.Host
+MyCompanyName.MyProjectName.HttpApi.HostWithIds
+MyCompanyName.MyProjectName.MongoDB
+MyCompanyName.MyProjectName.Web
+MyCompanyName.MyProjectName.Web.Host
+```
+
+For per-project responsibilities, see `overview/layered-solution`.
+
+### `app-nolayers/aspnet-core/` projects
+
+```
+MyCompanyName.MyProjectName.Blazor.Server
+MyCompanyName.MyProjectName.Blazor.Server.Mongo
+MyCompanyName.MyProjectName.Blazor.WebAssembly
+MyCompanyName.MyProjectName.Host
+MyCompanyName.MyProjectName.Host.Mongo
+MyCompanyName.MyProjectName.Mvc
+MyCompanyName.MyProjectName.Mvc.Mongo
+```
+
+Each variant is a single .NET project; the EF Core and MongoDB variants are siblings rather than separate layers.
+
+### `module/aspnet-core/src/` projects
+
+```
+MyCompanyName.MyProjectName.Application
+MyCompanyName.MyProjectName.Application.Contracts
+MyCompanyName.MyProjectName.Blazor
+MyCompanyName.MyProjectName.Blazor.Server
+MyCompanyName.MyProjectName.Blazor.WebAssembly
+MyCompanyName.MyProjectName.Blazor.WebAssembly.Bundling
+MyCompanyName.MyProjectName.Domain
+MyCompanyName.MyProjectName.Domain.Shared
+MyCompanyName.MyProjectName.EntityFrameworkCore
+MyCompanyName.MyProjectName.HttpApi
+MyCompanyName.MyProjectName.HttpApi.Client
+MyCompanyName.MyProjectName.Installer
+MyCompanyName.MyProjectName.MongoDB
+MyCompanyName.MyProjectName.Web
+```
+
+## `ai-rules/` — Cursor / AI assistant rules
+
+```
+ai-rules/README.md
+ai-rules/common/            (abp-core, application-layer, authorization, cli-commands,
+                             ddd-patterns, dependency-rules, development-flow,
+                             infrastructure, multi-tenancy — 9 .mdc files)
+ai-rules/template-specific/ (app-nolayers, microservice, module)
+ai-rules/testing/
+ai-rules/ui/
+ai-rules/data/
+```
+
+## `tools/`, `build/`, `deploy/`, `nupkg/`
+
+| Directory       | Contents                                                                                                                            |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `tools/`        | `github-changelog-generator/`, `localization-key-synchronizer/`, `nuget/`, `smtp-prober-email-sender.exe`.                          |
+| `build/`        | `build-all.ps1`, `build-all-release.ps1`, `test-all.ps1`, `common.ps1`.                                                             |
+| `deploy/`       | `1-fetch-and-build.ps1` … `8-download-release-zip.ps1`, `_run_all.ps1`, `new-github-release-function.psm1`, `plink.exe`, `readme.md`. |
+| `nupkg/`        | `pack.ps1`, `push-nightly-packages-myget.ps1`, `push_packages.ps1`, `unit_test.ps1`, `common.ps1`.                                  |
+
+## `source-code/` & `studio/`
+
+`source-code/SourceCodes.slnx` aggregates 18 "SourceCode" projects (`Volo.Abp.Account.SourceCode`, `Volo.Abp.AuditLogging.SourceCode`, …, `Volo.Docs.SourceCode`). These compile module source bundles distributed via ABP Studio. The `studio/source-codes/` folder mirrors the binary artefacts.
+
+## `test/` cross-cutting apps
+
+| Path                  | Role                                                          |
+| --------------------- | ------------------------------------------------------------- |
+| `test/AbpPerfTest/`   | Performance test rig for the framework.                       |
+| `test/DistEvents/`    | Distributed event bus integration tests.                      |
+
+## Build & versioning glue
+
+| File                          | Purpose                                                                                                              |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `global.json`                 | Pins SDK to `10.0.100` with `rollForward: latestFeature`.                                                            |
+| `Directory.Build.props`       | Wires `coverlet.collector` to test projects and detects `IsTestProject` by path/name.                                |
+| `Directory.Packages.props`    | 198 central `PackageVersion` entries (see `overview/tech-stack-and-versions`).                                       |
+| `common.props`                | Shared package metadata: `Version=10.1.0`, `LeptonXVersion=5.1.0`, `PackageLicenseExpression=LGPL-3.0-only`, SourceLink. |
+| `configureawait.props`        | Conditional Fody/ConfigureAwait weaving for Release builds.                                                          |
+| `common.test.props`           | Test-only props.                                                                                                     |
+| `common.DotSettings`          | Shared ReSharper settings.                                                                                            |
+| `NuGet.Config`                | Restore feeds.                                                                                                       |
+| `latest-versions.json`        | Versions of submodules / themes (used by Studio / Suite).                                                             |
+| `codecov.yml`                 | Code coverage configuration.                                                                                          |
+| `delete-bin-obj.ps1`          | Dev helper to recursively delete `bin/` and `obj/`.                                                                  |
+
+## Cross-references
+
+<CardGroup cols={2}>
+  <Card title="Architecture" icon="layer-group" href="/overview/architecture">
+    How the 169 packages stack into kernel → DDD → data → cross-cutting → ASP.NET.
+  </Card>
+  <Card title="Solution layout" icon="diagram-project" href="/overview/layered-solution">
+    The same packages from a template-project perspective.
+  </Card>
+  <Card title="Tech stack" icon="cube" href="/overview/tech-stack-and-versions">
+    Central package versions and target frameworks.
+  </Card>
+  <Card title="Modularity" icon="puzzle-piece" href="/overview/modularity-model">
+    How `[DependsOn]` connects all of this at runtime.
+  </Card>
+</CardGroup>

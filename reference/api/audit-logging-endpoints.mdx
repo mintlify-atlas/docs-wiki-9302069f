@@ -1,0 +1,237 @@
+---
+title: "Audit logging HTTP endpoints"
+sidebarTitle: "Audit logging endpoints"
+description: "Reference for the HTTP surface of Volo.Abp.AuditLogging — there is no OSS controller; this page documents what the audit-logging pipeline ingests, the Pro/admin endpoints that consume IAuditLogRepository, and how to expose your own."
+icon: "clipboard-list"
+keywords:
+  - "Audit log endpoints"
+  - "IAuditLogRepository"
+  - "AuditingMiddleware"
+  - "AbpAuditLogs"
+  - "AuditLogDto"
+  - "EntityChangeDto"
+  - "AbpAuditing"
+---
+
+<Note>
+**There is no OSS HTTP controller for the audit log.** The audit-log writes are made *inside* the cross-cutting `AbpAuditingMiddleware` and the `AuditedAttribute` interceptor. The corresponding *read* dashboard (`/api/audit-logging/audit-logs`) is shipped only by the **commercial** `Volo.AuditLogging.Pro` module.
+
+This page documents:
+
+1. What the auditing pipeline writes to [`AuditLog`](../models/audit-log-entities.mdx) and how to read it via `IAuditLogRepository`.
+2. The standard Pro endpoint shape, so OSS adopters who need an admin UI can build a controller against the same contract.
+3. The exception when reading from external observability stacks (Elasticsearch, OpenSearch) instead of the relational table.
+</Note>
+
+## Capture pipeline
+
+```mermaid
+sequenceDiagram
+    participant HTTP as Client
+    participant Mid as AbpAuditingMiddleware
+    participant Mgr as IAuditingManager
+    participant App as App service<br/>(invoked via [Audited])
+    participant Store as IAuditingStore (=AuditingStore)
+    HTTP->>Mid: HTTP request
+    Mid->>Mgr: BeginScope()
+    Mid->>App: pipeline continues
+    App-->>Mgr: actions / entity changes accumulate
+    Mid->>Mgr: scope.SaveAsync() on dispose
+    Mgr->>Store: SaveAsync(AuditLogInfo)
+    Store->>Store: convert info → AuditLog aggregate
+    Store->>Repo: InsertAsync(auditLog)
+```
+
+The middleware is registered through `AbpAuditingMiddleware` in [`Volo.Abp.AspNetCore.Auditing`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Auditing/Volo/Abp/AspNetCore/Auditing/AbpAuditingMiddleware.cs). For each request it:
+
+1. Calls `IAuditingManager.BeginScope()` which creates an `IAuditLogScope`.
+2. Lets the rest of the pipeline run — `AuditedAttribute`, the `IAuditingHelper`-driven interceptor on application services, and EF Core's change tracker contribute `AuditLogActionInfo` / `EntityChangeInfo` records.
+3. On disposal, calls `scope.SaveAsync()` which delegates to `IAuditingStore.SaveAsync(AuditLogInfo)`.
+4. `AuditingStore` translates the in-memory DTO into an [`AuditLog`](../models/audit-log-entities.mdx#auditlog) aggregate and persists it.
+
+Settings that drive what gets written:
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `AbpAuditingOptions.IsEnabled` | `true` | Master switch. |
+| `AbpAuditingOptions.IsEnabledForAnonymousUsers` | `true` | When `false`, anonymous calls do not write a row. |
+| `AbpAuditingOptions.AlwaysLogOnException` | `true` | Force-write a log row when the request threw, even if the rest of the policy would have suppressed it. |
+| `AbpAuditingOptions.HideErrors` | `false` | Swallow store-side failures instead of bubbling. |
+| `AbpAuditingOptions.IgnoredTypes` | `[]` | Method parameter types to omit from `Parameters` JSON. |
+| `AbpAuditingOptions.EntityHistorySelectors` | `[]` | Adds aggregate types to the change-tracking. |
+
+## Reading via `IAuditLogRepository`
+
+[`IAuditLogRepository`](https://github.com/abpframework/abp/blob/dev/modules/audit-logging/src/Volo.Abp.AuditLogging.Domain/Volo/Abp/AuditLogging/IAuditLogRepository.cs):
+
+```csharp
+Task<List<AuditLog>> GetListAsync(
+    string sorting = null,
+    int maxResultCount = 50,
+    int skipCount = 0,
+    DateTime? startTime = null,
+    DateTime? endTime = null,
+    string httpMethod = null,
+    string url = null,
+    string userName = null,
+    string applicationName = null,
+    string clientIpAddress = null,
+    string correlationId = null,
+    int? maxDuration = null,
+    int? minDuration = null,
+    bool? hasException = null,
+    HttpStatusCode? httpStatusCode = null,
+    bool includeDetails = false,
+    CancellationToken cancellationToken = default);
+
+Task<long> GetCountAsync(/* same filters */);
+Task<List<EntityChange>> GetEntityChangeListAsync(/* filters */);
+Task<List<EntityChangeWithUsername>> GetEntityChangeListWithUsernameAsync(/* filters */);
+Task<EntityChangeWithUsername> GetEntityChangeWithUsernameAsync(Guid entityChangeId, CancellationToken cancellationToken = default);
+Task<List<AuditLog>> GetEntityChangesByEntityIdAsync(string entityId, CancellationToken cancellationToken = default);
+```
+
+All filters map onto the indexed columns on `AbpAuditLogs` (see [entity reference](../models/audit-log-entities.mdx)). The OSS module exposes the repository through DI but does not surface it over HTTP.
+
+## Suggested OSS controller pattern
+
+A custom admin module that wants to expose audit logs over HTTP typically defines:
+
+```csharp
+[RemoteService(Name = "AuditLogging")]
+[Area("audit-logging")]
+[Route("api/audit-logging/audit-logs")]
+[Authorize(AuditLogPermissions.AuditLogs.Default)]
+public class AuditLogController : AbpControllerBase
+{
+    private readonly IAuditLogRepository _repo;
+    private readonly IObjectMapper _mapper;
+    public AuditLogController(IAuditLogRepository repo, IObjectMapper mapper)
+    {
+        _repo = repo;
+        _mapper = mapper;
+    }
+
+    [HttpGet]
+    public virtual async Task<PagedResultDto<AuditLogDto>> GetListAsync(GetAuditLogListInput input)
+    {
+        var total = await _repo.GetCountAsync(/* … */);
+        var items = await _repo.GetListAsync(/* … */);
+        return new PagedResultDto<AuditLogDto>(total, _mapper.Map<List<AuditLog>, List<AuditLogDto>>(items));
+    }
+
+    [HttpGet("{id}")]
+    public virtual async Task<AuditLogDto> GetAsync(Guid id)
+        => _mapper.Map<AuditLog, AuditLogDto>(await _repo.GetAsync(id));
+
+    [HttpGet("entity-changes")]
+    public virtual async Task<PagedResultDto<EntityChangeDto>> GetEntityChangesAsync(GetEntityChangeListInput input)
+    {
+        // similar pattern using GetEntityChangeListAsync
+    }
+
+    [HttpGet("entity-changes/{entityChangeId}")]
+    public virtual async Task<EntityChangeDto> GetEntityChangeAsync(Guid entityChangeId)
+    {
+        // GetEntityChangeWithUsernameAsync
+    }
+
+    [HttpGet("entity-changes/by-entity-id")]
+    public virtual async Task<List<AuditLogDto>> GetByEntityIdAsync(string entityId)
+        => _mapper.Map<List<AuditLog>, List<AuditLogDto>>(
+            await _repo.GetEntityChangesByEntityIdAsync(entityId));
+}
+```
+
+The corresponding endpoint table:
+
+| Verb | Path | Returns |
+| --- | --- | --- |
+| `GET` | `/api/audit-logging/audit-logs` | `PagedResultDto<AuditLogDto>` |
+| `GET` | `/api/audit-logging/audit-logs/{id}` | `AuditLogDto` |
+| `GET` | `/api/audit-logging/audit-logs/entity-changes` | `PagedResultDto<EntityChangeDto>` |
+| `GET` | `/api/audit-logging/audit-logs/entity-changes/{entityChangeId}` | `EntityChangeDto` |
+| `GET` | `/api/audit-logging/audit-logs/entity-changes/by-entity-id?entityId=...` | `List<AuditLogDto>` |
+
+The `*.Pro` module exposes this exact shape — re-implementing it in OSS gives feature parity for the typical dashboard.
+
+### Recommended DTO shape
+
+```csharp
+public class AuditLogDto : EntityDto<Guid>
+{
+    public string ApplicationName { get; set; }
+    public Guid? UserId { get; set; }
+    public string UserName { get; set; }
+    public Guid? TenantId { get; set; }
+    public string TenantName { get; set; }
+    public string ClientId { get; set; }
+    public string CorrelationId { get; set; }
+    public string ClientIpAddress { get; set; }
+    public string BrowserInfo { get; set; }
+    public string HttpMethod { get; set; }
+    public string Url { get; set; }
+    public string Exceptions { get; set; }
+    public string Comments { get; set; }
+    public DateTime ExecutionTime { get; set; }
+    public int ExecutionDuration { get; set; }
+    public int? HttpStatusCode { get; set; }
+    public List<EntityChangeDto> EntityChanges { get; set; }
+    public List<AuditLogActionDto> Actions { get; set; }
+}
+
+public class EntityChangeDto : EntityDto<Guid>
+{
+    public DateTime ChangeTime { get; set; }
+    public EntityChangeType ChangeType { get; set; }
+    public Guid? EntityTenantId { get; set; }
+    public string EntityId { get; set; }
+    public string EntityTypeFullName { get; set; }
+    public List<EntityPropertyChangeDto> PropertyChanges { get; set; }
+}
+
+public class EntityPropertyChangeDto : EntityDto<Guid>
+{
+    public string NewValue { get; set; }
+    public string OriginalValue { get; set; }
+    public string PropertyName { get; set; }
+    public string PropertyTypeFullName { get; set; }
+}
+
+public class AuditLogActionDto : EntityDto<Guid>
+{
+    public string ServiceName { get; set; }
+    public string MethodName { get; set; }
+    public string Parameters { get; set; }
+    public DateTime ExecutionTime { get; set; }
+    public int ExecutionDuration { get; set; }
+}
+```
+
+## Custom `IAuditingStore` implementations
+
+Instead of exposing endpoints over the relational table you can route the writes elsewhere by replacing `IAuditingStore`. Out of the box ABP ships:
+
+| Implementation | Sink |
+| --- | --- |
+| `AuditingStore` (default) | EF Core / MongoDB via `IAuditLogRepository`. |
+| `Volo.Abp.AuditLogging.Elasticsearch` | Elasticsearch. The reads go directly through Elasticsearch search APIs, not through the framework. |
+| `SimpleLogAuditingStore` | Writes to `ILogger`. |
+
+The endpoints in this page only apply to the `AuditingStore` path.
+
+## Disabling audit at the endpoint
+
+| Attribute | Effect |
+| --- | --- |
+| `[DisableAuditing]` on a controller/action | The framework skips creating an `AuditLogAction` for the method, **and** skips entity-change tracking for entities mutated inside it. |
+| `[Audited]` on a controller/action | Forces creation even when `AbpAuditingOptions` would have excluded it. |
+| `[DisableAuditing]` on a property | The change-tracker omits the property from `EntityPropertyChange`. |
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Audit logging entities" icon="clipboard-list" href="../models/audit-log-entities" />
+  <Card title="Identity security log" icon="user-shield" href="../models/identity-entities#identitysecuritylog" />
+  <Card title="App service conventions" icon="plug" href="./application-services-conventions" />
+</CardGroup>

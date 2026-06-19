@@ -1,0 +1,603 @@
+---
+title: "Volo.Abp.ObjectExtending"
+sidebarTitle: "Object Extending"
+description: "Dynamic property registration via IHasExtraProperties, ExtensibleObject, ObjectExtensionManager and ObjectExtensionInfo — how ABP modules add fields to entities and DTOs at runtime."
+---
+
+## What problem this solves
+
+Modular ABP applications often need to **add a field to an entity that lives in another
+module** — for example, a tenant-management module that needs an `IsPremium` flag on the
+`AppUser` entity owned by the identity module. Forking or sub-classing the entity is not an
+option (modules are NuGet packages), and ABP avoids the reflection-heavy "shadow property" pattern
+that ORMs sometimes offer.
+
+`Volo.Abp.ObjectExtending` provides a clean alternative:
+
+1. The "extendable" object implements `IHasExtraProperties` — a contract that exposes a
+   string-keyed dictionary.
+2. A central registry, `ObjectExtensionManager`, captures **property definitions**: their type,
+   default value, attributes, lookup metadata, UI hints, and validators.
+3. Helpers (`GetProperty`, `SetProperty`, `RemoveProperty`) and an extra layer for DTOs
+   (`ExtensibleObject`) make the dictionary feel like real properties at call sites.
+4. EF Core / MongoDB integration packages serialize the dictionary into a single `JSON` column so
+   the database schema doesn't change.
+
+The bootstrap module is intentionally minimal:
+
+```csharp Volo/Abp/ObjectExtending/AbpObjectExtendingModule.cs
+[DependsOn(
+    typeof(AbpLocalizationAbstractionsModule),
+    typeof(AbpValidationAbstractionsModule)
+    )]
+public class AbpObjectExtendingModule : AbpModule
+{
+}
+```
+
+## The contracts
+
+### `IHasExtraProperties`
+
+```csharp Volo/Abp/Data/IHasExtraProperties.cs
+public interface IHasExtraProperties
+{
+    ExtraPropertyDictionary ExtraProperties { get; }
+}
+```
+
+The single member is a dictionary. Anything that implements this interface participates in the
+extending system.
+
+### `ExtraPropertyDictionary`
+
+```csharp Volo/Abp/Data/ExtraPropertyDictionary.cs
+[Serializable]
+public class ExtraPropertyDictionary : Dictionary<string, object?>
+{
+    public ExtraPropertyDictionary() { }
+    public ExtraPropertyDictionary(IDictionary<string, object?> dictionary) : base(dictionary) { }
+}
+```
+
+A straight `Dictionary<string, object?>` subclass — using a named type makes it easy to spot in
+the API surface and lets ORMs distinguish "the extra properties bag" from any other dictionary on
+the entity.
+
+## Who implements `IHasExtraProperties`?
+
+```mermaid
+classDiagram
+    direction LR
+    class IHasExtraProperties {
+        +ExtraProperties: ExtraPropertyDictionary
+    }
+    class AggregateRoot {
+        +ExtraProperties
+        +ConcurrencyStamp
+    }
+    class ExtensibleObject {
+        +ExtraProperties
+    }
+    class ExtensibleEntityDto~TKey~
+    class ExtensibleAuditedEntityDto~TKey~
+    class ExtensibleFullAuditedEntityDto~TKey~
+
+    IHasExtraProperties <|.. AggregateRoot
+    IHasExtraProperties <|.. ExtensibleObject
+    ExtensibleObject <|-- ExtensibleEntityDto~TKey~
+    ExtensibleEntityDto~TKey~ <|-- ExtensibleAuditedEntityDto~TKey~
+    ExtensibleAuditedEntityDto~TKey~ <|-- ExtensibleFullAuditedEntityDto~TKey~
+```
+
+| Place | Carrier of `ExtraProperties` |
+| --- | --- |
+| Domain layer | `AggregateRoot` and `AggregateRoot<TKey>`. |
+| Application contracts | `ExtensibleObject` and the `Extensible*EntityDto` family. |
+| Anywhere else | You can implement `IHasExtraProperties` directly on plain POCOs. |
+
+## `ExtensibleObject` — the convenience base
+
+```csharp Volo/Abp/ObjectExtending/ExtensibleObject.cs
+[Serializable]
+public class ExtensibleObject : IHasExtraProperties, IValidatableObject
+{
+    public ExtraPropertyDictionary ExtraProperties { get; protected set; }
+
+    public ExtensibleObject() : this(true) { }
+
+    public ExtensibleObject(bool setDefaultsForExtraProperties)
+    {
+        ExtraProperties = new ExtraPropertyDictionary();
+
+        if (setDefaultsForExtraProperties)
+        {
+            this.SetDefaultsForExtraProperties(ProxyHelper.UnProxy(this).GetType());
+        }
+    }
+
+    public virtual IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+        => ExtensibleObjectValidator.GetValidationErrors(this, validationContext);
+}
+```
+
+Things to notice:
+
+- The constructor optionally **populates default values** for every property registered against
+  this type in `ObjectExtensionManager`.
+- `ProxyHelper.UnProxy(this).GetType()` returns the *actual* runtime type even when ABP has
+  wrapped the instance in a Castle DynamicProxy (true for app services / domain services /
+  intercepted classes).
+- The class implements `IValidatableObject` so ASP.NET Core model validation picks up extra-
+  property constraints automatically.
+
+## Read / write helpers
+
+```csharp Volo/Abp/Data/HasExtraPropertiesExtensions.cs
+public static class HasExtraPropertiesExtensions
+{
+    public static bool HasProperty(this IHasExtraProperties source, string name)
+        => source.ExtraProperties.ContainsKey(name);
+
+    public static object? GetProperty(this IHasExtraProperties source, string name, object? defaultValue = null)
+        => source.ExtraProperties.GetOrDefault(name) ?? defaultValue;
+
+    public static TProperty? GetProperty<TProperty>(this IHasExtraProperties source, string name,
+        TProperty? defaultValue = default)
+    {
+        return TypeHelper.ChangeTypePrimitiveExtended<TProperty>(
+                   source.GetProperty(name, (object?)defaultValue))
+               ?? defaultValue;
+    }
+
+    public static TSource SetProperty<TSource>(
+        this TSource source, string name, object? value, bool validate = true)
+        where TSource : IHasExtraProperties
+    {
+        if (validate)
+            ExtensibleObjectValidator.CheckValue(source, name, value);
+
+        source.ExtraProperties[name] = value;
+        return source;
+    }
+
+    public static TSource RemoveProperty<TSource>(this TSource source, string name)
+        where TSource : IHasExtraProperties
+    {
+        source.ExtraProperties.Remove(name);
+        return source;
+    }
+}
+```
+
+### Strongly typed get
+
+`GetProperty<TProperty>` runs the raw value through `TypeHelper.ChangeTypePrimitiveExtended` — so
+a string "42" stored in the dictionary still comes back as `int 42` when requested as `int`.
+That conversion path covers all primitives, enums, `Guid`, `DateTime`, and `Decimal`, which makes
+the dictionary safe to populate from JSON without an explicit type marker.
+
+### `SetProperty` is validating
+
+By default, `SetProperty` calls `ExtensibleObjectValidator.CheckValue(source, name, value)`,
+which throws when the new value violates any registered constraint. Pass `validate: false` to
+bypass — useful inside repository materialization where the dictionary is being repopulated from
+the database and constraints were already enforced at write time.
+
+### Default-value population
+
+```csharp Volo/Abp/Data/HasExtraPropertiesExtensions.cs
+public static TSource SetDefaultsForExtraProperties<TSource>(this TSource source, Type? objectType = null)
+    where TSource : IHasExtraProperties
+{
+    if (objectType == null) objectType = typeof(TSource);
+
+    var properties = ObjectExtensionManager.Instance.GetProperties(objectType);
+
+    foreach (var property in properties)
+    {
+        if (source.HasProperty(property.Name)) continue;
+        source.ExtraProperties[property.Name] = property.GetDefaultValue();
+    }
+
+    return source;
+}
+```
+
+This is the function called by `ExtensibleObject`'s constructor — it iterates every property the
+extension manager knows about for the runtime type and seeds the dictionary with the registered
+default value (if not already populated).
+
+### `SetExtraPropertiesToRegularProperties`
+
+```csharp
+public static void SetExtraPropertiesToRegularProperties(this IHasExtraProperties source)
+{
+    var properties = source.GetType().GetProperties()
+        .Where(x => source.ExtraProperties.ContainsKey(x.Name)
+                    && x.GetSetMethod(true) != null)
+        .ToList();
+
+    foreach (var property in properties)
+    {
+        property.SetValue(source, source.ExtraProperties[property.Name]);
+        source.RemoveProperty(property.Name);
+    }
+}
+```
+
+A migration tool: if a property used to be "extra" but has been promoted to a real CLR property
+(because the module is upgrading to a strongly typed version), this helper copies the value into
+the real property and removes the dictionary entry.
+
+### `HasSameExtraProperties`
+
+```csharp
+public static bool HasSameExtraProperties(
+    this IHasExtraProperties source, IHasExtraProperties other)
+{
+    Check.NotNull(source, nameof(source));
+    Check.NotNull(other, nameof(other));
+    return source.ExtraProperties.HasSameItems(other.ExtraProperties);
+}
+```
+
+```csharp Volo/Abp/Data/ExtraPropertyDictionaryExtensions.cs
+public static bool HasSameItems(this ExtraPropertyDictionary dictionary,
+    ExtraPropertyDictionary otherDictionary)
+{
+    if (dictionary.Count != otherDictionary.Count) return false;
+
+    foreach (var key in dictionary.Keys)
+    {
+        if (!otherDictionary.ContainsKey(key) ||
+            dictionary[key]?.ToString() != otherDictionary[key]?.ToString())
+            return false;
+    }
+    return true;
+}
+```
+
+Equality is **string-based**, which is what audit logging and change-detection routines need.
+
+## The extension manager
+
+```csharp Volo/Abp/ObjectExtending/ObjectExtensionManager.cs
+public class ObjectExtensionManager
+{
+    public static ObjectExtensionManager Instance { get; protected set; } = new ObjectExtensionManager();
+
+    public ConcurrentDictionary<object, object> Configuration { get; }
+    protected ConcurrentDictionary<Type, ObjectExtensionInfo> ObjectsExtensions { get; }
+
+    protected internal ObjectExtensionManager()
+    {
+        ObjectsExtensions = new ConcurrentDictionary<Type, ObjectExtensionInfo>();
+        Configuration     = new ConcurrentDictionary<object, object>();
+    }
+
+    public virtual ObjectExtensionManager AddOrUpdate<TObject>(
+        Action<ObjectExtensionInfo>? configureAction = null)
+        => AddOrUpdate(typeof(TObject), configureAction);
+
+    public virtual ObjectExtensionManager AddOrUpdate(Type[] types,
+        Action<ObjectExtensionInfo>? configureAction = null)
+    {
+        foreach (var type in types) AddOrUpdate(type, configureAction);
+        return this;
+    }
+
+    public virtual ObjectExtensionManager AddOrUpdate(Type type,
+        Action<ObjectExtensionInfo>? configureAction = null)
+    {
+        var extensionInfo = ObjectsExtensions.GetOrAdd(type, _ => new ObjectExtensionInfo(type));
+        configureAction?.Invoke(extensionInfo);
+        return this;
+    }
+
+    public virtual ObjectExtensionInfo? GetOrNull<TObject>()
+        => GetOrNull(typeof(TObject));
+
+    public virtual ObjectExtensionInfo? GetOrNull(Type type)
+        => ObjectsExtensions.GetOrDefault(type);
+
+    public virtual ImmutableList<ObjectExtensionInfo> GetExtendedObjects()
+        => ObjectsExtensions.Values.ToImmutableList();
+}
+```
+
+The `Instance` singleton is the central registry. Modules call `AddOrUpdateProperty<TObject, TProp>("Name", cfg => ...)`
+during their `ConfigureServices` phase; consumers query it at runtime via `GetProperty`/`SetProperty`.
+
+### `ObjectExtensionInfo`
+
+```csharp Volo/Abp/ObjectExtending/ObjectExtensionInfo.cs
+public class ObjectExtensionInfo
+{
+    public Type Type { get; }
+
+    protected ConcurrentDictionary<string, ObjectExtensionPropertyInfo> Properties { get; }
+    public    ConcurrentDictionary<object, object> Configuration { get; }
+    public    List<Action<ObjectExtensionValidationContext>> Validators { get; }
+
+    public ObjectExtensionInfo(Type type)
+    {
+        Type = Check.NotNull(type, nameof(type));
+        Properties     = new ConcurrentDictionary<string, ObjectExtensionPropertyInfo>();
+        Configuration  = new ConcurrentDictionary<object, object>();
+        Validators     = new List<Action<ObjectExtensionValidationContext>>();
+    }
+
+    public virtual bool HasProperty(string propertyName)
+        => Properties.ContainsKey(propertyName);
+
+    public virtual ObjectExtensionInfo AddOrUpdateProperty<TProperty>(
+        string propertyName,
+        Action<ObjectExtensionPropertyInfo>? configureAction = null)
+        => AddOrUpdateProperty(typeof(TProperty), propertyName, configureAction);
+
+    public virtual ObjectExtensionInfo AddOrUpdateProperty(
+        Type propertyType, string propertyName,
+        Action<ObjectExtensionPropertyInfo>? configureAction = null)
+    {
+        var propertyInfo = Properties.GetOrAdd(propertyName,
+            _ => new ObjectExtensionPropertyInfo(this, propertyType, propertyName));
+        configureAction?.Invoke(propertyInfo);
+        return this;
+    }
+
+    public virtual ImmutableList<ObjectExtensionPropertyInfo> GetProperties()
+        => Properties.OrderBy(t => t.Value.UI.Order)
+                     .Select(t => t.Value)
+                     .ToImmutableList();
+
+    public virtual ObjectExtensionPropertyInfo? GetPropertyOrNull(string propertyName)
+        => Properties.GetOrDefault(propertyName);
+}
+```
+
+`GetProperties()` returns the registered property metadata **ordered by `UI.Order`** — that
+ordering is the same one used by the auto-generated CRUD forms in Blazor / MVC, so the
+registration order doesn't matter, only the `UI.Order` value.
+
+### `ObjectExtensionPropertyInfo`
+
+```csharp Volo/Abp/ObjectExtending/ObjectExtensionPropertyInfo.cs
+public class ObjectExtensionPropertyInfo
+    : IHasNameWithLocalizableDisplayName, IBasicObjectExtensionPropertyInfo
+{
+    public ObjectExtensionInfo ObjectExtension { get; }
+    public string Name { get; }
+    public Type   Type { get; }
+
+    public List<Attribute> Attributes { get; }
+    public List<Action<ObjectExtensionPropertyValidationContext>> Validators { get; }
+
+    public ILocalizableString? DisplayName { get; set; }
+
+    public bool? CheckPairDefinitionOnMapping { get; set; }
+
+    public Dictionary<object, object> Configuration { get; }
+
+    public object? DefaultValue        { get; set; }
+    public Func<object>? DefaultValueFactory { get; set; }
+
+    public ExtensionPropertyLookupConfiguration Lookup { get; set; }
+    public ExtensionPropertyUI                  UI     { get; set; }
+    public ExtensionPropertyPolicyConfiguration Policy { get; set; }
+
+    public ObjectExtensionPropertyInfo(ObjectExtensionInfo objectExtension, Type type, string name)
+    {
+        ObjectExtension = objectExtension;
+        Type            = type;
+        Name            = name;
+
+        Configuration = new Dictionary<object, object>();
+        Attributes    = new List<Attribute>();
+        Validators    = new List<Action<ObjectExtensionPropertyValidationContext>>();
+
+        Attributes.AddRange(ExtensionPropertyHelper.GetDefaultAttributes(Type));
+        DefaultValue  = TypeHelper.GetDefaultValue(Type);
+        Lookup        = new ExtensionPropertyLookupConfiguration();
+        UI            = new ExtensionPropertyUI();
+        Policy        = new ExtensionPropertyPolicyConfiguration();
+    }
+
+    public object? GetDefaultValue()
+        => ExtensionPropertyHelper.GetDefaultValue(Type, DefaultValueFactory, DefaultValue);
+}
+```
+
+### Property metadata table
+
+| Surface | Knob | Effect |
+| --- | --- | --- |
+| Storage | `DefaultValue` / `DefaultValueFactory` | Seeded into `ExtraProperties` when the carrying object is constructed. |
+| Validation | `Attributes` | `[Required]`, `[Range]`, `[MaxLength]` etc. picked up by ASP.NET model binding and `ExtensibleObjectValidator`. |
+| Validation | `Validators` | Imperative checks run during `ExtensibleObjectValidator.CheckValue`. |
+| Localization | `DisplayName` | `ILocalizableString` used for UI labels and error messages. |
+| Mapping | `CheckPairDefinitionOnMapping` | When `true`, AutoMapper-style mapping requires the *other* side to also have the property registered. |
+| Lookup | `Lookup` | Drives dropdown/autocomplete sources for the auto-generated UI. |
+| UI | `UI.Order` | Display order in CRUD modals. |
+| UI | `UI.CreateModal` / `UI.EditModal` | Per-modal visibility / read-only toggles. |
+| Authorization | `Policy` | Permission and feature checks that gate read/write access. |
+
+## Registering properties — fluent extensions
+
+```csharp Volo/Abp/ObjectExtending/ObjectExtensionManagerExtensions.cs
+public static class ObjectExtensionManagerExtensions
+{
+    public static ObjectExtensionManager AddOrUpdateProperty<TObject, TProperty>(
+        this ObjectExtensionManager objectExtensionManager,
+        string propertyName,
+        Action<ObjectExtensionPropertyInfo>? configureAction = null)
+        where TObject : IHasExtraProperties
+        => objectExtensionManager.AddOrUpdateProperty(
+            typeof(TObject), typeof(TProperty), propertyName, configureAction);
+
+    public static ObjectExtensionManager AddOrUpdateProperty<TProperty>(
+        this ObjectExtensionManager objectExtensionManager,
+        Type[] objectTypes,
+        string propertyName,
+        Action<ObjectExtensionPropertyInfo>? configureAction = null)
+        => objectExtensionManager.AddOrUpdateProperty(
+            objectTypes, typeof(TProperty), propertyName, configureAction);
+
+    public static ObjectExtensionManager AddOrUpdateProperty(
+        this ObjectExtensionManager objectExtensionManager,
+        Type[] objectTypes, Type propertyType, string propertyName,
+        Action<ObjectExtensionPropertyInfo>? configureAction = null)
+    {
+        foreach (var objectType in objectTypes)
+            objectExtensionManager.AddOrUpdateProperty(
+                objectType, propertyType, propertyName, configureAction);
+        return objectExtensionManager;
+    }
+
+    public static ObjectExtensionPropertyInfo? GetPropertyOrNull<TObject>(
+        this ObjectExtensionManager objectExtensionManager, string propertyName)
+        => objectExtensionManager.GetPropertyOrNull(typeof(TObject), propertyName);
+}
+```
+
+The overload that takes a `Type[]` is what's used by the **`ModuleExtensionConfigurationHelper`**
+machinery: you typically want to add the same property to the entity, the get-DTO, the list-DTO,
+the create-DTO, and the update-DTO in one call.
+
+### Registration example
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    ObjectExtensionManager.Instance
+        .AddOrUpdateProperty<AppUser, bool>(
+            "IsPremium",
+            options =>
+            {
+                options.DefaultValue = false;
+                options.Attributes.Add(new RequiredAttribute());
+                options.UI.Order = 50;
+            })
+        .AddOrUpdateProperty<AppUser, int>(
+            "LoyaltyLevel",
+            options =>
+            {
+                options.Attributes.Add(new RangeAttribute(0, 5));
+            });
+}
+```
+
+After this, code anywhere in the application can do:
+
+```csharp
+user.SetProperty("IsPremium", true);
+var level = user.GetProperty<int>("LoyaltyLevel");
+```
+
+…and the EF Core integration package will persist these into the `ExtraProperties` JSON column
+on the `AbpUsers` table without a schema change.
+
+## Mapping extras across DTOs
+
+```csharp Volo/Abp/ObjectExtending/HasExtraPropertiesObjectExtendingExtensions.cs
+public static class HasExtraPropertiesObjectExtendingExtensions
+{
+    public static void MapExtraPropertiesTo<TSource, TDestination>(
+        this TSource source,
+        TDestination destination,
+        MappingPropertyDefinitionChecks? definitionChecks = null,
+        string[]? ignoredProperties = null)
+        where TSource : IHasExtraProperties
+        where TDestination : IHasExtraProperties
+    {
+        ExtensibleObjectMapper.MapExtraPropertiesTo(
+            source, destination, definitionChecks, ignoredProperties);
+    }
+}
+```
+
+When mapping a domain entity to a DTO (and vice versa), call `source.MapExtraPropertiesTo(dest)`
+to copy registered properties across. The `MappingPropertyDefinitionChecks` flag controls whether
+the helper verifies that both sides have the property registered against the
+`ObjectExtensionManager` — the safer default for cross-module mapping.
+
+## What happens when an `ExtensibleObject` is constructed
+
+```mermaid
+sequenceDiagram
+    participant Caller
+    participant Obj as ExtensibleObject (subclass)
+    participant Mgr as ObjectExtensionManager
+    participant Dict as ExtraProperties
+
+    Caller->>Obj: new()
+    Obj->>Obj: ExtraProperties = new ExtraPropertyDictionary()
+    Obj->>Obj: ProxyHelper.UnProxy(this).GetType()
+    Obj->>Mgr: GetProperties(runtimeType)
+    Mgr-->>Obj: ImmutableList&lt;ObjectExtensionPropertyInfo&gt;
+    loop for each property
+        Obj->>Dict: source.ExtraProperties[name] = property.GetDefaultValue()
+    end
+    Caller-->>Obj: ready to use
+```
+
+`ProxyHelper.UnProxy` is critical — when a derived type is intercepted by Castle DynamicProxy
+(which happens to any class registered via the conventional registrar), `GetType()` would return
+the proxy subclass, *not* the user-defined type. The registry is keyed on the user-defined type,
+so unwrapping the proxy is what makes default values land correctly on intercepted entities.
+
+## End-to-end: extending the identity module's user
+
+```csharp
+public class ShopDomainModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        ObjectExtensionManager.Instance
+            .AddOrUpdateProperty<IdentityUser, string>("PreferredPaymentMethod", opt =>
+            {
+                opt.DefaultValue = "card";
+                opt.Attributes.Add(new MaxLengthAttribute(32));
+                opt.UI.Order = 10;
+            })
+            .AddOrUpdateProperty<IdentityUserDto, string>("PreferredPaymentMethod")
+            .AddOrUpdateProperty<IdentityUserCreateDto, string>("PreferredPaymentMethod")
+            .AddOrUpdateProperty<IdentityUserUpdateDto, string>("PreferredPaymentMethod");
+    }
+}
+
+public class CheckoutService : DomainService
+{
+    public async Task<string> ChoosePaymentMethodAsync(IdentityUser user)
+    {
+        var preferred = user.GetProperty<string>("PreferredPaymentMethod");
+        return preferred ?? "card";
+    }
+}
+```
+
+The property is registered against the entity *and* its three DTOs in one place. From that
+point on:
+
+- The user-create UI shows a `PreferredPaymentMethod` field (because the create DTO has it).
+- ASP.NET model validation enforces `[MaxLength(32)]` on input.
+- EF Core persists it into the existing `ExtraProperties` JSON column on `AbpUsers`.
+- Updating the user round-trips the value because the update DTO has it too.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Domain Layer" icon="cube" href="/framework/ddd/domain-layer">
+    `AggregateRoot` exposes `ExtraProperties` and calls `SetDefaultsForExtraProperties` in the
+    constructor.
+  </Card>
+  <Card title="App Contracts" icon="file-lines" href="/framework/ddd/application-contracts">
+    The `Extensible*EntityDto` family is the wire-side carrier of extra properties.
+  </Card>
+  <Card title="Object Mapping" icon="arrows-turn-to-dots" href="/framework/ddd/object-mapping">
+    How `MapExtraPropertiesTo` integrates with `IObjectMapper`.
+  </Card>
+  <Card title="Modularity" icon="cubes" href="/framework/core/modularity">
+    Where to call `ObjectExtensionManager.Instance.AddOrUpdateProperty` in a module's lifecycle.
+  </Card>
+</CardGroup>

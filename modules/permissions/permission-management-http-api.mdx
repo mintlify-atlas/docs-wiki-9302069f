@@ -1,0 +1,287 @@
+---
+title: "Volo.Abp.PermissionManagement.HttpApi"
+sidebarTitle: "HTTP API"
+description: "MVC controller that exposes IPermissionAppService at /api/permission-management/permissions for browsers, SPAs, and the dynamic C# proxy."
+---
+
+## What this package provides
+
+`Volo.Abp.PermissionManagement.HttpApi` is the **thin** ASP.NET Core MVC layer that re-exposes
+[`IPermissionAppService`](/modules/permissions/permission-management-application) over HTTP. It
+contains one controller — `PermissionsController` — plus the module wiring needed to register
+its assembly as an MVC application part.
+
+There is no DTO translation here. Every method delegates straight to the injected app service, so
+the route table is the source of truth for the public REST contract.
+
+## Module class
+
+```csharp Volo/Abp/PermissionManagement/HttpApi/AbpPermissionManagementHttpApiModule.cs
+[DependsOn(
+    typeof(AbpPermissionManagementApplicationContractsModule),
+    typeof(AbpAspNetCoreMvcModule)
+)]
+public class AbpPermissionManagementHttpApiModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        PreConfigure<IMvcBuilder>(mvcBuilder =>
+        {
+            mvcBuilder.AddApplicationPartIfNotExists(typeof(AbpPermissionManagementHttpApiModule).Assembly);
+        });
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpLocalizationOptions>(options =>
+        {
+            options.Resources
+                .Get<AbpPermissionManagementResource>()
+                .AddBaseTypes(typeof(AbpUiResource));
+        });
+    }
+}
+```
+
+<Note>
+`AddApplicationPartIfNotExists` is what lets MVC discover the controller when the assembly is only
+loaded as a transitive NuGet dependency — without it, no ASP.NET host would register the routes
+unless the app explicitly opted in.
+</Note>
+
+It also folds `AbpUiResource` into `AbpPermissionManagementResource`, so validation strings the
+controller might surface match the rest of the UI.
+
+## `PermissionsController`
+
+The controller implements `IPermissionAppService`, which means **the ABP dynamic C# HTTP client
+proxy and the auto-API-controller infrastructure both see exactly the same signatures**. There is
+no duplicated DTO. There is no second authorize attribute. There is no manual model binding —
+everything comes from the application service interface.
+
+```csharp Volo/Abp/PermissionManagement/PermissionsController.cs
+[RemoteService(Name = PermissionManagementRemoteServiceConsts.RemoteServiceName)]
+[Area(PermissionManagementRemoteServiceConsts.ModuleName)]
+[Route("api/permission-management/permissions")]
+public class PermissionsController : AbpControllerBase, IPermissionAppService
+{
+    protected IPermissionAppService PermissionAppService { get; }
+
+    public PermissionsController(IPermissionAppService permissionAppService)
+    {
+        PermissionAppService = permissionAppService;
+    }
+    // … HTTP methods below
+}
+```
+
+`RemoteServiceName = "AbpPermissionManagement"` and `ModuleName = "abpPermissionManagement"` come
+from `PermissionManagementRemoteServiceConsts` — the same constants drive the Swagger group name
+and the JS proxy module.
+
+## Endpoint reference
+
+All routes are rooted at `/api/permission-management/permissions`.
+
+| Verb | Route | App service method | Purpose |
+| --- | --- | --- | --- |
+| GET | `/` | `GetAsync` | Get all groups/permissions for `(providerName, providerKey)` |
+| GET | `/by-group` | `GetByGroupAsync` | Same, filtered to one `groupName` |
+| PUT | `/` | `UpdateAsync` | Bulk update grants from `UpdatePermissionsDto` |
+| GET | `/resource-provider-key-lookup-services` | `GetResourceProviderKeyLookupServicesAsync` | Lookup services available for a resource |
+| GET | `/search-resource-provider-keys` | `SearchResourceProviderKeyAsync` | Type-ahead picker results |
+| GET | `/resource-definitions` | `GetResourceDefinitionsAsync` | Permission definitions tied to a resource |
+| GET | `/resource` | `GetResourceAsync` | Resource-scoped grants |
+| GET | `/resource/by-provider` | `GetResourceByProviderAsync` | Resource grants filtered by provider |
+| PUT | `/resource` | `UpdateResourceAsync` | Bulk update resource-scoped grants |
+| DELETE | `/resource` | `DeleteResourceAsync` | Remove all resource grants for the provider key |
+
+### Provider-based grants
+
+```csharp
+[HttpGet]
+public virtual Task<GetPermissionListResultDto> GetAsync(string providerName, string providerKey)
+    => PermissionAppService.GetAsync(providerName, providerKey);
+
+[HttpGet]
+[Route("by-group")]
+public virtual Task<GetPermissionListResultDto> GetByGroupAsync(
+    string groupName, string providerName, string providerKey)
+    => PermissionAppService.GetByGroupAsync(groupName, providerName, providerKey);
+
+[HttpPut]
+public virtual Task UpdateAsync(string providerName, string providerKey, UpdatePermissionsDto input)
+    => PermissionAppService.UpdateAsync(providerName, providerKey, input);
+```
+
+A typical "Save permissions" round-trip from a Blazor / MVC modal looks like:
+
+```http
+PUT /api/permission-management/permissions?providerName=R&providerKey=admin HTTP/1.1
+Content-Type: application/json
+
+{
+  "permissions": [
+    { "name": "AbpIdentity.Users",        "isGranted": true },
+    { "name": "AbpIdentity.Users.Create", "isGranted": true },
+    { "name": "AbpIdentity.Users.Delete", "isGranted": false }
+  ]
+}
+```
+
+`providerName = "R"` is the role provider; `providerName = "U"` is the user provider. (The values
+come from the static `*PermissionValueProvider.ProviderName` constants in
+`Volo.Abp.Authorization`.) Because `UpdateAsync` walks the list and calls
+`PermissionManager.SetAsync` per item, the back-end validates **each** permission against its
+allowed providers, multi-tenancy side, and state checkers — invalid entries are silently dropped,
+the rest succeed.
+
+### Resource-scoped grants
+
+```csharp
+[HttpGet("resource-definitions")]
+public virtual Task<GetResourcePermissionDefinitionListResultDto> GetResourceDefinitionsAsync(string resourceName)
+    => PermissionAppService.GetResourceDefinitionsAsync(resourceName);
+
+[HttpGet]
+[Route("resource")]
+public virtual Task<GetResourcePermissionListResultDto> GetResourceAsync(string resourceName, string resourceKey)
+    => PermissionAppService.GetResourceAsync(resourceName, resourceKey);
+
+[HttpGet]
+[Route("resource/by-provider")]
+public virtual Task<GetResourcePermissionWithProviderListResultDto> GetResourceByProviderAsync(
+    string resourceName, string resourceKey, string providerName, string providerKey)
+    => PermissionAppService.GetResourceByProviderAsync(resourceName, resourceKey, providerName, providerKey);
+
+[HttpPut]
+[Route("resource")]
+public virtual Task UpdateResourceAsync(
+    string resourceName, string resourceKey, UpdateResourcePermissionsDto input)
+    => PermissionAppService.UpdateResourceAsync(resourceName, resourceKey, input);
+
+[HttpDelete]
+[Route("resource")]
+public virtual Task DeleteResourceAsync(
+    string resourceName, string resourceKey, string providerName, string providerKey)
+    => PermissionAppService.DeleteResourceAsync(resourceName, resourceKey, providerName, providerKey);
+```
+
+A resource flow typically goes:
+
+1. `GET /resource-definitions?resourceName=Project` — what *can* be granted on this resource?
+2. `GET /resource-provider-key-lookup-services?resourceName=Project` — what providers can supply
+   keys (User, Role, …)?
+3. `GET /search-resource-provider-keys?...` — type-ahead the actual user/role.
+4. `GET /resource?resourceName=Project&resourceKey=<projectId>` — current grants on this row.
+5. `PUT /resource` — write the new toggles.
+
+### Provider-key lookups
+
+```csharp
+[HttpGet("resource-provider-key-lookup-services")]
+public virtual Task<GetResourceProviderListResultDto> GetResourceProviderKeyLookupServicesAsync(string resourceName)
+    => PermissionAppService.GetResourceProviderKeyLookupServicesAsync(resourceName);
+
+[HttpGet("search-resource-provider-keys")]
+public virtual Task<SearchProviderKeyListResultDto> SearchResourceProviderKeyAsync(
+    string resourceName, string serviceName, string filter, int page)
+    => PermissionAppService.SearchResourceProviderKeyAsync(resourceName, serviceName, filter, page);
+```
+
+The lookup services are configured per-resource through
+`PermissionManagementOptions.ResourceProviderKeyLookupServices`. The search endpoint returns paged
+`SearchProviderKeyInfo` results so the UI can render an infinite-scroll picker.
+
+## Authorization
+
+The controller deliberately carries **no** authorization attribute of its own — it relies on
+`[Authorize]` on `PermissionAppService` (the implementation) and the per-provider policy check
+inside the service (`CheckProviderPolicy(providerName)`). That way authorization stays consistent
+whether the app is called over HTTP **or** in-process (other ABP modules use the integration
+services to call `IPermissionAppService` directly).
+
+## Consuming the controller
+
+Three first-class consumers exist:
+
+- **`Volo.Abp.PermissionManagement.HttpApi.Client`** — the dynamic C# proxy package. Adding it to a
+  client gives you an `IPermissionAppService` proxy that speaks the routes above.
+- **JavaScript / TypeScript proxy** — generated from the abp.io application configuration endpoint.
+- **MVC / Blazor permission management modals** in `Volo.Abp.PermissionManagement.Web` /
+  `Blazor`, which call the same interface.
+
+## Wiring it into an ASP.NET Core host
+
+Add the HTTP API module to your host's module dependency graph:
+
+```csharp
+[DependsOn(
+    typeof(AbpPermissionManagementHttpApiModule),
+    typeof(AbpPermissionManagementApplicationModule),     // implementation
+    typeof(AbpPermissionManagementEntityFrameworkCoreModule)
+)]
+public class MyHostModule : AbpModule
+{
+}
+```
+
+That's enough. The controller registers itself via `AddApplicationPartIfNotExists`, and routes are
+discovered by ASP.NET Core conventional routing — there is no extra `MapControllers()` glue beyond
+the standard ABP host wiring.
+
+### Swagger grouping
+
+Because the controller carries `[RemoteService(Name = "AbpPermissionManagement")]`, the Swagger
+document will group all six pairs of `*Permission*` endpoints under a single tag. Hosts that ship a
+multi-document Swagger setup typically map this to its own document so the API surface is
+discoverable independently of the rest of the host.
+
+## Error model
+
+The controller propagates the standard ABP error envelope:
+
+| HTTP status | Cause |
+| --- | --- |
+| 401 | Caller is anonymous (`[Authorize]` on `PermissionAppService` rejects the request) |
+| 403 | Caller is authenticated but missing the per-provider policy |
+| 400 | Validation error in `UpdatePermissionsDto` / `UpdateResourcePermissionsDto` |
+| 500 | Underlying domain exception (e.g. unknown provider, multi-tenancy violation) |
+
+Domain failures from `PermissionManager.SetAsync` — disabled permission, incompatible provider,
+wrong multi-tenancy side — currently surface as 500 with an `ApplicationException` message. The
+domain TODOs flag these for conversion to `BusinessException` so they map cleanly to 400 in a
+future release.
+
+## Client proxies
+
+The companion package `Volo.Abp.PermissionManagement.HttpApi.Client` registers a dynamic
+`IPermissionAppService` implementation backed by `IHttpClientFactory` and the
+`AbpRemoteServiceOptions`. Adding it to a microservice or a Blazor WebAssembly project gives you
+the same typed interface as the in-process server:
+
+```csharp
+[DependsOn(typeof(AbpPermissionManagementHttpApiClientModule))]
+public class MyMicroserviceModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpRemoteServiceOptions>(options =>
+        {
+            options.RemoteServices.Default = new RemoteServiceConfiguration("https://auth.contoso.com/");
+            options.RemoteServices["AbpPermissionManagement"] =
+                new RemoteServiceConfiguration("https://auth.contoso.com/");
+        });
+    }
+}
+```
+
+The remote service name `"AbpPermissionManagement"` matches the `RemoteServiceName` constant the
+controller declares — that's how the client knows which base URL to use.
+
+## Where to go next
+
+- App service & DTOs: [`Application`](/modules/permissions/permission-management-application)
+- Persistence: [`EntityFrameworkCore`](/modules/permissions/permission-management-ef-core) ·
+  [`MongoDB`](/modules/permissions/permission-management-mongodb)
+- Domain internals: [`Volo.Abp.PermissionManagement.Domain`](/modules/permissions/permission-management-domain)

@@ -1,0 +1,354 @@
+---
+title: "Rebus Distributed Event Bus for ABP Application Hosts"
+description: "Use the Rebus message-bus pipeline as a polyglot transport for the ABP distributed event bus through the Volo.Abp.EventBus.Rebus module."
+sidebarTitle: "Rebus Bus"
+keywords: ["ABP", "Rebus", "EventBus", "RebusDistributedEventBus", "AbpRebusEventBusOptions", "IHandleMessages", "AbpRebusEventHandlerStep"]
+---
+
+`Volo.Abp.EventBus.Rebus` plugs the popular [Rebus](https://github.com/rebus-org/Rebus) service-bus library in as the transport for `IDistributedEventBus`. Rebus owns the protocol — RabbitMQ, Azure Service Bus, Amazon SQS, MSMQ, Postgres / SQL Server transports — and ABP only feeds the events into Rebus's publish pipeline and exposes Rebus's incoming handlers as ABP event handlers.
+
+This makes Rebus an attractive bridge when you already have Rebus-based services in your landscape or want to consolidate on its retry/error-queue model.
+
+## Module
+
+```csharp
+[DependsOn(typeof(AbpEventBusModule))]
+public class AbpEventBusRebusModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddTransient(typeof(IHandleMessages<>),
+                                      typeof(RebusDistributedEventHandlerAdapter<>));
+
+        var preActions = context.Services.GetPreConfigureActions<AbpRebusEventBusOptions>();
+        var rebusOptions = preActions.Configure();
+        Configure<AbpRebusEventBusOptions>(options => preActions.Configure(options));
+
+        context.Services.AddRebus(configure =>
+        {
+            configure.Options(options =>
+            {
+                options.Decorate<IPipeline>(d =>
+                {
+                    var step = new AbpRebusEventHandlerStep();
+                    var pipeline = d.Get<IPipeline>();
+
+                    return new PipelineStepInjector(pipeline)
+                        .OnReceive(step, PipelineRelativePosition.After, typeof(ActivateHandlersStep));
+                });
+            });
+
+            rebusOptions.Configurer?.Invoke(configure);
+            return configure;
+        }, startAutomatically: false, key: rebusOptions.RebusInstanceName);
+    }
+
+    public override void OnApplicationInitialization(ApplicationInitializationContext context)
+    {
+        context.ServiceProvider
+            .GetRequiredService<RebusDistributedEventBus>()
+            .Initialize();
+
+        var rebusOptions = context.ServiceProvider
+            .GetRequiredService<IOptions<AbpRebusEventBusOptions>>().Value;
+        context.ServiceProvider
+            .GetRequiredService<IBusRegistry>()
+            .StartBus(rebusOptions.RebusInstanceName);
+    }
+}
+```
+
+Key wiring points:
+
+- The generic `RebusDistributedEventHandlerAdapter<>` is registered as `IHandleMessages<>` for **every** message type — Rebus discovers handlers via DI, ABP bridges them back to its own dispatch pipeline.
+- A custom `IPipeline` decorator inserts `AbpRebusEventHandlerStep` immediately after `ActivateHandlersStep`. The step ensures only one ABP adapter handler runs per message even if Rebus resolves multiple.
+- The Rebus bus is started **explicitly** at the end of application initialization so module configuration is complete before messages flow.
+
+## Options
+
+```csharp
+public class AbpRebusEventBusOptions
+{
+    public string InputQueueName { get; set; } = null!;
+    public string RebusInstanceName { get; set; } = "default-instance";
+    public Action<RebusConfigurer> Configurer { get; set; }
+    public Func<IBus, Type, object, Task>? Publish { get; set; }
+
+    public AbpRebusEventBusOptions()
+    {
+        _configurer = DefaultConfigure;
+    }
+
+    private void DefaultConfigure(RebusConfigurer configure)
+    {
+        configure.Transport(t => t.UseInMemoryTransport(new InMemNetwork(), InputQueueName));
+    }
+}
+```
+
+| Property | Default | Description |
+| --- | --- | --- |
+| `InputQueueName` | required | Logical queue this process consumes from. Each service should have its own. |
+| `RebusInstanceName` | `"default-instance"` | Multi-bus key — register more than one Rebus bus if you talk to several transports. |
+| `Configurer` | In-memory transport | The hook where you call `configure.Transport(...).Routing(...).Persistence(...)` to wire the real transport. |
+| `Publish` | `null` | Optional override for the publish operation. When set, `Rebus.Publish(...)` is bypassed and your delegate runs instead — useful to call `Send` instead of `Publish`. |
+
+Example using RabbitMQ as the Rebus transport:
+
+```csharp
+PreConfigure<AbpRebusEventBusOptions>(options =>
+{
+    options.InputQueueName = "orders.service";
+    options.Configurer = configure =>
+    {
+        configure.Transport(t => t.UseRabbitMq("amqp://rabbit", options.InputQueueName));
+        configure.Options(o => o.SetNumberOfWorkers(4));
+    };
+});
+```
+
+## `AbpRebusEventHandlerStep`
+
+Rebus discovers handlers by DI scan; without this step, the generic `RebusDistributedEventHandlerAdapter<>` registered for every message would be resolved twice for some events (once via the closed generic, once via the open generic). The step keeps only the last adapter in the invocation list:
+
+```csharp
+public class AbpRebusEventHandlerStep : IIncomingStep
+{
+    public Task Process(IncomingStepContext context, Func<Task> next)
+    {
+        var message = context.Load<Message>();
+        var handlerInvokers = context.Load<HandlerInvokers>().ToList();
+
+        if (handlerInvokers.All(x => x.Handler is IRebusDistributedEventHandlerAdapter))
+        {
+            handlerInvokers = new List<HandlerInvoker> { handlerInvokers.Last() };
+            context.Save(new HandlerInvokers(message, handlerInvokers));
+        }
+
+        return next();
+    }
+}
+```
+
+The marker interface `IRebusDistributedEventHandlerAdapter` exists solely to identify ABP-owned handlers without a typed reference.
+
+## Adapter: bridging Rebus → ABP
+
+`RebusDistributedEventHandlerAdapter<TEventData>` is a Rebus `IHandleMessages<TEventData>` that forwards to `RebusDistributedEventBus.ProcessEventAsync`:
+
+```csharp
+public class RebusDistributedEventHandlerAdapter<TEventData> :
+    IHandleMessages<TEventData>, IRebusDistributedEventHandlerAdapter
+{
+    protected RebusDistributedEventBus RebusDistributedEventBus { get; }
+
+    public RebusDistributedEventHandlerAdapter(RebusDistributedEventBus rebusDistributedEventBus)
+        => RebusDistributedEventBus = rebusDistributedEventBus;
+
+    public async Task Handle(TEventData message)
+        => await RebusDistributedEventBus.ProcessEventAsync(message!.GetType(), message);
+}
+```
+
+That means **every** Rebus message ends up flowing through ABP's distributed-event pipeline (inbox dedupe, current-tenant scoping, handler ordering) regardless of how it was published on the wire.
+
+## Routing conventions
+
+| Concept | Wire value | Source |
+| --- | --- | --- |
+| Topic/queue | Determined by the configured Rebus transport (`UseRabbitMq`, `UseSqlServer`, etc.) | `AbpRebusEventBusOptions.Configurer`. |
+| Input queue | `InputQueueName` | Per-process subscription. |
+| Message id header | `Rebus.Messages.Headers.MessageId` set from `GuidGenerator` | Used by inbox idempotency. |
+| Correlation id header | `EventBusConsts.CorrelationIdHeaderName` | Captured from `ICorrelationIdProvider`. |
+| Serializer | `IRebusSerializer` (`Utf8JsonRebusSerializer` is the default) | Backed by ABP's `IJsonSerializer`. |
+
+## Publishing
+
+```csharp
+protected async override Task PublishToEventBusAsync(Type eventType, object eventData)
+{
+    var headers = new Dictionary<string, string>();
+    if (CorrelationIdProvider.Get() != null)
+    {
+        headers.Add(EventBusConsts.CorrelationIdHeaderName, CorrelationIdProvider.Get()!);
+    }
+    await PublishAsync(eventType, eventData, headersArguments: headers);
+}
+
+protected virtual async Task PublishAsync(
+    Type eventType, object eventData,
+    Guid? eventId = null, Dictionary<string, string>? headersArguments = null)
+{
+    if (AbpRebusEventBusOptions.Publish != null)
+    {
+        await AbpRebusEventBusOptions.Publish(Rebus, eventType, eventData);
+        return;
+    }
+
+    headersArguments ??= new Dictionary<string, string>();
+    if (!headersArguments.ContainsKey(Headers.MessageId))
+    {
+        headersArguments[Headers.MessageId] = (eventId ?? GuidGenerator.Create()).ToString("N");
+    }
+
+    await Rebus.Publish(eventData, headersArguments);
+}
+```
+
+Behaviour:
+
+- `Rebus.Publish` is the **pub/sub** Rebus API — subscribers receive each event according to Rebus's topic routing.
+- Override via `AbpRebusEventBusOptions.Publish` to call `Rebus.Send(...)` instead when you want point-to-point semantics (e.g. send to a specific queue inside the same logical event-bus contract).
+
+### Outbox batches and Rebus transactions
+
+`PublishManyFromOutboxAsync` wraps the batch in a `RebusTransactionScope` so every publish/send inside the loop joins a single atomic transport-level transaction. If any publish fails, none of the events are sent and the outbox sender retries the whole batch:
+
+```csharp
+using (var scope = new RebusTransactionScope())
+{
+    foreach (var outgoingEvent in outgoingEventArray)
+    {
+        await PublishFromOutboxAsync(outgoingEvent, outboxConfig);
+        // DistributedEventSent notification per row
+    }
+
+    await scope.CompleteAsync();
+}
+```
+
+For transports that don't support transactions natively (Rebus simulates them), `RebusTransactionScope` still gives a clean "commit point" inside your code.
+
+## Consuming
+
+`ProcessEventAsync` is what the adapter calls — it does ABP's standard inbox dance:
+
+```csharp
+public async Task ProcessEventAsync(Type eventType, object eventData)
+{
+    var messageId = MessageContext.Current.TransportMessage.GetMessageId();
+    var eventName = EventNameAttribute.GetNameOrDefault(eventType);
+    var correlationId = MessageContext.Current.Headers.GetOrDefault(EventBusConsts.CorrelationIdHeaderName);
+
+    if (await AddToInboxAsync(messageId, eventName, eventType, eventData, correlationId))
+    {
+        return;
+    }
+
+    using (CorrelationIdProvider.Change(correlationId))
+    {
+        await TriggerHandlersDirectAsync(eventType, eventData);
+    }
+}
+```
+
+When an inbox is configured, `InboxProcessor` runs handlers asynchronously per the configured failure policy; without an inbox, dispatch is inline within the Rebus pipeline.
+
+## Subscription and routing
+
+Subscribing on the producer side simply calls `Rebus.Subscribe(typeof(TEvent))` once the first handler binds, which lets Rebus's routing layer install whatever it needs (queue bindings on RabbitMQ, subscription metadata in SQL, etc.):
+
+```csharp
+public override IDisposable Subscribe(Type eventType, IEventHandlerFactory factory)
+{
+    var handlerFactories = GetOrCreateHandlerFactories(eventType);
+    if (factory.IsInFactories(handlerFactories)) return NullDisposable.Instance;
+
+    handlerFactories.Add(factory);
+
+    if (handlerFactories.Count == 1)
+    {
+        Rebus.Subscribe(eventType);
+    }
+
+    return new EventHandlerFactoryUnregistrar(this, eventType, factory);
+}
+```
+
+`UnsubscribeAll(typeof(TEvent))` calls the matching `Rebus.Unsubscribe(eventType)`.
+
+## Sequence: publish through Rebus
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Svc as Producer
+    participant Bus as RebusDistributedEventBus
+    participant Out as EfCoreEventOutbox
+    participant Send as OutboxSender
+    participant TX as RebusTransactionScope
+    participant R as Rebus IBus
+    participant Trans as Transport (RabbitMQ / SQL / etc.)
+    participant CR as Consumer Rebus pipeline
+    participant Adapter as RebusDistributedEventHandlerAdapter
+    participant CBus as Consumer's RebusDistributedEventBus
+    participant In as EfCoreEventInbox
+    participant H as IDistributedEventHandler
+
+    Svc->>Bus: PublishAsync(event, useOutbox:true)
+    Bus->>Out: EnqueueAsync(OutgoingEventInfo)
+    loop OutboxSender cycle
+        Send->>Bus: PublishManyFromOutboxAsync
+        Bus->>TX: open transaction scope
+        Bus->>R: Publish(eventData, headers)
+        R->>Trans: protocol-specific publish
+        Bus->>TX: CompleteAsync
+    end
+    Trans-->>CR: deliver message
+    CR->>Adapter: Handle(TEventData)
+    Adapter->>CBus: ProcessEventAsync(type, data)
+    CBus->>In: AddToInboxAsync(messageId, eventName)
+    Note over In,H: InboxProcessor runs handlers asynchronously
+    CBus->>H: HandleEventAsync(event)
+```
+
+## Operational notes
+
+<AccordionGroup>
+  <Accordion title="Transport choice">
+    Rebus's strength is letting one codebase target many transports — pick the transport in <code>Configurer</code>. For production prefer durable transports (RabbitMQ / Service Bus / SQL); leave the default in-memory transport for unit tests only.
+  </Accordion>
+  <Accordion title="Custom Publish delegate">
+    Set <code>AbpRebusEventBusOptions.Publish</code> to substitute <code>Rebus.Send</code> or to add extra logic (encryption, routing slip) without subclassing the bus.
+  </Accordion>
+  <Accordion title="Multiple bus instances">
+    Change <code>RebusInstanceName</code> and call <code>AddRebus</code> additional times to register parallel buses. Use <code>IBusRegistry</code> to start them in <code>OnApplicationInitialization</code>.
+  </Accordion>
+  <Accordion title="Error queue / 2nd-level retry">
+    Rebus has built-in dead-letter and retry policies — configure them on the <code>RebusConfigurer</code>. ABP's inbox failure policy adds another layer for handler-side errors.
+  </Accordion>
+</AccordionGroup>
+
+## Serializer
+
+`Utf8JsonRebusSerializer` delegates to ABP's `IJsonSerializer`, so any custom converters / options you register globally (e.g. on `AbpJsonOptions`) also apply to event payloads:
+
+```csharp
+public class Utf8JsonRebusSerializer : IRebusSerializer, ITransientDependency
+{
+    public byte[] Serialize(object obj)
+        => Encoding.UTF8.GetBytes(_jsonSerializer.Serialize(obj));
+
+    public object Deserialize(byte[] value, Type type)
+        => _jsonSerializer.Deserialize(type, Encoding.UTF8.GetString(value));
+}
+```
+
+Replace it via `[Dependency(ReplaceServices = true)]` to use Protobuf, MessagePack, or any other format.
+
+## Related references
+
+<CardGroup cols={2}>
+  <Card title="Distributed Bus" icon="bell" href="/framework/eventbus/distributed-eventbus">
+    Inbox/outbox semantics shared by every broker.
+  </Card>
+  <Card title="RabbitMQ Bus" icon="rabbit" href="/framework/eventbus/rabbitmq">
+    Native RabbitMQ implementation if you don't need Rebus.
+  </Card>
+  <Card title="Azure Bus" icon="cloud" href="/framework/eventbus/azure-servicebus">
+    Native Service Bus implementation.
+  </Card>
+  <Card title="Local Bus" icon="bolt" href="/framework/eventbus/local-eventbus">
+    In-process subscribers.
+  </Card>
+</CardGroup>

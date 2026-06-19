@@ -1,0 +1,513 @@
+---
+title: "Distributed Event Bus: Inbox, Outbox, Broker Plumbing"
+description: "Publish reliable cross-process events with the ABP distributed event bus, including outbox enqueue, inbox processing and broker abstractions."
+sidebarTitle: "Distributed Bus"
+keywords: ["ABP", "EventBus", "IDistributedEventBus", "DistributedEventBusBase", "LocalDistributedEventBus", "Inbox", "Outbox", "OutgoingEventInfo", "IncomingEventInfo"]
+---
+
+The distributed event bus is ABP's contract for **cross-process pub/sub**. Producers raise CLR events; the bus serializes them and forwards them through a transport (RabbitMQ, Kafka, Azure Service Bus, Dapr, Rebus, or the in-memory `LocalDistributedEventBus`). Consumers subscribe through the same `IDistributedEventHandler<TEvent>` interface they would use locally.
+
+What makes the abstraction useful in production is the built-in **transactional outbox** and **idempotent inbox** — they bridge the gap between "an entity was saved in my database" and "the corresponding integration event has been observed exactly once downstream".
+
+## Module surface
+
+`AbpDistributedEventBusBase` extends `EventBusBase` (see [Local Event Bus](/framework/eventbus/local-eventbus)) with broker hooks and box plumbing. All broker integrations (`Rabbit/Kafka/Azure/Dapr/Rebus`) subclass it and override `PublishToEventBusAsync`, `PublishFromOutboxAsync`, `PublishManyFromOutboxAsync` and `ProcessFromInboxAsync`.
+
+```csharp
+public abstract class DistributedEventBusBase : EventBusBase, IDistributedEventBus, ISupportsEventBoxes
+{
+    protected IGuidGenerator GuidGenerator { get; }
+    protected IClock Clock { get; }
+    protected AbpDistributedEventBusOptions AbpDistributedEventBusOptions { get; }
+    protected ILocalEventBus LocalEventBus { get; }
+    protected ICorrelationIdProvider CorrelationIdProvider { get; }
+    // ...
+}
+```
+
+`IDistributedEventBus` itself is a thin extension of `IEventBus`:
+
+```csharp
+public interface IDistributedEventBus : IEventBus
+{
+    IDisposable Subscribe<TEvent>(IDistributedEventHandler<TEvent> handler) where TEvent : class;
+
+    Task PublishAsync<TEvent>(TEvent eventData, bool onUnitOfWorkComplete = true, bool useOutbox = true)
+        where TEvent : class;
+
+    Task PublishAsync(Type eventType, object eventData, bool onUnitOfWorkComplete = true, bool useOutbox = true);
+}
+```
+
+The extra `useOutbox` flag is the one you reach for to bypass the durable path (very rarely — only for infrastructure events that don't need atomicity with a database transaction).
+
+## Handler model
+
+```csharp
+public interface IDistributedEventHandler<in TEvent> : IEventHandler
+{
+    Task HandleEventAsync(TEvent eventData);
+}
+```
+
+The framework's conventional registrar picks up any class implementing `IDistributedEventHandler<T>` and subscribes it via `IocEventHandlerFactory`. A class can implement both `IDistributedEventHandler<T>` and `ILocalEventHandler<T>` — `EventHandlerInvoker` invokes the matching method based on which bus dispatched the event.
+
+```csharp
+public class ProductSyncHandler :
+    IDistributedEventHandler<ProductChangedEto>,
+    ITransientDependency
+{
+    private readonly IProductSearchIndex _index;
+    public ProductSyncHandler(IProductSearchIndex index) => _index = index;
+
+    public Task HandleEventAsync(ProductChangedEto e) => _index.IndexAsync(e.ProductId);
+}
+```
+
+## Publishing pipeline
+
+```csharp
+public virtual async Task PublishAsync(
+    Type eventType,
+    object eventData,
+    bool onUnitOfWorkComplete = true,
+    bool useOutbox = true)
+{
+    if (onUnitOfWorkComplete && UnitOfWorkManager.Current != null)
+    {
+        AddToUnitOfWork(
+            UnitOfWorkManager.Current,
+            new UnitOfWorkEventRecord(eventType, eventData, EventOrderGenerator.GetNext(), useOutbox)
+        );
+        return;
+    }
+
+    if (useOutbox)
+    {
+        if (await AddToOutboxAsync(eventType, eventData))
+        {
+            return;
+        }
+    }
+
+    await PublishToEventBusAsync(eventType, eventData);
+
+    await TriggerDistributedEventSentAsync(new DistributedEventSent
+    {
+        Source = DistributedEventSource.Direct,
+        EventName = EventNameAttribute.GetNameOrDefault(eventType),
+        EventData = eventData
+    });
+}
+```
+
+The flow:
+
+1. If a UoW is active, the event is recorded with `UnitOfWorkEventRecord(useOutbox: ...)` and is dispatched after commit.
+2. Outside a UoW (or after one commits) **and** `useOutbox = true`, the event is enqueued in every registered `IEventOutbox` whose `Selector` matches. The outbox sender processor publishes it asynchronously.
+3. If no outbox is registered, the event goes directly to the broker (`PublishToEventBusAsync`).
+4. A `DistributedEventSent` notification fires on the local bus for observability.
+
+### Outbox enqueue
+
+```csharp
+protected virtual async Task<bool> AddToOutboxAsync(Type eventType, object eventData)
+{
+    var unitOfWork = UnitOfWorkManager.Current;
+    if (unitOfWork == null) return false;
+
+    var addedToOutbox = false;
+
+    foreach (var outboxConfig in AbpDistributedEventBusOptions.Outboxes.Values
+                 .OrderBy(x => x.Selector is null))
+    {
+        if (outboxConfig.Selector == null || outboxConfig.Selector(eventType))
+        {
+            var eventOutbox = (IEventOutbox)unitOfWork.ServiceProvider
+                .GetRequiredService(outboxConfig.ImplementationType);
+            var eventName = EventNameAttribute.GetNameOrDefault(eventType);
+
+            await OnAddToOutboxAsync(eventName, eventType, eventData);
+
+            var outgoingEventInfo = new OutgoingEventInfo(
+                GuidGenerator.Create(),
+                eventName,
+                Serialize(eventData),
+                Clock.Now);
+
+            var correlationId = CorrelationIdProvider.Get();
+            if (correlationId != null)
+            {
+                outgoingEventInfo.SetCorrelationId(correlationId);
+            }
+
+            await eventOutbox.EnqueueAsync(outgoingEventInfo);
+            addedToOutbox = true;
+        }
+    }
+
+    return addedToOutbox;
+}
+```
+
+Important nuances:
+
+- Multiple outboxes are supported — useful when several modules co-exist with their own EF Core databases.
+- The selector ordering puts **non-selective** outboxes last so a more specific outbox can claim the event.
+- The configured outbox implementation must be registered in DI (the EF Core integration package provides `EfCoreEventOutbox`).
+- `CorrelationIdProvider.Get()` is captured at enqueue time so cross-service traces survive the asynchronous hop.
+
+### Inbox enqueue (dedupe + retry)
+
+When a broker delivers a message the bus serializes it into an `IncomingEventInfo` and tries to add it to every registered inbox. The `messageId` check makes redelivery safe:
+
+```csharp
+protected virtual async Task<bool> AddToInboxAsync(
+    string? messageId,
+    string eventName,
+    Type eventType,
+    object eventData,
+    string? correlationId)
+{
+    if (AbpDistributedEventBusOptions.Inboxes.Count <= 0) return false;
+
+    var addToInbox = false;
+
+    using (var scope = ServiceScopeFactory.CreateScope())
+    {
+        foreach (var inboxConfig in AbpDistributedEventBusOptions.Inboxes.Values
+                     .OrderBy(x => x.EventSelector is null))
+        {
+            if (inboxConfig.EventSelector == null || inboxConfig.EventSelector(eventType))
+            {
+                var eventInbox = (IEventInbox)scope.ServiceProvider
+                    .GetRequiredService(inboxConfig.ImplementationType);
+
+                if (!messageId.IsNullOrEmpty() &&
+                    await eventInbox.ExistsByMessageIdAsync(messageId!))
+                {
+                    addToInbox = true;
+                    continue;
+                }
+
+                var incomingEventInfo = new IncomingEventInfo(
+                    GuidGenerator.Create(),
+                    messageId!,
+                    eventName,
+                    Serialize(eventData),
+                    Clock.Now);
+                incomingEventInfo.SetCorrelationId(correlationId!);
+                await eventInbox.EnqueueAsync(incomingEventInfo);
+                addToInbox = true;
+            }
+        }
+    }
+
+    return addToInbox;
+}
+```
+
+If no inbox is registered the bus invokes handlers immediately via `TriggerHandlersDirectAsync`. With an inbox the message is **persisted first**, then a background `InboxProcessor` runs handlers and marks the row as processed.
+
+## Options model
+
+### `AbpDistributedEventBusOptions`
+
+```csharp
+public class AbpDistributedEventBusOptions
+{
+    public ITypeList<IEventHandler> Handlers { get; }
+    public OutboxConfigDictionary Outboxes { get; }
+    public InboxConfigDictionary Inboxes { get; }
+}
+```
+
+Each `Inboxes`/`Outboxes` entry is keyed by a logical name and carries:
+
+```csharp
+public class OutboxConfig
+{
+    public string Name { get; }
+    public string DatabaseName { get; set; }
+    public Type ImplementationType { get; set; }
+    public Func<Type, bool>? Selector { get; set; }
+    public bool IsSendingEnabled { get; set; } = true;
+}
+
+public class InboxConfig
+{
+    public string Name { get; }
+    public string DatabaseName { get; set; }
+    public Type ImplementationType { get; set; }
+    public Func<Type, bool>? EventSelector { get; set; }
+    public Func<Type, bool>? HandlerSelector { get; set; }
+    public bool IsProcessingEnabled { get; set; } = true;
+}
+```
+
+Use `EventSelector` to route a class of events into a specific inbox; use `HandlerSelector` to run only a subset of handlers per inbox (useful when several services share a database but only one of them should react).
+
+### `AbpEventBusBoxesOptions`
+
+Controls the background processors:
+
+| Property | Default | Description |
+| --- | --- | --- |
+| `PeriodTimeSpan` | `2s` | Poll interval for `InboxProcessor` and `OutboxSender`. |
+| `OutboxWaitingEventMaxCount` | `1000` | Max batch size the outbox sender pulls per cycle. |
+| `InboxWaitingEventMaxCount` | `1000` | Max batch size the inbox processor pulls per cycle. |
+| `InboxProcessorFailurePolicy` | `Retry` | `Retry`, `RetryLater` (exponential backoff via `InboxProcessorRetryBackoffFactor`), or `ThrowException`. |
+| `InboxProcessorMaxRetryCount` | `10` | After this many failures the row is marked discarded. |
+| `DistributedLockWaitDuration` | `15s` | Lease taken by the processor when multiple instances run. |
+| `WaitTimeToDeleteProcessedInboxEvents` | `2h` | Grace before processed rows are cleaned. |
+| `CleanOldEventTimeIntervalSpan` | `6h` | Cleanup cadence for both boxes. |
+
+## `LocalDistributedEventBus` (the default)
+
+When no broker module is installed ABP registers `LocalDistributedEventBus` so the same APIs work on a single node — useful for tests and the monolith deployment topology.
+
+```csharp
+[ExposeServices(typeof(IDistributedEventBus), typeof(LocalDistributedEventBus))]
+public class LocalDistributedEventBus : DistributedEventBusBase, ISingletonDependency
+{
+    public async override Task PublishAsync(
+        Type eventType, object eventData,
+        bool onUnitOfWorkComplete = true, bool useOutbox = true)
+    {
+        if (onUnitOfWorkComplete && UnitOfWorkManager.Current != null)
+        {
+            AddToUnitOfWork(UnitOfWorkManager.Current,
+                new UnitOfWorkEventRecord(eventType, eventData, EventOrderGenerator.GetNext(), useOutbox));
+            return;
+        }
+
+        if (useOutbox)
+        {
+            if (await AddToOutboxAsync(eventType, eventData)) return;
+        }
+
+        await TriggerDistributedEventSentAsync(new DistributedEventSent { ... });
+        await TriggerDistributedEventReceivedAsync(new DistributedEventReceived { ... });
+
+        await PublishToEventBusAsync(eventType, eventData);
+    }
+
+    protected async override Task PublishToEventBusAsync(Type eventType, object eventData)
+    {
+        if (await AddToInboxAsync(Guid.NewGuid().ToString(),
+                EventNameAttribute.GetNameOrDefault(eventType),
+                eventType, eventData, null))
+        {
+            return;
+        }
+
+        await LocalEventBus.PublishAsync(eventType, eventData, false);
+    }
+}
+```
+
+`PublishFromOutboxAsync` deserializes the saved JSON, re-enters `AddToInboxAsync` for dedupe, then delegates to `LocalEventBus`. `ProcessFromInboxAsync` does the same on the consumer side. Even in this single-process implementation the inbox/outbox dance is preserved so behaviour matches the broker-based implementations.
+
+`LocalDistributedEventBus` uses `System.Text.Json` for serialization:
+
+```csharp
+protected override byte[] Serialize(object eventData)
+    => Encoding.UTF8.GetBytes(JsonSerializer.Serialize(eventData));
+```
+
+## EF Core integration
+
+`Volo.Abp.EventBus.Boxes.EntityFrameworkCore` (and the equivalent for other providers) ships:
+
+- `EfCoreEventOutbox` and `EfCoreEventInbox` implementations of `IEventOutbox` / `IEventInbox`.
+- Entity classes `OutgoingEventRecord` / `IncomingEventRecord` persisted via the same `DbContext` as your domain entities.
+
+Register them like this (the framework templates already do):
+
+```csharp
+Configure<AbpDistributedEventBusOptions>(options =>
+{
+    options.Outboxes.Configure(config =>
+    {
+        config.UseDbContext<MyDbContext>();
+    });
+    options.Inboxes.Configure(config =>
+    {
+        config.UseDbContext<MyDbContext>();
+    });
+});
+```
+
+Because the outbox row is inserted in the **same `DbContext` transaction** as the aggregate save, the publish promise is atomic: either both succeed or both roll back.
+
+## Background workers
+
+`OutboxSenderManager` resolves the right transport-side bus (`AsSupportsEventBoxes()`) and starts an `OutboxSender` per `OutboxConfig`:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant App as AppService
+    participant Uow as IUnitOfWork
+    participant Outbox as EfCoreEventOutbox
+    participant Sender as OutboxSender
+    participant Bus as IDistributedEventBus
+    participant Broker as Broker
+    participant Inbox as EfCoreEventInbox
+    participant Worker as InboxProcessor
+    participant H as IDistributedEventHandler
+
+    App->>Bus: PublishAsync(event, useOutbox:true)
+    Bus->>Uow: AddOrReplaceDistributedEvent
+    App->>Uow: CompleteAsync() (single TX with domain insert)
+    Uow->>Outbox: EnqueueAsync(OutgoingEventInfo)
+    loop Every PeriodTimeSpan
+        Sender->>Outbox: GetWaitingEventsAsync
+        Sender->>Bus: PublishManyFromOutboxAsync
+        Bus->>Broker: producer.publish
+        Sender->>Outbox: DeleteManyAsync
+    end
+    Broker-->>Bus: consumer delivers message
+    Bus->>Inbox: AddToInboxAsync (dedupe by messageId)
+    loop Every PeriodTimeSpan
+        Worker->>Inbox: GetWaitingEventsAsync
+        Worker->>Bus: ProcessFromInboxAsync
+        Bus->>H: HandleEventAsync(event)
+        Worker->>Inbox: MarkAsProcessedAsync / RetryLaterAsync
+    end
+```
+
+The same diagram applies with broker-specific glue (RabbitMQ, Kafka, etc.) — only the broker box changes.
+
+## `OutgoingEventInfo` / `IncomingEventInfo`
+
+The shape of a persisted event row:
+
+```csharp
+public class OutgoingEventInfo : IOutgoingEventInfo
+{
+    public Guid Id { get; }
+    public string EventName { get; }
+    public byte[] EventData { get; }
+    public DateTime CreationTime { get; }
+    public ExtraPropertyDictionary ExtraProperties { get; }
+    // GetCorrelationId() / SetCorrelationId() extension
+}
+
+public class IncomingEventInfo : IIncomingEventInfo
+{
+    public Guid Id { get; }
+    public string MessageId { get; }
+    public string EventName { get; }
+    public byte[] EventData { get; }
+    public DateTime CreationTime { get; }
+    public IncomingEventStatus Status { get; set; }
+    public int RetryCount { get; set; }
+    public DateTime? RetryAt { get; set; }
+}
+```
+
+The `EventName` defaults to the CLR type's full name unless overridden by `[EventName("acme.order.placed")]`. Setting an explicit name is the way to **decouple the wire contract** from your CLR namespaces and to keep events compatible across renames.
+
+```csharp
+[EventName("acme.order.placed")]
+public class OrderPlacedEto
+{
+    public Guid OrderId { get; set; }
+    public Guid? TenantId { get; set; }
+}
+```
+
+## Direct vs outbox publish
+
+| Scenario | `useOutbox` | Outcome |
+| --- | --- | --- |
+| Domain event after a save | `true` (default) | Atomic with database transaction; survives broker outages. |
+| Cache invalidation from a worker | `false` | Lower latency; lost if process crashes mid-publish. |
+| Compensating event in a saga | `true` | Persisted with the transactional state change. |
+| Diagnostic / observability event | `false` | Best-effort fire-and-forget. |
+
+## Failure handling
+
+`InboxProcessorFailurePolicy` shapes how `ProcessFromInboxAsync` exceptions are handled:
+
+- `Retry` — re-process on next cycle until `InboxProcessorMaxRetryCount`, then mark discarded.
+- `RetryLater` — exponential backoff (`InboxProcessorRetryBackoffFactor × 2^retryCount` seconds) recorded as `RetryAt`.
+- `ThrowException` — surface the failure to the worker host. Use this in development to fail fast.
+
+Outbox failures are simpler: rows stay in the table until the next cycle succeeds and `DeleteManyAsync` is called.
+
+## Subscribing in code
+
+```csharp
+services.OnRegistered(ctx =>
+{
+    // Allow the conventional registrar to discover interface-based handlers
+});
+
+// Programmatic subscription
+public class MyHostedService : IHostedService
+{
+    private IDisposable? _subscription;
+    private readonly IDistributedEventBus _bus;
+
+    public MyHostedService(IDistributedEventBus bus) => _bus = bus;
+
+    public Task StartAsync(CancellationToken ct)
+    {
+        _subscription = _bus.Subscribe<ProductChangedEto>(async e =>
+        {
+            // process event
+        });
+        return Task.CompletedTask;
+    }
+
+    public Task StopAsync(CancellationToken ct)
+    {
+        _subscription?.Dispose();
+        return Task.CompletedTask;
+    }
+}
+```
+
+`Subscribe` returns an `IDisposable`. Disposing it removes the handler — long-running hosts should hold onto the handle and dispose at shutdown.
+
+## Tenant propagation
+
+Distributed events are tenant-aware in the same way local events are. `EventBusBase.GetEventDataTenantId` looks at the event data:
+
+- An event that implements `IMultiTenant` carries its tenant id explicitly.
+- An event that implements `IEventDataMayHaveTenantId` and answers `IsMultiTenant(out var tid)` is also recognized.
+- Otherwise the publisher's `ICurrentTenant.Id` is used.
+
+The receiving side switches `ICurrentTenant` before calling `HandleEventAsync`, so handlers run with the same tenant scope the producer had.
+
+## Choosing a broker
+
+| Broker | Module | Strength | Notes |
+| --- | --- | --- | --- |
+| RabbitMQ | `Volo.Abp.EventBus.RabbitMQ` | Mature, flexible exchange/queue topology. | Default for ABP Studio templates. |
+| Kafka | `Volo.Abp.EventBus.Kafka` | High throughput, partition ordering, replay. | Best for event-sourced or analytics-heavy systems. |
+| Azure Service Bus | `Volo.Abp.EventBus.Azure` | Managed broker, FIFO sessions, batching. | First-class Azure integration. |
+| Dapr | `Volo.Abp.EventBus.Dapr` | Sidecar-based abstraction over many backends. | Combine with `Volo.Abp.Dapr`. |
+| Rebus | `Volo.Abp.EventBus.Rebus` | Polyglot transports (RabbitMQ, Service Bus, SQL). | Embedded message-handler pipeline. |
+| Local | `Volo.Abp.EventBus` (default) | In-process, no transport. | For tests and single-process deployments. |
+
+Each provider page in this section documents the broker-specific options, message format and connection model.
+
+## Related references
+
+<CardGroup cols={2}>
+  <Card title="Local Bus" icon="bolt" href="/framework/eventbus/local-eventbus">
+    Same handlers, in-process only.
+  </Card>
+  <Card title="RabbitMQ Bus" icon="rabbit" href="/framework/eventbus/rabbitmq">
+    Exchange/queue topology and serializer.
+  </Card>
+  <Card title="Kafka Bus" icon="bolt-lightning" href="/framework/eventbus/kafka">
+    Topic/partition routing.
+  </Card>
+  <Card title="Azure Service Bus" icon="cloud" href="/framework/eventbus/azure-servicebus">
+    Topic + subscription model on Azure.
+  </Card>
+</CardGroup>

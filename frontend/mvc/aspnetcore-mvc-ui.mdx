@@ -1,0 +1,304 @@
+---
+title: "@abp/aspnetcore.mvc.ui — MVC UI Umbrella Pack"
+sidebarTitle: "MVC UI Pack"
+description: "The @abp/aspnetcore.mvc.ui meta-package: how the MVC UI umbrella fits with @abp/core, where the forms / modal / abp.libs / abp.security wrappers actually live, and the consumer install order."
+---
+
+[`@abp/aspnetcore.mvc.ui`](https://github.com/abpframework/abp/tree/dev/npm/packs/aspnetcore.mvc.ui)
+is the npm-side companion to the
+[`Volo.Abp.AspNetCore.Mvc.UI`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.AspNetCore.Mvc.UI)
+NuGet package. It is a deliberately thin pack — most consumers never reference it directly.
+Its job is to be the umbrella label under which the MVC client stack is organised and to pin
+the `ansi-colors` toolchain dependency that the bundling gulpfile pipeline uses.
+
+The substantive runtime JavaScript (forms hooks, modal manager, `abp.libs`, SweetAlert2,
+Toast service, jQuery extensions, DataTables extras) ships from the next pack up the chain —
+[`@abp/aspnetcore.mvc.ui.theme.shared`](/frontend/mvc/theme-shared). That separation matches
+the C# side: `Volo.Abp.AspNetCore.Mvc.UI` is theme-agnostic abstractions, the JS that depends
+on a specific UI vocabulary (Bootstrap modals, SweetAlert dialogs) sits in `Theme.Shared`.
+
+## Package layout
+
+```text
+npm/packs/aspnetcore.mvc.ui/
+├── README.md
+├── package.json
+└── package-lock.json
+```
+
+```json packs/aspnetcore.mvc.ui/package.json
+{
+  "version": "10.1.0",
+  "name": "@abp/aspnetcore.mvc.ui",
+  "dependencies": {
+    "ansi-colors": "^4.1.3"
+  }
+}
+```
+
+| Field | Value | Why |
+| --- | --- | --- |
+| `name` | `@abp/aspnetcore.mvc.ui` | Mirrors the NuGet id `Volo.Abp.AspNetCore.Mvc.UI`. |
+| `dependencies.ansi-colors` | `^4.1.3` | Used by the `abp.resourcemapping.js` → `gulpfile.js` build chain to colour the bundler output. |
+| `version` | `10.1.0` | Managed by Lerna in lockstep with the framework release train. |
+
+No `src/`, no `abp.resourcemapping.js`. That is by design — there is no client-side artifact
+this pack contributes on its own.
+
+## What "MVC UI" means at runtime
+
+The C# `Volo.Abp.AspNetCore.Mvc.UI` package owns three areas: Razor Pages base classes,
+tag-helper abstractions and the `LayoutHook` extensibility API. The JavaScript that talks to
+those features (validating an ABP-rendered form, opening an ABP-rendered modal, calling
+`abp.libs.bootstrapDatepicker.getOptions` so a date input parses the server format, etc.) is
+shipped through the **Theme Shared** pack, not through this one.
+
+`@abp/aspnetcore.mvc.ui` exists for two reasons:
+
+1. **Discoverability** — every NuGet `Volo.Abp.AspNetCore.Mvc.UI.*` has a matching
+   `@abp/aspnetcore.mvc.ui.*` so consumers can `npm install` along the same naming convention
+   they `dotnet add` along.
+2. **Toolchain dependency parking** — `ansi-colors` is required by the per-module `gulpfile.js`
+   that copies resource mappings to `wwwroot/libs`. Locating it on this pack means every MVC
+   UI host transitively gets it without an explicit entry.
+
+## What "lives" in MVC UI conceptually
+
+When framework documentation says "MVC UI" it covers the following client-side API
+surfaces. The first column is what consumers code against; the second column is the *actual*
+file in the repo:
+
+| Conceptual API | Real source file |
+| --- | --- |
+| `abp.ajax` wrappers + `RequestVerificationToken` injection | [`aspnetcore-mvc-ui-theme-shared/jquery/jquery-extensions.js`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared/wwwroot/libs/abp/aspnetcore-mvc-ui-theme-shared/jquery/jquery-extensions.js) |
+| Forms validation + unobtrusive integration | [`aspnetcore-mvc-ui-theme-shared/bootstrap/dom-event-handlers.js`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared/wwwroot/libs/abp/aspnetcore-mvc-ui-theme-shared/bootstrap/dom-event-handlers.js) |
+| `$.fn.abpAjaxForm` + busy-button glue | [`aspnetcore-mvc-ui-theme-shared/jquery-form/jquery-form-extensions.js`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared/wwwroot/libs/abp/aspnetcore-mvc-ui-theme-shared/jquery-form/jquery-form-extensions.js) |
+| `abp.ModalManager` | [`aspnetcore-mvc-ui-theme-shared/bootstrap/modal-manager.js`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared/wwwroot/libs/abp/aspnetcore-mvc-ui-theme-shared/bootstrap/modal-manager.js) |
+| `abp.libs.bootstrapDatepicker`, `abp.libs.bootstrapDateRangePicker`, `abp.libs.sweetAlert` | Same `bootstrap/dom-event-handlers.js` / `date-range-picker/date-range-picker-extensions.js` / `sweetalert2/abp-sweetalert2.js` |
+| `abp.security.antiForgery.*` | [`@abp/core` `src/abp.js`](https://github.com/abpframework/abp/blob/dev/npm/packs/core/src/abp.js) (lines starting at the `SECURITY` banner) |
+| `abp.WidgetManager` / `abp.widgets.*` | [`aspnetcore-mvc-ui-theme-shared/jquery/widget-manager.js`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Mvc.UI.Theme.Shared/wwwroot/libs/abp/aspnetcore-mvc-ui-theme-shared/jquery/widget-manager.js) |
+
+<Info>
+Treat `@abp/aspnetcore.mvc.ui` as a documentation anchor, not as the home of the
+implementations. When a consumer asks "where is the modal manager defined?", the answer is
+*Theme Shared*. When they ask "what npm package brings the MVC UI client surface into the
+graph?", the answer is *this* pack via Theme Shared's transitive dep.
+</Info>
+
+## Form-validation hooks (conceptual home)
+
+The form-validation glue conceptually lives in the MVC UI layer. The actual implementation is
+in Theme Shared, but the pattern is invoked from any Razor Page that has a form. From
+`aspnetcore-mvc-ui-theme-shared/bootstrap/dom-event-handlers.js`:
+
+```js dom-event-handlers.js
+abp.dom = abp.dom || {};
+abp.dom.initializers = abp.dom.initializers || {};
+
+abp.dom.initializers.initializeForms = function ($forms, validate) {
+    if ($forms.length) {
+        $forms.each(function () {
+            var $form = $(this);
+
+            if (validate === true) {
+                $.validator.unobtrusive.parse($form);
+            }
+
+            var confirmText = $form.attr('data-confirm');
+            if (confirmText) {
+                $form.submit(function (e) {
+                    if (!$form.data('abp-confirmed')) {
+                        e.preventDefault();
+                        abp.message.confirm(confirmText).done(function (accepted) {
+                            if (accepted) {
+                                $form.data('abp-confirmed', true);
+                                $form.submit();
+                                $form.data('abp-confirmed', undefined);
+                            }
+                        });
+                    }
+                });
+            }
+
+            if ($form.attr('data-ajaxForm') === 'true') {
+                $form.abpAjaxForm();
+            }
+        });
+    }
+};
+```
+
+Three behaviours are applied to every form the MVC UI layout discovers:
+
+| Attribute | Behaviour |
+| --- | --- |
+| `data-confirm="..."` | Pop a SweetAlert confirmation before submit. |
+| `data-ajaxForm="true"` | Submit through `$.fn.abpAjaxForm` instead of a full page POST. |
+| (always) | Parse unobtrusive-validation rules with `$.validator.unobtrusive.parse`. |
+
+## Modal wrappers (conceptual home)
+
+`abp.ModalManager` is the canonical wrapper that Razor Pages modals build on. From
+`bootstrap/modal-manager.js`:
+
+```js modal-manager.js (top)
+abp.ModalManager = (function () {
+
+    var CallbackList = function () {
+        var _callbacks = [];
+        return {
+            add:        function (cb) { _callbacks.push(cb); },
+            triggerAll: function (thisObj, args) { for (var i = 0; i < _callbacks.length; i++) _callbacks[i].apply(thisObj, args); }
+        };
+    };
+
+    return function (options) {
+        if (typeof options === 'string') { options = { viewUrl: options }; }
+        var _options          = options;
+        var _$modalContainer  = null;
+        var _$modal           = null;
+        var _$form            = null;
+        var _modalId          = 'Abp_Modal_' + (Math.floor(Math.random() * 1000000)) + new Date().getTime();
+        var _onOpenCallbacks  = new CallbackList();
+        var _onCloseCallbacks = new CallbackList();
+        var _onResultCallbacks= new CallbackList();
+        // ...
+    };
+})();
+```
+
+The manager wires up four lifecycle hooks every modal can subscribe to:
+
+| Hook | When |
+| --- | --- |
+| `onOpen(cb)` | `shown.bs.modal` fires. |
+| `onClose(cb)` | `hidden.bs.modal` fires. |
+| `onResult(cb)` | The modal-internal form raises `abp-ajax-success`. |
+| `setResult(...)` | Imperatively closes the modal and forwards the args to `onResult`. |
+
+The modal HTML itself is loaded from `options.viewUrl` (a Razor Page partial), placed in an
+auto-generated `<div id="Abp_Modal_xxx">` and initialised with Bootstrap's `modal()`
+constructor. If the modal contains a `<form>`, it is automatically attached to
+`$.fn.abpAjaxForm` and `needConfirmationOnUnsavedClose`.
+
+## `abp.libs` configuration vocabulary
+
+Even though the implementations live in Theme Shared, the **vocabulary** — `abp.libs.<libname>`
+— is what MVC UI exposes. The namespace is created lazily, the first time any pack writes to
+it. Today it is populated with three sub-namespaces:
+
+| Sub-namespace | Source pack | Use |
+| --- | --- | --- |
+| `abp.libs.bootstrapDatepicker` | Theme Shared | `getFormattedValue($input)`, `getOptions($input)`, `normalizeLanguageConfig()` so date inputs round-trip with the server. |
+| `abp.libs.bootstrapDateRangePicker` | Theme Shared | `createDateRangePicker(options)`, `createSinglePicker(options)`, `createDatePicker(options)` factory helpers. |
+| `abp.libs.sweetAlert` | Theme Shared | A `config` object with per-severity defaults the `abp.message.*` overrides use. |
+
+The Theme Shared SweetAlert wrapper is a faithful illustration:
+
+```js sweetalert2/abp-sweetalert2.js
+abp.libs = abp.libs || {};
+abp.libs.sweetAlert = {
+    config: {
+        'default': {},
+        info:    { icon: 'info' },
+        success: { icon: 'success' },
+        warn:    { icon: 'warning' },
+        error:   { icon: 'error' },
+        confirm: { icon: 'warning', title: 'Are you sure?', showCancelButton: true, reverseButtons: true },
+        prompt:  { icon: 'question', input: 'text',         showCancelButton: true, reverseButtons: true }
+    }
+};
+```
+
+A consumer that wants to swap the confirm icon to `question` only has to set
+`abp.libs.sweetAlert.config.confirm.icon = 'question'` *before* the first call.
+
+## `abp.security` wrappers
+
+The MVC UI layer assumes anti-forgery on every state-changing AJAX call. The wrapping happens
+through `$.ajaxSetup` in `jquery-extensions.js`:
+
+```js jquery-extensions.js (auto antiforgery injection — conceptual)
+$.ajaxSetup({
+    beforeSend: function (jqXHR, settings) {
+        if (settings.type && settings.type.toUpperCase() !== 'GET') {
+            var token = abp.security.antiForgery.getToken();
+            if (token) {
+                jqXHR.setRequestHeader(abp.security.antiForgery.tokenHeaderName, token);
+            }
+        }
+    }
+});
+```
+
+`abp.security.antiForgery.getToken` is exported from `@abp/core` — it reads the
+`XSRF-TOKEN` cookie the server set. The header name defaults to `RequestVerificationToken`,
+matching the ASP.NET Core anti-forgery middleware.
+
+## Dependency graph
+
+A consumer rarely depends on `@abp/aspnetcore.mvc.ui` directly. The normal path is:
+
+```text
+your-app
+└── @abp/aspnetcore.mvc.ui.theme.basic
+    └── @abp/aspnetcore.mvc.ui.theme.shared
+        ├── @abp/aspnetcore.mvc.ui           ← this pack
+        ├── @abp/core                        ← transitively via @abp/jquery
+        ├── @abp/jquery
+        ├── @abp/bootstrap
+        ├── @abp/sweetalert2
+        └── ... (12 more vendored packs)
+```
+
+Theme Shared's own `package.json` is explicit about the relationship:
+
+```json packs/aspnetcore.mvc.ui.theme.shared/package.json (excerpt)
+"dependencies": {
+    "@abp/aspnetcore.mvc.ui":                "~10.1.0",
+    "@abp/bootstrap":                        "~10.1.0",
+    "@abp/sweetalert2":                      "~10.1.0",
+    ...
+}
+```
+
+Note that Theme Shared does **not** directly list `@abp/core`. That is because it depends on it
+*through* `@abp/jquery` (and through every other framework dep that lists `@abp/core` as a
+peer). The Lerna release script makes sure the resulting graph is consistent.
+
+## Install / consume flow
+
+| Step | Command / file | Result |
+| --- | --- | --- |
+| 1 | `dotnet add package Volo.Abp.AspNetCore.Mvc.UI.Theme.Basic` | Server picks up the C# theme. |
+| 2 | `abp install-libs` (or `gulp` in legacy projects) | Reads each pack's `abp.resourcemapping.js`. |
+| 3 | Behind the scenes: `npm install` materialises `@abp/aspnetcore.mvc.ui.theme.basic` and the full transitive graph including `@abp/aspnetcore.mvc.ui`. | `node_modules/@abp/*` populated. |
+| 4 | Resource mapping pipeline copies files to `wwwroot/libs/abp/*`. | Static files available at the right MVC URL. |
+| 5 | The Theme contributor emits `<script src="/libs/abp/aspnetcore-mvc-ui-theme-shared/..."></script>` tags. | Browser loads `@abp/core` then Theme Shared. |
+
+The actual `abp install-libs` CLI is documented in the
+[ABP CLI reference](https://docs.abp.io/en/abp/latest/CLI). For the npm-side surface, the
+contract is "pin `@abp/aspnetcore.mvc.ui*` to the same SemVer as your `Volo.Abp.*` NuGet
+packages and let the resource pipeline do the rest".
+
+## When *would* you depend on this pack directly?
+
+Two scenarios:
+
+1. **You ship a custom theme.** Your own theme pack declares
+   `@abp/aspnetcore.mvc.ui.theme.shared` as a dep and inherits the MVC UI plumbing through it.
+   You will rarely need to also list `@abp/aspnetcore.mvc.ui` explicitly — the transitive
+   resolution covers it.
+2. **You ship a tag-helper-only library.** If your library only emits server-side HTML (no
+   bundled JS), you can declare `@abp/aspnetcore.mvc.ui` as a peer in your own `package.json`
+   so adopters get the matching version.
+
+In all other cases, depend on Theme Shared or Theme Basic and let Lerna do the math.
+
+## See also
+
+- [@abp/core](/frontend/mvc/core-pack) — the `abp` global these wrappers extend.
+- [Theme Shared Pack](/frontend/mvc/theme-shared) — where the modal manager, SweetAlert
+  config, jQuery extensions and DataTables wrappers actually live.
+- [Basic Theme Pack](/frontend/mvc/theme-basic) — the concrete theme that pulls the whole
+  MVC UI chain into a default ABP MVC application.

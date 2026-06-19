@@ -1,0 +1,359 @@
+---
+title: "Volo.Abp.AspNetCore.Mvc.UI.Bootstrap tag helpers"
+sidebarTitle: "Bootstrap"
+description: "AbpTagHelper / AbpTagHelperService base classes and the full catalog of <abp-button>, <abp-card>, <abp-modal>, <abp-input>, <abp-table>, breadcrumb, nav and dropdown tag helpers."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Mvc.UI.Bootstrap` is the **Bootstrap 5 tag-helper layer** that every
+ABP MVC theme renders through. It does three things:
+
+1. Provides the `AbpTagHelper` / `AbpTagHelperService` base pair that splits tag-helper
+   declarations from their rendering logic (so services can be replaced via DI without
+   subclassing the helper).
+2. Ships ~80 strongly-typed tag helpers for Bootstrap components (`<abp-button>`,
+   `<abp-card>`, `<abp-modal>`, `<abp-table>`, `<abp-nav>`, `<abp-input>`, etc.).
+3. Wires the Bootstrap CSS via [`BootstrapStyleContributor`](/aspnetcore/bundling/mvc-ui-packages)
+   and the Bootstrap JS via `BootstrapScriptContributor` so themes that depend on this module
+   automatically pick them up.
+
+## Module
+
+```csharp
+[DependsOn(typeof(AbpAspNetCoreMvcUiModule))]
+public class AbpAspNetCoreMvcUiBootstrapModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpVirtualFileSystemOptions>(options =>
+        {
+            options.FileSets.AddEmbedded<AbpAspNetCoreMvcUiBootstrapModule>(
+                "Volo.Abp.AspNetCore.Mvc.UI.Bootstrap");
+        });
+    }
+}
+```
+
+The embedded file set ships the Razor sources for every tag helper's view (under
+`Volo/Abp/AspNetCore/Mvc/UI/Bootstrap/...`) and the static assets that the contributors
+reference.
+
+## `AbpTagHelper` base pair
+
+```csharp
+public abstract class AbpTagHelper : TagHelper, ITransientDependency { }
+
+public abstract class AbpTagHelper<TTagHelper, TService> : AbpTagHelper
+    where TTagHelper : AbpTagHelper<TTagHelper, TService>
+    where TService : class, IAbpTagHelperService<TTagHelper>
+{
+    protected TService Service { get; }
+    public override int Order => Service.Order;
+
+    [HtmlAttributeNotBound] [ViewContext]
+    public ViewContext ViewContext { get; set; } = default!;
+
+    protected AbpTagHelper(TService service)
+    {
+        Service = service;
+        Service.As<AbpTagHelperService<TTagHelper>>().TagHelper = (TTagHelper)this;
+    }
+
+    public override void Init(TagHelperContext context)                    => Service.Init(context);
+    public override void Process(TagHelperContext c, TagHelperOutput o)    => Service.Process(c, o);
+    public override Task ProcessAsync(TagHelperContext c, TagHelperOutput o) => Service.ProcessAsync(c, o);
+}
+```
+
+Every concrete tag helper inherits from `AbpTagHelper<TTagHelper, TService>` and is a
+**pure attribute carrier**. All logic lives in the `TService` (e.g.
+`AbpButtonTagHelperService`). The split has two consequences:
+
+- The service is registered transiently in DI, so the rendering logic can be swapped per app via `[ExposeServices(typeof(AbpButtonTagHelperService))]` on a custom subclass.
+- The tag helper itself stores nothing beyond the attribute values — making them safe across the Razor view component lifecycle.
+
+## Naming convention
+
+| Razor tag | Tag helper class | Service class |
+| --- | --- | --- |
+| `<abp-button>` | `AbpButtonTagHelper` | `AbpButtonTagHelperService` |
+| `<abp-card>` | `AbpCardTagHelper` | `AbpCardTagHelperService` |
+| `<abp-modal>` | `AbpModalTagHelper` | `AbpModalTagHelperService` |
+| `<abp-input>` | `AbpInputTagHelper` | `AbpInputTagHelperService` |
+
+So when "ABP bootstrap input does X" needs to change, the only file to subclass is
+`AbpInputTagHelperService`.
+
+## Catalog
+
+### Alerts
+
+| Tag helper | Razor | Notes |
+| --- | --- | --- |
+| `AbpAlertTagHelper` | `<abp-alert>` | Uses `AlertType` from MVC UI Core; supports `Dismissible`. |
+| `AbpAlertHeaderTagHelper` | `<abp-alert-header>` | Heading inside an alert. |
+| `AbpAlertLinkTagHelper` | `<abp-alert-link>` | Pre-styled link with `alert-link`. |
+
+```csharp
+public class AbpAlertTagHelper : AbpTagHelper<AbpAlertTagHelper, AbpAlertTagHelperService>
+{
+    public AlertType AlertType  { get; set; } = AlertType.Default;
+    public bool? Dismissible    { get; set; }
+}
+```
+
+### Badges & borders
+
+| Tag helper | Razor | Notes |
+| --- | --- | --- |
+| `AbpBadgeTagHelper` | `<a abp-badge="…">` / `<span abp-badge-pill="…">` | Targets `a` / `span`; attribute names switch pill vs square. |
+| `AbpBorderTagHelper` | `<abp-border>` | Bootstrap border utility wrapper. |
+| `AbpRoundedTagHelper` | `<abp-rounded>` | Rounded-corner utility wrapper. |
+
+```csharp
+[HtmlTargetElement("a", Attributes = "abp-badge")]
+[HtmlTargetElement("span", Attributes = "abp-badge")]
+[HtmlTargetElement("a", Attributes = "abp-badge-pill")]
+[HtmlTargetElement("span", Attributes = "abp-badge-pill")]
+public class AbpBadgeTagHelper : AbpTagHelper<AbpBadgeTagHelper, AbpBadgeTagHelperService>
+{
+    [HtmlAttributeName("abp-badge")] public AbpBadgeType BadgeType { get; set; }
+    [HtmlAttributeName("abp-badge-pill")] public AbpBadgeType BadgePillType { get; set; }
+}
+```
+
+### Blockquote
+
+`AbpBlockquoteTagHelper`, `AbpBlockquoteParagraphTagHelper`, `AbpBlockquoteFooterTagHelper`.
+
+### Buttons
+
+| Tag helper | Razor | Notes |
+| --- | --- | --- |
+| `AbpButtonTagHelper` | `<abp-button>` | `ButtonType`, `Size`, `BusyText`, `Icon`, `Disabled`. |
+| `AbpLinkButtonTagHelper` | `<abp-link-button>` | Renders as `<a class="btn">`. |
+| `AbpButtonGroupTagHelper` | `<abp-button-group>` | `Direction`, `Size`. |
+| `AbpButtonToolbarTagHelper` | `<abp-button-toolbar>` | Wraps multiple groups. |
+
+```csharp
+[HtmlTargetElement("abp-button", TagStructure = TagStructure.NormalOrSelfClosing)]
+public class AbpButtonTagHelper : AbpTagHelper<AbpButtonTagHelper, AbpButtonTagHelperService>, IButtonTagHelperBase
+{
+    public AbpButtonType ButtonType { get; set; } = AbpButtonType.Default;
+    public AbpButtonSize Size       { get; set; } = AbpButtonSize.Default;
+    public string? BusyText  { get; set; }
+    public string? Text      { get; set; }
+    public string? Icon      { get; set; }
+    public bool? Disabled    { get; set; }
+    public FontIconType IconType { get; set; } = FontIconType.FontAwesome;
+    public bool BusyTextIsHtml   { get; set; }
+}
+```
+
+### Cards
+
+`AbpCardTagHelper`, `AbpCardHeaderTagHelper`, `AbpCardBodyTagHelper`, `AbpCardFooterTagHelper`,
+`AbpCardImageTagHelper`, `AbpCardTitleTagHelper`, `AbpCardSubtitleTagHelper`,
+`AbpCardTextTagHelper`, `AbpCardLinkTagHelper`, `AbpCardBackgroundTagHelper`,
+`AbpCardTextColorTagHelper`.
+
+```csharp
+public class AbpCardTagHelper : AbpTagHelper<AbpCardTagHelper, AbpCardTagHelperService>
+{
+    public AbpCardBorderColorType Border { get; set; } = AbpCardBorderColorType.Default;
+    public bool AddMarginBottomClass     { get; set; } = true;
+}
+```
+
+### Modals
+
+| Tag helper | Razor |
+| --- | --- |
+| `AbpModalTagHelper` | `<abp-modal>` |
+| `AbpModalHeaderTagHelper` | `<abp-modal-header>` |
+| `AbpModalBodyTagHelper` | `<abp-modal-body>` |
+| `AbpModalFooterTagHelper` | `<abp-modal-footer>` |
+
+```csharp
+public class AbpModalTagHelper : AbpTagHelper<AbpModalTagHelper, AbpModalTagHelperService>
+{
+    public AbpModalSize Size { get; set; } = AbpModalSize.Default;
+    public bool? Centered    { get; set; } = false;
+    public bool? Scrollable  { get; set; } = false;
+    public bool? Static      { get; set; } = false;
+}
+```
+
+### Tables
+
+`AbpTableTagHelper` (with `Striped`, `Bordered`, `Borderless`, `Hover`, `Small`, `Responsive`),
+`AbpTableHeaderTagHelper`, `AbpTableHeadScopeTagHelper`, `AbpTableStyleTagHelper`.
+
+### Navigation
+
+| Tag helper | Razor | Purpose |
+| --- | --- | --- |
+| `AbpNavTagHelper` | `<abp-nav>` | Bootstrap nav container. |
+| `AbpNavItemTagHelper` | `<abp-nav-item>` | One item. |
+| `AbpNavLinkTagHelper` | `<abp-nav-link>` | The clickable child. |
+| `AbpNavBarTagHelper` | `<abp-nav-bar>` | Full responsive navbar. |
+| `AbpNavbarBrandTagHelper`, `AbpNavbarNavTagHelper`, `AbpNavbarTextTagHelper`, `AbpNavbarToggleTagHelper` | `<abp-navbar-…>` | Navbar slots. |
+| `AbpBreadcrumbTagHelper`, `AbpBreadcrumbItemTagHelper` | `<abp-breadcrumb>`, `<abp-breadcrumb-item>` | Rendered from `BreadCrumb`. |
+
+### Tabs
+
+`AbpTabsTagHelper`, `AbpTabTagHelper`, `AbpTabLinkTagHelper`, `AbpTabDropdownTagHelper`.
+
+### Dropdowns
+
+`AbpDropdownTagHelper`, `AbpDropdownButtonTagHelper`, `AbpDropdownMenuTagHelper`,
+`AbpDropdownItemTagHelper`, `AbpDropdownItemTextTagHelper`, `AbpDropdownHeaderTagHelper`,
+`AbpDropdownDividerTagHelper`.
+
+### Forms
+
+| Tag helper | Razor | Notes |
+| --- | --- | --- |
+| `AbpInputTagHelper` | `<abp-input>` | The work-horse — auto-renders the right Bootstrap form group based on `asp-for`. |
+| `AbpSelectTagHelper` | `<abp-select>` | Generates `<select>` with options bound to the model. |
+| `AbpRadioInputTagHelper` | `<abp-radio-input>` | Radio group from a model property. |
+| `AbpDynamicformTagHelper` | `<abp-dynamic-form>` | Scaffolds an entire form from `asp-for` on a model. |
+| `AbpFormContentTagHelper` | `<abp-form-content>` | Insertion slot inside `<abp-dynamic-form>`. |
+| `AbpDatePickerTagHelper` / `AbpDateRangePickerTagHelper` | `<abp-date-picker>` | Wraps `bootstrap-datepicker` / `daterangepicker`. |
+| `AbpValidationAttributeTagHelper` | `[attribute]` | Adds `data-val-*` attributes for unobtrusive validation. |
+| `AbpIdNameTagHelper` | global | Pairs `id` and `name` attributes when only one is set. |
+| `AbpAutoFocusTagHelper` | `<… auto-focus>` | Adds `autofocus`. |
+| `AbpIfTagHelper` | `<… abp-if>` | Skips rendering when the bound expression is falsy. |
+
+`AbpInputTagHelper` is the highest-traffic helper — its public surface:
+
+```csharp
+public class AbpInputTagHelper : AbpTagHelper<AbpInputTagHelper, AbpInputTagHelperService>
+{
+    public ModelExpression AspFor { get; set; } = default!;
+    public string? Label                  { get; set; }
+    public string? LabelTooltip           { get; set; }
+    public string LabelTooltipIcon        { get; set; } = "bi-info-circle";
+    public string LabelTooltipPlacement   { get; set; } = "right";
+    public bool LabelTooltipHtml          { get; set; } = false;
+
+    [HtmlAttributeName("info")]            public string? InfoText { get; set; }
+    [HtmlAttributeName("disabled")]        public bool IsDisabled  { get; set; } = false;
+    [HtmlAttributeName("readonly")]        public bool? IsReadonly { get; set; } = false;
+
+    public bool AutoFocus { get; set; }
+
+    [HtmlAttributeName("type")]            public string? InputTypeName { get; set; }
+    public AbpFormControlSize Size         { get; set; } = AbpFormControlSize.Default;
+
+    [HtmlAttributeName("required-symbol")] public bool DisplayRequiredSymbol { get; set; } = true;
+    [HtmlAttributeName("asp-format")]      public string? Format { get; set; }
+
+    public string? Name  { get; set; }
+    public string? Value { get; set; }
+    public bool SuppressLabel { get; set; }
+
+    [HtmlAttributeName("floating-label")]  public bool FloatingLabel { get; set; }
+    public CheckBoxHiddenInputRenderMode? CheckBoxHiddenInputRenderMode { get; set; }
+
+    [HtmlAttributeName("use-switch-checkbox")] public bool UseSwitchCheckBox { get; set; } = false;
+    public bool AddMarginBottomClass { get; set; } = true;
+}
+```
+
+Behavior summary (implemented in `AbpInputTagHelperService`):
+
+- `[Display]`, `[DataType]`, `[Required]`, `[Range]`, `[StringLength]` on the model property all flow through into the rendered HTML.
+- `[InputInfoText("ResourceKey")]` on the model property fills `InfoText` automatically.
+- For `bool` properties, a switch or a check-box is rendered depending on `UseSwitchCheckBox`.
+- For `enum` properties, a `<select>` with the localized enum names is emitted.
+- For everything else, an `<input>` whose `type` is inferred from the data type (`email`, `number`, `password`, `date`, …).
+
+### Collapse, Accordion, Carousel
+
+`AbpAccordionTagHelper` / `AbpAccordionItemTagHelper`, `AbpCarouselTagHelper` /
+`AbpCarouselItemTagHelper`, `AbpCollapseButtonTagHelper` / `AbpCollapseBodyTagHelper`.
+
+### List groups & pagination
+
+`AbpListGroupTagHelper`, `AbpListGroupItemTagHelper`, `AbpPaginationTagHelper`,
+`AbpProgressBarTagHelper`, `AbpProgressGroupTagHelper`.
+
+### Popovers & tooltips
+
+`AbpPopoverTagHelper`, `AbpTooltipTagHelper`.
+
+### Figures
+
+`AbpFigureTagHelper`, `AbpFigureImageTagHelper`, `AbpFigureCaptionTagHelper`.
+
+### Grid
+
+`AbpContainerTagHelper`, `AbpRowTagHelper`, `AbpColumnTagHelper`, `AbpColumnBreakerTagHelper`.
+
+## Bundling integration
+
+This package itself only contributes Bootstrap JS/CSS through the
+[UI Packages](/aspnetcore/bundling/mvc-ui-packages) module's
+`BootstrapScriptContributor` / `BootstrapStyleContributor`. Theme.Shared depends on this
+module, so any theme that depends on Theme.Shared automatically gets Bootstrap 5 — apps do
+not need to call `AddContributors(typeof(BootstrapScriptContributor))` explicitly.
+
+## `AbpTagHelperAttributeListExtensions`
+
+The package ships a set of extension methods on `TagHelperAttributeList` used by every
+service when copy-pasting / merging Bootstrap utility classes:
+
+```csharp
+public static class AbpTagHelperAttributeListExtensions
+{
+    public static void AddClass(this TagHelperAttributeList list, string @class);
+    public static void RemoveClass(this TagHelperAttributeList list, string @class);
+    public static bool ContainsClass(this TagHelperAttributeList list, string @class);
+    // …plus helpers for data-* attributes, aria-* attributes and conditional merging
+}
+```
+
+These are public so custom tag helpers (theme overrides, app-specific helpers) can reuse the
+class-merging logic without subclassing.
+
+## Replacing a service
+
+To change how `<abp-button>` renders:
+
+```csharp
+[ExposeServices(typeof(AbpButtonTagHelperService))]
+public class MyButtonTagHelperService : AbpButtonTagHelperService, ITransientDependency
+{
+    public MyButtonTagHelperService(/* deps */) : base(/* base deps */) { }
+
+    public override Task ProcessAsync(TagHelperContext context, TagHelperOutput output)
+    {
+        // do something
+        return base.ProcessAsync(context, output);
+    }
+}
+```
+
+The `AbpButtonTagHelper` itself is unchanged — DI now hands the helper your subclass when
+constructing it.
+
+## Lifetime summary
+
+| Service | Lifetime |
+| --- | --- |
+| `AbpTagHelper` and every concrete helper | Transient (registered via `ITransientDependency` on the base). |
+| `IAbpTagHelperService<T>` implementations | Transient. |
+
+ASP.NET Core itself activates tag helpers via its `ITagHelperActivator`. ABP swaps this with
+a DI-based activator early in `AbpAspNetCoreMvcModule`, so the helpers are constructed
+through the DI container and the `Service` constructor parameter is supplied.
+
+<Tip>
+Razor sources for every tag helper view live under
+`/Volo/Abp/AspNetCore/Mvc/UI/Bootstrap/...` inside the embedded file set. Themes can
+override any of them by placing a matching path under the application's
+`Themes/<ThemeName>/Volo/...` virtual file folder — the standard ABP virtual file system
+override order applies.
+</Tip>

@@ -1,0 +1,260 @@
+---
+title: "appsettings.json conventions"
+sidebarTitle: "appsettings"
+description: "How ABP solutions layer appsettings.json, appsettings.Development.json, appsettings.Secrets.json, and environment variables — and the canonical section names (Auth/OpenIddict/MultiTenancy/Logging) the framework expects."
+---
+
+ABP solutions inherit ASP.NET Core's configuration pipeline as-is — there is no `AbpAppSettings` magic. What ABP does add is **convention**: a stable set of section names that every official module reads from, and a layered file naming scheme reproduced by every template under `templates/app/aspnet-core/src/*`.
+
+This page documents the conventions exactly as they appear in the repo's template files.
+
+## File layering
+
+Inside a single host project, ABP templates ship up to four files:
+
+| File | Purpose | Tracked in source control? |
+| --- | --- | --- |
+| `appsettings.json` | Defaults shared across environments. Sample DB connection, sample CORS, sample OpenIddict apps. | Yes |
+| `appsettings.Development.json` | Per-developer overrides. Empty `{}` in the template. | Yes |
+| `appsettings.Production.json` | Production overrides. Not shipped by templates — created at deploy time. | Often committed for non-secrets only. |
+| `appsettings.Secrets.json` | Secret overrides. Not shipped; loaded by `AbpConfigurationBuilderOptions` when present. | **No** (in `.gitignore`). |
+
+Resolution order is the standard `IConfigurationBuilder` chain:
+
+```mermaid
+flowchart LR
+  A["appsettings.json"] --> B["appsettings.{Environment}.json"]
+  B --> C["appsettings.Secrets.json"]
+  C --> D["User secrets (Development only)"]
+  D --> E["Environment variables"]
+  E --> F["Command-line args"]
+```
+
+The later wins. Production secrets typically come from env vars (`ConnectionStrings__Default=…`) or container secrets, not files.
+
+## What the templates actually emit
+
+### 1. AuthServer host (`MyCompanyName.MyProjectName.AuthServer/appsettings.json`)
+
+```json
+{
+  "App": {
+    "SelfUrl":             "https://localhost:44301",
+    "ClientUrl":           "http://localhost:4200",
+    "CorsOrigins":         "https://*.MyProjectName.com,http://localhost:4200,https://localhost:44307,https://localhost:44300",
+    "RedirectAllowedUrls": "http://localhost:4200,https://localhost:44302,https://localhost:44307,https://localhost:44309"
+  },
+  "ConnectionStrings": {
+    "Default": "Server=(LocalDb)\\MSSQLLocalDB;Database=MyProjectName;Trusted_Connection=True;TrustServerCertificate=True"
+  },
+  "Redis": {
+    "Configuration": "127.0.0.1"
+  },
+  "StringEncryption": {
+    "DefaultPassPhrase": "gsKnGZ041HLL4IM8"
+  }
+}
+```
+
+And `appsettings.Development.json` is an empty `{}` — placeholder so developers know it's read.
+
+### 2. API host (`MyCompanyName.MyProjectName.HttpApi.Host/appsettings.json`)
+
+```json
+{
+  "App": {
+    "CorsOrigins": "https://*.MyProjectName.com,http://localhost:4200,https://localhost:44307,https://localhost:44309"
+  },
+  "ConnectionStrings": {
+    "Default": "Server=(LocalDb)\\MSSQLLocalDB;Database=MyProjectName;Trusted_Connection=True;TrustServerCertificate=True"
+  },
+  "Redis": {
+    "Configuration": "127.0.0.1"
+  },
+  "AuthServer": {
+    "Authority":            "https://localhost:44301",
+    "RequireHttpsMetadata": true,
+    "SwaggerClientId":      "MyProjectName_Swagger"
+  },
+  "StringEncryption": {
+    "DefaultPassPhrase": "gsKnGZ041HLL4IM8"
+  }
+}
+```
+
+### 3. Tiered (`MyCompanyName.MyProjectName.HttpApi.HostWithIds/appsettings.json`)
+
+```json
+{
+  "App": {
+    "SelfUrl":             "https://localhost:44305",
+    "ClientUrl":           "http://localhost:4200",
+    "CorsOrigins":         "https://*.MyProjectName.com,http://localhost:4200,https://localhost:44307",
+    "RedirectAllowedUrls": "http://localhost:4200,https://localhost:44307"
+  },
+  "ConnectionStrings": {
+    "Default": "Server=(LocalDb)\\MSSQLLocalDB;Database=MyProjectName;Trusted_Connection=True;TrustServerCertificate=True"
+  },
+  "AuthServer": {
+    "Authority":            "https://localhost:44305",
+    "RequireHttpsMetadata": false,
+    "SwaggerClientId":      "MyProjectName_Swagger"
+  },
+  "StringEncryption": {
+    "DefaultPassPhrase": "gsKnGZ041HLL4IM8"
+  }
+}
+```
+
+### 4. DbMigrator (`MyCompanyName.MyProjectName.DbMigrator/appsettings.json`)
+
+This file is the source of truth for OpenIddict client seeding. ABP's `OpenIddictDataSeedContributor` reads each entry under `OpenIddict:Applications` and inserts/updates the corresponding `OpenIddictApplication` row:
+
+```json
+{
+  "ConnectionStrings": {
+    "Default": "Server=(LocalDb)\\MSSQLLocalDB;Database=MyProjectName;Trusted_Connection=True;TrustServerCertificate=True"
+  },
+  "Redis": { "Configuration": "127.0.0.1" },
+  "OpenIddict": {
+    "Applications": {
+      "MyProjectName_Web": {
+        "ClientId":     "MyProjectName_Web",
+        "ClientSecret": "1q2w3e*",
+        "RootUrl":      "https://localhost:44302"
+      },
+      "MyProjectName_Blazor": {
+        "ClientId": "MyProjectName_Blazor",
+        "RootUrl":  "https://localhost:44307"
+      },
+      "MyProjectName_App": {
+        "ClientId": "MyProjectName_App",
+        "RootUrl":  "http://localhost:4200"
+      },
+      "MyProjectName_Swagger": {
+        "ClientId": "MyProjectName_Swagger",
+        "RootUrl":  "https://localhost:44305"
+      }
+    }
+  }
+}
+```
+
+## Section reference
+
+The table below documents every "well-known" top-level section emitted by the templates or read by the framework modules. Anything not listed is plain ASP.NET Core (Kestrel, `Logging`, etc.).
+
+| Section | Read by | Bound to | Notes |
+| --- | --- | --- | --- |
+| `App` | The host's `appsettings`-bound `AppOptions` (template-local class) | Local `AppOptions` | Holds `SelfUrl`, `ClientUrl`, `CorsOrigins`, `RedirectAllowedUrls`. CORS string is comma-split by the template host. |
+| `ConnectionStrings` | `Volo.Abp.Data` (the framework) | `AbpDbConnectionOptions` | Named per-module keys, plus `Default`. See [Conn Strings](/reference/config/connection-strings). |
+| `Redis` | `Volo.Abp.Caching.StackExchangeRedis` (host code calls `AddStackExchangeRedisCache`) | `RedisCacheOptions` | The template uses `127.0.0.1` for dev. |
+| `StringEncryption` | `Volo.Abp.Security` | `AbpStringEncryptionOptions` | `DefaultPassPhrase` / `DefaultSalt` / `InitVectorBytes`. Templates ship a placeholder pass-phrase — **rotate at deploy**. |
+| `AuthServer` | The host's local options + ABP OpenIddict validation | Local class + `OpenIddictValidationAspNetCoreOptions` | `Authority`, `RequireHttpsMetadata`, `SwaggerClientId` (Swagger UI). |
+| `OpenIddict:Applications` | `OpenIddictDataSeedContributor` (modules/openiddict) | Seed contributor reads section directly | Key = client name, value = `{ ClientId, ClientSecret?, RootUrl }`. Migrator-only file. |
+| `OpenIddict:Tenants` | OpenIddict tenant-aware seed contributor (when SaaS module is installed) | Seed contributor | Optional. |
+| `Logging` | ASP.NET Core | `Microsoft.Extensions.Logging` | Standard. Templates leave defaults; production hosts often override. |
+| `Serilog` | Apps using `Serilog.Settings.Configuration` | Serilog reader | Most templates configure Serilog in code, not config. |
+| `RemoteServices` | `Volo.Abp.Http.Client` | `AbpRemoteServiceOptions` | Per-service `BaseUrl`/`BasePath`. Used by HTTP-API clients. |
+| `RabbitMQ` | Host code that calls `configuration.GetSection("RabbitMQ").Bind(opts)` | `AbpRabbitMqOptions` | Connection entries. Not pre-templated. |
+| `Kafka` | Same pattern | `AbpKafkaOptions` | |
+| `AzureServiceBus` | Same pattern | `AbpAzureServiceBusOptions` | |
+| `Dapr` | Host code | `AbpDaprOptions` | `HttpEndpoint`, `GrpcEndpoint`, tokens. |
+| `MultiTenancy` | Host code | `AbpMultiTenancyOptions` | `IsEnabled`, `DatabaseStyle`. |
+| `Settings:*` | `Volo.Abp.Settings` configuration value provider | Per-setting | A setting's value can be put under `Settings:Abp.Mailing.Smtp.Host` etc. (see Static-vs-Dyn page). |
+
+## Auth / OpenIddict — full picture
+
+OpenIddict-based hosts read **two** sections:
+
+1. **In the AuthServer** — runtime token issuance reads no config in the templates (it reads tokens from the DB seeded by step 2).
+2. **In the DbMigrator** — `OpenIddict:Applications` is the source of truth for client rows. Re-running the migrator re-asserts the values.
+
+Resource servers (the HTTP API hosts) read the `AuthServer` section to point OpenIddict validation at the right authority:
+
+```csharp inside HttpApi.Host Module.ConfigureServices
+context.Services.AddAbpOpenIddictAspNetCore();
+context.Services.AddAuthentication()
+    .AddJwtBearer(options =>
+    {
+        options.Authority = configuration["AuthServer:Authority"];
+        options.RequireHttpsMetadata = configuration.GetValue<bool>("AuthServer:RequireHttpsMetadata");
+        options.Audience = "MyProjectName";
+    });
+```
+
+## Multi-tenancy section
+
+Templates that include the SaaS module add a `MultiTenancy` section that the host binds:
+
+```json appsettings.json (SaaS template)
+"MultiTenancy": {
+  "IsEnabled":     true,
+  "DatabaseStyle": "Hybrid"
+}
+```
+
+Bound by:
+
+```csharp
+Configure<AbpMultiTenancyOptions>(configuration.GetSection("MultiTenancy"));
+```
+
+See [Conn Strings](/reference/config/connection-strings) for how `DatabaseStyle` interacts with per-tenant overrides.
+
+## Logging conventions
+
+ABP doesn't mandate Serilog, but every template's `Program.cs` wires it. The conventional shape is in code rather than config:
+
+```csharp Program.cs (template)
+Log.Logger = new LoggerConfiguration()
+    .MinimumLevel.Information()
+    .MinimumLevel.Override("Microsoft", LogEventLevel.Information)
+    .Enrich.FromLogContext()
+    .WriteTo.Async(c => c.File("Logs/logs.txt"))
+    .WriteTo.Async(c => c.Console())
+    .CreateLogger();
+```
+
+Reading from `appsettings.json` instead is a one-liner switch using `Serilog.Settings.Configuration`; ABP doesn't pre-bake either choice.
+
+## Environment-variable conventions
+
+ASP.NET Core converts environment variables into configuration with the `__` separator. ABP templates rely on this for production secrets:
+
+| Env var | Same as |
+| --- | --- |
+| `ConnectionStrings__Default` | `ConnectionStrings.Default` |
+| `App__CorsOrigins` | `App.CorsOrigins` |
+| `AuthServer__Authority` | `AuthServer.Authority` |
+| `StringEncryption__DefaultPassPhrase` | `StringEncryption.DefaultPassPhrase` |
+| `OpenIddict__Applications__MyProjectName_Web__ClientSecret` | `OpenIddict:Applications:MyProjectName_Web:ClientSecret` |
+
+The double-underscore mapping is what makes ABP solutions cleanly 12-factor-friendly — every JSON-named knob can be overridden without recompiling.
+
+## `appsettings.Secrets.json` — what belongs there
+
+The convention is: anything that's a literal secret. `StringEncryption.DefaultPassPhrase`, OpenIddict client secrets, third-party API keys (SendGrid, Twilio, Stripe). Because the file is in `.gitignore`, devs share it out-of-band; production replaces it with secret-store-sourced env vars.
+
+The framework's only requirement is that someone calls:
+
+```csharp Program.cs
+builder.Configuration.AddJsonFile("appsettings.Secrets.json", optional: true, reloadOnChange: true);
+```
+
+The templates do this in their `WebApplicationBuilder` setup.
+
+## Practical checklist
+
+1. **Don't edit `appsettings.json` for secrets.** Use `appsettings.Secrets.json` in dev and env vars in prod.
+2. **Use `ConnectionStrings:<Name>`**, not custom shapes. ABP's `AbpDbConnectionOptions` only understands that section name.
+3. **Keep `App.*` minimal.** Put truly app-specific config under your own section (e.g. `Acme:Whatever`) rather than overloading `App`.
+4. **`OpenIddict:Applications` is migrator-only**. Re-running the DbMigrator after editing it is the canonical re-seed.
+5. **Don't bind `Logging` to ABP — let ASP.NET Core handle it.** Same for Serilog if you use `Serilog.Settings.Configuration`.
+
+## Related references
+
+- [Conn Strings](/reference/config/connection-strings) — `AbpDbConnectionOptions` deep dive.
+- [Module Options](/reference/config/abp-module-options) — every `AbpXxxOptions` and which JSON section binds to it.
+- [Static vs Dyn stores](/reference/config/static-vs-dynamic-stores) — how the `Settings:*` configuration overrides work alongside the DB store.
+- [Auth Providers](/reference/integrations/identity-providers) — what the `AuthServer` and `OpenIddict` sections feed into.

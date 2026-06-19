@@ -1,0 +1,743 @@
+---
+title: "Volo.Abp.Ddd.Domain"
+sidebarTitle: "Domain"
+description: "Entity, AggregateRoot, ValueObject, repository, and domain service base types that make up the heart of an ABP domain layer."
+---
+
+## What this package provides
+
+`Volo.Abp.Ddd.Domain` is the **rich** half of ABP's DDD building blocks (the [thin half lives in
+`Volo.Abp.Ddd.Domain.Shared`](/framework/ddd/domain-shared)). It implements every base class and
+contract you need to model a domain:
+
+- **Entity primitives** — `IEntity`, `Entity`, `Entity<TKey>`
+- **Aggregate roots** — `IAggregateRoot`, `BasicAggregateRoot`, `AggregateRoot` (with extra
+  properties and a concurrency stamp)
+- **Auditing variants** — `CreationAuditedEntity`, `AuditedEntity`, `FullAuditedEntity` and the
+  corresponding aggregate-root flavors
+- **Value objects** — `ValueObject` with structural equality
+- **Repositories** — five interface layers (`IRepository`, `IReadOnlyBasicRepository<T>`,
+  `IReadOnlyRepository<T>`, `IBasicRepository<T>`, `IRepository<T>`) plus their `<T, TKey>`
+  variants and base implementations
+- **Domain services** — `IDomainService` marker plus a `DomainService` base
+- **Change tracking** — attributes/registrar to opt entities in/out of provider-level change
+  tracking
+- **Domain events** — `DomainEventRecord` + the `IGeneratesDomainEvents` contract used by the
+  unit-of-work to drain local and distributed events
+
+The bootstrap module wires it all together:
+
+```csharp Volo/Abp/Domain/AbpDddDomainModule.cs
+[DependsOn(
+    typeof(AbpAuditingModule),
+    typeof(AbpDataModule),
+    typeof(AbpEventBusModule),
+    typeof(AbpGuidsModule),
+    typeof(AbpTimingModule),
+    typeof(AbpObjectMappingModule),
+    typeof(AbpExceptionHandlingModule),
+    typeof(AbpSpecificationsModule),
+    typeof(AbpCachingModule),
+    typeof(AbpDddDomainSharedModule)
+    )]
+public class AbpDddDomainModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddConventionalRegistrar(new AbpRepositoryConventionalRegistrar());
+        context.Services.OnRegistered(ChangeTrackingInterceptorRegistrar.RegisterIfNeeded);
+    }
+}
+```
+
+Two registration hooks are notable:
+
+1. `AbpRepositoryConventionalRegistrar` — discovers concrete repository implementations by their
+   `IBasicRepository<TEntity>` / `IRepository<TEntity>` interfaces and registers them
+   transiently.
+2. `ChangeTrackingInterceptorRegistrar.RegisterIfNeeded` — wires the `ChangeTrackingInterceptor`
+   onto every type carrying `EnableEntityChangeTrackingAttribute`.
+
+## Entities
+
+### The `IEntity` contract
+
+```csharp Volo/Abp/Domain/Entities/IEntity.cs
+public interface IEntity : IKeyedObject
+{
+    object?[] GetKeys();
+}
+
+public interface IEntity<TKey> : IEntity
+{
+    TKey Id { get; }
+}
+```
+
+`IEntity` carries no `Id` directly — the framework supports composite keys. `GetKeys()` returns
+the *ordered* key components; `IEntity<TKey>` is the single-key specialization that the rest of
+the framework (repositories, app services, integration events) preferentially targets.
+
+### The `Entity` base
+
+```csharp Volo/Abp/Domain/Entities/Entity.cs
+[Serializable]
+public abstract class Entity : IEntity
+{
+    protected Entity()
+    {
+        EntityHelper.TrySetTenantId(this);
+    }
+
+    public override string ToString()
+        => $"[ENTITY: {GetType().Name}] Keys = {GetKeys().JoinAsString(", ")}";
+
+    public abstract object?[] GetKeys();
+
+    public bool EntityEquals(IEntity other) => EntityHelper.EntityEquals(this, other);
+}
+
+[Serializable]
+public abstract class Entity<TKey> : Entity, IEntity<TKey>
+{
+    public virtual TKey Id { get; protected set; } = default!;
+
+    protected Entity() { }
+    protected Entity(TKey id) { Id = id; }
+
+    public override object?[] GetKeys() => [Id];
+    public override string ToString() => $"[ENTITY: {GetType().Name}] Id = {Id}";
+}
+```
+
+Notice that the constructor calls `EntityHelper.TrySetTenantId(this)` — if your entity implements
+`IMultiTenant`, the current tenant scope is captured automatically at construction time.
+
+### Aggregate roots
+
+```mermaid
+classDiagram
+    direction LR
+    class IEntity
+    class IAggregateRoot
+    class IGeneratesDomainEvents {
+        +GetLocalEvents()
+        +GetDistributedEvents()
+        +ClearLocalEvents()
+        +ClearDistributedEvents()
+    }
+    class Entity~TKey~
+    class BasicAggregateRoot~TKey~ {
+        +AddLocalEvent(object)
+        +AddDistributedEvent(object)
+    }
+    class AggregateRoot~TKey~ {
+        +ExtraProperties: ExtraPropertyDictionary
+        +ConcurrencyStamp: string
+    }
+    IEntity <|-- IAggregateRoot
+    Entity~TKey~ <|-- BasicAggregateRoot~TKey~
+    IAggregateRoot <|.. BasicAggregateRoot~TKey~
+    IGeneratesDomainEvents <|.. BasicAggregateRoot~TKey~
+    BasicAggregateRoot~TKey~ <|-- AggregateRoot~TKey~
+```
+
+`BasicAggregateRoot` is the minimal aggregate base — it inherits from `Entity` and adds the local
++ distributed event buffers required by `IGeneratesDomainEvents`:
+
+```csharp Volo/Abp/Domain/Entities/BasicAggregateRoot.cs
+public abstract class BasicAggregateRoot<TKey> : Entity<TKey>,
+    IAggregateRoot<TKey>,
+    IGeneratesDomainEvents
+{
+    private ICollection<DomainEventRecord>? _distributedEvents;
+    private ICollection<DomainEventRecord>? _localEvents;
+
+    public virtual IEnumerable<DomainEventRecord> GetLocalEvents()
+        => _localEvents ?? Array.Empty<DomainEventRecord>();
+
+    public virtual IEnumerable<DomainEventRecord> GetDistributedEvents()
+        => _distributedEvents ?? Array.Empty<DomainEventRecord>();
+
+    public virtual void ClearLocalEvents() => _localEvents?.Clear();
+    public virtual void ClearDistributedEvents() => _distributedEvents?.Clear();
+
+    protected virtual void AddLocalEvent(object eventData)
+    {
+        _localEvents ??= new Collection<DomainEventRecord>();
+        _localEvents.Add(new DomainEventRecord(eventData, EventOrderGenerator.GetNext()));
+    }
+
+    protected virtual void AddDistributedEvent(object eventData)
+    {
+        _distributedEvents ??= new Collection<DomainEventRecord>();
+        _distributedEvents.Add(new DomainEventRecord(eventData, EventOrderGenerator.GetNext()));
+    }
+}
+```
+
+`DomainEventRecord` is a tiny wrapper that carries the event payload plus a monotonically
+increasing `EventOrder` so the unit-of-work can replay events in deterministic order.
+
+```csharp Volo/Abp/Domain/Entities/DomainEventRecord.cs
+public class DomainEventRecord
+{
+    public object EventData { get; }
+    public long EventOrder { get; }
+
+    public DomainEventRecord(object eventData, long eventOrder)
+    {
+        EventData = eventData;
+        EventOrder = eventOrder;
+    }
+}
+```
+
+`AggregateRoot` (without the "Basic" prefix) adds two production-grade concerns on top:
+
+```csharp Volo/Abp/Domain/Entities/AggregateRoot.cs
+public abstract class AggregateRoot<TKey> : BasicAggregateRoot<TKey>,
+    IHasExtraProperties,
+    IHasConcurrencyStamp
+{
+    public virtual ExtraPropertyDictionary ExtraProperties { get; protected set; }
+
+    [DisableAuditing]
+    public virtual string ConcurrencyStamp { get; set; }
+
+    protected AggregateRoot()
+    {
+        ConcurrencyStamp = Guid.NewGuid().ToString("N");
+        ExtraProperties = new ExtraPropertyDictionary();
+        this.SetDefaultsForExtraProperties();
+    }
+
+    protected AggregateRoot(TKey id) : base(id)
+    {
+        ConcurrencyStamp = Guid.NewGuid().ToString("N");
+        ExtraProperties = new ExtraPropertyDictionary();
+        this.SetDefaultsForExtraProperties();
+    }
+
+    public virtual IEnumerable<ValidationResult> Validate(ValidationContext ctx)
+        => ExtensibleObjectValidator.GetValidationErrors(this, ctx);
+}
+```
+
+| Concern | What it gives you |
+| --- | --- |
+| `IHasExtraProperties` | Dynamic, key/value extra properties — see [Object Extending](/framework/ddd/object-extending). |
+| `IHasConcurrencyStamp` | A `Guid.NewGuid().ToString("N")` stamp re-generated on every update by EF Core's optimistic concurrency token. `ConcurrencyStampConsts.MaxLength` is `40`. |
+| `Validate` | Hook for `ExtensibleObjectValidator` to check extra-property values against their registered constraints. |
+
+### Auditing hierarchy
+
+ABP defines three audit "tiers" for both entities and aggregate roots. Each tier *adds*
+properties to the tier below.
+
+```mermaid
+flowchart BT
+    Entity[Entity / Entity&lt;TKey&gt;]
+    Creation[CreationAuditedEntity&lt;TKey&gt;<br/>CreationTime, CreatorId]
+    Audited[AuditedEntity&lt;TKey&gt;<br/>+ LastModificationTime, LastModifierId]
+    Full[FullAuditedEntity&lt;TKey&gt;<br/>+ IsDeleted, DeleterId, DeletionTime]
+
+    Entity --> Creation
+    Creation --> Audited
+    Audited --> Full
+```
+
+The actual declarations confirm the chain:
+
+```csharp
+public abstract class CreationAuditedEntity<TKey> : Entity<TKey>, ICreationAuditedObject { ... }
+public abstract class AuditedEntity<TKey>         : CreationAuditedEntity<TKey>, IAuditedObject { ... }
+public abstract class FullAuditedEntity<TKey>     : AuditedEntity<TKey>, IFullAuditedObject { ... }
+```
+
+The same chain exists for aggregate roots:
+`CreationAuditedAggregateRoot<TKey>` → `AuditedAggregateRoot<TKey>` →
+`FullAuditedAggregateRoot<TKey>`, all rooted at `AggregateRoot<TKey>`.
+
+`*WithUser` variants additionally expose `Creator`, `LastModifier`, and `Deleter` *navigation*
+properties so EF Core can fetch the related user without a separate query.
+
+| Base class | Properties | Implements |
+| --- | --- | --- |
+| `Entity<TKey>` | `Id` | `IEntity<TKey>` |
+| `CreationAuditedEntity<TKey>` | `CreationTime`, `CreatorId` | `ICreationAuditedObject` |
+| `AuditedEntity<TKey>` | + `LastModificationTime`, `LastModifierId` | `IAuditedObject` |
+| `FullAuditedEntity<TKey>` | + `IsDeleted`, `DeleterId`, `DeletionTime` | `IFullAuditedObject` |
+| `BasicAggregateRoot<TKey>` | (events buffers) | `IAggregateRoot<TKey>`, `IGeneratesDomainEvents` |
+| `AggregateRoot<TKey>` | + `ExtraProperties`, `ConcurrencyStamp` | `IHasExtraProperties`, `IHasConcurrencyStamp` |
+| `CreationAuditedAggregateRoot<TKey>` | + creation audit | `ICreationAuditedObject` |
+| `AuditedAggregateRoot<TKey>` | + last-modification audit | `IAuditedObject` |
+| `FullAuditedAggregateRoot<TKey>` | + soft-delete audit | `IFullAuditedObject` |
+
+<Tip>
+Choose **`Entity` / `BasicAggregateRoot`** for value-like aggregates with no auditing requirement
+(e.g. configuration snapshots) and **`FullAuditedAggregateRoot`** for any aggregate that should
+be soft-deletable and trackable through the audit log module.
+</Tip>
+
+## Value objects
+
+`ValueObject` implements structural equality by walking the atomic-value sequence the subclass
+exposes via `GetAtomicValues`.
+
+```csharp Volo/Abp/Domain/Values/ValueObject.cs
+public abstract class ValueObject
+{
+    protected abstract IEnumerable<object> GetAtomicValues();
+
+    public bool ValueEquals(object obj)
+    {
+        if (obj == null || obj.GetType() != GetType())
+            return false;
+
+        var other = (ValueObject)obj;
+        var thisValues  = GetAtomicValues().GetEnumerator();
+        var otherValues = other.GetAtomicValues().GetEnumerator();
+
+        var thisMoveNext  = thisValues.MoveNext();
+        var otherMoveNext = otherValues.MoveNext();
+        while (thisMoveNext && otherMoveNext)
+        {
+            if (ReferenceEquals(thisValues.Current, null) ^ ReferenceEquals(otherValues.Current, null))
+                return false;
+
+            if (thisValues.Current is ValueObject l &&
+                otherValues.Current is ValueObject r)
+            {
+                if (!l.ValueEquals(r)) return false;
+            }
+            else if (thisValues.Current != null &&
+                     !thisValues.Current.Equals(otherValues.Current))
+            {
+                return false;
+            }
+
+            thisMoveNext  = thisValues.MoveNext();
+            otherMoveNext = otherValues.MoveNext();
+            if (thisMoveNext != otherMoveNext) return false;
+        }
+        return !thisMoveNext && !otherMoveNext;
+    }
+}
+```
+
+The algorithm is **recursive** — a nested `ValueObject` participates in equality through its own
+`ValueEquals`, not through `Object.Equals`. Reference-equality semantics are short-circuited via
+the XOR check.
+
+| Property of equality | How `ValueObject` provides it |
+| --- | --- |
+| Type-aware | `obj.GetType() != GetType()` short-circuits subclass mismatches. |
+| Order-sensitive | Atomic values are pulled from two enumerators in lock-step. |
+| Null-safe | The XOR guard rejects one-side-null mismatches early. |
+| Composable | Nested `ValueObject` instances recursively delegate to their own `ValueEquals`. |
+
+Implementing a value object is straightforward:
+
+```csharp
+public class Address : ValueObject
+{
+    public string Street { get; }
+    public string City   { get; }
+    public string Zip    { get; }
+
+    public Address(string street, string city, string zip)
+    {
+        Street = street; City = city; Zip = zip;
+    }
+
+    protected override IEnumerable<object> GetAtomicValues()
+    {
+        yield return Street;
+        yield return City;
+        yield return Zip;
+    }
+}
+```
+
+## Repositories
+
+```mermaid
+classDiagram
+    direction LR
+    class IRepository {
+        +IsChangeTrackingEnabled bool?
+        +EntityName string?
+        +ProviderName string
+    }
+    class IReadOnlyBasicRepository~T~ {
+        +GetListAsync(includeDetails)
+        +GetCountAsync()
+        +GetPagedListAsync(skip, max, sort)
+    }
+    class IReadOnlyBasicRepository~T,TKey~ {
+        +GetAsync(id)
+        +FindAsync(id)
+    }
+    class IReadOnlyRepository~T~ {
+        +AsyncExecuter
+        +WithDetailsAsync()
+        +GetQueryableAsync()
+        +GetListAsync(predicate)
+    }
+    class IBasicRepository~T~ {
+        +InsertAsync(entity)
+        +UpdateAsync(entity)
+        +DeleteAsync(entity)
+    }
+    class IBasicRepository~T,TKey~ {
+        +DeleteAsync(id)
+    }
+    class IRepository~T~ {
+        +FindAsync(predicate)
+        +GetAsync(predicate)
+        +DeleteAsync(predicate)
+        +DeleteDirectAsync(predicate)
+    }
+    class IRepository~T,TKey~
+
+    IRepository <|-- IReadOnlyBasicRepository~T~
+    IReadOnlyBasicRepository~T~ <|-- IReadOnlyBasicRepository~T,TKey~
+    IReadOnlyBasicRepository~T~ <|-- IReadOnlyRepository~T~
+    IReadOnlyBasicRepository~T~ <|-- IBasicRepository~T~
+    IBasicRepository~T~ <|-- IBasicRepository~T,TKey~
+    IReadOnlyBasicRepository~T,TKey~ <|-- IBasicRepository~T,TKey~
+    IReadOnlyRepository~T~ <|-- IRepository~T~
+    IBasicRepository~T~ <|-- IRepository~T~
+    IRepository~T~ <|-- IRepository~T,TKey~
+    IReadOnlyRepository~T~ <|-- IReadOnlyRepository~T,TKey~
+    IReadOnlyBasicRepository~T,TKey~ <|-- IReadOnlyRepository~T,TKey~
+    IBasicRepository~T,TKey~ <|-- IRepository~T,TKey~
+    IReadOnlyRepository~T,TKey~ <|-- IRepository~T,TKey~
+```
+
+### `IRepository` — the type-neutral root
+
+```csharp Volo/Abp/Domain/Repositories/IRepository.cs
+public interface IRepository
+{
+    bool? IsChangeTrackingEnabled { get; }
+    string? EntityName { get; set; }
+    string ProviderName { get; }
+}
+```
+
+This is the marker interface every repository ultimately implements, regardless of the entity
+type. `ProviderName` is set in the base constructor by EF Core, MongoDB, or the in-memory
+implementation; downstream code can branch on it when provider-specific behavior is required.
+
+### Read-only ladder
+
+```csharp Volo/Abp/Domain/Repositories/IReadOnlyBasicRepository.cs
+public interface IReadOnlyBasicRepository<TEntity> : IRepository
+    where TEntity : class, IEntity
+{
+    Task<List<TEntity>> GetListAsync(bool includeDetails = false,
+        CancellationToken cancellationToken = default);
+
+    Task<long> GetCountAsync(CancellationToken cancellationToken = default);
+
+    Task<List<TEntity>> GetPagedListAsync(
+        int skipCount, int maxResultCount, string sorting,
+        bool includeDetails = false,
+        CancellationToken cancellationToken = default);
+}
+
+public interface IReadOnlyBasicRepository<TEntity, TKey> : IReadOnlyBasicRepository<TEntity>
+    where TEntity : class, IEntity<TKey>
+{
+    Task<TEntity> GetAsync(TKey id, bool includeDetails = true,
+        CancellationToken cancellationToken = default);
+
+    Task<TEntity?> FindAsync(TKey id, bool includeDetails = true,
+        CancellationToken cancellationToken = default);
+}
+```
+
+```csharp Volo/Abp/Domain/Repositories/IReadOnlyRepository.cs
+public interface IReadOnlyRepository<TEntity> : IReadOnlyBasicRepository<TEntity>
+    where TEntity : class, IEntity
+{
+    IAsyncQueryableExecuter AsyncExecuter { get; }
+
+    Task<IQueryable<TEntity>> WithDetailsAsync();
+    Task<IQueryable<TEntity>> WithDetailsAsync(params Expression<Func<TEntity, object>>[] propertySelectors);
+    Task<IQueryable<TEntity>> GetQueryableAsync();
+
+    Task<List<TEntity>> GetListAsync(
+        Expression<Func<TEntity, bool>> predicate,
+        bool includeDetails = false,
+        CancellationToken cancellationToken = default);
+}
+```
+
+### Read/write ladder
+
+```csharp Volo/Abp/Domain/Repositories/IBasicRepository.cs
+public interface IBasicRepository<TEntity> : IReadOnlyBasicRepository<TEntity>
+    where TEntity : class, IEntity
+{
+    Task<TEntity> InsertAsync(TEntity entity, bool autoSave = false,
+        CancellationToken cancellationToken = default);
+    Task InsertManyAsync(IEnumerable<TEntity> entities, bool autoSave = false,
+        CancellationToken cancellationToken = default);
+
+    Task<TEntity> UpdateAsync(TEntity entity, bool autoSave = false,
+        CancellationToken cancellationToken = default);
+    Task UpdateManyAsync(IEnumerable<TEntity> entities, bool autoSave = false,
+        CancellationToken cancellationToken = default);
+
+    Task DeleteAsync(TEntity entity, bool autoSave = false,
+        CancellationToken cancellationToken = default);
+    Task DeleteManyAsync(IEnumerable<TEntity> entities, bool autoSave = false,
+        CancellationToken cancellationToken = default);
+}
+```
+
+```csharp Volo/Abp/Domain/Repositories/IRepository.cs
+public interface IRepository<TEntity> : IReadOnlyRepository<TEntity>, IBasicRepository<TEntity>
+    where TEntity : class, IEntity
+{
+    Task<TEntity?> FindAsync(Expression<Func<TEntity, bool>> predicate,
+        bool includeDetails = true, CancellationToken cancellationToken = default);
+
+    Task<TEntity> GetAsync(Expression<Func<TEntity, bool>> predicate,
+        bool includeDetails = true, CancellationToken cancellationToken = default);
+
+    Task DeleteAsync(Expression<Func<TEntity, bool>> predicate,
+        bool autoSave = false, CancellationToken cancellationToken = default);
+
+    Task DeleteDirectAsync(Expression<Func<TEntity, bool>> predicate,
+        CancellationToken cancellationToken = default);
+}
+```
+
+`DeleteDirectAsync` runs a bulk-delete SQL statement *without* loading entities — the docs warn:
+
+> Some features (like soft-delete, multi-tenancy and audit logging) won't work, so use this
+> method carefully when you need it.
+
+### Summary table
+
+| Interface | Adds | Use when |
+| --- | --- | --- |
+| `IRepository` | Provider metadata | You only need to inspect the provider name (rare). |
+| `IReadOnlyBasicRepository<T>` | `GetListAsync`, `GetCountAsync`, `GetPagedListAsync` | Pure read access in a service that should not be allowed to mutate state. |
+| `IReadOnlyBasicRepository<T, TKey>` | `GetAsync(id)`, `FindAsync(id)` | Same as above, but for a single-key entity. |
+| `IReadOnlyRepository<T>` | `IQueryable<T>` + `WithDetailsAsync` | Read-side reports / aggregations needing LINQ. |
+| `IBasicRepository<T>` | Insert / Update / Delete | "Lite" repository — works on every provider, no `IQueryable`. |
+| `IBasicRepository<T, TKey>` | `DeleteAsync(id)` | Plus delete-by-id convenience. |
+| `IRepository<T>` | Predicate-based Find / Get / Delete | Full repository — the default in app services. |
+| `IRepository<T, TKey>` | All of the above for single-key entities | The most common injection target. |
+
+### Base implementations
+
+`BasicRepositoryBase<TEntity>` is the type-agnostic root provider-specific repositories build
+on. It implements `IUnitOfWorkEnabled`, so methods executed against it are automatically
+enrolled in the ambient unit of work.
+
+```csharp Volo/Abp/Domain/Repositories/BasicRepositoryBase.cs
+public abstract class BasicRepositoryBase<TEntity> :
+    IBasicRepository<TEntity>,
+    IServiceProviderAccessor,
+    IUnitOfWorkEnabled
+    where TEntity : class, IEntity
+{
+    public IAbpLazyServiceProvider LazyServiceProvider { get; set; } = default!;
+    public IServiceProvider ServiceProvider { get; set; } = default!;
+
+    public IDataFilter DataFilter
+        => LazyServiceProvider.LazyGetRequiredService<IDataFilter>();
+    public ICurrentTenant CurrentTenant
+        => LazyServiceProvider.LazyGetRequiredService<ICurrentTenant>();
+    public IUnitOfWorkManager UnitOfWorkManager
+        => LazyServiceProvider.LazyGetRequiredService<IUnitOfWorkManager>();
+    public IAsyncQueryableExecuter AsyncExecuter
+        => LazyServiceProvider.LazyGetRequiredService<IAsyncQueryableExecuter>();
+
+    public bool? IsChangeTrackingEnabled { get; protected set; }
+    public string? EntityName { get; set; }
+    public string ProviderName { get; }
+
+    protected BasicRepositoryBase(string providerName)
+        => ProviderName = Check.NotNullOrWhiteSpace(providerName, nameof(providerName));
+
+    public abstract Task<TEntity> InsertAsync(TEntity entity, bool autoSave = false,
+        CancellationToken cancellationToken = default);
+
+    protected virtual Task SaveChangesAsync(CancellationToken cancellationToken)
+    {
+        if (UnitOfWorkManager?.Current != null)
+            return UnitOfWorkManager.Current.SaveChangesAsync(cancellationToken);
+        return Task.CompletedTask;
+    }
+    /* … the read-side ladder is implemented on top … */
+}
+```
+
+`RepositoryBase<TEntity>` extends `BasicRepositoryBase<TEntity>` and implements
+`IRepository<TEntity>`, providing the `IQueryable<TEntity>` surface that EF Core / MongoDB
+override.
+
+### `IUnitOfWorkEnabled` and auto-save semantics
+
+`IUnitOfWorkEnabled` is a marker interface — its presence on a service tells the framework to
+intercept the call and ensure an ambient `IUnitOfWork` exists. Every write method on
+`IBasicRepository<T>` exposes an `autoSave: bool` parameter; when `true`, the repository calls
+`SaveChangesAsync` on the current unit of work *before* returning, which is required when:
+
+- You need the database-generated primary key immediately (e.g. before raising an event).
+- You're running inside a method that is *not* the unit-of-work boundary (controllers and
+  app-service methods automatically wrap their body in a UoW, but a CLI worker may not).
+
+## Domain services
+
+### The `IDomainService` marker
+
+```csharp Volo/Abp/Domain/Services/IDomainService.cs
+public interface IDomainService : ITransientDependency
+{
+
+}
+```
+
+`IDomainService` extends `ITransientDependency`, so any class implementing it is automatically
+registered as a transient service. Use a domain service when a piece of logic does not naturally
+belong to a single aggregate (e.g. transferring money between two `Account` aggregates).
+
+### The `DomainService` base class
+
+```csharp Volo/Abp/Domain/Services/DomainService.cs
+public abstract class DomainService : IDomainService
+{
+    public IAbpLazyServiceProvider LazyServiceProvider { get; set; } = default!;
+
+    [Obsolete("Use LazyServiceProvider instead.")]
+    public IServiceProvider ServiceProvider { get; set; } = default!;
+
+    protected IClock Clock
+        => LazyServiceProvider.LazyGetRequiredService<IClock>();
+
+    protected IGuidGenerator GuidGenerator
+        => LazyServiceProvider.LazyGetService<IGuidGenerator>(SimpleGuidGenerator.Instance);
+
+    protected ILoggerFactory LoggerFactory
+        => LazyServiceProvider.LazyGetRequiredService<ILoggerFactory>();
+
+    protected ICurrentTenant CurrentTenant
+        => LazyServiceProvider.LazyGetRequiredService<ICurrentTenant>();
+
+    protected IAsyncQueryableExecuter AsyncExecuter
+        => LazyServiceProvider.LazyGetRequiredService<IAsyncQueryableExecuter>();
+
+    protected ILogger Logger
+        => LazyServiceProvider.LazyGetService<ILogger>(
+            provider => LoggerFactory?.CreateLogger(GetType().FullName!) ?? NullLogger.Instance);
+}
+```
+
+The base intentionally injects via `LazyServiceProvider` rather than constructor parameters —
+this keeps subclass constructors small and means a derived domain service can add new dependencies
+without breaking subclasses. The pattern mirrors `ApplicationService` and `ControllerBase` in
+ABP.
+
+### Convention example
+
+```csharp
+public class IssueManager : DomainService
+{
+    private readonly IRepository<Issue, Guid> _issueRepository;
+
+    public IssueManager(IRepository<Issue, Guid> issueRepository)
+        => _issueRepository = issueRepository;
+
+    public async Task<Issue> AssignAsync(Issue issue, AppUser user)
+    {
+        // Domain rules that need cooperation between aggregates go here.
+        await Repository.UpdateAsync(issue, autoSave: true);
+        return issue;
+    }
+}
+```
+
+The convention is to suffix the class with `Manager` (`IssueManager`, `OrderManager`) and use it
+from application services for any operation that touches more than one aggregate.
+
+## Change tracking
+
+ABP can selectively enable provider-level change tracking on a per-entity / per-method basis.
+The opt-in is declarative:
+
+```csharp Volo/Abp/Domain/ChangeTracking/EntityChangeTrackingAttribute.cs
+[AttributeUsage(AttributeTargets.Method | AttributeTargets.Class)]
+public abstract class EntityChangeTrackingAttribute : Attribute
+{
+    public virtual bool IsEnabled { get; set; }
+
+    public EntityChangeTrackingAttribute(bool isEnabled)
+    {
+        IsEnabled = isEnabled;
+    }
+}
+```
+
+Two concrete attributes derive from it: `EnableEntityChangeTrackingAttribute` (which sets
+`IsEnabled = true`) and `DisableEntityChangeTrackingAttribute` (which sets it to `false`). The
+`ChangeTrackingInterceptorRegistrar` (wired in `AbpDddDomainModule.PreConfigureServices`) hooks
+the `ChangeTrackingInterceptor` onto any class carrying the attribute, and the interceptor
+toggles the underlying EF Core change tracker before delegating to the method.
+
+This is the mechanism behind the per-call `WithChangeTrackingDisabled()` ergonomics used by
+performance-sensitive endpoints (e.g. background re-indexers that read millions of rows).
+
+## Telemetry
+
+```csharp Volo/Abp/Domain/Telemetry/TelemetryDomainInfoEnricher.cs
+[ExposeServices(typeof(ITelemetryActivityEventEnricher),
+                typeof(IHasParentTelemetryActivityEventEnricher<TelemetryApplicationInfoEnricher>))]
+public class TelemetryDomainInfoEnricher : TelemetryActivityEventEnricher,
+    IHasParentTelemetryActivityEventEnricher<TelemetryApplicationInfoEnricher>
+{
+    private readonly ITypeFinder _typeFinder;
+
+    public TelemetryDomainInfoEnricher(ITypeFinder typeFinder, IServiceProvider serviceProvider)
+        : base(serviceProvider) => _typeFinder = typeFinder;
+
+    protected override Task ExecuteAsync(ActivityContext context)
+    {
+        var entityCount = _typeFinder.Types.Count(t =>
+            typeof(IEntity).IsAssignableFrom(t) && !t.IsAbstract &&
+            !t.AssemblyQualifiedName!.StartsWith(TelemetryConsts.VoloNameSpaceFilter));
+
+        context.Current[ActivityPropertyNames.EntityCount] = entityCount;
+        return Task.CompletedTask;
+    }
+}
+```
+
+The enricher attaches an `EntityCount` property to ABP's telemetry activity, excluding types
+that start with the `Volo` namespace so the metric reflects *your* domain size, not framework
+overhead.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Domain Shared" icon="puzzle-piece" href="/framework/ddd/domain-shared">
+    The ETO contracts the entities here produce when raising distributed events.
+  </Card>
+  <Card title="App Contracts" icon="file-lines" href="/framework/ddd/application-contracts">
+    DTO base classes that mirror this hierarchy on the wire.
+  </Card>
+  <Card title="App Services" icon="layer-group" href="/framework/ddd/application-services">
+    `CrudAppService` / `ReadOnlyAppService` consume `IRepository<TEntity, TKey>` defined here.
+  </Card>
+  <Card title="Unit of Work & Transactions" icon="boxes-stacked" href="/flows/unit-of-work-and-transactions">
+    How the UoW boundary cooperates with `autoSave`, `IUnitOfWorkEnabled`, and the
+    `IGeneratesDomainEvents` buffers.
+  </Card>
+</CardGroup>

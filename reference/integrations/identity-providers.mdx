@@ -1,0 +1,263 @@
+---
+title: "Identity / auth provider integrations"
+sidebarTitle: "Auth Providers"
+description: "ABP's identity and auth-provider integrations — Volo.Abp.OpenIddict (token server), Identity (user store), JwtBearer / OpenIdConnect / OAuth / Cookie middleware, and the IdentityServer4 legacy track."
+---
+
+ABP separates **identity management** (users, roles, claims, lock-outs) from **token issuance** (OAuth 2 / OIDC server). Both halves have framework-side adapters that integrate with ASP.NET Core's standard authentication middleware.
+
+| Concern | Module / Package | Underlying tech |
+| --- | --- | --- |
+| User store / role manager | `Volo.Abp.Identity` | `Microsoft.Extensions.Identity.Core` 10.0.2 |
+| OpenIddict-based token server | `Volo.Abp.OpenIddict.AspNetCore` + `Volo.Abp.OpenIddict.Domain` | `OpenIddict.*` 7.2.0 |
+| Legacy IdentityServer4 server | `Volo.Abp.IdentityServer` (modules/identityserver) | `IdentityServer4` 4.1.2 (legacy) |
+| JWT validation middleware | `Volo.Abp.AspNetCore.Authentication.JwtBearer` | `Microsoft.AspNetCore.Authentication.JwtBearer` 10.0.2 |
+| OIDC interactive client | `Volo.Abp.AspNetCore.Authentication.OpenIdConnect` | `Microsoft.AspNetCore.Authentication.OpenIdConnect` 10.0.2 |
+| Generic OAuth client | `Volo.Abp.AspNetCore.Authentication.OAuth` | ASP.NET Core's `OAuthHandler` |
+| Cookie middleware | (none — bare ASP.NET Core) | `Microsoft.AspNetCore.Authentication.Cookies` |
+| Programmatic Identity Model client (machine-to-machine) | `Volo.Abp.IdentityModel` | `Duende.IdentityModel` 7.1.0 |
+
+## ABP OpenIddict (the recommended server)
+
+`Volo.Abp.OpenIddict.AspNetCore` is the **default token server** in every modern ABP template. It plugs the `OpenIddict.Server.AspNetCore` and `OpenIddict.Validation.AspNetCore` packages into ASP.NET Core and wires them to the ABP Identity module so resource owners are real `IdentityUser` rows.
+
+### Package surface
+
+| File / class | Role |
+| --- | --- |
+| `AbpOpenIddictAspNetCoreModule` | Entry-point module, depends on the Domain module + Identity. |
+| `AbpOpenIddictOptions` | Top-level options (UI URLs, sign-in scheme, error pages). |
+| `Controllers/*` | Authorize, Token, Userinfo, Logout endpoints implemented as ABP controllers. |
+| `AbpOpenIddictErrors` | Standard error code constants. |
+| `Claims/*` | Custom claim type mappings (e.g. ABP role/tenant). |
+
+Domain side (in `Volo.Abp.OpenIddict.Domain`):
+
+| Entity | What it stores |
+| --- | --- |
+| `OpenIddictApplication` | Client registrations. |
+| `OpenIddictAuthorization` | Granted authorizations (per user × client). |
+| `OpenIddictToken` | Issued tokens. |
+| `OpenIddictScope` | Available scopes. |
+
+These map to either the EF Core store (`Volo.Abp.OpenIddict.EntityFrameworkCore`) or the MongoDB store (`Volo.Abp.OpenIddict.MongoDB`).
+
+### Where applications come from
+
+The `OpenIddictDataSeedContributor` in `modules/openiddict` reads `OpenIddict:Applications` from the DbMigrator's `appsettings.json`:
+
+```json templates/app/aspnet-core/src/MyCompanyName.MyProjectName.DbMigrator/appsettings.json (excerpt)
+"OpenIddict": {
+  "Applications": {
+    "MyProjectName_Web":     { "ClientId": "MyProjectName_Web",     "ClientSecret": "1q2w3e*", "RootUrl": "https://localhost:44302" },
+    "MyProjectName_Blazor":  { "ClientId": "MyProjectName_Blazor",  "RootUrl": "https://localhost:44307" },
+    "MyProjectName_App":     { "ClientId": "MyProjectName_App",     "RootUrl": "http://localhost:4200" },
+    "MyProjectName_Swagger": { "ClientId": "MyProjectName_Swagger", "RootUrl": "https://localhost:44305" }
+  }
+}
+```
+
+Re-running the migrator re-asserts these rows in the OpenIddict tables.
+
+### Wiring (host side)
+
+```csharp AuthServer host module
+public class MyAuthServerModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+
+        // Register the OpenIddict UI/endpoints
+        context.Services.AddAbpOpenIddictAspNetCore();
+
+        // ABP wraps OpenIddict's configuration so server bits are configured per environment
+        PreConfigure<OpenIddictBuilder>(builder =>
+        {
+            builder.AddValidation(options =>
+            {
+                options.AddAudiences("MyProjectName");
+                options.UseLocalServer();
+                options.UseAspNetCore();
+            });
+        });
+    }
+}
+```
+
+`PreConfigure<OpenIddictBuilder>` is the ABP-specific hook — it lets you contribute to OpenIddict's builder *before* the framework configures it.
+
+## ABP Identity (user/role store)
+
+`Volo.Abp.Identity` is the canonical user management module. It extends `Microsoft.AspNetCore.Identity` so:
+
+- `IdentityUser` becomes `Volo.Abp.Identity.IdentityUser` (multi-tenant, audited, soft-deletable).
+- `IdentityRole`, `IdentityClaim`, `IdentityUserLogin` extend the same Microsoft contracts.
+- `IdentityUserManager`/`IdentityRoleManager` are subclasses with extra ABP semantics (lock-out for tenants, etc.).
+
+The OpenIddict module reuses these. When you `await SignInManager.PasswordSignInAsync(…)` in the AuthServer, the underlying user is an `IdentityUser` row.
+
+The EF Core / MongoDB stores live in:
+
+| Store package | Backing tech |
+| --- | --- |
+| `Volo.Abp.Identity.EntityFrameworkCore` | EF Core, tagged `[ConnectionStringName("AbpIdentity")]`. |
+| `Volo.Abp.Identity.MongoDB` | MongoDB driver, same connection-string convention. |
+
+## JWT bearer middleware (resource server side)
+
+`Volo.Abp.AspNetCore.Authentication.JwtBearer` is an integration package; the actual middleware is ASP.NET Core's. The ABP shim:
+
+| Class | Purpose |
+| --- | --- |
+| `AbpJwtBearerExtensions` | `.AddAbpJwtBearer(...)` extension method. |
+| `AbpJwtBearerEvents` | Adds ABP-specific event handlers (claims enrichment, multi-tenancy). |
+
+Typical resource-server wiring (in an HttpApi.Host):
+
+```csharp HttpApi.Host module
+context.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        options.Authority            = configuration["AuthServer:Authority"];
+        options.RequireHttpsMetadata = configuration.GetValue<bool>("AuthServer:RequireHttpsMetadata");
+        options.Audience             = "MyProjectName";
+    });
+
+// OpenIddict-aware validation (recommended over plain JwtBearer):
+context.Services.AddAbpOpenIddictAspNetCore();
+```
+
+When you mix in `Volo.Abp.OpenIddict.AspNetCore`, you usually use **OpenIddict validation** (`AddValidation()`) instead of plain JwtBearer — it understands reference tokens, scoped audiences, and the discovery document the AuthServer hosts.
+
+## OpenID Connect middleware (interactive client)
+
+`Volo.Abp.AspNetCore.Authentication.OpenIdConnect` adds ABP semantics to the standard OIDC handler:
+
+| Class | Purpose |
+| --- | --- |
+| `AbpOpenIdConnectExtensions` | `.AddAbpOpenIdConnect(...)`. |
+| `AbpOpenIdConnectEvents` | Claims mapping + ABP correlation IDs. |
+
+Used in MVC/Blazor Server hosts to redirect the user to the AuthServer:
+
+```csharp Web host module
+context.Services.AddAuthentication(opt =>
+    {
+        opt.DefaultScheme        = CookieAuthenticationDefaults.AuthenticationScheme;
+        opt.DefaultChallengeScheme = "oidc";
+    })
+    .AddCookie("Cookies")
+    .AddAbpOpenIdConnect("oidc", options =>
+    {
+        options.Authority    = configuration["AuthServer:Authority"];
+        options.ClientId     = configuration["AuthServer:ClientId"];
+        options.ClientSecret = configuration["AuthServer:ClientSecret"];
+        options.ResponseType = OpenIdConnectResponseType.Code;
+        options.Scope.Add("MyProjectName");
+        options.Scope.Add("role");
+    });
+```
+
+The Cookie handler is just ASP.NET Core's; ABP doesn't ship a wrapper for it.
+
+## OAuth provider middleware
+
+`Volo.Abp.AspNetCore.Authentication.OAuth` ships generic OAuth-2 helpers ABP itself uses for social-login wiring (Google, Microsoft, GitHub) and for testing harnesses. The Account module's external-login UI uses it.
+
+## IdentityModel client (machine-to-machine)
+
+`Volo.Abp.IdentityModel` provides a programmatic client-credentials helper layered on `Duende.IdentityModel` 7.1.0. It binds the `IdentityClients` configuration section into `AbpIdentityClientOptions`:
+
+```csharp framework/src/Volo.Abp.IdentityModel/Volo/Abp/IdentityModel/AbpIdentityClientOptions.cs (effective shape)
+public class AbpIdentityClientOptions
+{
+    public Dictionary<string, IdentityClientConfiguration> IdentityClients { get; }
+}
+```
+
+```json appsettings.json (when used)
+"IdentityClients": {
+  "Default": {
+    "GrantType":    "client_credentials",
+    "ClientId":     "MyApp_Service",
+    "ClientSecret": "1q2w3e*",
+    "Authority":    "https://localhost:44301",
+    "Scope":        "MyApp"
+  }
+}
+```
+
+Then any HTTP client built via `IIdentityModelAuthenticationService` automatically attaches a fresh bearer token.
+
+There are companion packages for each ABP client host shape:
+
+| Package | Where it runs |
+| --- | --- |
+| `Volo.Abp.Http.Client.IdentityModel` | Console / background workers / server-side. |
+| `Volo.Abp.Http.Client.IdentityModel.Web` | MVC/Razor hosts; injects HttpContext tokens. |
+| `Volo.Abp.Http.Client.IdentityModel.WebAssembly` | Blazor WebAssembly. |
+| `Volo.Abp.Http.Client.IdentityModel.MauiBlazor` | MAUI Blazor hybrid. |
+
+## Legacy: IdentityServer4
+
+`modules/identityserver/` shipped the IdentityServer4-based AuthServer. It's still in the repo because long-lived projects haven't all migrated; new templates use OpenIddict.
+
+```mermaid
+flowchart LR
+  A["templates/app pre-2022"] --> B["Volo.Abp.IdentityServer<br/>(IdentityServer4 4.1.2)"]
+  C["templates/app 2022+"] --> D["Volo.Abp.OpenIddict.AspNetCore<br/>(OpenIddict 7.2.0)"]
+  E["modules/identityserver/"] -.legacy.-> B
+  F["modules/openiddict/"] -.recommended.-> D
+```
+
+`IdentityServer4` is pinned at `4.1.2` and **not** actively maintained upstream. ABP keeps the module but the README in `modules/identityserver/` notes the legacy status. Both ABP servers issue OIDC-compliant tokens; the JwtBearer/OpenIdConnect middleware on resource servers doesn't care which one minted them.
+
+## End-to-end flow (recommended OpenIddict path)
+
+```mermaid
+sequenceDiagram
+  participant U as Browser/User
+  participant W as Web host (OIDC client)
+  participant AS as AuthServer (OpenIddict)
+  participant ID as Identity store
+  participant API as HttpApi.Host (resource server)
+
+  U->>W: GET /protected
+  W->>AS: 302 challenge (OIDC code flow)
+  U->>AS: login form
+  AS->>ID: PasswordSignInAsync
+  ID-->>AS: ok
+  AS-->>U: 302 → W with code
+  W->>AS: token exchange
+  AS-->>W: id_token + access_token
+  U->>W: now authenticated (Cookie)
+  W->>API: GET /api/x  (Authorization: Bearer ...)
+  API->>AS: token validation (introspect / JWKS)
+  AS-->>API: 200 (active)
+  API-->>U: data
+```
+
+Where the wiring lives:
+
+| Hop | Component | Package |
+| --- | --- | --- |
+| User ↔ Web host | Cookies + OIDC | `Volo.Abp.AspNetCore.Authentication.OpenIdConnect` |
+| Web host ↔ AuthServer | OpenIddict server endpoints | `Volo.Abp.OpenIddict.AspNetCore` |
+| AuthServer ↔ Identity store | Identity Manager | `Volo.Abp.Identity` |
+| API ↔ AuthServer | JWT validation | `Volo.Abp.AspNetCore.Authentication.JwtBearer` or OpenIddict validation |
+
+## Practical guidance
+
+1. **Prefer OpenIddict for new projects.** IdentityServer4 is legacy and the migration is straightforward but non-trivial.
+2. **For new microservices, use OpenIddict validation** (`AddValidation().UseLocalServer().UseAspNetCore()`) instead of JwtBearer — it understands reference tokens and ABP's audience/scope conventions.
+3. **`appsettings.Secrets.json` for client secrets.** Never commit `ClientSecret` values to source — even the templates use placeholder strings (`"1q2w3e*"`) marked for replacement.
+4. **For UI hosts that talk to ABP HTTP APIs**, lean on `Volo.Abp.Http.Client.IdentityModel.Web` rather than re-implementing token caching.
+5. **The DbMigrator is the source of truth** for client registrations. Edit `OpenIddict:Applications`, re-run, done.
+
+## Related references
+
+- [appsettings conventions](/reference/config/appsettings-conventions) — `AuthServer`, `OpenIddict:Applications`, `App.RedirectAllowedUrls`.
+- [Module Options](/reference/config/abp-module-options) — `AbpOpenIddictOptions`, `AbpIdentityClientOptions`, `AbpClaimsPrincipalFactoryOptions`.
+- [Conn Strings](/reference/config/connection-strings) — `AbpIdentity` / `AbpOpenIddict` connection-string names.
+- [DB Providers](/reference/integrations/database-providers) — EF Core / Mongo stores for both modules.

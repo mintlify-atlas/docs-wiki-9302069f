@@ -1,0 +1,403 @@
+---
+title: "@abp/ng.oauth — angular-oauth2-oidc Bridge"
+sidebarTitle: "NG OAuth"
+description: "The @abp/ng.oauth bridge for angular-oauth2-oidc — AbpOAuthService, AuthFlowStrategy hierarchy, auth code & password flows, token storage, and provideAbpOAuth wiring."
+---
+
+`@abp/ng.oauth` is the **only authentication implementation** shipped in the `ng-packs` workspace.
+It plugs the popular [`angular-oauth2-oidc`](https://github.com/manfredsteyer/angular-oauth2-oidc)
+library into the abstract `IAuthService` / `AuthGuard` / `ApiInterceptor` extension points that
+`@abp/ng.core` exposes. Hosts opt in with a single call:
+
+```ts
+import { provideAbpOAuth } from '@abp/ng.oauth';
+
+bootstrapApplication(AppComponent, {
+  providers: [
+    provideAbpCore(withOptions({ environment })),
+    provideAbpOAuth(),
+    // ...
+  ],
+});
+```
+
+Folder — [`packages/oauth/src/lib/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/oauth/src/lib):
+
+```text
+guards/         handlers/        interceptors/
+oauth.module.ts providers/       services/
+strategies/     tests/           tokens/           utils/
+```
+
+The `oauth.module.ts` itself is a thin shim:
+
+```ts oauth.module.ts
+/**
+ * @deprecated AbpOAuthModule is deprecated use `provideAbpOAuth` *function* instead.
+ */
+@NgModule()
+export class AbpOAuthModule {
+  static forRoot(): ModuleWithProviders<AbpOAuthModule> {
+    return { ngModule: AbpOAuthModule, providers: [provideAbpOAuth()] };
+  }
+}
+```
+
+The real wiring lives in
+[`providers/oauth-module-config.provider.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/oauth/src/lib/providers/oauth-module-config.provider.ts).
+
+## `provideAbpOAuth()`
+
+```ts providers/oauth-module-config.provider.ts (excerpt)
+export function provideAbpOAuth() {
+  const providers = [
+    { provide: AuthService, useClass: AbpOAuthService },
+    { provide: AuthGuard,   useClass: AbpOAuthGuard },
+    { provide: authGuard,        useValue: abpOAuthGuard },
+    { provide: asyncAuthGuard,   useValue: asyncAbpOAuthGuard },
+    { provide: ApiInterceptor,   useClass: OAuthApiInterceptor },
+    { provide: PIPE_TO_LOGIN_FN_KEY,            useValue: pipeToLogin },
+    { provide: CHECK_AUTHENTICATION_STATE_FN_KEY, useValue: checkAccessToken },
+    { provide: AuthErrorFilterService, useClass: OAuthErrorFilterService },
+    // ...
+  ];
+  // returns makeEnvironmentProviders([...providers, OAuthModule.forRoot(), provideAppInitializer(...)])
+}
+```
+
+The function binds five named extension points from `@abp/ng.core`:
+
+| Token (from `@abp/ng.core`) | Bound to (`@abp/ng.oauth`) | Effect |
+| --- | --- | --- |
+| `AuthService` | `AbpOAuthService` | The runtime API surface for "login", "logout", "isAuthenticated". |
+| `AuthGuard` / `authGuard` / `asyncAuthGuard` | `AbpOAuthGuard` / `abpOAuthGuard` / `asyncAbpOAuthGuard` | Route guards consulted by feature routes. |
+| `ApiInterceptor` | `OAuthApiInterceptor` | Adds the bearer token + `X-Requested-With` header on every outgoing request. |
+| `PIPE_TO_LOGIN_FN_KEY` | `pipeToLogin` | The function `LoginComponent` pipes through to do the actual login. |
+| `CHECK_AUTHENTICATION_STATE_FN_KEY` | `checkAccessToken` | What `authGuard` calls to decide "are we currently signed in?". |
+
+`provideAbpOAuth()` also imports `OAuthModule.forRoot()` from `angular-oauth2-oidc` and registers
+an `provideAppInitializer(() => AuthService.init())` so the strategy boots before the first route
+is matched.
+
+## `AbpOAuthService`
+
+The implementation of `@abp/ng.core`'s `IAuthService`. Source —
+[`services/oauth.service.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/oauth/src/lib/services/oauth.service.ts):
+
+```ts services/oauth.service.ts
+@Injectable({ providedIn: 'root' })
+export class AbpOAuthService implements IAuthService {
+  protected injector = inject(Injector);
+  private appStartedWithSsr = this.injector.get(APP_STARTED_WITH_SSR);
+  private platformId = this.injector.get(PLATFORM_ID);
+  private document = this.injector.get(DOCUMENT);
+
+  private strategy!: AuthFlowStrategy;
+  private readonly oAuthService: OAuthService;
+
+  get isInternalAuth() { return this.strategy.isInternalAuth; }
+  get isAuthenticated(): boolean { return this.oAuthService.hasValidAccessToken(); }
+
+  async init() {
+    const environmentService = this.injector.get(EnvironmentService);
+
+    const result$ = environmentService.getEnvironment$().pipe(
+      map(env => env?.oAuthConfig),
+      filter(Boolean),
+      tap(oAuthConfig => {
+        this.strategy =
+          oAuthConfig.responseType === 'code'
+            ? AUTH_FLOW_STRATEGY.Code(this.injector)
+            : AUTH_FLOW_STRATEGY.Password(this.injector);
+      }),
+      switchMap(() => from(this.strategy.init())),
+      take(1),
+    );
+    return await lastValueFrom(result$);
+  }
+
+  logout(queryParams?: Params)        { return this.strategy.logout(queryParams); }
+  navigateToLogin(queryParams?: Params) { this.strategy.navigateToLogin(queryParams); }
+  login(params: LoginParams)          { return this.strategy.login(params); }
+
+  loginUsingGrant(grantType: string, parameters: object, headers?: HttpHeaders): Promise<AbpAuthResponse> {
+    const { clientId: client_id, dummyClientSecret: client_secret } = this.oAuthService;
+    const access_token = this.oAuthService.getAccessToken();
+    const p = { access_token, grant_type: grantType, client_id, ...parameters };
+    if (client_secret) p['client_secret'] = client_secret;
+    return this.oAuthService.fetchTokenUsingGrant(grantType, p, headers);
+  }
+}
+```
+
+A few things to read out of that code:
+
+- **Strategy selection happens at `init()`**, based on `environment.oAuthConfig.responseType`.
+  `'code'` → auth-code-flow (Code Flow with PKCE), anything else → password flow.
+- The strategy is held in a private field; the public methods (`login`, `logout`,
+  `navigateToLogin`) are pure delegations.
+- `isAuthenticated` doesn't go through the strategy — it asks `angular-oauth2-oidc` directly, so
+  it works the same way regardless of flow.
+- `loginUsingGrant` is the escape hatch for impersonation, LinkUser, and any other custom grants —
+  it just forwards to the underlying library.
+
+## The `AuthFlowStrategy` hierarchy
+
+The strategy class is in
+[`strategies/auth-flow-strategy.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/oauth/src/lib/strategies/auth-flow-strategy.ts):
+
+```ts strategies/auth-flow-strategy.ts
+export abstract class AuthFlowStrategy {
+  abstract readonly isInternalAuth: boolean;
+
+  protected httpErrorReporter: HttpErrorReporterService;
+  protected environment: EnvironmentService;
+  protected configState: ConfigStateService;
+  protected oAuthService: OAuthService2;       // angular-oauth2-oidc
+  protected oAuthConfig!: AuthConfig;
+  protected sessionState: SessionStateService;
+  protected localStorageService: AbpLocalStorageService;
+  protected rememberMeService: RememberMeService;
+  protected windowService: AbpWindowService;
+  protected tenantKey: string;
+  protected router: Router;
+
+  abstract checkIfInternalAuth(queryParams?: Params): boolean;
+  abstract navigateToLogin(queryParams?: Params): void;
+  abstract logout(queryParams?: Params): Observable<any>;
+  abstract login(params?: LoginParams | Params): Observable<any>;
+
+  constructor(protected injector: Injector) {
+    // ... wires the injected dependencies above ...
+    this.listenToOauthErrors();
+  }
+
+  async init(): Promise<any> {
+    if (this.oAuthConfig.clientId) {
+      const shouldClear = shouldStorageClear(this.oAuthConfig.clientId, this.injector);
+      if (shouldClear) clearOAuthStorage(this.injector);
+    }
+    this.oAuthService.configure(this.oAuthConfig);
+    this.oAuthService.events
+      .pipe(filter(event => event.type === 'token_refresh_error'))
+      .subscribe(() => this.navigateToLogin());
+    this.navigateToPreviousUrl();
+    return this.oAuthService.loadDiscoveryDocument().then(() => {
+      const isTokenExpire = isTokenExpired(this.oAuthService.getAccessTokenExpiration());
+      if (isTokenExpire && this.oAuthService.getRefreshToken()) {
+        return this.refreshToken();
+      }
+      return Promise.resolve();
+    }).catch(this.catchError);
+  }
+}
+```
+
+Three things every subclass gets for free:
+
+1. **OIDC discovery** — `loadDiscoveryDocument()` is called on startup; `oAuthConfig.issuer` is
+   read from `EnvironmentService` (and normalised to a trailing slash inside
+   `EnvironmentService.getIssuer()`).
+2. **Cross-client storage cleanup** — `shouldStorageClear` compares the stored `clientId` against
+   the configured one; a mismatch (e.g. you changed apps in dev) triggers `clearOAuthStorage`.
+3. **Error handling** — `listenToOauthErrors` wires the `OAuthErrorFilterService` and refreshes
+   `ConfigStateService` so the UI rolls back to a logged-out state.
+
+### `AuthCodeFlowStrategy`
+
+```ts strategies/auth-code-flow-strategy.ts (excerpt)
+export class AuthCodeFlowStrategy extends AuthFlowStrategy {
+  readonly isInternalAuth = false;
+  private platformId: object;
+  protected appStartedWithSSR: boolean;
+  protected document: Document;
+
+  async init() {
+    this.checkRememberMeOption();
+    this.listenToTokenReceived();
+    if (!this.appStartedWithSSR && isPlatformBrowser(this.platformId)) {
+      return super.init()
+        .then(() => this.oAuthService.tryLogin().catch(noop))
+        .then(() => { this.oAuthService.setupAutomaticSilentRefresh(); });
+    }
+  }
+}
+```
+
+- `isInternalAuth = false` — the login form in `@abp/ng.account` is **not** rendered. Clicking
+  "Login" calls `oAuthService.initLoginFlow()` which sends the browser to the OIDC `issuer`.
+- `setupAutomaticSilentRefresh()` — hidden-iframe-based token refresh; no human interaction
+  needed.
+- The SSR check matters: silent refresh and `tryLogin` are browser-only operations.
+
+### `AuthPasswordFlowStrategy`
+
+```ts strategies/auth-password-flow-strategy.ts (excerpt)
+export class AuthPasswordFlowStrategy extends AuthFlowStrategy {
+  readonly isInternalAuth = true;
+
+  async init() {
+    this.checkRememberMeOption();
+    return super.init().then(() => this.listenToTokenExpiration());
+  }
+
+  navigateToLogin(queryParams?: Params) {
+    const router = this.injector.get(Router);
+    return router.navigate(['/account/login'], { queryParams });
+  }
+
+  checkIfInternalAuth() { return true; }
+
+  login(params: LoginParams): Observable<any> {
+    const tenant = this.sessionState.getTenant();
+    return from(
+      this.oAuthService.fetchTokenUsingPasswordFlow(
+        params.username, params.password,
+        new HttpHeaders({ ...(tenant && tenant.id && { [this.tenantKey]: tenant.id }) }),
+      ),
+    ).pipe(pipeToLogin(params, this.injector));
+  }
+
+  logout() {
+    const router = this.injector.get(Router);
+    return from(this.oAuthService.revokeTokenAndLogout(true)).pipe(
+      switchMap(() => this.configState.refreshAppState()),
+      tap(() => {
+        this.rememberMeService.remove();
+        router.navigateByUrl('/');
+      }),
+    );
+  }
+}
+```
+
+Key differences from code flow:
+
+- `isInternalAuth = true` — `LoginComponent` actually shows its form.
+- `login()` forwards `username` / `password` directly to
+  `fetchTokenUsingPasswordFlow`, attaching the active tenant id under the configured `tenantKey`
+  header.
+- `logout()` calls `revokeTokenAndLogout(true)` — the `true` is `noRedirectToLogoutUrl`, so the
+  user stays in the SPA.
+
+### `AUTH_FLOW_STRATEGY` factory
+
+```ts tokens/auth-flow-strategy.ts (signature)
+export const AUTH_FLOW_STRATEGY = {
+  Code:     (injector: Injector) => new AuthCodeFlowStrategy(injector),
+  Password: (injector: Injector) => new AuthPasswordFlowStrategy(injector),
+};
+```
+
+Strategies are constructed lazily by `AbpOAuthService.init()` so that test code can swap the
+factory before the first navigation.
+
+## `OAuthApiInterceptor`
+
+Extends the abstract `ApiInterceptor` from `@abp/ng.core`. Its job is to:
+
+- Attach `Authorization: Bearer <token>` on outgoing API requests.
+- Add the multi-tenancy header (`__tenant`) when a tenant is selected.
+- Mark requests as `X-Requested-With: XMLHttpRequest` so ASP.NET Core treats them as XHR.
+- Defer to the parent class for the loader-bar tracking.
+
+The class lives in
+[`interceptors/api.interceptor.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/oauth/src/lib/interceptors/api.interceptor.ts).
+
+## Token storage
+
+Three pluggable storage backends in
+[`services/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/oauth/src/lib/services):
+
+| Service | Backend | Used when |
+| --- | --- | --- |
+| `BrowserTokenStorageService` | `localStorage` / `sessionStorage` | Default in the browser. |
+| `MemoryTokenStorageService` | In-process JS map | Tests, "remember-me off" flows. |
+| `ServerTokenStorageService` | Cookies via Express request | SSR (Angular Universal). |
+
+The selection is done by `oAuthStorageFactory` (in
+[`utils/storage.factory.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/oauth/src/lib/utils/storage.factory.ts))
+and bound to `OAuthStorage` via DI. `RememberMeService` reads a flag from the token claims and
+moves the active store between `localStorage` and `sessionStorage` as appropriate.
+
+## `OAuthConfig`
+
+The shape consumed by `AuthFlowStrategy.oAuthConfig` is the standard `AuthConfig` from
+`angular-oauth2-oidc`. ABP reads it from `EnvironmentService.getEnvironment().oAuthConfig`. The
+fields that matter most:
+
+| Field | Purpose |
+| --- | --- |
+| `issuer` | The OIDC discovery base URL (your IdentityServer / OpenIddict host). |
+| `clientId` | The client registration in the issuer. |
+| `dummyClientSecret` | Password-flow client secret (yes, it's literally called dummy upstream). |
+| `scope` | Space-separated scopes (`openid profile roles email phone offline_access <ApiName>`). |
+| `responseType` | `'code'` → code flow; anything else → password flow. |
+| `requireHttps` | Almost always `false` in dev. |
+| `showDebugInformation` | Forwards the lib's debug logs. |
+| `impersonation` | An ABP-only sub-object read by `EnvironmentService.getImpersonation()`. |
+
+## Reset password
+
+There is **no** standalone `ResetPasswordService` in `@abp/ng.oauth` — the reset flow lives in
+[`@abp/ng.account`](/frontend/angular/account)'s `ResetPasswordComponent`, which calls the
+generated `AccountService.resetPassword(...)` proxy client from `@abp/ng.account.core/proxy`. The
+component then calls `AbpOAuthService.login(...)` if the user opted to be signed in immediately.
+
+The two helpers worth knowing about for password flows live in
+[`utils/auth-utils.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/oauth/src/lib/utils/auth-utils.ts):
+
+| Utility | Used by |
+| --- | --- |
+| `pipeToLogin(params, injector)` | Bound to `PIPE_TO_LOGIN_FN_KEY` — runs after a token response to refresh `ConfigStateService`, persist remember-me, and navigate. |
+| `isTokenExpired(expirationMs)` | Compares against `Date.now()` for the discovery-document load check. |
+
+## Guards
+
+Three guard variants in
+[`guards/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/oauth/src/lib/guards):
+
+| Guard | Use |
+| --- | --- |
+| `AbpOAuthGuard` (class) | Legacy class-based `CanActivate`. |
+| `abpOAuthGuard` (functional) | Functional `CanActivateFn`; bound to `@abp/ng.core`'s `authGuard` token. |
+| `asyncAbpOAuthGuard` | Awaits a pending `init()` before deciding. Bound to `asyncAuthGuard`. |
+
+All three end up calling the same `checkAccessToken` helper, which returns `true` when
+`hasValidAccessToken()` is true and otherwise triggers `navigateToLogin`.
+
+## How a click on "Login" flows
+
+```mermaid
+sequenceDiagram
+  participant User
+  participant Form as LoginComponent
+  participant Auth as AbpOAuthService
+  participant Strat as AuthPasswordFlowStrategy
+  participant Lib as angular-oauth2-oidc
+  participant Cfg as ConfigStateService
+
+  User->>Form: submit username/password
+  Form->>Auth: login({ username, password, tenant })
+  Auth->>Strat: login(...)
+  Strat->>Lib: fetchTokenUsingPasswordFlow(...)
+  Lib-->>Strat: token_received
+  Strat->>Strat: pipeToLogin → write storage
+  Strat->>Cfg: refreshAppState()
+  Cfg-->>Form: stream emits with new currentUser
+  Form->>Form: router.navigateByUrl(returnUrl)
+```
+
+The code-flow version is structurally the same: instead of `fetchTokenUsingPasswordFlow`,
+`AuthCodeFlowStrategy` redirects to the issuer; the rest of the pipeline runs after
+`tryLogin()` succeeds on return.
+
+## When to import `@abp/ng.oauth` directly
+
+- Reading the active access token in custom interceptors → `inject(OAuthService)` from
+  `angular-oauth2-oidc` works, but `AbpOAuthService.loginUsingGrant(...)` is the supported way
+  to call a non-standard grant.
+- Detecting "are we using code or password flow" → `AbpOAuthService.isInternalAuth` is the canonical
+  check (the same one `authenticationFlowGuard` from `@abp/ng.account` uses).
+- Swapping token storage → bind your own class to `OAuthStorage` *after* `provideAbpOAuth()` and it
+  wins.

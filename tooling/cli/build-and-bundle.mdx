@@ -1,0 +1,376 @@
+---
+title: "abp build / bundle / clean — build pipeline commands"
+sidebarTitle: "build/bundle"
+description: "BuildCommand wraps the ABP build pipeline (DotNetProjectBuilder + change detection); BundleCommand re-generates Blazor WASM/MAUI script and style bundles via BundlingService; CleanCommand wipes bin/obj. All three documented option-by-option."
+---
+
+Three CLI verbs sit on top of the standard `dotnet build` toolchain and the ABP build
+pipeline: `abp build` is the smart, change-aware build driver; `abp bundle` regenerates the
+Blazor WebAssembly / MAUI Blazor script and style bundles that `<link>` and `<script>` into
+`index.html` (or `App.razor`); `abp clean` is the nuclear option that deletes every `bin/`
+and `obj/` folder underneath the current directory.
+
+| Verb | Class | Key collaborator |
+| --- | --- | --- |
+| `build` | `Volo.Abp.Cli.Commands.BuildCommand` | `IDotNetProjectBuilder`, `IChangedProjectFinder`, `IBuildStatusGenerator`, `IRepositoryBuildStatusStore` |
+| `bundle` | `Volo.Abp.Cli.Commands.BundleCommand` | `IBundlingService` (default `BundlingService`) |
+| `clean` | `Volo.Abp.Cli.Commands.CleanCommand` | `ICmdHelper` (shells out to `dotnet clean`) |
+
+## `abp build`
+
+`BuildCommand` is a `ITransientDependency` that delegates almost everything to property-injected
+collaborators from the `Volo.Abp.Cli.Build` namespace. It supports two modes:
+
+- **Repository mode** — when the project at `--working-directory` does not have an `.sl`
+  cache file, the command computes "what changed since the last build" via
+  `IChangedProjectFinder.FindByRepository` and builds only the affected projects.
+- **Solution mode** — when an existing `.sl` file points at a `.sln`, the command builds
+  the whole solution unconditionally via `IDotNetProjectBuilder.BuildSolution`.
+
+### Options
+
+| Flag | Argument | Default | Behaviour |
+| --- | --- | --- | --- |
+| `-wd` / `--working-directory` | `<path>` | current directory | Where to look for projects / `.sl` cache. |
+| `-m` / `--max-parallel-builds` | `<int>` | `1` | Reserved for parallel builds (read by helper services). |
+| `-a` / `--dotnet-build-arguments` | `<string>` | empty | Verbatim arguments appended to `dotnet build`. |
+| `-n` / `--build-name` | `<string>` | empty | Tag stored in the build status file so subsequent runs can rebuild only what changed since this named checkpoint. |
+| `-f` / `--force` | — | `false` | Treat every project as changed; force a full rebuild. |
+
+The full options block on the class is:
+
+```csharp
+public static class Options
+{
+    public static class WorkingDirectory     { public const string Short = "wd"; public const string Long = "working-directory"; }
+    public static class DotnetBuildArguments { public const string Short = "a";  public const string Long = "dotnet-build-arguments"; }
+    public static class BuildName            { public const string Short = "n";  public const string Long = "build-name"; }
+    public static class ForceBuild           { public const string Short = "f";  public const string Long = "force"; }
+}
+```
+
+### Execution flow
+
+```csharp
+public Task ExecuteAsync(CommandLineArgs commandLineArgs)
+{
+    var sw = new Stopwatch();
+    sw.Start();
+
+    var workingDirectory       = commandLineArgs.Options.GetOrNull(Options.WorkingDirectory.Short, Options.WorkingDirectory.Long);
+    var dotnetBuildArguments   = commandLineArgs.Options.GetOrNull(Options.DotnetBuildArguments.Short, Options.DotnetBuildArguments.Long);
+    var buildName              = commandLineArgs.Options.GetOrNull(Options.BuildName.Short, Options.BuildName.Long);
+    var forceBuild             = commandLineArgs.Options.ContainsKey(Options.ForceBuild.Short)
+                              || commandLineArgs.Options.ContainsKey(Options.ForceBuild.Long);
+
+    var buildConfig = DotNetProjectBuildConfigReader.Read(
+        workingDirectory ?? Directory.GetCurrentDirectory());
+    buildConfig.BuildName  = buildName;
+    buildConfig.ForceBuild = forceBuild;
+
+    if (string.IsNullOrEmpty(buildConfig.SlFilePath))
+    {
+        var changedProjectFiles = ChangedProjectFinder.FindByRepository(buildConfig);
+
+        var buildSucceededProjects = DotNetProjectBuilder.BuildProjects(
+            changedProjectFiles,
+            dotnetBuildArguments ?? ""
+        );
+
+        var buildStatus = BuildStatusGenerator.Generate(
+            buildConfig,
+            changedProjectFiles,
+            buildSucceededProjects
+        );
+
+        RepositoryBuildStatusStore.Set(buildName, buildConfig.GitRepository, buildStatus);
+    }
+    else
+    {
+        DotNetProjectBuilder.BuildSolution(
+            buildConfig.SlFilePath,
+            dotnetBuildArguments ?? ""
+        );
+    }
+
+    sw.Stop();
+    Console.WriteLine("Build operation is completed in " + sw.ElapsedMilliseconds + " (ms)");
+    return Task.CompletedTask;
+}
+```
+
+| Step | Service | Purpose |
+| --- | --- | --- |
+| `DotNetProjectBuildConfigReader.Read` | `IDotNetProjectBuildConfigReader` | Reads `abp.build.config.json` (if present) and detects the Git repository. |
+| `ChangedProjectFinder.FindByRepository` | `IChangedProjectFinder` | Diffs the Git working tree against the last stored status and returns the affected `.csproj` set. |
+| `DotNetProjectBuilder.BuildProjects` | `IDotNetProjectBuilder` | Iterates the change set, runs `dotnet build` per project with the verbatim `-a` arguments. |
+| `BuildStatusGenerator.Generate` | `IBuildStatusGenerator` | Builds a fresh build-status manifest (per project, per repository). |
+| `RepositoryBuildStatusStore.Set` | `IRepositoryBuildStatusStore` | Persists the manifest keyed by `(buildName, gitRepository)`. |
+
+When `buildConfig.SlFilePath` exists, change-detection is skipped: the solution is built
+end-to-end via `DotNetProjectBuilder.BuildSolution`.
+
+### Use cases
+
+- Incremental builds in CI: pass `-n nightly` so each pipeline keeps its own checkpoint.
+- Force everything: `abp build -f`.
+- Pass MSBuild flags: `abp build -a "-c Release -p:TreatWarningsAsErrors=true"`.
+
+## `abp bundle`
+
+`BundleCommand` is the front-end for the Blazor WASM / MAUI Blazor bundling pipeline that
+ships in `Volo.Abp.Cli.Bundling`. It rewrites the `<!--ABP:Styles-->` / `<!--ABP:Scripts-->`
+sentinel blocks in `wwwroot/index.html` (Blazor WASM) or `App.razor` (Blazor Web App / MAUI
+Blazor) so that the host knows about every `BundleContributor` that the started module
+graph declares.
+
+### Options
+
+| Flag | Argument | Default | Behaviour |
+| --- | --- | --- | --- |
+| `-wd` / `--working-directory` | `<path>` | current directory | Where to look for the `.csproj`. |
+| `-t` / `--project-type` | `webassembly` \| `maui-blazor` | `webassembly` | Selects the bundling pipeline. Invalid values raise `CliUsageException`. |
+| `-f` / `--force` | — | `false` | Force a fresh `dotnet build` of the project before reading its assembly metadata. |
+
+The matching options block:
+
+```csharp
+public static class Options
+{
+    public static class WorkingDirectory { public const string Short = "wd"; public const string Long = "working-directory"; }
+    public static class ProjectType      { public const string Short = "t";  public const string Long = "project-type"; }
+    public static class ForceBuild       { public const string Short = "f";  public const string Long = "force"; }
+}
+```
+
+### Execution
+
+```csharp
+public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+{
+    var workingDirectoryArg = commandLineArgs.Options.GetOrNull(
+        Options.WorkingDirectory.Short, Options.WorkingDirectory.Long);
+
+    var workingDirectory = workingDirectoryArg ?? Directory.GetCurrentDirectory();
+
+    var forceBuild = commandLineArgs.Options.ContainsKey(Options.ForceBuild.Short)
+                  || commandLineArgs.Options.ContainsKey(Options.ForceBuild.Long);
+
+    var projectType = GetProjectType(commandLineArgs);
+
+    if (!Directory.Exists(workingDirectory))
+    {
+        throw new CliUsageException(
+            "Specified directory does not exist." +
+            Environment.NewLine + Environment.NewLine +
+            GetUsageInfo());
+    }
+
+    await BundlingService.BundleAsync(workingDirectory, forceBuild, projectType);
+}
+
+private string GetProjectType(CommandLineArgs commandLineArgs)
+{
+    var projectType = commandLineArgs.Options.GetOrNull(Options.ProjectType.Short, Options.ProjectType.Long);
+    projectType ??= BundlingConsts.WebAssembly;
+
+    return projectType.ToLower() switch
+    {
+        "webassembly" => BundlingConsts.WebAssembly,
+        "maui-blazor" => BundlingConsts.MauiBlazor,
+        _ => throw new CliUsageException(ExceptionMessageHelper.GetInvalidOptionExceptionMessage("Project Type"))
+    };
+}
+```
+
+### The bundling pipeline (`BundlingService`)
+
+`BundlingService.BundleAsync(directory, forceBuild, projectType)` does the actual work.
+The pipeline runs in five phases.
+
+#### Phase 1 — discover project
+
+```csharp
+var projectFiles = Directory.GetFiles(directory, "*.csproj");
+if (!projectFiles.Any())
+{
+    throw new BundlingException(
+        "No project file found in the directory. The working directory must have a Blazor project file.");
+}
+var projectFilePath = projectFiles[0];
+await CheckProjectIsSupportedTypeAsync(projectFilePath, projectType);
+```
+
+`CheckProjectIsSupportedTypeAsync` verifies the SDK string in the `.csproj` matches the
+expected `BundlingConsts.SupportedWebAssemblyProjectType` (`Microsoft.NET.Sdk.BlazorWebAssembly`)
+or `BundlingConsts.SupportedMauiBlazorProjectType` (`Microsoft.NET.Sdk.Razor`).
+
+#### Phase 2 — read bundle config
+
+`IConfigReader.Read` parses `appsettings.json` (Blazor WASM looks under `wwwroot/`; MAUI
+Blazor reads from the project root) and surfaces a `BundleConfig`:
+
+| `BundleConfig` property | Purpose |
+| --- | --- |
+| `Mode` | `BundlingMode.None` / `Bundle` / `BundleAndMinify`. |
+| `Name` | Bundle base name (defaults to `"global"`). |
+| `InteractiveAuto` | Set when the project uses the Blazor Web App interactive-auto render mode. |
+| `IsBlazorWebApp` | True for the Blazor Web App template. |
+| `Parameters` | Free-form properties passed to bundle contributors. |
+
+#### Phase 3 — optional rebuild
+
+If `-f` was passed, the service rebuilds the project first:
+
+```csharp
+if (forceBuild)
+{
+    var projects = new List<DotNetProjectInfo>
+    {
+        new DotNetProjectInfo(string.Empty, projectFilePath, true)
+    };
+    DotNetProjectBuilder.BuildProjects(projects, string.Empty);
+}
+```
+
+#### Phase 4 — walk the module graph
+
+The service loads the project's main assembly from the well-known runtime path:
+
+| Project type | Assembly source | Helper |
+| --- | --- | --- |
+| `webassembly` | `bin/<config>/<tfm>/wwwroot/_framework/<projectName>.dll` | `PathHelper.GetWebAssemblyFilePath` |
+| `maui-blazor` | Per-project bin location | `PathHelper.GetMauiBlazorAssemblyFilePath` |
+
+It then reflects to find the `AbpModule` and walks `[DependsOn]` recursively
+(`FindBundleContributorsRecursively`), collecting every `BundleTypeDefinition` declared by
+the dependent modules. The result is sorted by dependency level so that contributors from
+deeper modules are added first.
+
+#### Phase 5 — generate definitions and patch the host file
+
+`GetStyleContext` / `GetScriptContext` instantiate each contributor and call `AddStyles` /
+`AddScripts` to fill the `BundleContext`. Then:
+
+- **Bundle modes**: when `Mode is BundlingMode.Bundle | BundleAndMinify`, the service builds
+  combined output files via `StyleBundler.Bundle` / `ScriptBundler.Bundle`. When `BundleAndMinify`,
+  `IJavascriptMinifier` (NUglify) and `ICssMinifier` are also called.
+- **None mode**: `GenerateStyleDefinitions` and `GenerateScriptDefinitions` emit a raw list
+  of `<link href="…">` / `<script src="…">` tags between the placeholders.
+
+Finally `UpdateDependenciesInBlazorFileAsync` replaces the placeholder blocks in
+`index.html` or `App.razor` with the generated text, preserving the file's original
+encoding via `StreamReader.CurrentEncoding`:
+
+```csharp
+content = UpdatePlaceholders(content, BundlingConsts.StylePlaceholderStart,
+    BundlingConsts.StylePlaceholderEnd, styleDefinitions);
+content = UpdatePlaceholders(content, BundlingConsts.ScriptPlaceholderStart,
+    BundlingConsts.ScriptPlaceholderEnd, scriptDefinitions);
+```
+
+### Sentinel constants
+
+The placeholders are hard-coded in `BundlingConsts`:
+
+```csharp
+internal const string StylePlaceholderStart  = "<!--ABP:Styles-->";
+internal const string StylePlaceholderEnd    = "<!--/ABP:Styles-->";
+internal const string ScriptPlaceholderStart = "<!--ABP:Scripts-->";
+internal const string ScriptPlaceholderEnd   = "<!--/ABP:Scripts-->";
+```
+
+The file under bundling must contain a matching pair of each — they are the contract
+`abp new` writes into the template at generation time. Missing sentinels cause
+`BundlingException("App.razor file could not be found in the … directory.")` or similar.
+
+### MAUI Blazor on macOS
+
+The pipeline aborts with a warning on macOS for MAUI Blazor builds:
+
+```csharp
+if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX)
+    && projectType == BundlingConsts.MauiBlazor)
+{
+    Logger.LogWarning("ABP bundle command does not support OSX for MAUI Blazor");
+    return;
+}
+```
+
+Other OS + project-type combinations are supported.
+
+### Examples
+
+```bash
+abp bundle                                  # current Blazor WASM project
+abp bundle -wd ./src/MyProject.Blazor       # explicit working directory
+abp bundle -t maui-blazor                   # MAUI Blazor pipeline
+abp bundle -f                               # force a dotnet build first
+```
+
+## `abp clean`
+
+`CleanCommand` is the simplest of the three: shell out to `dotnet clean`, then walk the
+current directory recursively and delete every `bin/` and `obj/` folder it finds.
+
+### No options
+
+`CleanCommand` has no flags and no inner `Options` class — it always operates against the
+current directory.
+
+### Execution
+
+```csharp
+public async Task ExecuteAsync(CommandLineArgs commandLineArgs)
+{
+    await using var _ = _telemetryService.TrackActivityAsync(
+        ActivityNameConsts.AbpCliCommandsClean);
+    var binEntries = Directory.EnumerateDirectories(
+        Directory.GetCurrentDirectory(), "bin", SearchOption.AllDirectories);
+    var objEntries = Directory.EnumerateDirectories(
+        Directory.GetCurrentDirectory(), "obj", SearchOption.AllDirectories);
+
+    Logger.LogInformation("Cleaning the solution with 'dotnet clean' command...");
+    CmdHelper.RunCmd("dotnet clean", workingDirectory: Directory.GetCurrentDirectory());
+
+    Logger.LogInformation("Removing 'bin' and 'obj' folders...");
+    foreach (var path in binEntries.Concat(objEntries))
+    {
+        if (path.IndexOf("node_modules", StringComparison.OrdinalIgnoreCase) > 0)
+        {
+            Logger.LogInformation($"Skipping: {path}");
+        }
+        else
+        {
+            Logger.LogInformation($"Deleting: {path}");
+            Directory.Delete(path, true);
+        }
+    }
+    Logger.LogInformation($"'bin' and 'obj' folders removed successfully!");
+
+    Logger.LogInformation("Solution cleaned successfully!");
+}
+```
+
+### Behaviour notes
+
+- Folders under any `node_modules` ancestor are **skipped** to avoid deleting npm package
+  internals that happen to be named `bin/` or `obj/`.
+- `dotnet clean` is invoked first so that locked targets are released before the recursive
+  delete runs.
+- The telemetry activity name is `ActivityNameConsts.AbpCliCommandsClean`.
+
+## How `new` calls them
+
+`NewCommand.RunInstallLibsForWebTemplateAsync` doesn't invoke the CLI — it calls
+`IInstallLibsService.InstallLibsAsync` directly. The same is true for the bundling step:
+`NewCommand.RunBundleInternalAsync` calls `IBundlingService.BundleAsync(...)` directly
+rather than shelling out to `abp bundle`. That keeps the post-creation pipeline within a
+single process and reuses the DI scope.
+
+## Where to go next
+
+- [`abp install-libs`](/tooling/cli/install-libs) — the other build-adjacent verb that runs
+  during `abp new`.
+- [`abp generate-proxy`](/tooling/cli/generate-proxy) — for re-generating client proxies
+  whenever the server-side service shape changes.

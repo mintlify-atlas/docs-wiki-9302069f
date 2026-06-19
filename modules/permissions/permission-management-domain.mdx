@@ -1,0 +1,318 @@
+---
+title: "Volo.Abp.PermissionManagement.Domain"
+sidebarTitle: "Domain"
+description: "Aggregate roots, repository contracts, and the PermissionManager that persist and resolve granted permissions for any provider key."
+---
+
+## What this package provides
+
+`Volo.Abp.PermissionManagement.Domain` is the persistence-aware half of ABP's authorization stack.
+The thin [`Volo.Abp.Authorization`](/framework/core/authorization) package only defines *what*
+permissions exist (the definition records). This package adds the runtime needed to **grant** them
+to a user, role, client, or any other principal, and to **check** whether a grant exists.
+
+The domain layer ships:
+
+- The `PermissionGrant` aggregate (one row per granted permission)
+- The `ResourcePermissionGrant` aggregate for resource-scoped grants
+- Repository contracts (`IPermissionGrantRepository`, `IResourcePermissionGrantRepository`,
+  `IPermissionDefinitionRecordRepository`, `IPermissionGroupDefinitionRecordRepository`)
+- The `PermissionManager` orchestrator and its `IPermissionManagementProvider` chain
+  (User / Role / Client)
+- A `PermissionStore` implementation of `IPermissionStore` with distributed caching
+- The dynamic permission definition store (sync static → DB → cache loop)
+
+## Module class
+
+```csharp Volo/Abp/PermissionManagement/AbpPermissionManagementDomainModule.cs
+[DependsOn(typeof(AbpAuthorizationModule))]
+[DependsOn(typeof(AbpDddDomainModule))]
+[DependsOn(typeof(AbpPermissionManagementDomainSharedModule))]
+[DependsOn(typeof(AbpCachingModule))]
+[DependsOn(typeof(AbpJsonModule))]
+public class AbpPermissionManagementDomainModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        if (context.Services.IsDataMigrationEnvironment())
+        {
+            Configure<PermissionManagementOptions>(options =>
+            {
+                options.SaveStaticPermissionsToDatabase = false;
+                options.IsDynamicPermissionStoreEnabled = false;
+            });
+        }
+    }
+
+    public override async Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+    {
+        var rootServiceProvider = context.ServiceProvider.GetRequiredService<IRootServiceProvider>();
+        var initializer = rootServiceProvider.GetRequiredService<PermissionDynamicInitializer>();
+        await initializer.InitializeAsync(true, _cancellationTokenSource.Token);
+    }
+}
+```
+
+<Note>
+During EF Core / MongoDB data-migration runs the module disables both `SaveStaticPermissionsToDatabase`
+and `IsDynamicPermissionStoreEnabled` so the initializer never tries to touch a half-built schema.
+</Note>
+
+`OnApplicationInitializationAsync` kicks off the `PermissionDynamicInitializer` in the **root**
+service scope, so the synchronisation between code-defined static permissions and the database
+records survives short-lived request scopes.
+
+## Aggregates and entities
+
+| Type | Base | Purpose |
+| --- | --- | --- |
+| `PermissionGrant` | `Entity<Guid>`, `IMultiTenant` | A single granted permission row (`Name` + `ProviderName` + `ProviderKey`) |
+| `ResourcePermissionGrant` | `Entity<Guid>`, `IMultiTenant` | Resource-scoped variant carrying `ResourceName` + `ResourceKey` |
+| `PermissionDefinitionRecord` | `BasicAggregateRoot<Guid>`, `IHasExtraProperties` | DB-mirrored permission definition for the dynamic store |
+| `PermissionGroupDefinitionRecord` | `BasicAggregateRoot<Guid>`, `IHasExtraProperties` | DB-mirrored permission group |
+
+### `PermissionGrant`
+
+```csharp Volo/Abp/PermissionManagement/PermissionGrant.cs
+public class PermissionGrant : Entity<Guid>, IMultiTenant
+{
+    public virtual Guid? TenantId { get; protected set; }
+
+    [NotNull]
+    public virtual string Name { get; protected set; }
+
+    [NotNull]
+    public virtual string ProviderName { get; protected set; }
+
+    [CanBeNull]
+    public virtual string ProviderKey { get; protected internal set; }
+
+    public PermissionGrant(
+        Guid id,
+        [NotNull] string name,
+        [NotNull] string providerName,
+        [CanBeNull] string providerKey,
+        Guid? tenantId = null)
+    {
+        Check.NotNull(name, nameof(name));
+
+        Id = id;
+        Name = Check.NotNullOrWhiteSpace(name, nameof(name));
+        ProviderName = Check.NotNullOrWhiteSpace(providerName, nameof(providerName));
+        ProviderKey = providerKey;
+        TenantId = tenantId;
+    }
+}
+```
+
+A `PermissionGrant` is intentionally lean: it records that **permission `Name`** is granted to the
+principal identified by **(`ProviderName`, `ProviderKey`)**. The composite uniqueness is
+`(TenantId, Name, ProviderName, ProviderKey)`.
+
+### `PermissionDefinitionRecord`
+
+This aggregate is the database projection of every `PermissionDefinition` registered by a
+`PermissionDefinitionProvider`. The dynamic initializer compares each in-memory definition with the
+matching record using `HasSameData(...)` / `Patch(...)` and only writes rows that actually changed:
+
+```csharp Volo/Abp/PermissionManagement/PermissionDefinitionRecord.cs
+public class PermissionDefinitionRecord : BasicAggregateRoot<Guid>, IHasExtraProperties
+{
+    public string GroupName { get; set; }
+    public string Name { get; set; }
+    public string ResourceName { get; set; }
+    public string ManagementPermissionName { get; set; }
+    public string ParentName { get; set; }
+    public string DisplayName { get; set; }
+    public bool IsEnabled { get; set; }
+    public MultiTenancySides MultiTenancySide { get; set; }
+
+    /// <summary>Comma separated list of provider names.</summary>
+    public string Providers { get; set; }
+
+    /// <summary>Serialized string to store info about the state checkers.</summary>
+    public string StateCheckers { get; set; }
+}
+```
+
+## Repositories
+
+| Interface | Notes |
+| --- | --- |
+| `IPermissionGrantRepository` | Lookup & list grants by `(name, providerName, providerKey)` |
+| `IResourcePermissionGrantRepository` | Same shape as above plus `(resourceName, resourceKey)` |
+| `IPermissionDefinitionRecordRepository` | CRUD for the dynamic-store records |
+| `IPermissionGroupDefinitionRecordRepository` | CRUD for the group records |
+
+### `IPermissionGrantRepository`
+
+```csharp Volo/Abp/PermissionManagement/IPermissionGrantRepository.cs
+public interface IPermissionGrantRepository : IBasicRepository<PermissionGrant, Guid>
+{
+    Task<PermissionGrant> FindAsync(
+        string name,
+        string providerName,
+        string providerKey,
+        CancellationToken cancellationToken = default);
+
+    Task<List<PermissionGrant>> GetListAsync(
+        string providerName,
+        string providerKey,
+        CancellationToken cancellationToken = default);
+
+    Task<List<PermissionGrant>> GetListAsync(
+        string[] names,
+        string providerName,
+        string providerKey,
+        CancellationToken cancellationToken = default);
+}
+```
+
+The bulk `GetListAsync(string[] names, …)` overload exists so providers can fetch all grants for a
+list of permission names in a single round-trip — this is what powers the fast multi-permission
+check path in `PermissionManagementProvider`.
+
+## The `PermissionManager`
+
+`PermissionManager` is the entry point for *reading and writing* grants from application code.
+It composes the `IPermissionManagementProvider`s declared in `PermissionManagementOptions`,
+falls back through them in the right order, and writes through a `IDistributedCache<PermissionGrantCacheItem>`
+to keep `PermissionStore` reads warm.
+
+```csharp Volo/Abp/PermissionManagement/PermissionManager.cs
+public class PermissionManager : IPermissionManager, ISingletonDependency
+{
+    protected IPermissionGrantRepository PermissionGrantRepository { get; }
+    protected IPermissionDefinitionManager PermissionDefinitionManager { get; }
+    protected ISimpleStateCheckerManager<PermissionDefinition> SimpleStateCheckerManager { get; }
+    protected IReadOnlyList<IPermissionManagementProvider> ManagementProviders => _lazyProviders.Value;
+
+    public virtual async Task SetAsync(string permissionName, string providerName, string providerKey, bool isGranted)
+    {
+        var permission = await PermissionDefinitionManager.GetOrNullAsync(permissionName);
+        if (permission == null) return;
+
+        if (!permission.IsEnabled || !await SimpleStateCheckerManager.IsEnabledAsync(permission))
+            throw new ApplicationException($"The permission named '{permission.Name}' is disabled!");
+
+        if (permission.Providers.Any() && !permission.Providers.Contains(providerName))
+            throw new ApplicationException(
+                $"The permission named '{permission.Name}' has not compatible with the provider named '{providerName}'");
+
+        if (!permission.MultiTenancySide.HasFlag(CurrentTenant.GetMultiTenancySide()))
+            throw new ApplicationException(
+                $"The permission named '{permission.Name}' has multitenancy side '{permission.MultiTenancySide}' …");
+
+        var currentGrantInfo = await GetInternalAsync(permission, providerName, providerKey);
+        if (currentGrantInfo.IsGranted == isGranted) return;
+
+        var provider = ManagementProviders.FirstOrDefault(m => m.Name == providerName);
+        if (provider == null)
+            throw new AbpException("Unknown permission management provider: " + providerName);
+
+        await provider.SetAsync(permissionName, providerKey, isGranted);
+    }
+}
+```
+
+`SetAsync` checks four invariants before delegating to the matching provider:
+
+1. The permission is defined (otherwise it silently no-ops).
+2. The permission is `IsEnabled` and passes its simple state checkers.
+3. The provider name is in the permission's allowed `Providers` list (when restricted).
+4. The current multi-tenancy side is allowed (`Host`, `Tenant`, or `Both`).
+
+Only then is the call forwarded to the matching `IPermissionManagementProvider`.
+
+## `PermissionManagementProvider` base
+
+The User / Role / Client providers all extend the abstract `PermissionManagementProvider` that
+performs the actual `INSERT` / `DELETE` against `IPermissionGrantRepository`:
+
+```csharp Volo/Abp/PermissionManagement/PermissionManagementProvider.cs
+public abstract class PermissionManagementProvider : IPermissionManagementProvider
+{
+    public abstract string Name { get; }
+
+    public virtual Task SetAsync(string name, string providerKey, bool isGranted)
+        => isGranted ? GrantAsync(name, providerKey) : RevokeAsync(name, providerKey);
+
+    protected virtual async Task GrantAsync(string name, string providerKey)
+    {
+        var permissionGrant = await PermissionGrantRepository.FindAsync(name, Name, providerKey);
+        if (permissionGrant != null) return;
+
+        permissionGrant = new PermissionGrant(GuidGenerator.Create(), name, Name, providerKey, CurrentTenant.Id);
+        await PermissionGrantRepository.InsertAsync(permissionGrant, true);
+    }
+
+    protected virtual async Task RevokeAsync(string name, string providerKey)
+    {
+        var permissionGrant = await PermissionGrantRepository.FindAsync(name, Name, providerKey);
+        if (permissionGrant == null) return;
+        await PermissionGrantRepository.DeleteAsync(permissionGrant, true);
+    }
+}
+```
+
+The check path is bulk-optimised: it disables tracking, loads all matching grants in one query,
+and returns a `MultiplePermissionValueProviderGrantInfo` indexed by permission name.
+
+## `PermissionStore` — the read path
+
+`PermissionStore` implements `IPermissionStore` (declared in `Volo.Abp.Authorization`) and is the
+component an `IPermissionChecker` ultimately calls. It caches every lookup as a
+`PermissionGrantCacheItem` so subsequent checks for the same `(name, providerName, providerKey)`
+trio hit a `IDistributedCache` rather than the DB:
+
+```csharp Volo/Abp/PermissionManagement/PermissionStore.cs
+public class PermissionStore : IPermissionStore, ITransientDependency
+{
+    public virtual async Task<bool> IsGrantedAsync(string name, string providerName, string providerKey)
+    {
+        return (await GetCacheItemAsync(name, providerName, providerKey)).IsGranted;
+    }
+}
+```
+
+`PermissionGrantCacheItemInvalidator` listens to entity events on `PermissionGrant` so a `SetAsync`
+call immediately evicts the relevant cache entry.
+
+## `PermissionManagementOptions`
+
+The options class lets modules register additional value providers, declare per-provider policies,
+and toggle the dynamic store:
+
+```csharp
+Configure<PermissionManagementOptions>(options =>
+{
+    options.ManagementProviders.Add<UserPermissionManagementProvider>();
+    options.ManagementProviders.Add<RolePermissionManagementProvider>();
+
+    options.ProviderPolicies[UserPermissionValueProvider.ProviderName]
+        = "AbpIdentity.Users.ManagePermissions";
+
+    options.SaveStaticPermissionsToDatabase = true;
+    options.IsDynamicPermissionStoreEnabled = true;
+});
+```
+
+## Dynamic permission initialization
+
+When the host starts, `PermissionDynamicInitializer` walks every code-registered
+`PermissionDefinition`, serialises it with `PermissionDefinitionSerializer`, and asks
+`StaticPermissionSaver` to upsert the resulting records via the
+`IPermissionDefinitionRecordRepository` / `IPermissionGroupDefinitionRecordRepository`.
+The mirrored rows then back the `DynamicPermissionDefinitionStore` for clients that resolve
+definitions over the wire (HTTP API client, Blazor WASM).
+
+`StaticPermissionDefinitionChangedEventHandler` and `PermissionGrantCacheItemInvalidator` keep the
+distributed `DynamicPermissionDefinitionStoreInMemoryCache` and the per-grant cache in sync
+between nodes.
+
+## Where to go next
+
+- Application layer: [`Volo.Abp.PermissionManagement.Application`](/modules/permissions/permission-management-application)
+- HTTP endpoints: [`Volo.Abp.PermissionManagement.HttpApi`](/modules/permissions/permission-management-http-api)
+- Persistence: [`EntityFrameworkCore`](/modules/permissions/permission-management-ef-core) ·
+  [`MongoDB`](/modules/permissions/permission-management-mongodb)

@@ -1,0 +1,357 @@
+---
+title: "@abp/ng.schematics + @abp/nx.generators"
+sidebarTitle: "NG Schematics"
+description: "Tour of @abp/ng.schematics (Angular CLI schematics) and @abp/nx.generators (Nx wrappers) — proxy-add, create-lib, change-theme, ssr-add, ai-config."
+---
+
+The `ng-packs` workspace ships two code-generation libraries that the Angular CLI / Nx CLI run at
+*dev time* to scaffold proxies, libraries, themes, SSR, and AI tool config files. They are **not**
+part of any runtime bundle — they're invoked via `ng generate` / `nx generate`.
+
+| Library | Folder | npm name | Runs via |
+| --- | --- | --- | --- |
+| Schematics | [`packages/schematics/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/schematics) | `@abp/ng.schematics` | `ng generate @abp/ng.schematics:<name>` |
+| Generators | [`packages/generators/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/generators) | `@abp/nx.generators` | `nx generate @abp/nx.generators:<name>` |
+
+The Nx generators are thin adapters that wrap the schematics so the same logic works under either
+CLI. Source —
+[`generators/src/generators/generate-proxy/generator.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/generators/src/generators/generate-proxy/generator.ts):
+
+```ts generators/src/generators/generate-proxy/generator.ts
+import { GenerateProxyGeneratorSchema } from './schema';
+import { Tree } from '@nx/devkit';
+import { wrapAngularDevkitSchematic } from '@nx/devkit/ngcli-adapter';
+
+export default async function (host: Tree, schema: GenerateProxyGeneratorSchema) {
+  const runAngularLibrarySchematic = wrapAngularDevkitSchematic('@abp/ng.schematics', 'proxy-add');
+
+  await runAngularLibrarySchematic(host, { ...schema });
+
+  return () => {
+    console.log(`proxy added '${schema.target}`);
+  };
+}
+```
+
+The schematic is the actual code; the generator just forwards arguments.
+
+## `@abp/ng.schematics` — the collection
+
+Source —
+[`packages/schematics/src/collection.json`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/schematics/src/collection.json):
+
+```json collection.json
+{
+  "schematics": {
+    "proxy-add": {
+      "description": "ABP Proxy Generator Add Schematics",
+      "factory": "./commands/proxy-add",
+      "schema": "./commands/proxy-add/schema.json"
+    },
+    "proxy-index":     { "factory": "./commands/proxy-index",    "schema": "./commands/proxy-index/schema.json" },
+    "proxy-refresh":   { "factory": "./commands/proxy-refresh",  "schema": "./commands/proxy-refresh/schema.json" },
+    "proxy-remove":    { "factory": "./commands/proxy-remove",   "schema": "./commands/proxy-remove/schema.json" },
+    "api":             { "factory": "./commands/api",            "schema": "./commands/api/schema.json" },
+    "create-lib":      { "factory": "./commands/create-lib",     "schema": "./commands/create-lib/schema.json" },
+    "change-theme":    { "factory": "./commands/change-theme",   "schema": "./commands/change-theme/schema.json" },
+    "ai-config":       { "factory": "./commands/ai-config",      "schema": "./commands/ai-config/schema.json" },
+    "ssr-add":         { "factory": "./commands/ssr-add",        "schema": "./commands/ssr-add/schema.json" },
+    "server":          { "factory": "./commands/ssr-add/server", "schema": "./commands/ssr-add/server/schema.json", "hidden": true }
+  }
+}
+```
+
+Nine schematics in three families:
+
+- **Proxy** — `proxy-add`, `proxy-index`, `proxy-refresh`, `proxy-remove`, `api`.
+- **Project scaffolding** — `create-lib`, `change-theme`, `ssr-add`, `server`.
+- **Developer tooling** — `ai-config`.
+
+## Proxy generation
+
+The proxy schematics are the killer feature — they reach into a running ABP backend's
+`/api/abp/api-definition` endpoint, read the OpenAPI-ish description of every application service,
+and emit fully-typed Angular service classes + DTO interfaces.
+
+### `proxy-add`
+
+Source —
+[`commands/proxy-add/index.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/schematics/src/commands/proxy-add/index.ts):
+
+```ts commands/proxy-add/index.ts (excerpt)
+export default function (schema: GenerateProxySchema) {
+  const params = removeDefaultPlaceholders(schema);
+  const moduleName = params.module || 'app';
+
+  return chain([
+    async (host: Tree) => {
+      const target = await resolveProject(host, params.target!);
+      const targetPath = buildTargetPath(target.definition, params.entryPoint);
+      const readProxyConfig = createProxyConfigReader(targetPath);
+      let generated: string[] = [];
+
+      try {
+        generated = readProxyConfig(host).generated;
+        const index = generated.findIndex(m => m === moduleName);
+        if (index < 0) generated.push(moduleName);
+      } catch (_) {
+        generated.push(moduleName);
+      }
+
+      const getApiDefinition = createApiDefinitionGetter(params);
+      const data = { generated, ...(await getApiDefinition(host)) };
+      data.generated = [];
+
+      const clearProxy = createProxyClearer(targetPath);
+      const saveProxyConfig = createProxyConfigSaver(data, targetPath);
+      const saveProxyWarning = createProxyWarningSaver(targetPath);
+      const generateApis = createApisGenerator(schema, generated);
+      const generateIndex = createProxyIndexGenerator(targetPath);
+
+      return chain([ /* ... */ ]);
+    },
+  ]);
+}
+```
+
+### CLI signature
+
+The `schema.json` (a few keys quoted here verbatim) sets up an argv-positional invocation:
+
+```json commands/proxy-add/schema.json (excerpts)
+{
+  "module":     { "type": "string", "$default": { "$source": "argv", "index": 0 }, "x-prompt": "Please enter backend module name. (default: \"app\")" },
+  "apiName":    { "type": "string", "$default": { "$source": "argv", "index": 1 }, "x-prompt": "Please enter backend api name, a.k.a. remoteServiceName. (default: \"default\")" },
+  "source":     { "type": "string", "$default": { "$source": "argv", "index": 2 } },
+  "target":     { "type": "string", "$default": { "$source": "argv", "index": 3 } },
+  "url":        { "type": "string" },
+  "serviceType":{ "type": "string", "enum": ["application", "integration"] },
+  "entryPoint": { "type": "string" }
+}
+```
+
+Typical invocation (matches the upstream debug script in
+[`package.json`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/package.json)):
+
+```bash
+nx g ./packages/schematics/src/collection.json:proxy-add \
+  --module identity \
+  --apiName __default \
+  --source __default \
+  --target __default \
+  --url https://localhost:44305 \
+  --serviceType application \
+  --entryPoint __default
+```
+
+Or, once published, in a consumer project:
+
+```bash
+yarn ng generate @abp/ng.schematics:proxy-add identity __default
+```
+
+### What it produces
+
+For each module/API combination, `proxy-add` writes:
+
+- `src/app/proxy/<module>/models.ts` — DTO interfaces.
+- `src/app/proxy/<module>/<service-name>.service.ts` — `RestService`-based Angular service.
+- `src/app/proxy/<module>/index.ts` — barrel.
+- `src/app/proxy/generate-proxy.json` — manifest of generated modules.
+- `src/app/proxy/README.md` — a regenerated warning file.
+
+The "manifest" lets `proxy-refresh` know which modules to update without prompting.
+
+### Other proxy schematics
+
+| Schematic | Purpose |
+| --- | --- |
+| `proxy-index` | Rebuilds `src/app/proxy/index.ts` after manual edits. |
+| `proxy-refresh` | Re-runs `proxy-add` against every module in `generate-proxy.json`. |
+| `proxy-remove` | Removes a module from the manifest and deletes its folder. |
+| `api` | Generates only API service stubs (no DTO models) — niche use for sharing service typings. |
+
+## `create-lib` — scaffold a module library
+
+Source —
+[`commands/create-lib/schema.json`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/schematics/src/commands/create-lib/schema.json):
+
+```json commands/create-lib/schema.json (excerpt)
+{
+  "packageName":         { "type": "string",  "x-prompt": "Please enter the package name will create" },
+  "isSecondaryEntrypoint": { "type": "boolean","x-prompt": "Is secondary entrypoint?" },
+  "templateType":        { "type": "string", "enum": ["module", "standalone"],
+                           "x-prompt": { "message": "Select the type of template to generate:", "type": "list", ... } }
+}
+```
+
+The schematic picks one of four template trees under `commands/create-lib/`:
+
+- `files-package/` — full library, NgModule-based.
+- `files-package-standalone/` — full library, standalone-components-only.
+- `files-secondary-entrypoint/` — secondary entry point inside an existing library, NgModule.
+- `files-secondary-entrypoint-standalone/` — secondary entry point, standalone.
+
+Use:
+
+```bash
+ng g @abp/ng.schematics:create-lib my-feature false module
+```
+
+After the schematic runs, you have a publish-ready library with `ng-package.json`,
+`tsconfig.lib.json`, `public-api.ts`, a feature module / standalone component skeleton, and Jest
+spec stubs.
+
+## `change-theme` — switch the active theme
+
+Source —
+[`commands/change-theme/schema.json`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/schematics/src/commands/change-theme/schema.json):
+
+```json commands/change-theme/schema.json (excerpt)
+{
+  "name": {
+    "type": "number",
+    "enum": [1, 2, 3, 4],
+    "x-prompt": {
+      "message": "Which theme would you like to use?",
+      "type": "list",
+      "items": [
+        { "value": 1, "label": "Basic" },
+        { "value": 2, "label": "Lepton" },
+        { "value": 3, "label": "LeptonXLite" },
+        { "value": 4, "label": "LeptonX" }
+      ]
+    }
+  },
+  "targetProject": { "type": "string", "x-prompt": "Please enter the project name" }
+}
+```
+
+It rewrites `angular.json` (adds the theme's CSS to the `styles` array), updates the host
+app's `app.config.ts` (swaps `provideThemeBasicConfig()` for the chosen
+`provideThemeXyzConfig()`), and patches `package.json` to install the new theme.
+
+## `ssr-add` — enable Angular Universal
+
+Source —
+[`commands/ssr-add/schema.json`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/schematics/src/commands/ssr-add/schema.json):
+
+```json commands/ssr-add/schema.json
+{
+  "$schema": "http://json-schema.org/schema",
+  "$id": "SchematicsAngularSSR",
+  "title": "ABP Angular SSR Options Schema",
+  "description": "Enables Server-Side Rendering (SSR) for your Angular application. SSR allows your app to be rendered on the server, which can significantly improve its initial load performance and Search Engine Optimization (SEO). ...",
+  "properties": {
+    "project":     { "type": "string", "$default": { "$source": "projectName" } },
+    "skipInstall": { "type": "boolean", "default": false }
+  },
+  "required": ["project"]
+}
+```
+
+The schematic chains the upstream Angular `@schematics/angular:universal` and then layers
+ABP-specific patches: bind `OAuthStorage` to `ServerTokenStorageService`, register the
+`transferStateInterceptor` provided by `@abp/ng.core`, and wire `AbpTitleStrategy` into the
+server's `provideRouter` call.
+
+The companion `server` schematic (`hidden: true` in the collection) is the internal step that
+generates the `server.ts` entry file.
+
+## `ai-config` — generate AI tool configuration
+
+Source —
+[`commands/ai-config/schema.json`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/schematics/src/commands/ai-config/schema.json):
+
+```json commands/ai-config/schema.json
+{
+  "tool":           { "type": "string", "description": "Comma-separated list of AI tools (e.g., claude,cursor,gemini)" },
+  "targetProject":  { "type": "string" },
+  "overwrite":      { "type": "boolean", "default": false }
+}
+```
+
+Emits IDE / agent context files (`CLAUDE.md`, `.cursorrules`, etc.) tuned for the ABP-Angular
+codebase. Newer addition; the AI tool list will expand over time.
+
+## `@abp/nx.generators` — the Nx face
+
+Source —
+[`packages/generators/generators.json`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/generators/generators.json):
+
+```json generators.json
+{
+  "generators": {
+    "generate-proxy": { "factory": "./src/generators/generate-proxy/generator",
+                        "schema":  "./src/generators/generate-proxy/schema.json",
+                        "description": "generate-proxy generator" },
+    "update-version": { "factory": "./src/generators/update-version/generator",
+                        "schema":  "./src/generators/update-version/schema.json" },
+    "change-theme":   { "factory": "./src/generators/change-theme/generator",
+                        "schema":  "./src/generators/change-theme/schema.json" }
+  }
+}
+```
+
+Three generators:
+
+| Generator | Equivalent to | Why exist |
+| --- | --- | --- |
+| `@abp/nx.generators:generate-proxy` | `@abp/ng.schematics:proxy-add` | Lets Nx workspaces invoke proxy gen with Nx's project resolution. |
+| `@abp/nx.generators:change-theme` | `@abp/ng.schematics:change-theme` | Same, for Nx workspaces. |
+| `@abp/nx.generators:update-version` | new | Bumps every `@abp/ng.*` and `@abp/utils` package in `package.json` to a chosen version — used internally to run `nx run-many --target=build`. |
+
+The wrapping is mechanical — see `generate-proxy/generator.ts` above. Both flavours produce the
+same output.
+
+## Build / publish flow
+
+The collection itself is built by a separate `scripts/` workflow declared in the workspace
+[`package.json`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/package.json):
+
+```json package.json (excerpt)
+"build:all": "nx run-many --target=build --all --exclude=dev-app,schematics --prod && npm run build:schematics",
+"build:schematics": "cd scripts && yarn && yarn build:schematics && cd ..",
+"dev:schematics":   "tsc -p packages/schematics/tsconfig.json -w",
+"mock:schematics":  "cd scripts/mock-schematic && yarn && yarn start",
+"debug:schematics": "./node_modules/.bin/nx g ./packages/schematics/src/collection.json:proxy-add ..."
+```
+
+The schematics are excluded from the `nx run-many` build because they compile under their own
+`tsconfig` (CommonJS, `@angular-devkit/schematics`) rather than the Angular libraries' Ivy-based
+ng-packagr settings.
+
+## `ng add` support
+
+Both packages declare `ng-add` schematics so a fresh install wires itself up:
+
+```bash
+ng add @abp/ng.schematics
+```
+
+That copies the collection into `node_modules/@abp/ng.schematics/`, adds the package to
+`package.json`, and (for new projects) immediately runs `proxy-refresh` so the consumer has a
+proxy folder populated from the existing backend.
+
+## Common workflow
+
+1. **Initial scaffolding** — `ng add @abp/ng.schematics` (or import `@abp/nx.generators` in an
+   Nx workspace).
+2. **Add proxies** — `ng generate @abp/ng.schematics:proxy-add <module> <apiName>`. Repeat per
+   module.
+3. **After backend changes** — `ng generate @abp/ng.schematics:proxy-refresh`.
+4. **New shared library** — `ng generate @abp/ng.schematics:create-lib my-feature`.
+5. **Theme switch** — `ng generate @abp/ng.schematics:change-theme`.
+6. **Enable SSR** — `ng generate @abp/ng.schematics:ssr-add --project=<app>`.
+
+## Where to look next
+
+- The actual generators live in the
+  [`commands/*`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/schematics/src/commands)
+  folders — each has an `index.ts` (the factory), a `schema.json` (CLI surface), and template
+  files (`files/`, `files-package/`, etc.).
+- The proxy templates under `commands/proxy-add/files/` use the `@angular-devkit/schematics`
+  templating syntax (`<%= … %>` interpolation, `__variable__` filename substitution).
+- The mock backend used in CI lives at
+  [`scripts/mock-schematic/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/scripts/mock-schematic) — it serves a static `api-definition.json` so the proxy schematics
+  can be tested without spinning up a real ABP server.

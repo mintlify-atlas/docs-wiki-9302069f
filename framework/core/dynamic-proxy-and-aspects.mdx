@@ -1,0 +1,454 @@
+---
+title: "Dynamic Proxy & Aspects — IAbpInterceptor and Castle Core"
+sidebarTitle: "Aspects"
+description: "How AbpCrossCuttingConcerns, IAbpInterceptor, IAbpMethodInvocation, ProxyHelper, and the Castle Core adapters implement cross-cutting concerns."
+---
+
+## Purpose
+
+ABP applies its cross-cutting concerns — Unit of Work, Auditing, Authorization, Feature
+Checking — through **dynamic-proxy interception**. The pieces in this namespace define the
+container-agnostic interception **contract**; the actual proxying engine is Castle DynamicProxy,
+plugged in via the [`Volo.Abp.Castle.Core`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.Castle.Core)
+package.
+
+The two relevant namespaces are:
+
+- `Volo.Abp.Aspects` — `AbpCrossCuttingConcerns`, `IAvoidDuplicateCrossCuttingConcerns`.
+- `Volo.Abp.DynamicProxy` — `IAbpInterceptor`, `IAbpMethodInvocation`, `AbpInterceptor`, `ProxyHelper`, `DynamicProxyIgnoreTypes`.
+
+## Type inventory
+
+| Type | File | Purpose |
+| --- | --- | --- |
+| `IAbpInterceptor` | `Volo/Abp/DynamicProxy/IAbpInterceptor.cs` | Single-method contract: `Task InterceptAsync(IAbpMethodInvocation invocation);`. |
+| `AbpInterceptor` | `Volo/Abp/DynamicProxy/AbpInterceptor.cs` | Abstract base; implements `IAbpInterceptor` with one abstract method. |
+| `IAbpMethodInvocation` | `Volo/Abp/DynamicProxy/IAbpMethodInvocation.cs` | Captures the call: `Arguments`, `ArgumentsDictionary`, `Method`, `TargetObject`, `ReturnValue`, `ProceedAsync()`. |
+| `ProxyHelper` | `Volo/Abp/DynamicProxy/ProxyHelper.cs` | `IsProxy(obj)`, `UnProxy(obj)`, `GetUnProxiedType(obj)`. |
+| `DynamicProxyIgnoreTypes` | `Volo/Abp/DynamicProxy/DynamicProxyIgnoreTypes.cs` | Allow-list of types that must **not** be wrapped by the dynamic proxy. |
+| `AbpCrossCuttingConcerns` | `Volo/Abp/Aspects/AbpCrossCuttingConcerns.cs` | Static helper for "this concern was already applied" tracking. |
+| `IAvoidDuplicateCrossCuttingConcerns` | `Volo/Abp/Aspects/IAvoidDuplicateCrossCuttingConcerns.cs` | Marker contract carrying the `AppliedCrossCuttingConcerns` list. |
+| `OnServiceRegistredContext` | `Volo/Abp/DependencyInjection/OnServiceRegistredContext.cs` | The DI hook that lets modules add interceptors per registration. |
+
+## `IAbpInterceptor` — the single contract
+
+```csharp Volo/Abp/DynamicProxy/IAbpInterceptor.cs
+public interface IAbpInterceptor
+{
+    Task InterceptAsync(IAbpMethodInvocation invocation);
+}
+```
+
+Everything cross-cutting flows through this one method. The reference implementation lives in
+the abstract base:
+
+```csharp Volo/Abp/DynamicProxy/AbpInterceptor.cs
+public abstract class AbpInterceptor : IAbpInterceptor
+{
+    public abstract Task InterceptAsync(IAbpMethodInvocation invocation);
+}
+```
+
+Real interceptors override `InterceptAsync`, do their before-work, call
+`await invocation.ProceedAsync();`, then do their after-work. Examples shipped by the framework
+include `AuditingInterceptor`, `UnitOfWorkInterceptor`, `AuthorizationInterceptor`,
+`FeatureInterceptor`, `GlobalFeatureInterceptor`.
+
+## `IAbpMethodInvocation`
+
+```csharp Volo/Abp/DynamicProxy/IAbpMethodInvocation.cs
+public interface IAbpMethodInvocation
+{
+    object?[] Arguments { get; }
+    IReadOnlyDictionary<string, object?> ArgumentsDictionary { get; }
+    Type[]? GenericArguments { get; }
+    object? TargetObject { get; }
+    MethodInfo Method { get; }
+    object ReturnValue { get; set; }
+
+    Task ProceedAsync();
+}
+```
+
+Properties an interceptor leans on:
+
+- `Arguments` and `ArgumentsDictionary` — positional and parameter-named views of the args.
+- `Method` — the reflected `MethodInfo`; interceptors typically read custom attributes off it
+  (e.g. `[UnitOfWork]`, `[Authorize]`, `[Audited]`).
+- `ReturnValue` — settable, so an interceptor can short-circuit the call.
+- `ProceedAsync()` — invokes the next interceptor in the chain or the target method.
+
+## Castle Core integration
+
+[`Volo.Abp.Castle.Core`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.Castle.Core/Volo/Abp/Castle)
+is the **single bridge** between the ABP-shape interceptor and Castle's `IInterceptor` /
+`AsyncInterceptorBase`. Its module is tiny:
+
+```csharp Volo/Abp/Castle/AbpCastleCoreModule.cs
+public class AbpCastleCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddTransient(typeof(AbpAsyncDeterminationInterceptor<>));
+    }
+}
+```
+
+Just one open-generic registration. Castle uses an "async determination" wrapper to decide at
+runtime whether a method returns `Task`/`Task<T>` and to route accordingly. ABP's adapter:
+
+```csharp Volo/Abp/Castle/DynamicProxy/AbpAsyncDeterminationInterceptor.cs
+public class AbpAsyncDeterminationInterceptor<TInterceptor> : AsyncDeterminationInterceptor
+    where TInterceptor : IAbpInterceptor
+{
+    public AbpAsyncDeterminationInterceptor(TInterceptor abpInterceptor)
+        : base(new CastleAsyncAbpInterceptorAdapter<TInterceptor>(abpInterceptor))
+    {
+    }
+}
+```
+
+`CastleAsyncAbpInterceptorAdapter` overrides Castle's two `InterceptAsync` overloads
+(one for `Task`-returning methods, one for `Task<TResult>`) and forwards the call through an
+`IAbpMethodInvocation` adapter:
+
+```csharp Volo/Abp/Castle/DynamicProxy/CastleAsyncAbpInterceptorAdapter.cs
+public class CastleAsyncAbpInterceptorAdapter<TInterceptor> : AsyncInterceptorBase
+    where TInterceptor : IAbpInterceptor
+{
+    private readonly TInterceptor _abpInterceptor;
+
+    protected override async Task InterceptAsync(IInvocation invocation,
+        IInvocationProceedInfo proceedInfo,
+        Func<IInvocation, IInvocationProceedInfo, Task> proceed)
+    {
+        await _abpInterceptor.InterceptAsync(
+            new CastleAbpMethodInvocationAdapter(invocation, proceedInfo, proceed));
+    }
+
+    protected override async Task<TResult> InterceptAsync<TResult>(IInvocation invocation,
+        IInvocationProceedInfo proceedInfo,
+        Func<IInvocation, IInvocationProceedInfo, Task<TResult>> proceed)
+    {
+        var adapter = new CastleAbpMethodInvocationAdapterWithReturnValue<TResult>(
+            invocation, proceedInfo, proceed);
+        await _abpInterceptor.InterceptAsync(adapter);
+        return (TResult)adapter.ReturnValue;
+    }
+}
+```
+
+### The invocation adapter
+
+`CastleAbpMethodInvocationAdapterBase` translates `IInvocation` into `IAbpMethodInvocation`:
+
+```csharp Volo/Abp/Castle/DynamicProxy/CastleAbpMethodInvocationAdapterBase.cs
+public abstract class CastleAbpMethodInvocationAdapterBase : IAbpMethodInvocation
+{
+    public object?[] Arguments => Invocation.Arguments;
+    public IReadOnlyDictionary<string, object?> ArgumentsDictionary => _lazyArgumentsDictionary.Value;
+    public Type[]? GenericArguments => Invocation.GenericArguments;
+    public object? TargetObject => Invocation.InvocationTarget ?? Invocation.MethodInvocationTarget;
+    public MethodInfo Method => Invocation.MethodInvocationTarget ?? Invocation.Method;
+    public object ReturnValue { get; set; } = null!;
+    protected IInvocation Invocation { get; }
+
+    public abstract Task ProceedAsync();
+
+    private IReadOnlyDictionary<string, object?> GetArgumentsDictionary()
+    {
+        var dict = new Dictionary<string, object?>();
+        var methodParameters = Method.GetParameters();
+        for (var i = 0; i < methodParameters.Length; i++)
+            dict[methodParameters[i].Name!] = Invocation.Arguments[i];
+        return dict;
+    }
+}
+```
+
+The two derived classes specialise `ProceedAsync` — one for void methods, one for typed
+results:
+
+```csharp Volo/Abp/Castle/DynamicProxy/CastleAbpMethodInvocationAdapter.cs
+public override async Task ProceedAsync() => await Proceed(Invocation, ProceedInfo);
+```
+
+```csharp Volo/Abp/Castle/DynamicProxy/CastleAbpMethodInvocationAdapterWithReturnValue.cs
+public override async Task ProceedAsync()
+    => ReturnValue = (await Proceed(Invocation, ProceedInfo))!;
+```
+
+So when your interceptor does `invocation.ReturnValue = newValue;` *before* calling
+`ProceedAsync()`, the framework treats the call as short-circuited; if you do it *after*, you
+override the real return value.
+
+## How interceptors get attached to a registration
+
+The DI side records intent in the `Interceptors` list of `IOnServiceRegistredContext`:
+
+```csharp Volo/Abp/DependencyInjection/IOnServiceRegistredContext.cs
+public interface IOnServiceRegistredContext
+{
+    ITypeList<IAbpInterceptor> Interceptors { get; }
+    Type ImplementationType { get; }
+    object? ServiceKey { get; }
+}
+```
+
+A module that wants to add an interceptor universally writes:
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    context.Services.OnRegistered(ctx =>
+    {
+        if (ShouldIntercept(ctx.ImplementationType))
+            ctx.Interceptors.TryAdd<MyInterceptor>();
+    });
+}
+```
+
+The corresponding extension keeps a singleton action list:
+
+```csharp Microsoft/Extensions/DependencyInjection/ServiceCollectionRegistrationActionExtensions.cs
+public static void OnRegistered(this IServiceCollection services,
+    Action<IOnServiceRegistredContext> registrationAction)
+{
+    GetOrCreateRegistrationActionList(services).Add(registrationAction);
+}
+```
+
+`ServiceRegistrationActionList` is what the Autofac integration walks at container-build time
+to decide whether to wrap each registration with a Castle proxy and, if so, which interceptors
+to attach.
+
+## Built-in cross-cutting concern constants
+
+The framework's interceptors use named constants to tag work that has already been applied,
+preventing double-application when one entry point delegates to another:
+
+```csharp Volo/Abp/Aspects/AbpCrossCuttingConcerns.cs
+public static class AbpCrossCuttingConcerns
+{
+    public const string Auditing             = "AbpAuditing";
+    public const string UnitOfWork           = "AbpUnitOfWork";
+    public const string FeatureChecking      = "AbpFeatureChecking";
+    public const string GlobalFeatureChecking= "AbpGlobalFeatureChecking";
+    // ...
+}
+```
+
+Interceptors mark and read the applied set through three companion helpers:
+
+```csharp
+public static void AddApplied(object obj, params string[] concerns)
+    => (obj as IAvoidDuplicateCrossCuttingConcerns)?.AppliedCrossCuttingConcerns.AddRange(concerns);
+
+public static bool IsApplied(object? obj, [NotNull] string concern)
+    => (obj as IAvoidDuplicateCrossCuttingConcerns)?.AppliedCrossCuttingConcerns.Contains(concern) ?? false;
+
+public static IDisposable Applying(object obj, params string[] concerns)
+{
+    AddApplied(obj, concerns);
+    return new DisposeAction<ValueTuple<object, string[]>>(static (state) =>
+    {
+        var (obj, concerns) = state;
+        RemoveApplied(obj, concerns);
+    }, (obj, concerns));
+}
+```
+
+The expected usage from the interceptor side is roughly:
+
+```csharp
+public override async Task InterceptAsync(IAbpMethodInvocation invocation)
+{
+    if (AbpCrossCuttingConcerns.IsApplied(invocation.TargetObject!, AbpCrossCuttingConcerns.UnitOfWork))
+    {
+        await invocation.ProceedAsync();
+        return;
+    }
+
+    using (AbpCrossCuttingConcerns.Applying(invocation.TargetObject!, AbpCrossCuttingConcerns.UnitOfWork))
+    {
+        // before…
+        await invocation.ProceedAsync();
+        // after…
+    }
+}
+```
+
+Domain-layer services implement `IAvoidDuplicateCrossCuttingConcerns` (e.g. `ApplicationService`
+inherits the contract via `AbstractKeyedReadOnlyAppService`) to participate in this dedup
+scheme.
+
+## `ProxyHelper`
+
+```csharp Volo/Abp/DynamicProxy/ProxyHelper.cs
+public static class ProxyHelper
+{
+    private const string ProxyNamespace = "Castle.Proxies";
+
+    public static bool IsProxy(object obj) => obj.GetType().Namespace == ProxyNamespace;
+
+    public static object UnProxy(object obj)
+    {
+        if (obj.GetType().Namespace != ProxyNamespace) return obj;
+
+        var targetField = obj.GetType()
+            .GetFields(BindingFlags.Instance | BindingFlags.NonPublic)
+            .FirstOrDefault(f => f.Name == "__target");
+
+        return targetField == null ? obj : targetField.GetValue(obj)!;
+    }
+
+    public static Type GetUnProxiedType(object obj)
+    {
+        if (obj.GetType().Namespace == ProxyNamespace)
+        {
+            var target = UnProxy(obj);
+            if (target == obj) return obj.GetType().GetTypeInfo().BaseType!;
+            return target.GetType();
+        }
+        return obj.GetType();
+    }
+}
+```
+
+The helper recognises Castle proxies by namespace (`Castle.Proxies`) and unwraps them via the
+`__target` field. ABP relies on this when logging, when comparing reference equality across
+proxied/non-proxied instances, and when audit-stamping entity types — you want the *real* type,
+not the synthetic proxy subclass.
+
+## `DynamicProxyIgnoreTypes`
+
+Some MVC and Razor Page components suffer measurable performance loss when wrapped in a Castle
+class proxy (see the comment in the source citing
+[castleproject/Core#486](https://github.com/castleproject/Core/issues/486) and
+[abpframework/abp#3180](https://github.com/abpframework/abp/issues/3180)). ABP solves this with
+an opt-out registry:
+
+```csharp Volo/Abp/DynamicProxy/DynamicProxyIgnoreTypes.cs
+public static class DynamicProxyIgnoreTypes
+{
+    private static HashSet<Type> IgnoredTypes { get; } = new HashSet<Type>();
+
+    public static void Add<T>() => Add(typeof(T));
+    public static void Add(Type type) { lock (IgnoredTypes) IgnoredTypes.AddIfNotContains(type); }
+    public static void Add(params Type[] types) { lock (IgnoredTypes) IgnoredTypes.AddIfNotContains(types); }
+
+    public static bool Contains(Type type, bool includeDerivedTypes = true)
+    {
+        lock (IgnoredTypes)
+            return includeDerivedTypes
+                ? IgnoredTypes.Any(t => t.IsAssignableFrom(type))
+                : IgnoredTypes.Contains(type);
+    }
+}
+```
+
+When a host uses middleware/filters for the same concerns the interceptors would normally
+provide, it should `DynamicProxyIgnoreTypes.Add<MyController>()` so Autofac's registration code
+skips proxy creation for that type. The default ABP AspNetCore Mvc module pre-populates this
+set for `Controller`, `ControllerBase`, and Razor Page models — class-level interception is
+explicitly avoided for these because MVC filters perform the equivalent work.
+
+## Interceptor chain in pictures
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Caller
+    participant Proxy as Castle.Proxies.FooBarServiceProxy
+    participant ADet as AbpAsyncDeterminationInterceptor&lt;UnitOfWorkInterceptor&gt;
+    participant Async as AsyncInterceptorBase (Castle)
+    participant Adapter as CastleAsyncAbpInterceptorAdapter
+    participant Abp as UnitOfWorkInterceptor (IAbpInterceptor)
+    participant Next as next interceptor / target
+
+    Caller->>Proxy: fooService.DoWorkAsync(args)
+    Proxy->>ADet: Intercept(invocation)
+    ADet->>Async: IsAsync? route to async path
+    Async->>Adapter: InterceptAsync(invocation, proceedInfo, proceed)
+    Adapter->>Abp: InterceptAsync(IAbpMethodInvocation)
+    Abp->>Abp: before-work (UoW.Begin)
+    Abp->>Next: await invocation.ProceedAsync()
+    Next-->>Abp: ReturnValue (Task or Task<T>)
+    Abp->>Abp: after-work (UoW.Complete or Rollback)
+    Abp-->>Adapter: completion
+    Adapter-->>Async: completion
+    Async-->>Proxy: completion
+    Proxy-->>Caller: result
+```
+
+## Building your own interceptor
+
+```csharp
+public class TraceInterceptor : AbpInterceptor, ITransientDependency
+{
+    private readonly ILogger<TraceInterceptor> _logger;
+    public TraceInterceptor(ILogger<TraceInterceptor> logger) => _logger = logger;
+
+    public override async Task InterceptAsync(IAbpMethodInvocation invocation)
+    {
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            await invocation.ProceedAsync();
+        }
+        finally
+        {
+            _logger.LogInformation(
+                "{Type}.{Method} took {Ms} ms",
+                invocation.TargetObject?.GetType().FullName,
+                invocation.Method.Name,
+                sw.ElapsedMilliseconds);
+        }
+    }
+}
+```
+
+Attach it in a module:
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    context.Services.OnRegistered(ctx =>
+    {
+        // Trace every concrete *AppService.
+        if (typeof(IApplicationService).IsAssignableFrom(ctx.ImplementationType))
+            ctx.Interceptors.TryAdd<TraceInterceptor>();
+    });
+}
+```
+
+You did not register the interceptor explicitly against `IAbpInterceptor`; the `OnRegistered`
+callback works against the concrete type, and `AbpCastleCoreModule` already registered
+`AbpAsyncDeterminationInterceptor<>` as the open-generic Castle wrapper.
+
+## Diagnosing "interceptor not firing"
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| Interceptor never runs | The service is registered as a sealed class without a virtual method; Castle can't create a class proxy. | Mark methods `virtual` or have the service implement an interface. |
+| Interceptor only runs on some methods | Some methods are non-virtual on a class-proxied target. | All intercepted methods must be virtual (or interface methods). |
+| Controllers feel slow when interceptors are enabled | Class-proxy on `Controller` derivative. | `DynamicProxyIgnoreTypes.Add<MyController>()` and move concerns to MVC filters. |
+| Interceptor runs **twice** in nested calls | Cross-cutting concern not deduped via `AbpCrossCuttingConcerns.IsApplied`. | Wrap the body in `using (AbpCrossCuttingConcerns.Applying(target, "MyConcern")) { … }`. |
+| Pure MSDI host: no interception happens | Castle is not used as the container — only Autofac wires `ServiceRegistrationActionList`. | Add `Volo.Abp.Autofac` and `host.UseAutofac()`. |
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Dependency Injection" icon="syringe" href="./dependency-injection">
+    Where ServiceRegistrationActionList is populated.
+  </Card>
+  <Card title="Modularity" icon="cubes" href="./modularity">
+    AbpCastleCoreModule and how modules can register OnRegistered actions.
+  </Card>
+  <Card title="Exception Handling" icon="triangle-exclamation" href="./exception-handling">
+    The exception subscribers that interceptors notify on failure.
+  </Card>
+  <Card title="Threading & Async" icon="microchip" href="./threading-and-async">
+    InternalAsyncHelper — how interceptors wrap sync targets into async chains.
+  </Card>
+</CardGroup>

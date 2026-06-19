@@ -1,0 +1,427 @@
+---
+title: "Volo.Abp.AspNetCore.MultiTenancy — HTTP Tenant Pipeline"
+sidebarTitle: "MVC Tenancy"
+description: "HTTP tenant resolvers (query, route, header, cookie, domain, form), tenant resolution middleware, cookie helper and the multi-tenancy error page builder."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.MultiTenancy` integrates ABP's multi-tenancy abstraction with the
+ASP.NET Core HTTP pipeline. It plugs **six** `HttpTenantResolveContributor`s into
+`AbpTenantResolveOptions.TenantResolvers`, ships the `MultiTenancyMiddleware` that runs the
+resolution chain per request, and provides the cookie/error-page plumbing used by
+`UseMultiTenancy()`.
+
+```csharp
+namespace Volo.Abp.AspNetCore.MultiTenancy;
+
+[DependsOn(
+    typeof(AbpMultiTenancyModule),
+    typeof(AbpAspNetCoreModule)
+)]
+public class AbpAspNetCoreMultiTenancyModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpTenantResolveOptions>(options =>
+        {
+            options.TenantResolvers.Add(new QueryStringTenantResolveContributor());
+            options.TenantResolvers.Add(new RouteTenantResolveContributor());
+            options.TenantResolvers.Add(new HeaderTenantResolveContributor());
+            options.TenantResolvers.Add(new CookieTenantResolveContributor());
+        });
+    }
+}
+```
+
+<Note>
+The module **does not** register the domain or form contributors by default — domain
+resolution depends on a format string (`tenants.{0}.mycompany.com`) and form resolution
+breaks ASP.NET Core's request buffering. Opt in explicitly when you need either.
+</Note>
+
+## Middleware registration
+
+Call `UseMultiTenancy()` **after** `UseAuthentication()` if any resolver depends on the
+authenticated user (e.g. the `CurrentUserTenantResolveContributor`):
+
+```csharp
+public static class AbpAspNetCoreMultiTenancyApplicationBuilderExtensions
+{
+    private const string AuthenticationMiddlewareSetKey = "__AuthenticationMiddlewareSet";
+
+    public static IApplicationBuilder UseMultiTenancy(this IApplicationBuilder app)
+    {
+        var multiTenancyOptions = app.ApplicationServices
+            .GetRequiredService<IOptions<AbpTenantResolveOptions>>();
+
+        var hasCurrentUserTenantResolveContributor = multiTenancyOptions.Value.TenantResolvers
+            .Any(r => r is CurrentUserTenantResolveContributor);
+
+        if (hasCurrentUserTenantResolveContributor)
+        {
+            var authenticationMiddlewareSet =
+                app.Properties.TryGetValue(AuthenticationMiddlewareSetKey, out var value) && value is true;
+
+            if (!authenticationMiddlewareSet)
+            {
+                var logger = app.ApplicationServices.GetService<ILogger<MultiTenancyMiddleware>>();
+                logger?.LogWarning(
+                    "MultiTenancyMiddleware is being registered before the authentication middleware. " +
+                    "This may lead to incorrect tenant resolution if the resolution depends on the " +
+                    "authenticated user. Ensure app.UseAuthentication() is called before app.UseMultiTenancy().");
+            }
+        }
+
+        return app.UseMiddleware<MultiTenancyMiddleware>();
+    }
+}
+```
+
+ABP detects the ordering by reading the `__AuthenticationMiddlewareSet` flag that
+`UseAuthentication()` writes to `IApplicationBuilder.Properties`.
+
+## Tenant resolvers
+
+All HTTP resolvers extend `HttpTenantResolveContributorBase`, which fetches the current
+`HttpContext` from the request services and delegates to the concrete strategy. If a
+contributor throws, it logs a warning instead of bubbling so the next resolver still
+runs.
+
+```csharp
+public abstract class HttpTenantResolveContributorBase : TenantResolveContributorBase
+{
+    public override async Task ResolveAsync(ITenantResolveContext context)
+    {
+        var httpContext = context.GetHttpContext();
+        if (httpContext == null) return;
+
+        try
+        {
+            await ResolveFromHttpContextAsync(context, httpContext);
+        }
+        catch (Exception e)
+        {
+            context.ServiceProvider
+                .GetRequiredService<ILogger<HttpTenantResolveContributorBase>>()
+                .LogWarning(e.ToString());
+        }
+    }
+}
+```
+
+### Contributor catalogue
+
+| Contributor                              | `Name`         | Reads from                                                 | Default? |
+| ---------------------------------------- | -------------- | ---------------------------------------------------------- | -------- |
+| `QueryStringTenantResolveContributor`    | `QueryString`  | `?__tenant=…` (key from `AbpAspNetCoreMultiTenancyOptions.TenantKey`) | Yes      |
+| `RouteTenantResolveContributor`          | `Route`        | Route value matching `TenantKey`                           | Yes      |
+| `HeaderTenantResolveContributor`         | `Header`       | `__tenant` HTTP header (warns on multiple values)          | Yes      |
+| `CookieTenantResolveContributor`         | `Cookie`       | `__tenant` cookie                                          | Yes      |
+| `DomainTenantResolveContributor`         | `Domain`       | `Host` matched against `tenants.{0}.example.com`           | Opt-in   |
+| `FormTenantResolveContributor`           | `Form`         | `Request.Form[TenantKey]` *(obsolete — disables buffering)* | Opt-in   |
+
+`QueryStringTenantResolveContributor` is also the contributor that **sets the tenant
+cookie** (via `MultiTenancyMiddleware`) so subsequent requests pick up the resolution
+without needing the query string.
+
+```csharp
+public class QueryStringTenantResolveContributor : HttpTenantResolveContributorBase
+{
+    public const string ContributorName = "QueryString";
+    public override string Name => ContributorName;
+
+    protected override Task<string?> GetTenantIdOrNameFromHttpContextOrNullAsync(
+        ITenantResolveContext context, HttpContext httpContext)
+    {
+        if (httpContext.Request.QueryString.HasValue)
+        {
+            var tenantKey = context.GetAbpAspNetCoreMultiTenancyOptions().TenantKey;
+            if (httpContext.Request.Query.ContainsKey(tenantKey))
+            {
+                var tenantValue = httpContext.Request.Query[tenantKey].ToString();
+                if (tenantValue.IsNullOrWhiteSpace())
+                {
+                    context.Handled = true;   // Block subsequent resolvers
+                    return Task.FromResult<string?>(null);
+                }
+                return Task.FromResult(tenantValue)!;
+            }
+        }
+        return Task.FromResult<string?>(null);
+    }
+}
+```
+
+Setting `context.Handled = true` on an empty value is important: it tells the chain "the
+caller explicitly cleared the tenant" and prevents a stale cookie from winning.
+
+#### `DomainTenantResolveContributor`
+
+```csharp
+public class DomainTenantResolveContributor : HttpTenantResolveContributorBase
+{
+    public const string ContributorName = "Domain";
+    public override string Name => ContributorName;
+
+    private static readonly string[] ProtocolPrefixes = { "http://", "https://" };
+
+    public DomainTenantResolveContributor(string domainFormat)
+    {
+        _domainFormat = domainFormat.RemovePreFix(ProtocolPrefixes);
+    }
+
+    protected override Task<string?> GetTenantIdOrNameFromHttpContextOrNullAsync(
+        ITenantResolveContext context, HttpContext httpContext)
+    {
+        if (!httpContext.Request.Host.HasValue) return Task.FromResult<string?>(null);
+
+        var hostName = httpContext.Request.Host.Value.RemovePreFix(ProtocolPrefixes);
+        var extractResult = FormattedStringValueExtracter.Extract(
+            hostName, _domainFormat, ignoreCase: true);
+
+        context.Handled = true;   // Domain is authoritative
+        return Task.FromResult(extractResult.IsMatch ? extractResult.Matches[0].Value : null);
+    }
+}
+```
+
+Use the `AbpMultiTenancyOptionsExtensions.AddDomainTenantResolver` helper to insert it in
+the right slot — **after** `CurrentUserTenantResolveContributor` so authenticated users
+override the host-based resolution:
+
+```csharp
+public static class AbpMultiTenancyOptionsExtensions
+{
+    public static void AddDomainTenantResolver(this AbpTenantResolveOptions options, string domainFormat)
+    {
+        options.TenantResolvers.InsertAfter(
+            r => r is CurrentUserTenantResolveContributor,
+            new DomainTenantResolveContributor(domainFormat));
+    }
+}
+```
+
+#### `FormTenantResolveContributor` (obsolete)
+
+Marked `[Obsolete]` because reading `Request.Form` here consumes the request body before
+the framework can buffer it, breaking anti-forgery and large-file uploads. Only use it for
+legacy compatibility.
+
+## `MultiTenancyMiddleware`
+
+```csharp
+public class MultiTenancyMiddleware : AbpMiddlewareBase, ITransientDependency
+{
+    public async override Task InvokeAsync(HttpContext context, RequestDelegate next)
+    {
+        TenantConfiguration? tenant = null;
+        try
+        {
+            tenant = await _tenantConfigurationProvider.GetAsync(saveResolveResult: true);
+        }
+        catch (Exception e)
+        {
+            Logger.LogException(e);
+            if (await _options.MultiTenancyMiddlewareErrorPageBuilder(context, e))
+                return;
+        }
+
+        if (tenant?.Id != _currentTenant.Id)
+        {
+            using (_currentTenant.Change(tenant?.Id, tenant?.Name))
+            {
+                if (_tenantResolveResultAccessor.Result != null &&
+                    _tenantResolveResultAccessor.Result.AppliedResolvers.Contains(
+                        QueryStringTenantResolveContributor.ContributorName))
+                {
+                    AbpMultiTenancyCookieHelper.SetTenantCookie(
+                        context, _currentTenant.Id, _options.TenantKey);
+                }
+
+                var requestCulture = await TryGetRequestCultureAsync(context);
+                if (requestCulture != null)
+                {
+                    CultureInfo.CurrentCulture   = requestCulture.Culture;
+                    CultureInfo.CurrentUICulture = requestCulture.UICulture;
+                    AbpRequestCultureCookieHelper.SetCultureCookie(context, requestCulture);
+                    context.Items[AbpRequestLocalizationMiddleware.HttpContextItemName] = true;
+                }
+
+                await next(context);
+            }
+        }
+        else
+        {
+            await next(context);
+        }
+    }
+}
+```
+
+Three responsibilities, in order:
+
+<Steps>
+<Step title="Resolve tenant or run error page">
+`ITenantConfigurationProvider.GetAsync(saveResolveResult: true)` walks the resolver chain;
+when a resolver throws (e.g. tenant inactive), `MultiTenancyMiddlewareErrorPageBuilder`
+returns true if it short-circuits the pipeline.
+</Step>
+
+<Step title="Sticky cookie for query-string promotions">
+If the resolved tenant came from the query string, set the cookie so the next request
+resolves to the same tenant without the URL parameter.
+</Step>
+
+<Step title="Tenant-default culture fallback">
+When `RequestLocalizationMiddleware` did not yet pick a culture **and** the resolved
+tenant has a `DefaultLanguage` setting, apply it (supports `culture;uiCulture` form like
+`tr-TR;tr-TR`) and emit the matching culture cookie.
+</Step>
+</Steps>
+
+## Options
+
+```csharp
+public class AbpAspNetCoreMultiTenancyOptions
+{
+    /// <summary>Default: TenantResolverConsts.DefaultTenantKey ("__tenant").</summary>
+    public string TenantKey { get; set; }
+
+    /// <summary>Return true to stop the pipeline, false to continue.</summary>
+    public Func<HttpContext, Exception, Task<bool>> MultiTenancyMiddlewareErrorPageBuilder { get; set; }
+}
+```
+
+The default `MultiTenancyMiddlewareErrorPageBuilder` is *substantial* — it handles three
+content-types differently:
+
+| Caller                                              | Behaviour                                                                                                    |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| AJAX (`IsAjax()` true)                              | Returns `RemoteServiceErrorResponse` JSON with HTTP 404, encoding-aware via `Encoding.CreateTranscodingStream` |
+| Browser GET with cookie auth                        | Signs out the cookie, deletes the tenant cookie, redirects back to the original URL (clean retry)            |
+| Anything else                                       | Renders `MultiTenancyMiddlewareErrorPage` (compiled Razor page in `Views/`) with message + details            |
+
+The middleware also appends an `Abp-Tenant-Resolve-Error: …` HTML-encoded header to every
+response so client SDKs can detect the failure programmatically.
+
+### `HttpContextTenantResolveResultAccessor`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class HttpContextTenantResolveResultAccessor
+    : ITenantResolveResultAccessor, ITransientDependency
+{
+    public const string HttpContextItemName = "__AbpTenantResolveResult";
+
+    public TenantResolveResult? Result {
+        get => _httpContextAccessor.HttpContext?.Items[HttpContextItemName] as TenantResolveResult;
+        set { /* write to HttpContext.Items if HttpContext != null */ }
+    }
+}
+```
+
+Replaces the default async-local accessor so the resolve result is **per HTTP request**
+rather than per logical scope — survives any `ICurrentTenant.Change(...)` block and is
+visible to MVC filters, exception handlers and Razor views.
+
+### `AbpMultiTenancyCookieHelper`
+
+```csharp
+public static class AbpMultiTenancyCookieHelper
+{
+    public static void SetTenantCookie(HttpContext context, Guid? tenantId, string tenantKey)
+    {
+        if (tenantId != null)
+        {
+            context.Response.Cookies.Append(
+                tenantKey,
+                tenantId.ToString()!,
+                new CookieOptions
+                {
+                    Path = "/",
+                    HttpOnly = false,
+                    IsEssential = true,
+                    Expires = DateTimeOffset.Now.AddYears(10)
+                });
+        }
+        else
+        {
+            context.Response.Cookies.Delete(tenantKey);
+        }
+    }
+}
+```
+
+`HttpOnly = false` so JavaScript can read the value (used by the Angular client to add a
+header automatically), `IsEssential = true` so cookie-consent banners cannot strip it.
+
+### `TenantResolveContextExtensions`
+
+```csharp
+public static AbpAspNetCoreMultiTenancyOptions GetAbpAspNetCoreMultiTenancyOptions(
+    this ITenantResolveContext context)
+{
+    return context.ServiceProvider
+        .GetRequiredService<IOptions<AbpAspNetCoreMultiTenancyOptions>>().Value;
+}
+```
+
+Sugar to get the options from a resolver without an extra constructor parameter.
+
+### `MultiTenancyMiddlewareErrorPageModel`
+
+```csharp
+public class MultiTenancyMiddlewareErrorPageModel
+{
+    public string Message { get; set; }
+    public string Details { get; set; }
+    public MultiTenancyMiddlewareErrorPageModel(string message, string details)
+    { Message = message; Details = details; }
+}
+```
+
+Backs the compiled Razor view `Views/MultiTenancyMiddlewareErrorPage.Designer.cs` (a
+`RazorView`-derived class) that renders the friendly error page.
+
+## Module dependency chart
+
+```mermaid
+flowchart TD
+    Self["AbpAspNetCoreMultiTenancyModule"]
+    Self --> Mt["AbpMultiTenancyModule"]
+    Self --> AspNetCore["AbpAspNetCoreModule"]
+```
+
+## Putting it together
+
+```csharp
+public override void OnApplicationInitialization(ApplicationInitializationContext context)
+{
+    var app = context.GetApplicationBuilder();
+    app.UseHttpsRedirection();
+    app.UseStaticFiles();
+    app.UseRouting();
+    app.UseAuthentication();
+    app.UseMultiTenancy();            // ← after UseAuthentication
+    app.UseAbpRequestLocalization();  // tenant default-language fallback only kicks in here
+    app.UseAuthorization();
+    app.UseConfiguredEndpoints();
+}
+```
+
+<Tip>
+If your client passes tenant via header (`__tenant: 39c4f5b0-…`), make sure CORS / CSP do
+not strip it; the same applies to the `Abp-Tenant-Resolve-Error` response header used by
+the JS SDKs to detect failures.
+</Tip>
+
+## Related pages
+
+<Card title="Volo.Abp.MultiTenancy (core)" href="/multi-tenancy/core/multi-tenancy">
+  The non-HTTP abstractions (`ICurrentTenant`, `TenantConfiguration`, `ITenantStore`, …).
+</Card>
+
+<Card title="Volo.Abp.AspNetCore.Mvc.Client" href="/aspnetcore/core/aspnetcore-mvc-client">
+  `MvcRemoteTenantStore` — the tenant store used in tiered MVC apps.
+</Card>

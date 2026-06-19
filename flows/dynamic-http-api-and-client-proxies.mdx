@@ -1,0 +1,609 @@
+---
+title: "Dynamic HTTP APIs and Client Proxies in ABP Framework"
+sidebarTitle: "HTTP API Proxies"
+description: "How ABP turns app-service interfaces into MVC controllers and call them remotely via dynamic interceptors or generated static proxies."
+---
+
+ABP lets you write a C# application-service interface once and consume it as either a local in-process service, an automatically-exposed HTTP controller, or a remote HTTP client — without writing a separate Web API or hand-crafted `HttpClient` wrapper. Two cooperating subsystems make this possible: on the host side, `AbpServiceConvention` registers app-service implementations as MVC controllers and `AspNetCoreApiDescriptionModelProvider` exposes their metadata at `/api/abp/api-definition`. On the client side, `DynamicHttpProxyInterceptor` or generated `ClientProxyBase`-derived classes translate method calls into HTTP requests. This page traces both halves.
+
+## Sequence overview
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CFP as AbpConventionalControllerFeatureProvider
+    participant Conv as AbpServiceConvention
+    participant API as AspNetCoreApiDescriptionModelProvider
+    participant CtrlEp as AbpApplicationConfigurationController
+    participant Net as Network
+    participant Cache as ApiDescriptionCache
+    participant Finder as ApiDescriptionFinder
+    participant Interceptor as DynamicHttpProxyInterceptor
+    participant Static as ClientProxyBase (static proxy)
+    participant Url as ClientProxyUrlBuilder
+    participant Payload as ClientProxyRequestPayloadBuilder
+    participant Http as IProxyHttpClientFactory
+    participant Server as RemoteAppService
+
+    Note over CFP,Conv: Host startup
+    CFP->>CFP: IsController(typeof(BookAppService))
+    Conv->>Conv: Apply(application) → ControllerModel
+    Conv->>Conv: ConfigureRemoteService + ConfigureSelector
+
+    Note over Cache,Server: First client call
+    Interceptor->>Cache: GetAsync(baseUrl)
+    Cache->>Finder: GetApiDescriptionFromServerAsync
+    Finder->>Net: GET {base}/api/abp/api-definition
+    Net->>API: CreateApiModel(input)
+    API-->>Net: ApplicationApiDescriptionModel
+    Net-->>Finder: JSON
+    Finder-->>Cache: deserialized model
+    Cache-->>Interceptor: cached model
+
+    Note over Interceptor,Server: Subsequent calls
+    Interceptor->>Finder: FindActionAsync(method)
+    Finder-->>Interceptor: ActionApiDescriptionModel
+    Interceptor->>Url: GenerateUrlWithParametersAsync
+    Interceptor->>Payload: BuildContent(arguments)
+    Interceptor->>Http: Create(remoteServiceName) → HttpClient
+    Interceptor->>Server: HTTP request
+    Server-->>Interceptor: response body
+    Interceptor-->>Caller: typed result
+
+    Note over Static: Build-time generated path
+    Static->>Static: methodUniqueName lookup via ClientProxyApiDescriptionFinder
+    Static->>Url: same builders
+    Static->>Server: HTTP request
+```
+
+The diagram telescopes three timelines: **startup** (host wires conventions and feature providers), **discovery** (client fetches the API description once), and **request** (every call after that resolves a cached `ActionApiDescriptionModel` and dispatches it via shared builders).
+
+## Stages at a glance
+
+| Stage | File | Function | Purpose |
+| --- | --- | --- | --- |
+| 1. Controller discovery | `Conventions/AbpConventionalControllerFeatureProvider.cs` | `IsController` | Promote app services to controllers |
+| 2. Convention application | `Conventions/AbpServiceConvention.cs` | `Apply` / `ConfigureRemoteService` | Set names, routes, parameter binding |
+| 3. API description endpoint | `AspNetCoreApiDescriptionModelProvider.cs` | `CreateApiModel` | Build `ApplicationApiDescriptionModel` from MVC's `ApiExplorer` |
+| 4. Description transport | `ApplicationConfigurations/AbpApplicationConfigurationController.cs` | HTTP endpoint | Serve metadata to remote consumers |
+| 5. Client interception | `DynamicProxying/DynamicHttpProxyInterceptor.cs` | `InterceptAsync` | Translate method call into a `ClientProxyRequestContext` |
+| 6. Client metadata cache | `DynamicProxying/ApiDescriptionCache.cs` + `ApiDescriptionFinder.cs` | `GetApiDescriptionAsync` / `FindActionAsync` | Resolve method → controller action |
+| 7. Static client proxy | `ClientProxying/ClientProxyBase.cs` | `RequestAsync` | Base for build-time-generated classes |
+| 8. URL building | `ClientProxying/ClientProxyUrlBuilder.cs` | `GenerateUrlWithParametersAsync` | Compose route + query string |
+| 9. Static-proxy index | `ClientProxying/ClientProxyApiDescriptionFinder.cs` | `FindAction` | Resolve action from local `generate-proxy.json` files |
+| 10. CLI generation | `abp generate-proxy` | external tool | Produce static proxy `.cs` from `/api/abp/api-definition` |
+
+## Stage 1 — Promoting app services into controllers
+
+ASP.NET Core's controller discovery looks at types ending with `Controller` (or annotated with `[Controller]`) by default. ABP adds [`AbpConventionalControllerFeatureProvider`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/Conventions/AbpConventionalControllerFeatureProvider.cs) so any type matching a `ConventionalControllerSetting` registered in `AbpAspNetCoreMvcOptions.ConventionalControllers` is also treated as a controller — even if it is a plain `IRemoteService`:
+
+```csharp
+public class AbpConventionalControllerFeatureProvider : ControllerFeatureProvider
+{
+    private readonly IAbpApplication _application;
+
+    public AbpConventionalControllerFeatureProvider(IAbpApplication application)
+    {
+        _application = application;
+    }
+
+    protected override bool IsController(TypeInfo typeInfo)
+    {
+        if (_application.ServiceProvider == null) return false;
+
+        var configuration = _application.ServiceProvider
+            .GetRequiredService<IOptions<AbpAspNetCoreMvcOptions>>().Value
+            .ConventionalControllers
+            .ConventionalControllerSettings
+            .GetSettingOrNull(typeInfo.AsType());
+
+        return configuration != null;
+    }
+}
+```
+
+The module that owns the assembly calls something like:
+
+```csharp
+Configure<AbpAspNetCoreMvcOptions>(options =>
+{
+    options.ConventionalControllers.Create(typeof(BookStoreApplicationModule).Assembly);
+});
+```
+
+After that, every public class implementing `IApplicationService` in the assembly becomes an MVC controller candidate.
+
+## Stage 2 — AbpServiceConvention shapes the controller model
+
+[`AbpServiceConvention`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/Conventions/AbpServiceConvention.cs) implements `IApplicationModelConvention` and runs once per startup:
+
+```csharp
+public class AbpServiceConvention : IAbpServiceConvention, ITransientDependency
+{
+    public void Apply(ApplicationModel application)
+    {
+        ApplyForControllers(application);
+    }
+
+    protected virtual void ApplyForControllers(ApplicationModel application)
+    {
+        RemoveDuplicateControllers(application);
+        RemoveIntegrationControllersIfNotExposed(application);
+
+        foreach (var controller in GetControllers(application))
+        {
+            var controllerType = controller.ControllerType.AsType();
+            var configuration = GetControllerSettingOrNull(controllerType);
+
+            if (ImplementsRemoteServiceInterface(controllerType))
+            {
+                controller.ControllerName = controller.ControllerName.RemovePostFix(ApplicationService.CommonPostfixes);
+                configuration?.ControllerModelConfigurer?.Invoke(controller);
+                ConfigureRemoteService(controller, configuration);
+            }
+            else
+            {
+                var remoteServiceAttr = ReflectionHelper.GetSingleAttributeOrDefault<RemoteServiceAttribute>(controllerType.GetTypeInfo());
+                if (remoteServiceAttr != null && remoteServiceAttr.IsEnabledFor(controllerType))
+                {
+                    ConfigureRemoteService(controller, configuration);
+                }
+            }
+        }
+    }
+
+    protected virtual bool ImplementsRemoteServiceInterface(Type controllerType)
+    {
+        return typeof(IRemoteService).GetTypeInfo().IsAssignableFrom(controllerType);
+    }
+}
+```
+
+Three steps are interesting:
+
+<Steps>
+<Step title="ControllerName normalisation">
+`controller.ControllerName.RemovePostFix(ApplicationService.CommonPostfixes)` strips `AppService`, `IntegrationService`, `ApplicationService` etc., so `BookAppService` becomes `Book`. The MVC URL generator uses this name as the `[controller]` token in routes.
+</Step>
+<Step title="Three concerns rolled into ConfigureRemoteService">
+```csharp
+protected virtual void ConfigureRemoteService(ControllerModel controller, ConventionalControllerSetting? configuration)
+{
+    ConfigureApiExplorer(controller);
+    ConfigureSelector(controller, configuration);
+    ConfigureParameters(controller);
+}
+```
+`ConfigureSelector` invents an attribute-style route per action; `ConfigureParameters` walks each `ParameterModel` and adds `[FromBody]`, `[FromQuery]`, or `[FromRoute]` based on the parameter's type and the HTTP verb.
+</Step>
+<Step title="Integration / client-proxy controllers gated by options">
+The same convention removes types ending with `IntegrationService` when `Options.ExposeIntegrationServices == false`, and removes types deriving from `ClientProxyBase<>` when `Options.ExposeClientProxyServices == false`. This prevents accidentally exposing services that are meant to be internal.
+</Step>
+</Steps>
+
+The `IsClientProxyService` check is worth reading literally:
+
+```csharp
+protected virtual bool IsClientProxyService(Type controllerType)
+{
+    return typeof(IApplicationService).IsAssignableFrom(controllerType) &&
+           controllerType.GetBaseClasses().Any(x => x.IsGenericType && x.GetGenericTypeDefinition().FullName!.StartsWith("Volo.Abp.Http.Client.ClientProxying.ClientProxyBase"));
+}
+```
+
+ABP ships a *static client proxy* shaped like a real application service. If you accidentally register the proxy class in the host, this guard removes it from the controller model so it does not double-host the same endpoint.
+
+## Stage 3 — Building the API description model
+
+The host exposes its API surface as a JSON document at `/api/abp/api-definition`. The metadata is produced by [`AspNetCoreApiDescriptionModelProvider`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/AspNetCoreApiDescriptionModelProvider.cs):
+
+```csharp
+public ApplicationApiDescriptionModel CreateApiModel(ApplicationApiDescriptionModelRequestDto input)
+{
+    var model = ApplicationApiDescriptionModel.Create();
+
+    foreach (var descriptionGroupItem in _descriptionProvider.ApiDescriptionGroups.Items)
+    {
+        foreach (var apiDescription in descriptionGroupItem.Items)
+        {
+            if (!apiDescription.ActionDescriptor.IsControllerAction())
+            {
+                continue;
+            }
+
+            AddApiDescriptionToModel(apiDescription, model, input);
+        }
+    }
+
+    foreach (var (_, module) in model.Modules)
+    {
+        var controllers = module.Controllers.GroupBy(x => x.Value.Type).ToList();
+        foreach (var controller in controllers.Where(x => x.Count() > 1))
+        {
+            var removedController = module.Controllers.RemoveAll(x => x.Value.IsRemoteService && controller.OrderBy(c => c.Value.ControllerGroupName).Skip(1).Contains(x));
+            foreach (var removed in removedController)
+            {
+                Logger.LogInformation($"The controller named '{removed.Value.Type}' was removed from ApplicationApiDescriptionModel because it same with other controller.");
+            }
+        }
+    }
+
+    model.NormalizeOrder();
+    return model;
+}
+```
+
+It walks `IApiDescriptionGroupCollectionProvider.ApiDescriptionGroups` — populated by MVC's `ApiExplorer` — and constructs an `ApplicationApiDescriptionModel` whose top-level entries are *modules*, each containing *controllers*, each containing *actions* and their HTTP methods, parameters, and supported versions.
+
+The model is consumed by:
+
+- The remote API client (described below)
+- The OpenAPI/Swagger integration
+- ABP's CLI `generate-proxy` command
+- The `AbpApplicationConfigurationController`'s sibling endpoints that surface app configuration to the SPA shell
+
+## Stage 4 — Serving the description and configuration
+
+`AbpApplicationConfigurationController` ([`ApplicationConfigurations/AbpApplicationConfigurationController.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.AspNetCore.Mvc/Volo/Abp/AspNetCore/Mvc/ApplicationConfigurations/AbpApplicationConfigurationController.cs)) and the analogous `AbpApiDefinitionController` are the *host's* visible endpoints. The application configuration controller delegates to `AbpApplicationConfigurationAppService` and ships a unified payload combining:
+
+- Current user info (`CurrentUserDto`)
+- Granted policies / permissions
+- Setting values for the current user/tenant
+- Localization resources and supported cultures
+- Object-extension definitions
+- Feature flag values
+
+The companion api-definition endpoint returns the `ApplicationApiDescriptionModel`. SPA shells (Angular, Blazor WebAssembly) call both during startup; HTTP-API client libraries call api-definition lazily on first use.
+
+## Stage 5 — DynamicHttpProxyInterceptor on the client
+
+When a client module registers `services.AddHttpClientProxies(...)`, every `IRemoteService` interface is bound to a Castle DynamicProxy whose method interceptor is [`DynamicHttpProxyInterceptor<TService>`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Http.Client/Volo/Abp/Http/Client/DynamicProxying/DynamicHttpProxyInterceptor.cs):
+
+```csharp
+public override async Task InterceptAsync(IAbpMethodInvocation invocation)
+{
+    var context = new ClientProxyRequestContext(
+        await GetActionApiDescriptionModel(invocation),
+        invocation.ArgumentsDictionary,
+        typeof(TService));
+
+    if (invocation.Method.ReturnType.GenericTypeArguments.IsNullOrEmpty())
+    {
+        await InterceptorClientProxy.CallRequestAsync(context);
+    }
+    else
+    {
+        var returnType = invocation.Method.ReturnType.GenericTypeArguments[0];
+        var result = (Task)CallRequestAsyncMethod
+            .MakeGenericMethod(returnType)
+            .Invoke(this, new object[] { context })!;
+
+        invocation.ReturnValue = await GetResultAsync(result, returnType);
+    }
+}
+
+protected virtual async Task<ActionApiDescriptionModel> GetActionApiDescriptionModel(IAbpMethodInvocation invocation)
+{
+    var clientConfig = ClientOptions.HttpClientProxies.GetOrDefault(typeof(TService)) ??
+                       throw new AbpException($"Could not get DynamicHttpClientProxyConfig for {typeof(TService).FullName}.");
+    var remoteServiceConfig = await RemoteServiceConfigurationProvider.GetConfigurationOrDefaultAsync(clientConfig.RemoteServiceName);
+    var client = HttpClientFactory.Create(clientConfig.RemoteServiceName);
+
+    return await ApiDescriptionFinder.FindActionAsync(
+        client,
+        remoteServiceConfig.BaseUrl,
+        typeof(TService),
+        invocation.Method
+    );
+}
+```
+
+`InterceptorClientProxy` is a thin specialisation of `ClientProxyBase<TService>`:
+
+```csharp
+public class DynamicHttpProxyInterceptorClientProxy<TService> : ClientProxyBase<TService>
+{
+    public virtual async Task<T> CallRequestAsync<T>(ClientProxyRequestContext requestContext)
+    {
+        return await base.RequestAsync<T>(requestContext);
+    }
+}
+```
+
+So both the dynamic and static proxy paths converge inside `ClientProxyBase` — they only differ in how they obtain the `ActionApiDescriptionModel`.
+
+## Stage 6 — Discovering remote actions
+
+`DynamicHttpProxyInterceptor` asks [`ApiDescriptionFinder`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Http.Client/Volo/Abp/Http/Client/DynamicProxying/ApiDescriptionFinder.cs) to translate a CLR method into an `ActionApiDescriptionModel`:
+
+```csharp
+public async Task<ActionApiDescriptionModel> FindActionAsync(
+    HttpClient client,
+    string baseUrl,
+    Type serviceType,
+    MethodInfo method)
+{
+    var apiDescription = await GetApiDescriptionAsync(client, baseUrl);
+
+    var methodParameters = method.GetParameters().ToArray();
+
+    foreach (var module in apiDescription.Modules.Values)
+    {
+        foreach (var controller in module.Controllers.Values)
+        {
+            if (!controller.Implements(serviceType))
+            {
+                continue;
+            }
+
+            foreach (var action in controller.Actions.Values)
+            {
+                if (action.Name == method.Name && action.ParametersOnMethod.Count == methodParameters.Length)
+                {
+                    var found = true;
+                    for (int i = 0; i < methodParameters.Length; i++)
+                    {
+                        if (!TypeMatches(action.ParametersOnMethod[i], methodParameters[i]))
+                        {
+                            found = false;
+                            break;
+                        }
+                    }
+                    if (found) return action;
+                }
+            }
+        }
+    }
+
+    throw new AbpException($"Could not find remote action for method: {method} on the URL: {baseUrl}");
+}
+```
+
+The lookup is deliberately structural — name + parameter count + parameter types — so renaming a parameter on the server is safe but renaming the method is a breaking change for dynamic clients.
+
+The `GetApiDescriptionAsync` call is backed by `IApiDescriptionCache`:
+
+```csharp
+public virtual async Task<ApplicationApiDescriptionModel> GetApiDescriptionAsync(HttpClient client, string baseUrl)
+{
+    return await Cache.GetAsync(baseUrl, () => GetApiDescriptionFromServerAsync(client, baseUrl));
+}
+
+protected virtual async Task<ApplicationApiDescriptionModel> GetApiDescriptionFromServerAsync(
+    HttpClient client,
+    string baseUrl)
+{
+    var requestMessage = new HttpRequestMessage(
+        HttpMethod.Get,
+        baseUrl.EnsureEndsWith('/') + "api/abp/api-definition"
+    );
+
+    AddHeaders(requestMessage);
+
+    var response = await client.SendAsync(requestMessage, CancellationTokenProvider.Token);
+
+    if (!response.IsSuccessStatusCode)
+    {
+        throw new AbpException("Remote service returns error! StatusCode = " + response.StatusCode);
+    }
+
+    var content = await response.Content.ReadAsStringAsync();
+
+    var result = JsonSerializer.Deserialize<ApplicationApiDescriptionModel>(content, DeserializeOptions)!;
+
+    return result;
+}
+```
+
+The headers `AddHeaders` injects include `X-Requested-With: XMLHttpRequest`, the correlation id, the current tenant id, and the current UI culture — exactly what every dynamic proxy call needs the server to honour.
+
+<Note>
+Because `ApiDescriptionCache` is keyed by `baseUrl`, the first call per remote service is slow (it fetches and parses the entire description). Subsequent calls are O(1). The cache is in-process; reloading the host on the server side requires the client to be restarted or its cache invalidated.
+</Note>
+
+## Stage 7 — ClientProxyBase: the shared call kernel
+
+Both proxy flavours build a `ClientProxyRequestContext` and hand it to [`ClientProxyBase<TService>`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Http.Client/Volo/Abp/Http/Client/ClientProxying/ClientProxyBase.cs):
+
+```csharp
+public class ClientProxyBase<TService> : ITransientDependency
+{
+    public IAbpLazyServiceProvider LazyServiceProvider { get; set; } = default!;
+
+    protected IClientProxyApiDescriptionFinder ClientProxyApiDescriptionFinder => LazyServiceProvider.LazyGetRequiredService<IClientProxyApiDescriptionFinder>();
+    protected ICancellationTokenProvider CancellationTokenProvider => LazyServiceProvider.LazyGetRequiredService<ICancellationTokenProvider>();
+    protected ICorrelationIdProvider CorrelationIdProvider => LazyServiceProvider.LazyGetRequiredService<ICorrelationIdProvider>();
+    protected ICurrentTenant CurrentTenant => LazyServiceProvider.LazyGetRequiredService<ICurrentTenant>();
+    protected IProxyHttpClientFactory HttpClientFactory => LazyServiceProvider.LazyGetRequiredService<IProxyHttpClientFactory>();
+    protected ClientProxyRequestPayloadBuilder ClientProxyRequestPayloadBuilder => LazyServiceProvider.LazyGetRequiredService<ClientProxyRequestPayloadBuilder>();
+    protected ClientProxyUrlBuilder ClientProxyUrlBuilder => LazyServiceProvider.LazyGetRequiredService<ClientProxyUrlBuilder>();
+    // ...
+
+    protected virtual async Task<T> RequestAsync<T>(string methodName, ClientProxyRequestTypeValue? arguments = null)
+    {
+        return await RequestAsync<T>(BuildHttpProxyClientProxyContext(methodName, arguments));
+    }
+}
+```
+
+`LazyServiceProvider` is ABP's lazy-resolution wrapper around `IServiceProvider`; properties are resolved the first time they are accessed, which keeps the base class trim while still supporting subclasses generated for hundreds of services.
+
+The static-proxy entry point `BuildHttpProxyClientProxyContext` shows how generated classes locate their action:
+
+```csharp
+protected virtual ClientProxyRequestContext BuildHttpProxyClientProxyContext(string methodName, ClientProxyRequestTypeValue? arguments = null)
+{
+    if (arguments == null) arguments = new ClientProxyRequestTypeValue();
+
+    var methodUniqueName = $"{typeof(TService).FullName}.{methodName}.{string.Join("-", arguments.Values.Select(x => TypeHelper.GetFullNameHandlingNullableAndGenerics(x.Key)))}";
+    var action = ClientProxyApiDescriptionFinder.FindAction(methodUniqueName);
+    if (action == null)
+    {
+        throw new AbpException($"The API description of the {typeof(TService).FullName}.{methodName} method was not found!");
+    }
+    // ...
+}
+```
+
+The static path uses a **unique method name** keyed by `{ServiceType}.{Method}.{ParamType-ParamType-...}` because the generated proxy already knows its target shape — it never needs to call the server's api-definition endpoint at runtime.
+
+## Stage 8 — URL and payload composition
+
+`ClientProxyUrlBuilder.GenerateUrlWithParametersAsync` (in [`ClientProxyUrlBuilder.cs`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Http.Client/Volo/Abp/Http/Client/ClientProxying/ClientProxyUrlBuilder.cs)) walks the `ActionApiDescriptionModel.Parameters` and appends route, query, and form values:
+
+```csharp
+public async Task<string> GenerateUrlWithParametersAsync(ActionApiDescriptionModel action, IReadOnlyDictionary<string, object?> methodArguments, ApiVersionInfo apiVersion)
+{
+    using (CultureHelper.Use(CultureInfo.InvariantCulture))
+    {
+        var urlBuilder = new StringBuilder(action.Url);
+        // route + query parameters interpolated here
+    }
+}
+```
+
+The `CultureHelper.Use(CultureInfo.InvariantCulture)` block matches ASP.NET Core's expectation that URLs are culture-invariant — a `decimal` parameter must render as `1.5` regardless of the user's locale.
+
+`ClientProxyRequestPayloadBuilder` packages body parameters (typically a single `[FromBody]` argument) using `IObjectToFormData` and `IObjectToQueryString` for multipart and `application/x-www-form-urlencoded` payloads.
+
+`IProxyHttpClientFactory.Create(remoteServiceName)` returns the named `HttpClient` registered for the remote service, with all `AbpHttpClientOptions.ProxyHttpClientPreSendActions` applied:
+
+```csharp
+public class AbpHttpClientOptions
+{
+    public Dictionary<Type, HttpClientProxyConfig> HttpClientProxies { get; set; }
+    public Dictionary<string, List<Action<HttpClientProxyConfig, ClientProxyRequestContext, HttpClient>>> ProxyHttpClientPreSendActions { get; }
+
+    public AbpHttpClientOptions AddPreSendAction(string remoteServiceName, Action<HttpClientProxyConfig, ClientProxyRequestContext, HttpClient> action)
+    {
+        ProxyHttpClientPreSendActions.GetOrAdd(remoteServiceName, () => new List<Action<HttpClientProxyConfig, ClientProxyRequestContext, HttpClient>>()).Add(action);
+        return this;
+    }
+}
+```
+
+This is how API gateways add headers, change base addresses per request, or attach a per-tenant access token.
+
+## Stage 9 — Static proxies via ClientProxyApiDescriptionFinder
+
+A generated static proxy never calls `api-definition` at runtime. Instead it relies on `generate-proxy.json` files embedded as virtual files by the proxy package, indexed by [`ClientProxyApiDescriptionFinder`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Http.Client/Volo/Abp/Http/Client/ClientProxying/ClientProxyApiDescriptionFinder.cs):
+
+```csharp
+public class ClientProxyApiDescriptionFinder : IClientProxyApiDescriptionFinder, ISingletonDependency
+{
+    protected Dictionary<string, ActionApiDescriptionModel> ActionApiDescriptionModels { get; }
+
+    public ClientProxyApiDescriptionFinder(
+        IVirtualFileProvider virtualFileProvider,
+        IJsonSerializer jsonSerializer)
+    {
+        VirtualFileProvider = virtualFileProvider;
+        JsonSerializer = jsonSerializer;
+        ActionApiDescriptionModels = new Dictionary<string, ActionApiDescriptionModel>();
+        Initialize();
+    }
+
+    public virtual ActionApiDescriptionModel? FindAction(string methodName)
+    {
+        return ActionApiDescriptionModels.TryGetValue(methodName, out var model) ? model : null;
+    }
+
+    protected virtual void Initialize()
+    {
+        ApplicationApiDescriptionModel = GetApplicationApiDescriptionModel();
+        var controllers = ApplicationApiDescriptionModel.Modules.Select(x => x.Value).SelectMany(x => x.Controllers.Values).ToList();
+
+        foreach (var controller in controllers.Where(x => x.Interfaces.Any()))
+        {
+            var appServiceType = controller.Interfaces.Last().Type;
+
+            foreach (var actionItem in controller.Actions.Values)
+            {
+                var actionKey = $"{appServiceType}.{actionItem.Name}.{string.Join("-", actionItem.ParametersOnMethod.Select(x => x.Type))}";
+                if (!ActionApiDescriptionModels.ContainsKey(actionKey))
+                {
+                    ActionApiDescriptionModels.Add(actionKey, actionItem);
+                }
+            }
+        }
+    }
+}
+```
+
+The `Initialize` method enumerates virtual files ending in `generate-proxy.json`, deserialises each one into a sub-`ApplicationApiDescriptionModel`, merges them into a single map, then indexes every action by the `methodUniqueName` shape used by `ClientProxyBase.BuildHttpProxyClientProxyContext`.
+
+<Tip>
+Because the dictionary is built once and stored on a singleton, static proxies have zero per-call lookup cost beyond a `TryGetValue`. They are the recommended option for client libraries shipped to third parties, where calling api-definition over the network is undesirable.
+</Tip>
+
+## Stage 10 — Generating static proxies
+
+The CLI command `abp generate-proxy -t <csharp|ng|...> -u <baseUrl>` hits `/api/abp/api-definition` once, parses the resulting `ApplicationApiDescriptionModel`, and writes out:
+
+1. One `*ClientProxy.cs` file per controller — a class deriving from `ClientProxyBase<IXxxAppService>` with one method per action, each calling `RequestAsync<T>(methodName, new ClientProxyRequestTypeValue { ... })`.
+2. A `generate-proxy.json` file embedded as a virtual file so `ClientProxyApiDescriptionFinder` can find each action at runtime.
+
+The result is a strongly-typed C# client with no runtime dependency on the server beyond the actual HTTP call.
+
+## Dynamic vs static proxies — when to pick which
+
+<CardGroup cols={2}>
+<Card title="Dynamic proxies" icon="bolt">
+- Zero code generation
+- Discovers actions at runtime by fetching `/api/abp/api-definition`
+- Best for *internal* services where client and server move together
+- Resilient to server-side parameter renames; sensitive to method renames
+- One HTTP round-trip + parse on first call per `baseUrl`
+</Card>
+<Card title="Static proxies" icon="hammer">
+- Generated via `abp generate-proxy`
+- No api-definition fetch at runtime
+- Best for *external* SDKs or build-time isolation
+- Compile-time errors when server breaks the shape
+- Must be regenerated when the server changes
+</Card>
+</CardGroup>
+
+## Stage table — a complete request
+
+Putting the moving parts together for `await _bookService.GetAsync(bookId)` against a remote host:
+
+| # | Component | Action |
+| --- | --- | --- |
+| 1 | DynamicProxy | Castle intercepts `GetAsync(bookId)` and invokes `DynamicHttpProxyInterceptor<IBookAppService>.InterceptAsync` |
+| 2 | `AbpHttpClientOptions.HttpClientProxies` | Resolves `HttpClientProxyConfig` (remote service name = `"Default"`) |
+| 3 | `IRemoteServiceConfigurationProvider` | Returns base URL + scope from `appsettings.json` |
+| 4 | `IProxyHttpClientFactory` | Returns a named `HttpClient` (cached by `IHttpClientFactory`) |
+| 5 | `ApiDescriptionCache` | Returns the cached model for that base URL; misses are filled by `ApiDescriptionFinder.GetApiDescriptionFromServerAsync` |
+| 6 | `ApiDescriptionFinder.FindActionAsync` | Locates the `ActionApiDescriptionModel` matching `GetAsync(Guid)` |
+| 7 | `DynamicHttpProxyInterceptorClientProxy` → `ClientProxyBase.RequestAsync<T>` | Calls into the shared call kernel |
+| 8 | `ClientProxyUrlBuilder.GenerateUrlWithParametersAsync` | Builds `/api/app/book/{id}` |
+| 9 | `IRemoteServiceHttpClientAuthenticator` | Attaches `Authorization: Bearer ...` |
+| 10 | `HttpClient.SendAsync` | Performs the call; on success deserialises the JSON into the strongly-typed result |
+
+On the server side the same call lands in MVC, picked up by the auto-registered `BookAppService` controller because of stages 1–2.
+
+## Practical guidance
+
+<Warning>
+`AbpHttpClientOptions.HttpClientProxies` must contain an entry for every interface you want to use through the dynamic proxy. The standard way is `services.AddHttpClientProxies(typeof(BookStoreApplicationContractsModule).Assembly, remoteServiceName: "Default")` from a client module's `ConfigureServices`. A missing registration throws `Could not get DynamicHttpClientProxyConfig for ...` at the first call.
+</Warning>
+
+<Note>
+`IClientProxyApiDescriptionFinder` is registered as `ISingletonDependency`. Hot-reloading the `generate-proxy.json` files at runtime is not supported — restart the client app to pick up regenerated proxies.
+</Note>
+
+<Tip>
+If a service is meant to be consumed only from inside the host (never exposed as HTTP), decorate it with `[RemoteService(IsEnabled = false)]`. `AbpServiceConvention` honours `RemoteServiceAttribute.IsEnabledFor` to remove it from the controller model, and `AspNetCoreApiDescriptionModelProvider` will not emit metadata for it.
+</Tip>
+
+## Related flows
+
+<CardGroup cols={2}>
+<Card title="HTTP Request Lifecycle" icon="route" href="/flows/http-request-lifecycle">
+See where MVC's `AbpUowActionFilter` and the controller pipeline pick up the request after `AbpServiceConvention` has shaped the controller model.
+</Card>
+<Card title="Auth Flow" icon="lock" href="/flows/authentication-and-authorization">
+The `[Authorize]` attributes on app services flow into the generated controller actions and the JWT principal travels through the dynamic proxy headers.
+</Card>
+</CardGroup>

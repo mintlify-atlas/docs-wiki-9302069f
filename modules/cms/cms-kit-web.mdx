@@ -1,0 +1,264 @@
+---
+title: "CMS Kit Admin Razor Pages UI Reference"
+sidebarTitle: "CMS Web"
+description: "Reference for Volo.CmsKit.Admin.Web — Razor Pages, modal models, menu contributor, page toolbars, and bundle contributors of the CMS administration UI."
+---
+
+The **`Volo.CmsKit.Admin.Web`** package is the **MVC / Razor Pages** UI for managing CMS Kit content. It plugs into the standard ABP admin shell (Lepton or Basic theme) and provides screens for pages, blogs, blog posts, comments, tags, menu items, and global resources.
+
+It depends on `CmsKitAdminApplicationContractsModule`, `CmsKitCommonWebModule` and `AbpSettingManagementWebModule`, and ships embedded Razor `.cshtml` files served through the [ABP Virtual File System](../../framework/infrastructure/virtual-file-system.mdx).
+
+<Info>
+For the storefront-facing UI that anonymous visitors see, refer to [`CMS Public UI`](./cms-kit-public-web.mdx). For the underlying HTTP API see [`Volo.CmsKit.Admin.HttpApi`](./cms-kit-application.mdx).
+</Info>
+
+## Module wiring
+
+```csharp
+[DependsOn(
+    typeof(CmsKitAdminApplicationContractsModule),
+    typeof(CmsKitCommonWebModule),
+    typeof(AbpSettingManagementWebModule))]
+public class CmsKitAdminWebModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpNavigationOptions>(options =>
+            options.MenuContributors.Add(new CmsKitAdminMenuContributor()));
+
+        Configure<AbpBundlingOptions>(options =>
+        {
+            options.ScriptBundles
+                .Configure(typeof(IndexModel).FullName, c =>
+                    c.AddContributors(typeof(CommentSettingScriptBundleContributor)))
+                .Configure(StandardBundles.Scripts.Global, c =>
+                    c.AddContributors(typeof(MarkdownItScriptContributor)));
+        });
+
+        Configure<AbpVirtualFileSystemOptions>(options =>
+            options.FileSets.AddEmbedded<CmsKitAdminWebModule>("Volo.CmsKit.Admin.Web"));
+
+        context.Services.AddMapperlyObjectMapper<CmsKitAdminWebModule>();
+
+        Configure<RazorPagesOptions>(options =>
+        {
+            options.Conventions.AuthorizeFolder("/CmsKit/Pages",  CmsKitAdminPermissions.Pages.Default);
+            options.Conventions.AuthorizeFolder("/CmsKit/Blogs",  CmsKitAdminPermissions.Blogs.Default);
+            options.Conventions.AuthorizeFolder("/CmsKit/BlogPosts", CmsKitAdminPermissions.BlogPosts.Default);
+            options.Conventions.AuthorizeFolder("/CmsKit/Comments/", CmsKitAdminPermissions.Comments.Default);
+            options.Conventions.AuthorizeFolder("/CmsKit/Menus", CmsKitAdminPermissions.Menus.Default);
+            options.Conventions.AuthorizeFolder("/CmsKit/Tags/",  CmsKitAdminPermissions.Tags.Default);
+            options.Conventions.AuthorizeFolder("/CmsKit/GlobalResources",
+                CmsKitAdminPermissions.GlobalResources.Default);
+            // … and per-page conventions for Create/Update/SetAsHomePage …
+        });
+
+        Configure<RazorPagesOptions>(options =>
+        {
+            options.Conventions.AddPageRoute("/CmsKit/Pages/Index",       "/Cms/Pages");
+            options.Conventions.AddPageRoute("/CmsKit/Pages/Create",      "/Cms/Pages/Create");
+            options.Conventions.AddPageRoute("/CmsKit/Pages/Update",      "/Cms/Pages/Update/{Id}");
+            options.Conventions.AddPageRoute("/CmsKit/Blogs/Index",       "/Cms/Blogs");
+            options.Conventions.AddPageRoute("/CmsKit/BlogPosts/Index",   "/Cms/BlogPosts");
+            options.Conventions.AddPageRoute("/CmsKit/Comments/Index",    "/Cms/Comments");
+            options.Conventions.AddPageRoute("/CmsKit/Menus/MenuItems/Index", "/Cms/Menus/Items");
+            options.Conventions.AddPageRoute("/CmsKit/GlobalResources/Index", "/Cms/GlobalResources");
+            // …
+        });
+
+        Configure<DynamicJavaScriptProxyOptions>(options =>
+            options.DisableModule(CmsKitAdminRemoteServiceConsts.ModuleName));
+
+        Configure<AbpAspNetCoreMvcOptions>(options =>
+            options.ConventionalControllers
+                   .FormBodyBindingIgnoredTypes.Add(typeof(CreateMediaInputWithStream)));
+
+        Configure<SettingManagementPageOptions>(options =>
+            options.Contributors.Add(new CommentSettingPageContributor()));
+    }
+}
+```
+
+Three lines bear highlighting:
+
+* **Route convention** — every internal `/CmsKit/*` folder is republished under a clean `/Cms/*` URL, so the admin URL surface stays stable across major versions.
+* **`AddMapperlyObjectMapper`** — ViewModel ↔ DTO mappings are compiled by [Mapperly](https://mapperly.riok.app) and registered through `CmsKitAdminWebMappers`.
+* **`FormBodyBindingIgnoredTypes.Add(typeof(CreateMediaInputWithStream))`** — the media upload endpoint must bind from multipart form data, not `[FromBody]` JSON.
+
+## Pages
+
+| URL | Page model | Permission |
+| --- | --- | --- |
+| `/Cms/Pages` | `Pages.CmsKit.Pages.IndexModel` | `Pages.Default` |
+| `/Cms/Pages/Create` | `Pages.CmsKit.Pages.CreateModel` | `Pages.Create` |
+| `/Cms/Pages/Update/{Id}` | `Pages.CmsKit.Pages.UpdateModel` | `Pages.Update` |
+| `/Cms/Blogs` | `Pages.CmsKit.Blogs.IndexModel` (+ `CreateModal`, `UpdateModal`, `DeleteBlogModal`, `FeaturesModal`) | `Blogs.Default` |
+| `/Cms/BlogPosts` | `Pages.CmsKit.BlogPosts.IndexModel` | `BlogPosts.Default` |
+| `/Cms/BlogPosts/Create`, `/Update/{Id}` | `CreateModel`, `UpdateModel` | `BlogPosts.Create`, `BlogPosts.Update` |
+| `/Cms/Comments` | `Pages.CmsKit.Comments.IndexModel` | `Comments.Default` |
+| `/Cms/Comments/Approve` | `Pages.CmsKit.Comments.Approve.IndexModel` | `Comments.Default` |
+| `/Cms/Comments/{Id}` | `Pages.CmsKit.Comments.DetailsModel` | `Comments.Default` |
+| `/Cms/Tags` | `Pages.CmsKit.Tags.IndexModel` (+ `CreateModal`, `EditModal`) | `Tags.Default` |
+| `/Cms/Menus/Items` | `Pages.CmsKit.Menus.MenuItems.IndexModel` (+ `CreateModal`, `UpdateModal`) | `Menus.Default` |
+| `/Cms/GlobalResources` | `Pages.CmsKit.GlobalResources.IndexModel` | `GlobalResources.Default` |
+
+### Page model example (Pages/Create)
+
+The Create page is a typical ABP Razor PageModel — it injects the app service interface, binds a ViewModel decorated with ABP validation attributes, and posts the DTO to `IPageAdminAppService.CreateAsync`:
+
+```csharp
+public class CreateModel : CmsKitAdminPageModel
+{
+    protected readonly IPageAdminAppService pageAdminAppService;
+
+    [BindProperty]
+    public CreatePageViewModel ViewModel { get; set; }
+
+    public CreateModel(IPageAdminAppService pageAdminAppService)
+    {
+        this.pageAdminAppService = pageAdminAppService;
+        ViewModel = new CreatePageViewModel();
+    }
+
+    public async Task<IActionResult> OnPostAsync()
+    {
+        var createInput = ObjectMapper.Map<CreatePageViewModel, CreatePageInputDto>(ViewModel);
+        var created = await pageAdminAppService.CreateAsync(createInput);
+        return new OkObjectResult(created);
+    }
+
+    public class CreatePageViewModel : ExtensibleObject
+    {
+        [Required]
+        [DynamicMaxLength(typeof(PageConsts), nameof(PageConsts.MaxTitleLength))]
+        public string Title { get; set; }
+
+        [Required]
+        [DynamicMaxLength(typeof(PageConsts), nameof(PageConsts.MaxLayoutNameLength))]
+        public string LayoutName { get; set; }
+
+        [Required]
+        [DynamicMaxLength(typeof(PageConsts), nameof(PageConsts.MaxSlugLength))]
+        public string Slug { get; set; }
+
+        [HiddenInput]
+        [DynamicMaxLength(typeof(PageConsts), nameof(PageConsts.MaxContentLength))]
+        public string Content { get; set; }
+
+        [TextArea(Rows = 6)]
+        [DynamicMaxLength(typeof(PageConsts), nameof(PageConsts.MaxScriptLength))]
+        public string Script { get; set; }
+
+        [TextArea(Rows = 6)]
+        [DynamicMaxLength(typeof(PageConsts), nameof(PageConsts.MaxStyleLength))]
+        public string Style { get; set; }
+
+        [HiddenInput]
+        public PageStatus Status { get; set; } = PageStatus.Draft;
+    }
+}
+```
+
+`ExtensibleObject` makes the ViewModel participate in the [Object Extension System](../../framework/infrastructure/object-extension-system.mdx) — extra properties defined by the host or other modules flow into the create form automatically. The `Content` field is hidden because the cshtml renders a rich text / Markdown editor that posts the encoded markup into the hidden input.
+
+### Modal pages
+
+Blogs, Tags and Menu Items use **modal** Razor pages (e.g. `Blogs/CreateModal.cshtml`, `Tags/EditModal.cshtml`, `Menus/MenuItems/CreateModal.cshtml`) so editors can add / edit items in-place without navigating away from the index. The model classes follow the same `OnPostAsync → IXxxAdminAppService.CreateAsync/UpdateAsync` pattern.
+
+## Menu contributor
+
+`CmsKitAdminMenuContributor` adds the CMS group to the standard ABP `StandardMenus.Main` menu. Each item is gated by *feature*, *global feature* **and** *permission* — so a tenant or host can hide an item by toggling any of the three:
+
+```csharp
+public class CmsKitAdminMenuContributor : IMenuContributor
+{
+    public async Task ConfigureMenuAsync(MenuConfigurationContext context)
+    {
+        if (context.Menu.Name != StandardMenus.Main) return;
+
+        var l = context.GetLocalizer<CmsKitResource>();
+        var cmsMenu = new ApplicationMenuItem(CmsKitAdminMenus.GroupName,
+                                              l["Cms"], icon: "far fa-newspaper");
+
+        cmsMenu.AddItem(new ApplicationMenuItem(
+                CmsKitAdminMenus.Pages.PagesMenu,
+                l["Pages"], "/Cms/Pages", "fa fa-file-alt", order: 6)
+            .RequireFeatures(CmsKitFeatures.PageEnable)
+            .RequireGlobalFeatures(typeof(PagesFeature))
+            .RequirePermissions(CmsKitAdminPermissions.Pages.Default));
+
+        cmsMenu.AddItem(new ApplicationMenuItem(
+                CmsKitAdminMenus.Blogs.BlogsMenu,
+                l["Blogs"], "/Cms/Blogs", "fa fa-blog", order: 1)
+            .RequireFeatures(CmsKitFeatures.BlogEnable)
+            .RequireGlobalFeatures(typeof(BlogsFeature))
+            .RequirePermissions(CmsKitAdminPermissions.Blogs.Default));
+
+        // BlogPosts, Comments, Tags, Menus, GlobalResources, …
+
+        context.Menu.AddItem(cmsMenu);
+    }
+}
+```
+
+## Page toolbar buttons
+
+The module hooks the `AbpPageToolbarOptions` so each index page renders its "New X" toolbar button consistently. The button is also gated by the corresponding `Create` permission:
+
+```csharp
+Configure<AbpPageToolbarOptions>(options =>
+{
+    options.Configure<Pages.CmsKit.Pages.IndexModel>(toolbar =>
+        toolbar.AddButton(
+            LocalizableString.Create<CmsKitResource>("NewPage"),
+            icon: "plus",
+            name: "CreatePage",
+            requiredPolicyName: CmsKitAdminPermissions.Pages.Create));
+
+    options.Configure<Pages.CmsKit.Blogs.IndexModel>(toolbar =>
+        toolbar.AddButton(
+            LocalizableString.Create<CmsKitResource>("NewBlog"),
+            icon: "plus", name: "CreateBlog", id: "CreateBlog",
+            requiredPolicyName: CmsKitAdminPermissions.Blogs.Create));
+
+    // BlogPosts, MenuItems, Tags, …
+});
+```
+
+## Bundling
+
+Two bundle contributions ship with the admin UI:
+
+* `MarkdownItScriptContributor` is added to `StandardBundles.Scripts.Global` so the Markdown editor used by page / blog post / global resource forms is available everywhere.
+* `CommentSettingScriptBundleContributor` is added to the Setting Management `IndexModel`'s script bundle to provide the toggle for `CmsKitSettings.Comments.RequireApprovement`.
+
+The matching CSS contributors are wired in `CmsKitAdminWebStyleContributor` and pull in Prism.js styles for syntax highlighting in the Markdown preview.
+
+## Setting Management integration
+
+`CommentSettingPageContributor` adds a *Comments* tab inside the standard ABP Setting Management page that posts to `ICommentAdminAppService.UpdateSettingsAsync` when the moderator changes the *Require approval* toggle.
+
+```csharp
+Configure<SettingManagementPageOptions>(options =>
+    options.Contributors.Add(new CommentSettingPageContributor()));
+```
+
+## Object extensions in the UI
+
+`PostConfigureServices` calls `ModuleExtensionConfigurationHelper.ApplyEntityConfigurationToUi(...)` for `Blog`, `BlogPost`, `MenuItem`, `Page` and `Tag` — registering the create- and edit-form ViewModel types so the ABP UI can render extra-property inputs automatically.
+
+```csharp
+ModuleExtensionConfigurationHelper.ApplyEntityConfigurationToUi(
+    CmsKitModuleExtensionConsts.ModuleName,
+    CmsKitModuleExtensionConsts.EntityNames.Page,
+    createFormTypes: new[] { typeof(CreateModel.CreatePageViewModel) },
+    editFormTypes:   new[] { typeof(UpdateModel.UpdatePageViewModel) });
+```
+
+When a host calls `ObjectExtensionManager.Instance.Modules().ConfigureCmsKit(...)` to add a new field to `Page`, that field renders both in the JSON DTO and on the Razor form without further code.
+
+## See also
+
+* [CMS Kit Application (Admin)](./cms-kit-application.mdx) — the app services these Razor Pages call.
+* [CMS Kit Public UI](./cms-kit-public-web.mdx) — storefront counterpart.
+* [CMS Kit Domain](./cms-kit-domain.mdx) — aggregates that surface as forms.

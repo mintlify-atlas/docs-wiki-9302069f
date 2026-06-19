@@ -1,0 +1,430 @@
+---
+title: "Layered Angular template: angular.json, routes and proxy generation"
+sidebarTitle: "Layered NG"
+description: "Walk through templates/app/angular/: the Angular 21 CLI workspace, app routes, environment files, LeptonX configuration and the abp generate-proxy workflow."
+---
+
+`templates/app/angular/` is the SPA half of the layered template. When you run `abp new Acme.BookStore -u angular`, the CLI keeps the ASP.NET Core solution but swaps the MVC `Web` host for the API-only `HttpApi.Host` and unpacks this folder next to it.
+
+## Folder layout
+
+```
+templates/app/angular/
+├── README.md
+├── angular.json              # Angular CLI workspace definition
+├── karma.conf.js             # Karma test runner config
+├── package.json              # @abp/ng.* + Angular 21 dependencies
+├── start.ps1                 # yarn + yarn start
+├── tsconfig.app.json
+├── tsconfig.json             # paths alias for @proxy
+├── tsconfig.spec.json
+├── .eslintrc.json
+└── src/
+    ├── app/
+    │   ├── app.component.ts
+    │   ├── app.config.ts
+    │   ├── app.routes.ts
+    │   ├── home/
+    │   ├── route.provider.ts
+    │   └── shared/
+    ├── assets/
+    ├── environments/
+    │   ├── environment.ts
+    │   └── environment.prod.ts
+    ├── favicon.ico
+    ├── index.html
+    ├── main.ts
+    ├── polyfills.ts
+    ├── styles.scss
+    └── test.ts
+```
+
+## package.json
+
+The template tracks Angular 21 (current at the time of this docs build) and the `@abp/ng.*` v10 + `@volo/ngx-lepton-x.lite` v5 packages:
+
+```json
+// templates/app/angular/package.json (excerpt)
+{
+  "name": "MyProjectName",
+  "scripts": {
+    "ng": "ng",
+    "start": "ng serve --open",
+    "build": "ng build",
+    "build:prod": "ng build --configuration production",
+    "watch": "ng build --watch --configuration development",
+    "test": "ng test",
+    "lint": "ng lint"
+  },
+  "dependencies": {
+    "@abp/ng.account": "~10.1.0",
+    "@abp/ng.components": "~10.1.0",
+    "@abp/ng.core": "~10.1.0",
+    "@abp/ng.identity": "~10.1.0",
+    "@abp/ng.oauth": "~10.1.0",
+    "@abp/ng.setting-management": "~10.1.0",
+    "@abp/ng.tenant-management": "~10.1.0",
+    "@abp/ng.theme.lepton-x": "~5.1.0",
+    "@abp/ng.theme.shared": "~10.1.0",
+    "@angular/common": "~21.0.0",
+    "@angular/core": "~21.0.0",
+    "@angular/router": "~21.0.0",
+    "bootstrap-icons": "~1.8.0",
+    "rxjs": "~7.8.0",
+    "tslib": "^2.0.0",
+    "zone.js": "~0.15.0"
+  },
+  "devDependencies": {
+    "@abp/ng.schematics": "~10.1.0",
+    "@angular/build": "~21.0.0",
+    "@angular/cli": "~21.0.0",
+    "@angular-eslint/builder": "~21.0.0",
+    "typescript": "~5.9.3"
+  }
+}
+```
+
+| Dependency | Role |
+| --- | --- |
+| `@abp/ng.core` | The runtime: HTTP interceptors, RoutesService, EnvironmentService, localisation |
+| `@abp/ng.oauth` | OpenIddict / OAuth2 PKCE login flow |
+| `@abp/ng.account` | Login, register, forgot-password screens |
+| `@abp/ng.identity` | User and role management UI |
+| `@abp/ng.tenant-management` | Tenant CRUD |
+| `@abp/ng.setting-management` | Setting management UI |
+| `@abp/ng.theme.lepton-x` | LeptonX theme bindings |
+| `@abp/ng.theme.shared` | Loader bar, error handling, validation rules |
+| `@abp/ng.schematics` | `ng add`/`ng generate` schematics shipped by ABP |
+| `@volo/ngx-lepton-x.lite` | LeptonX Lite CSS bundles (free tier) |
+
+## angular.json
+
+The workspace defines a single application named `MyProjectName`. The `architect.build` target uses the modern `@angular/build:application` builder (Vite-based) with `inlineStyleLanguage: scss` and **explicitly lists `chart.js` and `js-sha256` as `allowedCommonJsDependencies`** so the LeptonX bundles don't generate a CommonJS warning.
+
+```jsonc
+// templates/app/angular/angular.json (excerpt)
+{
+  "$schema": "./node_modules/@angular/cli/lib/config/schema.json",
+  "cli": {
+    "analytics": false,
+    "schematicCollections": ["@angular-eslint/schematics"]
+  },
+  "version": 1,
+  "newProjectRoot": "projects",
+  "projects": {
+    "MyProjectName": {
+      "projectType": "application",
+      "schematics": { "@schematics/angular:component": { "style": "scss" } },
+      "root": "",
+      "sourceRoot": "src",
+      "prefix": "app",
+      "architect": {
+        "build": {
+          "builder": "@angular/build:application",
+          "options": {
+            "outputPath": "dist/MyProjectName",
+            "index": "src/index.html",
+            "browser": "src/main.ts",
+            "polyfills": ["src/polyfills.ts"],
+            "tsConfig": "tsconfig.app.json",
+            "inlineStyleLanguage": "scss",
+            "allowedCommonJsDependencies": ["chart.js", "js-sha256"],
+            "assets": ["src/favicon.ico", "src/assets"],
+            "styles": [
+              { "input": "node_modules/@fortawesome/fontawesome-free/css/all.min.css", "inject": true, "bundleName": "fontawesome-all.min" },
+              { "input": "node_modules/@swimlane/ngx-datatable/themes/material.css", "inject": true, "bundleName": "ngx-datatable-material" },
+              { "input": "node_modules/@volo/ngx-lepton-x.lite/assets/css/ng-bundle.css", "inject": false, "bundleName": "ng-bundle" },
+              { "input": "node_modules/@volo/ngx-lepton-x.lite/assets/css/side-menu/layout-bundle.css", "inject": false, "bundleName": "layout-bundle" },
+              { "input": "node_modules/@abp/ng.theme.lepton-x/assets/css/abp-bundle.css", "inject": false, "bundleName": "abp-bundle" },
+              "src/styles.scss"
+            ]
+          },
+          "configurations": {
+            "production": {
+              "budgets": [
+                { "type": "initial", "maximumWarning": "2mb", "maximumError": "2.5mb" },
+                { "type": "anyComponentStyle", "maximumWarning": "2kb", "maximumError": "4kb" }
+              ],
+              "fileReplacements": [
+                { "replace": "src/environments/environment.ts", "with": "src/environments/environment.prod.ts" }
+              ],
+              "outputHashing": "all"
+            }
+          }
+        },
+        "serve": { "builder": "@angular/build:dev-server" }
+      }
+    }
+  }
+}
+```
+
+Two patterns are worth highlighting:
+
+1. **Lazy CSS bundles.** Anything under LeptonX is `inject: false` and gets a `bundleName`. The theme switcher in `@abp/ng.theme.lepton-x` loads them at runtime depending on the user's light/dark/RTL preference.
+2. **Production replaces `environment.ts`.** This is how the build picks `environment.prod.ts` and rewrites the OAuth issuer / API URL.
+
+## tsconfig.json
+
+The workspace adds `@proxy` and `@proxy/*` path aliases that point to the generated client folder:
+
+```json
+// templates/app/angular/tsconfig.json (excerpt)
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "paths": {
+      "@proxy": ["src/app/proxy/index.ts"],
+      "@proxy/*": ["src/app/proxy/*"]
+    }
+  }
+}
+```
+
+Those folders don't exist in the freshly extracted template — they are created when you run `abp generate-proxy` (see below).
+
+## Bootstrap: main.ts + app.config.ts
+
+`main.ts` uses the standalone bootstrap (no `NgModule`):
+
+```ts
+// templates/app/angular/src/main.ts
+import { provideZoneChangeDetection } from "@angular/core";
+import { bootstrapApplication } from '@angular/platform-browser';
+import { appConfig } from './app/app.config';
+import { AppComponent } from './app/app.component';
+
+bootstrapApplication(AppComponent, {
+  ...appConfig,
+  providers: [provideZoneChangeDetection(), ...appConfig.providers]
+}).catch(err => console.error(err));
+```
+
+`app.config.ts` wires the ABP core, OAuth, LeptonX, the side-menu layout and every module's `*Config()` provider:
+
+```ts
+// templates/app/angular/src/app/app.config.ts
+export const appConfig: ApplicationConfig = {
+  providers: [
+    provideRouter(appRoutes),
+    APP_ROUTE_PROVIDER,
+    provideAbpCore(
+      withOptions({
+        environment,
+        registerLocaleFn: registerLocaleForEsBuild(),
+      })
+    ),
+    provideThemeLeptonX(),
+    provideSideMenuLayout(),
+    provideAbpOAuth(),
+    provideSettingManagementConfig(),
+    provideAccountConfig(),
+    provideIdentityConfig(),
+    provideTenantManagementConfig(),
+    provideFeatureManagementConfig(),
+    provideAnimations(),
+    provideLogo(withEnvironmentOptions(environment)),
+    provideAbpThemeShared(
+      withValidationBluePrint({ wrongPassword: 'Please choose 1q2w3E*' })
+    ),
+  ],
+};
+```
+
+The root component is purely declarative — three theme components plus a dynamic layout outlet:
+
+```ts
+// templates/app/angular/src/app/app.component.ts
+@Component({
+  selector: 'app-root',
+  template: `
+    <abp-loader-bar />
+    <abp-dynamic-layout />
+    <abp-internet-status />
+  `,
+  imports: [LoaderBarComponent, DynamicLayoutComponent, InternetConnectionStatusComponent],
+})
+export class AppComponent {}
+```
+
+`<abp-dynamic-layout>` is the LeptonX outlet — it picks the empty (login) or side-menu layout based on the active route.
+
+## Routes
+
+```ts
+// templates/app/angular/src/app/app.routes.ts
+export const appRoutes: Routes = [
+  {
+    path: '',
+    pathMatch: 'full',
+    loadChildren: () => import('./home/home.routes').then(m => m.homeRoutes),
+  },
+  { path: 'account',            loadChildren: () => import('@abp/ng.account').then(m => m.createRoutes()) },
+  { path: 'identity',           loadChildren: () => import('@abp/ng.identity').then(m => m.createRoutes()) },
+  { path: 'tenant-management',  loadChildren: () => import('@abp/ng.tenant-management').then(m => m.createRoutes()) },
+  { path: 'setting-management', loadChildren: () => import('@abp/ng.setting-management').then(m => m.createRoutes()) },
+];
+```
+
+Every external feature is a lazy bundle whose route factory comes from the ABP module itself — that is how `@abp/ng.identity` ships the users / roles / claim-types screens without the template needing to hard-code them.
+
+The `home/home.routes.ts` file ships a tiny lazy component that proves the layout works:
+
+```ts
+// templates/app/angular/src/app/home/home.routes.ts
+export const homeRoutes: Routes = [
+  {
+    path: '',
+    pathMatch: 'full',
+    loadComponent: () => import('./home.component').then(m => m.HomeComponent),
+  },
+];
+```
+
+The `route.provider.ts` file ships an `APP_INITIALIZER` that registers the **menu** entry for Home — the ABP `RoutesService` is what `@abp/ng.theme.lepton-x` reads to render the sidebar:
+
+```ts
+// templates/app/angular/src/app/route.provider.ts
+export const APP_ROUTE_PROVIDER = [
+  { provide: APP_INITIALIZER, useFactory: configureRoutes, deps: [RoutesService], multi: true },
+];
+
+function configureRoutes(routesService: RoutesService) {
+  return () => {
+    routesService.add([
+      { path: '/', name: '::Menu:Home', iconClass: 'fas fa-home', order: 1, layout: eLayoutType.application },
+    ]);
+  };
+}
+```
+
+## Environment files
+
+`environment.ts` is what the app loads during `ng serve`, `environment.prod.ts` is swapped in by `angular.json`'s `fileReplacements` rule during a production build. They mirror each other except for the `production` flag:
+
+```ts
+// templates/app/angular/src/environments/environment.ts
+import { Environment } from '@abp/ng.core';
+
+const baseUrl = 'http://localhost:4200';
+
+export const environment = {
+  production: false,
+  application: {
+    baseUrl,
+    name: 'MyProjectName',
+    logoUrl: '',
+  },
+  oAuthConfig: {
+    issuer: 'https://localhost:44305/',
+    redirectUri: baseUrl,
+    clientId: 'MyProjectName_App',
+    responseType: 'code',
+    scope: 'offline_access MyProjectName',
+    requireHttps: true,
+  },
+  apis: {
+    default: {
+      url: 'https://localhost:44305',
+      rootNamespace: 'MyCompanyName.MyProjectName',
+    },
+  },
+} as Environment;
+```
+
+| Key | Read by | Meaning |
+| --- | --- | --- |
+| `application.baseUrl` | `@abp/ng.core` | Used by the OAuth redirect handler |
+| `application.name` | `@abp/ng.theme.shared` | Page title and validation messages |
+| `oAuthConfig.issuer` | `@abp/ng.oauth` | OpenIddict authority URL — points to `AuthServer` or `HttpApi.Host` |
+| `oAuthConfig.clientId` | `@abp/ng.oauth` | Must match the OpenIddict app seeded by `DbMigrator` |
+| `oAuthConfig.scope` | `@abp/ng.oauth` | `offline_access` enables refresh tokens, `MyProjectName` is the API audience |
+| `apis.default.url` | `@abp/ng.core` HTTP interceptor | Base URL for `proxy/` generated client calls |
+| `apis.default.rootNamespace` | proxy generator | C# root namespace used to derive TS interface names |
+
+## Proxy generation
+
+The Angular project ships **without** generated client code. Two CLI verbs populate it:
+
+| CLI verb | What it does |
+| --- | --- |
+| `abp generate-proxy -t ng` | Reads the OpenAPI/`abp/api-definition` endpoint of the running backend and writes `src/app/proxy/*.ts` files (DTO interfaces + service classes). |
+| `abp generate-proxy -t ng-module` | Same idea, but emits a publishable Angular library structure (used by [Layered NG modules](/templates/module-template)). |
+
+The recommended workflow is therefore:
+
+```bash
+# Start the .NET API
+cd ../aspnet-core/src/MyCompanyName.MyProjectName.HttpApi.Host
+dotnet run
+
+# In another shell, regenerate the typed Angular client
+cd ../../../angular
+abp generate-proxy -t ng -u https://localhost:44305
+```
+
+The generated files land in `src/app/proxy/`. Because `tsconfig.json` declares the `@proxy` path alias, components import them as:
+
+```ts
+import { BookService, BookDto } from '@proxy/books';
+```
+
+See the [`abp generate-proxy`](/tooling/cli/generate-proxy) docs for every flag.
+
+## Starting the app
+
+`start.ps1` is the convenience launcher used on Windows / CI:
+
+```powershell
+# templates/app/angular/start.ps1
+yarn
+yarn start
+```
+
+`yarn start` resolves to `ng serve --open` (see `package.json`), which serves the app at `http://localhost:4200` and opens the browser.
+
+## index.html
+
+The root document is intentionally minimal — Angular CLI inserts the script tags itself. The placeholder `<div class="donut centered">` shows a CSS donut while the bundle loads:
+
+```html
+<!-- templates/app/angular/src/index.html -->
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>MyProjectName</title>
+    <base href="/" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" type="image/x-icon" href="favicon.ico" />
+  </head>
+  <body class="bg-light">
+    <app-root>
+      <div class="donut centered"></div>
+    </app-root>
+  </body>
+</html>
+```
+
+## End-to-end picture
+
+```mermaid
+flowchart LR
+    NG[Angular SPA<br/>:4200] -- OAuth PKCE --> Auth[(HttpApi.Host or AuthServer<br/>:44305)]
+    NG -- "fetch /api/* with Bearer" --> Api[HttpApi.Host]
+    Api --> App[Application]
+    App --> Dom[Domain]
+    Dom --> EFC[EntityFrameworkCore]
+    EFC --> DB[(SQL Server)]
+    NG -. "@proxy generated by abp generate-proxy" .- Api
+```
+
+## See also
+
+- [Layered app overview](/templates/app-layered-overview) — the .NET solution this SPA connects to.
+- [Layered ASP.NET Core](/templates/app-aspnet-core) — `HttpApi.Host` and `AuthServer` in detail.
+- [`abp generate-proxy`](/tooling/cli/generate-proxy) — how the `@proxy` folder is produced.
+- [`abp new`](/tooling/cli/new-command) — the `-u angular` flag.
+- [NoLayer NG](/templates/app-nolayers-angular) — the same SPA shape paired with the single-project backend.

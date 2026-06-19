@@ -1,0 +1,311 @@
+---
+title: "@abp/ng.tenant-management — Tenants Admin UI"
+sidebarTitle: "NG Tenants"
+description: "The @abp/ng.tenant-management library — the Tenants list/create/edit page, connection strings, feature manage modal, and contributor extension points."
+---
+
+`@abp/ng.tenant-management` ships the **Tenants** admin page reachable through
+*Administration → Tenant Management → Tenants*. It is the host's view onto the multi-tenancy
+table: CRUD over tenants, plus per-tenant actions for connection strings and feature management.
+
+Folder — [`packages/tenant-management/src/lib/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/tenant-management/src/lib):
+
+```text
+components/      defaults/       enums/      guards/
+models/          resolvers/      tokens/
+tenant-management.module.ts     tenant-management.routes.ts
+tenant-management-routing.module.ts
+```
+
+Entry points:
+
+| Entry point | Exposes |
+| --- | --- |
+| `@abp/ng.tenant-management` | `TenantsComponent`, `createRoutes(options)`, `provideTenantManagement(options)`, tokens. |
+| `@abp/ng.tenant-management/config` | `provideTenantManagementConfig()` — `RoutesService` registration. |
+| `@abp/ng.tenant-management/proxy` | `TenantService`, `TenantDto`, `GetTenantsInput`, `TenantConnectionStringDto`. |
+
+## Routes — `createRoutes(options)`
+
+Source —
+[`tenant-management.routes.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/tenant-management/src/lib/tenant-management.routes.ts):
+
+```ts tenant-management.routes.ts
+export function provideTenantManagement(options: TenantManagementConfigOptions = {}): Provider[] {
+  return [
+    { provide: TENANT_MANAGEMENT_ENTITY_ACTION_CONTRIBUTORS,    useValue: options.entityActionContributors },
+    { provide: TENANT_MANAGEMENT_TOOLBAR_ACTION_CONTRIBUTORS,   useValue: options.toolbarActionContributors },
+    { provide: TENANT_MANAGEMENT_ENTITY_PROP_CONTRIBUTORS,      useValue: options.entityPropContributors },
+    { provide: TENANT_MANAGEMENT_CREATE_FORM_PROP_CONTRIBUTORS, useValue: options.createFormPropContributors },
+    { provide: TENANT_MANAGEMENT_EDIT_FORM_PROP_CONTRIBUTORS,   useValue: options.editFormPropContributors },
+  ];
+}
+
+export const createRoutes = (options: TenantManagementConfigOptions = {}): Routes => [
+  {
+    path: '',
+    component: RouterOutletComponent,
+    canActivate: [authGuard, permissionGuard],
+    resolve: [tenantManagementExtensionsResolver],
+    providers: provideTenantManagement(options),
+    children: [
+      { path: '', redirectTo: 'tenants', pathMatch: 'full' },
+      {
+        path: 'tenants',
+        component: ReplaceableRouteContainerComponent,
+        data: {
+          requiredPolicy: 'AbpTenantManagement.Tenants',
+          replaceableComponent: {
+            key: eTenantManagementComponents.Tenants,
+            defaultComponent: TenantsComponent,
+          } as ReplaceableComponents.RouteData<TenantsComponent>,
+        },
+        title: 'AbpTenantManagement::Tenants',
+      },
+    ],
+  },
+];
+```
+
+Same pattern as Identity:
+
+- `authGuard` + `permissionGuard` ensure the user is signed in and holds
+  `AbpTenantManagement.Tenants`.
+- `tenantManagementExtensionsResolver` runs first to merge default columns/actions with host
+  contributors.
+- The page itself is rendered through `ReplaceableRouteContainerComponent`, so a host can swap
+  `TenantsComponent` for its own.
+
+| Path | Component key | Required policy |
+| --- | --- | --- |
+| `/tenant-management/tenants` | `eTenantManagementComponents.Tenants` | `AbpTenantManagement.Tenants` |
+
+## `TenantsComponent`
+
+Source —
+[`components/tenants/tenants.component.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/tenant-management/src/lib/components/tenants/tenants.component.ts):
+
+```ts components/tenants/tenants.component.ts (excerpt)
+import {
+  ListService, LocalizationPipe, PagedResultDto, ReplaceableTemplateDirective,
+} from '@abp/ng.core';
+import {
+  eFeatureManagementComponents, FeatureManagementComponent,
+} from '@abp/ng.feature-management';
+import { GetTenantsInput, TenantDto, TenantService } from '@abp/ng.tenant-management/proxy';
+import {
+  ButtonComponent, Confirmation, ConfirmationService,
+  ModalCloseDirective, ModalComponent, ToasterService,
+} from '@abp/ng.theme.shared';
+import {
+  ExtensibleFormComponent, ExtensibleTableComponent,
+  EXTENSIONS_IDENTIFIER, FormPropData, generateFormFromProps,
+} from '@abp/ng.components/extensible';
+import { PageComponent } from '@abp/ng.components/page';
+
+@Component({
+  selector: 'abp-tenants',
+  templateUrl: './tenants.component.html',
+  providers: [
+    ListService,
+    {
+      provide: EXTENSIONS_IDENTIFIER,
+      useValue: eTenantManagementComponents.Tenants,
+    },
+  ],
+  imports: [
+    FormsModule, ReactiveFormsModule, NgxValidateCoreModule, /* ... */
+    PageComponent, ExtensibleTableComponent, ExtensibleFormComponent,
+    ModalComponent, ButtonComponent, FeatureManagementComponent,
+  ],
+})
+export class TenantsComponent implements OnInit { /* ... */ }
+```
+
+`EXTENSIONS_IDENTIFIER` is provided locally and bound to `eTenantManagementComponents.Tenants` —
+that's the key `ExtensibleTableComponent` uses to look up the merged column/action lists for this
+page in `ExtensionsService`.
+
+The local `providers: [ListService]` makes the `<abp-extensible-table>` use a paged
+`ListService<TenantDto>` instance that is scoped to this route activation (filter, page index,
+sort all reset when you navigate away and back).
+
+### Embedded modals
+
+The template hosts three modals:
+
+| Modal | Component | Triggered by |
+| --- | --- | --- |
+| Create / Edit | `<abp-modal>` + `<abp-extensible-form>` | "+ New tenant" or the "Edit" row action. |
+| Manage Features | `<abp-modal>` + `<abp-feature-management>` | "Features" row action (`providerName: 'T'`, `providerKey: tenant.id`). |
+| Connection Strings | `<abp-modal>` with a connection-string form | "Manage connection strings" row action. |
+
+The feature modal is wired with `providerName="'T'"` so it edits *tenant-level* features
+(overrides on top of the host default). See
+[`@abp/ng.feature-management`](/frontend/angular/feature-management) for the modal itself.
+
+## Defaults
+
+Files under
+[`defaults/`](https://github.com/abpframework/abp/tree/dev/npm/ng-packs/packages/tenant-management/src/lib/defaults):
+
+| File | Default contributions |
+| --- | --- |
+| `default-tenants-entity-props.ts` | Columns: Tenant name. |
+| `default-tenants-entity-actions.ts` | Row actions: Edit, Manage Features, Manage Connection Strings, Manage Host Database Migrations (if applicable), Delete. |
+| `default-tenants-form-props.ts` | Create form: Tenant name, Admin email, Admin password. Edit form: Tenant name (admin credentials removed). |
+| `default-tenants-toolbar-actions.ts` | Header buttons: "+ New tenant". |
+
+The Create vs Edit distinction is real — the contributors expose `CreateFormPropContributorCallback`
+and `EditFormPropContributorCallback` as separate hooks so admin password fields only appear during
+creation.
+
+## `TenantManagementConfigOptions`
+
+Same shape as Identity. Source —
+[`models/config-options.ts`](https://github.com/abpframework/abp/blob/dev/npm/ng-packs/packages/tenant-management/src/lib/models):
+
+| Field | Token |
+| --- | --- |
+| `entityActionContributors` | `TENANT_MANAGEMENT_ENTITY_ACTION_CONTRIBUTORS` |
+| `toolbarActionContributors` | `TENANT_MANAGEMENT_TOOLBAR_ACTION_CONTRIBUTORS` |
+| `entityPropContributors` | `TENANT_MANAGEMENT_ENTITY_PROP_CONTRIBUTORS` |
+| `createFormPropContributors` | `TENANT_MANAGEMENT_CREATE_FORM_PROP_CONTRIBUTORS` |
+| `editFormPropContributors` | `TENANT_MANAGEMENT_EDIT_FORM_PROP_CONTRIBUTORS` |
+
+Maps are keyed by `'AbpTenantManagement.Tenants'`.
+
+## Worked example — adding a "Status" column
+
+```ts app.config.ts
+import { provideTenantManagement } from '@abp/ng.tenant-management';
+import { EntityProp } from '@abp/ng.components/extensible';
+import type { TenantDto } from '@abp/ng.tenant-management/proxy';
+
+bootstrapApplication(AppComponent, {
+  providers: [
+    /* ... */
+    provideTenantManagement({
+      entityPropContributors: {
+        'AbpTenantManagement.Tenants': [
+          props => props.addTail(
+            new EntityProp<TenantDto>({
+              type: 'string',
+              name: 'extraProperties.Status',
+              displayName: 'Status',
+            }),
+          ),
+        ],
+      },
+    }),
+  ],
+});
+```
+
+Calling `addTail` puts the column at the right end. `addByIndex(n, prop)`, `dropByValue(value)`,
+and `patchByValue(name, patch)` give you the rest of the toolkit.
+
+## `TenantService` — generated proxy
+
+Important methods from `@abp/ng.tenant-management/proxy`:
+
+| Method | Server endpoint |
+| --- | --- |
+| `getList(input: GetTenantsInput)` | `GET /api/multi-tenancy/tenants` |
+| `get(id)` | `GET /api/multi-tenancy/tenants/{id}` |
+| `create(input)` | `POST /api/multi-tenancy/tenants` |
+| `update(id, input)` | `PUT /api/multi-tenancy/tenants/{id}` |
+| `delete(id)` | `DELETE /api/multi-tenancy/tenants/{id}` |
+| `getDefaultConnectionString(id)` / `updateDefaultConnectionString(id, value)` | The "default" connection string |
+| `getConnectionStrings(id)` / `updateConnectionStrings(id, dtos)` | Per-module connection strings (`name + value` pairs) |
+
+All of them go through `RestService` with `apiName: 'AbpTenantManagement'` so the host's
+`environment.apis['AbpTenantManagement']` is used (falling back to `apis.default`).
+
+## `@abp/ng.tenant-management/config`
+
+Like the Identity config entry point, this one is small and stateless. It calls
+`RoutesService.add(...)` with:
+
+```ts (sketch — see config/src/lib/providers/route.provider.ts)
+{
+  path: undefined,
+  name: 'AbpTenantManagement::Menu:TenantManagement',
+  parentName: eThemeSharedRouteNames.Administration,
+  requiredPolicy: 'AbpTenantManagement.Tenants',
+  iconClass: 'fa fa-users',
+  order: 2,
+},
+{ path: '/tenant-management/tenants', name: 'AbpTenantManagement::Tenants',
+  parentName: 'AbpTenantManagement::Menu:TenantManagement', requiredPolicy: 'AbpTenantManagement.Tenants' }
+```
+
+That's how the *Tenant Management → Tenants* menu entry appears under the shared Administration
+group without the heavy `TenantsComponent` being imported eagerly.
+
+## Wiring in a host
+
+```ts main.ts
+import { provideTenantManagementConfig } from '@abp/ng.tenant-management/config';
+import {
+  createRoutes as createTenantRoutes, provideTenantManagement,
+} from '@abp/ng.tenant-management';
+
+const routes = [
+  {
+    path: 'tenant-management',
+    children: createTenantRoutes({ /* contributors */ }),
+  },
+];
+
+bootstrapApplication(AppComponent, {
+  providers: [
+    /* core, oauth, theme */
+    provideTenantManagementConfig(),
+    provideFeatureManagementConfig(), // for the Manage Features modal on tenant rows
+    provideRouter(routes),
+  ],
+});
+```
+
+For lazy loading:
+
+```ts
+{
+  path: 'tenant-management',
+  loadChildren: () => import('@abp/ng.tenant-management').then(m => m.createRoutes()),
+}
+```
+
+## Why provide *both* `@abp/ng.tenant-management/config` and the routes?
+
+The split exists because the *menu entry* and the *route handler* have different load profiles:
+
+- `provideTenantManagementConfig()` is tiny (a route descriptor); it's eagerly evaluated at
+  bootstrap so the side menu can render before the user navigates anywhere.
+- `createRoutes()` returns the actual lazy-loadable route tree with `TenantsComponent` and all
+  the modals; it's only paid for when the user clicks the menu item.
+
+This pattern is repeated for every administrative module — `@abp/ng.identity/config` +
+`@abp/ng.identity`, `@abp/ng.account/config` + `@abp/ng.account`, etc.
+
+## Replacing the page
+
+To replace `TenantsComponent` wholesale (e.g. a custom CRM-tenant editor):
+
+```ts
+import { ReplaceableComponentsService } from '@abp/ng.core';
+import { eTenantManagementComponents } from '@abp/ng.tenant-management';
+import { MyTenantsComponent } from './my-tenants.component';
+
+@Component({/* ... */})
+export class AppComponent {
+  constructor(rcs: ReplaceableComponentsService) {
+    rcs.add({ key: eTenantManagementComponents.Tenants, component: MyTenantsComponent });
+  }
+}
+```
+
+`ReplaceableRouteContainerComponent` from `@abp/ng.core` will render your component at
+`/tenant-management/tenants` from then on, with the same `tenantManagementExtensionsResolver`
+already populating contributors before activation.

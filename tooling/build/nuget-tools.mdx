@@ -1,0 +1,254 @@
+---
+title: "NuGet Tools — Vendored nuget.exe and the Pack/Push Surface"
+sidebarTitle: "NuGet Tools"
+description: "What lives under tools/nuget (the vendored nuget.exe binary), how the release pipeline actually does packing and pushing via dotnet pack and dotnet nuget push in nupkg/ instead, and when the legacy nuget.exe is still useful."
+---
+
+## Purpose
+
+[`tools/nuget/`](https://github.com/abpframework/abp/tree/dev/tools/nuget) is the smallest
+folder in the repo:
+
+```
+tools/nuget/
+└── nuget.exe          # The classic NuGet CLI (Windows PE32 .NET assembly)
+```
+
+A single 6.7 MB Windows executable — the standalone, non-`dotnet` version of NuGet, kept
+in-tree so contributors and the release machine don't have to rely on an ambient
+installation. There is **no** README and no PowerShell glue in this folder; the file is
+purely a vendored binary.
+
+<Info>
+  The headline detail: the production release pipeline does **not** use this `nuget.exe`
+  at all. Packing and pushing are performed by the `dotnet` SDK CLI from
+  `nupkg/pack.ps1` and `nupkg/push_packages.ps1`. This folder is a fallback for
+  legacy / manual workflows.
+</Info>
+
+## What the file is
+
+A quick `file` against the binary tells you exactly what it is:
+
+```
+tools/nuget/nuget.exe: PE32 executable for MS Windows 4.00 (console),
+                      Intel i386 Mono/.Net assembly, 3 sections
+```
+
+It's the full-featured classic NuGet command-line client — the same binary you'd download
+from https://dist.nuget.org/win-x86-commandline/latest/nuget.exe. Versioned at whatever
+release was current when the file was last refreshed.
+
+Useful subcommands the classic CLI exposes that `dotnet nuget` does not (or does
+differently):
+
+| `nuget.exe` command | Why you'd use it on the ABP repo |
+| --- | --- |
+| `nuget sources` | Configure feeds in `nuget.config` non-interactively. |
+| `nuget setapikey` | Persist a per-feed API key in `%AppData%\NuGet\NuGet.config`. |
+| `nuget locals all -clear` | Wipe `global-packages`, `http-cache`, and `temp` between problem-reproduction runs. |
+| `nuget restore` (against a `.sln`) | Restore packages **including** packages.config-style references — `dotnet restore` only handles PackageReference. |
+| `nuget pack <nuspec>` | Pack from a raw `.nuspec` when you don't have a SDK-style csproj to drive it. |
+| `nuget push` against legacy V2 feeds | `dotnet nuget push` requires a V3 feed; this one accepts both. |
+
+For ABP's own SDK-style projects none of those are needed in the steady state — which is
+exactly why the release pipeline doesn't call this binary.
+
+## What the release pipeline actually uses
+
+The work happens in [`nupkg/`](https://github.com/abpframework/abp/tree/dev/nupkg), not in
+`tools/nuget/`. Two scripts do the heavy lifting:
+
+### `nupkg/pack.ps1`
+
+```powershell nupkg/pack.ps1 (excerpt)
+. ".\common.ps1"
+del *.nupkg
+
+# Rebuild all solutions
+foreach($solution in $solutions) {
+    $solutionFolder = Join-Path $rootFolder $solution
+    Set-Location $solutionFolder
+    dotnet restore
+}
+
+# Create all packages
+$i = 0
+$projectsCount = $projects.length
+Write-Info "Running dotnet pack on $projectsCount projects..."
+
+foreach($project in $projects) {
+    $i += 1
+    $projectFolder = Join-Path $rootFolder $project
+    $projectName = ($project -split '/')[-1]
+
+    Write-Info "[$i / $projectsCount] - Packing project: $projectName"
+    Set-Location $projectFolder
+
+    dotnet pack -c Release --no-build -- /maxcpucount
+
+    if (-Not $?) {
+        Write-Error "Packaging failed for the project: $projectName"
+        exit $LASTEXITCODE
+    }
+
+    $projectName = $project.Substring($project.LastIndexOf("/") + 1)
+    $projectPackPath = Join-Path $projectFolder ("/bin/Release/" + $projectName + ".*.nupkg")
+    Move-Item -Force $projectPackPath $packFolder
+
+    Seperator
+}
+
+Set-Location $packFolder
+```
+
+`dotnet pack -c Release --no-build` is what produces every `Volo.Abp.*.nupkg` you see on
+nuget.org. The classic `nuget.exe pack` is never called.
+
+### `nupkg/push_packages.ps1`
+
+```powershell nupkg/push_packages.ps1 (excerpt)
+$nugetUrl = "https://api.nuget.org/v3/index.json"
+
+foreach($project in $projects) {
+    $i += 1
+    $projectName = ($project -split '/')[-1]
+    $nugetPackageName = $projectName + "." + $version + ".nupkg"
+    $nugetPackageExists = Test-Path $nugetPackageName -PathType leaf
+
+    Write-Info "[$i / $totalProjectsCount] - Pushing: $nugetPackageName"
+
+    if ($nugetPackageExists)
+    {
+        dotnet nuget push $nugetPackageName --skip-duplicate -s $nugetUrl --api-key "$apiKey"
+    }
+    else
+    {
+        Write-Host ("********** ERROR PACKAGE NOT FOUND: " + $nugetPackageName) -ForegroundColor red
+        $errorCount += 1
+    }
+}
+```
+
+Same story: `dotnet nuget push` against the V3 API. The classic CLI isn't involved.
+
+## When `tools/nuget/nuget.exe` is still useful
+
+There are three real scenarios:
+
+1. **Forks that publish to a private V2 feed.** Many corporate Nexus/ProGet/Artifactory
+   instances still expose a V2 endpoint. Swap `dotnet nuget push` for
+   `tools\nuget\nuget.exe push <file> -Source <v2-url> -ApiKey <key>` in a custom step.
+2. **Authoring a `.nuspec`-only package.** If you need to publish a package that doesn't
+   correspond to a csproj — say, a content-only ZIP for an internal template feed —
+   `nuget.exe pack <name>.nuspec` is the simplest path.
+3. **Forcing a specific NuGet protocol version on a constrained box.** The vendored binary
+   has no dependency on the installed SDK, so it works on machines where the dotnet CLI
+   isn't present.
+
+For all other cases, prefer `dotnet pack` / `dotnet nuget push`.
+
+## The `$projects` and `$solutions` lists
+
+The `nupkg/common.ps1` (different from `build/common.ps1` — see
+[Build Scripts](/tooling/build/build-scripts#commonps1—the-shared-header)) defines two
+authoritative arrays that govern the entire release:
+
+- **`$solutions`** — every solution that participates in restore. About 18 entries: the
+  framework plus every production module.
+- **`$projects`** — every csproj that produces a publishable NuGet. About 130 entries
+  spanning `framework/src/Volo.Abp.*` (the foundation), every module's `src/`, the Blazor
+  and MAUI theming packages, and the CLI tools (`Volo.Abp.Cli`, `Volo.Abp.Cli.Core`).
+
+Tests, samples, and the perf-test rigs are deliberately absent. The release scripts walk
+`$projects` strictly in order, so the order in `nupkg/common.ps1` is the same order in
+which your `.nupkg` files land on nuget.org.
+
+```powershell nupkg/common.ps1 (excerpt — $solutions)
+$solutions = (
+    "framework",
+    "modules/account",
+    "modules/audit-logging",
+    "modules/background-jobs",
+    "modules/basic-theme",
+    "modules/blogging",
+    "modules/client-simulation",
+    "modules/docs",
+    "modules/feature-management",
+    "modules/identity",
+    "modules/identityserver",
+    "modules/openiddict",
+    "modules/permission-management",
+    "modules/setting-management",
+    "modules/tenant-management",
+    "modules/users",
+    "modules/virtual-file-explorer",
+    "modules/blob-storing-database",
+    "modules/cms-kit"
+)
+```
+
+```powershell nupkg/common.ps1 (excerpt — $projects, head only)
+$projects = (
+    # framework
+    "framework/src/Volo.Abp.AI.Abstractions",
+    "framework/src/Volo.Abp.AI",
+    "framework/src/Volo.Abp.ApiVersioning.Abstractions",
+    "framework/src/Volo.Abp.AspNetCore.Authentication.JwtBearer",
+    "framework/src/Volo.Abp.AspNetCore.Authentication.OAuth",
+    "framework/src/Volo.Abp.AspNetCore.Authentication.OpenIdConnect",
+    "framework/src/Volo.Abp.AspNetCore.Abstractions",
+    "framework/src/Volo.Abp.AspNetCore",
+    "framework/src/Volo.Abp.AspNetCore.Bundling",
+    # ... ~130 entries total
+)
+```
+
+When you add a new packable project, add its path here too — otherwise the release
+pipeline will silently skip it.
+
+## The two `common.ps1` files — a recap
+
+ABP has **two** files named `common.ps1`, with overlapping but distinct responsibilities:
+
+| Path | Role | Re-exported variables |
+| --- | --- | --- |
+| `build/common.ps1` | Dev / full build solution list | `$rootFolder`, `$solutionPaths` |
+| `nupkg/common.ps1` | Release pack / push lists + helpers | `$packFolder`, `$rootFolder`, `$solutions`, `$projects`, `Write-Info`, `Write-Error`, `Seperator`, `Get-Current-Version`, `Get-Current-Branch`, `Read-File` |
+
+Every deploy script dot-sources `..\nupkg\common.ps1`. The build scripts dot-source
+`.\common.ps1` (the `build/` one). Don't confuse them — and don't move helpers across the
+boundary without auditing every consumer.
+
+## Auxiliary scripts in `nupkg/`
+
+For completeness, the same folder hosts two more scripts that don't run during a normal
+release but are useful for maintainers:
+
+- **`nupkg/push-nightly-packages-myget.ps1`** — historical, pushes daily prerelease builds
+  to a MyGet feed. The MyGet step is no longer part of the canonical release; the file
+  remains for one-off nightlies.
+- **`nupkg/unit_test.ps1`** — sister to `build/test-all.ps1` but uses `--logger trx`
+  instead of `--collect:"XPlat Code Coverage"`. Useful when feeding results to Azure
+  DevOps' test-results UI.
+
+```powershell nupkg/unit_test.ps1
+. ".\common.ps1"
+
+# Unit test for all solutions
+foreach($solution in $solutions) {
+    $solutionFolder = Join-Path $rootFolder $solution
+    Set-Location $solutionFolder
+    dotnet test --no-build --logger trx
+}
+```
+
+## Related
+
+- [Build Scripts](/tooling/build/build-scripts) — produces the Release assemblies that
+  `dotnet pack` consumes.
+- [Deploy Scripts](/tooling/build/deploy-scripts) — `2-nuget-pack.ps1` and
+  `3-nuget-push.ps1` are the thin shims that drive `nupkg/pack.ps1` and
+  `nupkg/push_packages.ps1`.
+- [Changelog Generator](/tooling/build/changelog-generator) — runs alongside the release
+  to build the release body.

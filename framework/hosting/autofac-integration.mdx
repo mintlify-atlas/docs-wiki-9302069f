@@ -1,0 +1,696 @@
+---
+title: "Autofac integration for ABP's DI container and interception"
+sidebarTitle: "Autofac"
+description: "How Volo.Abp.Autofac maps IServiceCollection lifetimes onto Autofac, wires Castle DynamicProxy interceptors and is bootstrapped from host templates."
+---
+
+ABP ships its own conventional registration pipeline on top of `Microsoft.Extensions.DependencyInjection`, but the default `IServiceProvider` produced by `Host.CreateDefaultBuilder` does not support **property injection** or **dynamic-proxy interception**. The `Volo.Abp.Autofac` package replaces that provider with an Autofac container so that those two features become available across every ABP module. This page reads the eight source files under `framework/src/Volo.Abp.Autofac/` and the five test files under `framework/test/Volo.Abp.Autofac.Tests/` and explains exactly what `UseAutofac()` does at boot time.
+
+<Info>
+  Sources walked on this page:
+  `framework/src/Volo.Abp.Autofac/Volo/Abp/Autofac/AbpAutofacServiceProviderFactory.cs`,
+  `framework/src/Volo.Abp.Autofac/Volo/Abp/Autofac/AbpAutofacModule.cs`,
+  `framework/src/Volo.Abp.Autofac/Volo/Abp/AbpAutofacAbpApplicationCreationOptionsExtensions.cs`,
+  `framework/src/Volo.Abp.Autofac/Microsoft/Extensions/Hosting/AbpAutofacHostBuilderExtensions.cs`,
+  `framework/src/Volo.Abp.Autofac/Microsoft/Extensions/DependencyInjection/AbpAutofacServiceCollectionExtensions.cs`,
+  `framework/src/Volo.Abp.Autofac/Autofac/Extensions/DependencyInjection/AutofacRegistration.cs`,
+  `framework/src/Volo.Abp.Autofac/Autofac/Builder/AbpRegistrationBuilderExtensions.cs`,
+  `framework/src/Volo.Abp.Autofac/Volo/Abp/Autofac/AbpPropertySelector.cs`,
+  `framework/src/Volo.Abp.Autofac/Volo/Abp/Autofac/AutoFacInjectPropertiesService.cs`.
+</Info>
+
+## Package layout
+
+The package is small. Every public surface lives in one of two namespaces — `Volo.Abp.Autofac` for ABP-side types and `Autofac.*` / `Microsoft.Extensions.*` for the extension methods that target third-party builders.
+
+| File | Symbol(s) | Purpose |
+| --- | --- | --- |
+| `Volo/Abp/Autofac/AbpAutofacServiceProviderFactory.cs` | `AbpAutofacServiceProviderFactory : IServiceProviderFactory<ContainerBuilder>` | Bridges `IServiceCollection` → `ContainerBuilder` → `AutofacServiceProvider`. |
+| `Volo/Abp/Autofac/AbpAutofacModule.cs` | `AbpAutofacModule : AbpModule` | Empty module that pulls in `AbpCastleCoreModule` via `[DependsOn]`. |
+| `Volo/Abp/AbpAutofacAbpApplicationCreationOptionsExtensions.cs` | `UseAutofac()`, `AddAutofacServiceProviderFactory()` | Entry point used from `AbpApplicationFactory.CreateAsync` callbacks. |
+| `Microsoft/Extensions/Hosting/AbpAutofacHostBuilderExtensions.cs` | `IHostBuilder.UseAutofac()` | Entry point used from `WebApplicationBuilder.Host` and other `IHostBuilder`s. |
+| `Microsoft/Extensions/DependencyInjection/AbpAutofacServiceCollectionExtensions.cs` | `GetContainerBuilder()`, `BuildAutofacServiceProvider()` | Helpers for tests and for advanced module code that needs the live `ContainerBuilder`. |
+| `Autofac/Extensions/DependencyInjection/AutofacRegistration.cs` | `ContainerBuilder.Populate(...)`, `Register(...)`, `ConfigureLifecycle(...)`, `ConfigureServiceType(...)` | The conventional registration translator — maps `ServiceDescriptor` to Autofac registration. |
+| `Autofac/Builder/AbpRegistrationBuilderExtensions.cs` | `ConfigureAbpConventions(...)`, `EnablePropertyInjection(...)`, `AddInterceptors(...)`, `InvokeRegistrationActions(...)`, `InvokeActivatedActions(...)` | Glue between Autofac's registration builder and ABP's `OnRegistered` / `OnActivated` / interceptor lists. |
+| `Volo/Abp/Autofac/AbpPropertySelector.cs` | `AbpPropertySelector : DefaultPropertySelector` | Skips properties marked with `[DisablePropertyInjection]`. |
+| `Volo/Abp/Autofac/AutoFacInjectPropertiesService.cs` | `AutoFacInjectPropertiesService : IInjectPropertiesService, ITransientDependency` | Implementation of `IInjectPropertiesService` that delegates to `AutofacServiceProvider.LifetimeScope.InjectProperties`. |
+
+The `.csproj` (`framework/src/Volo.Abp.Autofac/Volo.Abp.Autofac.csproj`) multi-targets `netstandard2.0;netstandard2.1;net8.0;net9.0;net10.0` and references `Autofac`, `Autofac.Extensions.DependencyInjection`, `Autofac.Extras.DynamicProxy` and `Volo.Abp.Castle.Core`. The Castle Core dependency is what allows interception to be wired in `AbpRegistrationBuilderExtensions.AddInterceptors`.
+
+## End-to-end startup flow
+
+The interesting work happens during `IHost.Build()` (or `WebApplication.Build()`), when the host calls `IServiceProviderFactory<ContainerBuilder>.CreateBuilder` followed by `CreateServiceProvider`. Until that moment all conventional registrations live in the `IServiceCollection` that ABP modules populated through `ConfigureServices`.
+
+```mermaid
+flowchart TD
+    A["WebApplicationBuilder.Host.UseAutofac()"] --> B["AbpAutofacHostBuilderExtensions.UseAutofac\n(creates ContainerBuilder)"]
+    B --> C["services.AddObjectAccessor(containerBuilder)"]
+    B --> D["host.UseServiceProviderFactory(\nnew AbpAutofacServiceProviderFactory(containerBuilder))"]
+    D --> E["WebApplication.Build()"]
+    E --> F["AbpAutofacServiceProviderFactory.CreateBuilder(services)"]
+    F --> G["ContainerBuilder.Populate(services)\n(AutofacRegistration.Populate)"]
+    G --> H["foreach ServiceDescriptor → Register(...)"]
+    H --> I["ConfigureServiceType\nConfigureLifecycle\nConfigureAbpConventions"]
+    I --> J["AbpAutofacServiceProviderFactory.CreateServiceProvider"]
+    J --> K["new AutofacServiceProvider(builder.Build())"]
+    K --> L["host.Services is now AutofacServiceProvider"]
+```
+
+The next sections zoom in on the boxes from this diagram.
+
+## Entry points
+
+### `UseAutofac` on `AbpApplicationCreationOptions`
+
+The static module-style entry lives in `framework/src/Volo.Abp.Autofac/Volo/Abp/AbpAutofacAbpApplicationCreationOptionsExtensions.cs`:
+
+```csharp
+public static class AbpAutofacAbpApplicationCreationOptionsExtensions
+{
+    public static void UseAutofac(this AbpApplicationCreationOptions options)
+    {
+        options.Services.AddAutofacServiceProviderFactory();
+    }
+
+    public static AbpAutofacServiceProviderFactory AddAutofacServiceProviderFactory(this IServiceCollection services)
+    {
+        return services.AddAutofacServiceProviderFactory(new ContainerBuilder());
+    }
+
+    public static AbpAutofacServiceProviderFactory AddAutofacServiceProviderFactory(this IServiceCollection services, ContainerBuilder containerBuilder)
+    {
+        var factory = new AbpAutofacServiceProviderFactory(containerBuilder);
+
+        services.AddObjectAccessor(containerBuilder);
+        services.AddSingleton((IServiceProviderFactory<ContainerBuilder>)factory);
+
+        return factory;
+    }
+}
+```
+
+Two important details:
+
+1. The `ContainerBuilder` is stashed inside an `ObjectAccessor<ContainerBuilder>` (see `services.AddObjectAccessor(containerBuilder)`) so that downstream modules can pull it out via `services.GetContainerBuilder()`.
+2. The factory itself is registered as a **singleton** `IServiceProviderFactory<ContainerBuilder>`. This is what lets `AbpWebAssemblyApplicationCreationOptionsAutofacExtensions.UseAutofac` (covered on the [WASM Autofac](/framework/hosting/autofac-webassembly) page) retrieve the factory and feed it to `WebAssemblyHostBuilder.ConfigureContainer`.
+
+This overload is the one called from `DbMigratorHostedService` in the layered template:
+
+```csharp
+// templates/app/aspnet-core/src/MyCompanyName.MyProjectName.DbMigrator/DbMigratorHostedService.cs
+using (var application = await AbpApplicationFactory.CreateAsync<MyProjectNameDbMigratorModule>(options =>
+{
+    options.Services.ReplaceConfiguration(_configuration);
+    options.UseAutofac();
+    options.Services.AddLogging(c => c.AddSerilog());
+    options.AddDataMigrationEnvironment();
+}))
+```
+
+### `UseAutofac` on `IHostBuilder`
+
+For Web/Worker/Console hosts the natural place to swap factories is `IHostBuilder.UseServiceProviderFactory`. The extension lives in `framework/src/Volo.Abp.Autofac/Microsoft/Extensions/Hosting/AbpAutofacHostBuilderExtensions.cs`:
+
+```csharp
+public static class AbpAutofacHostBuilderExtensions
+{
+    public static IHostBuilder UseAutofac(this IHostBuilder hostBuilder)
+    {
+        var containerBuilder = new ContainerBuilder();
+
+        return hostBuilder.ConfigureServices((_, services) =>
+            {
+                services.AddObjectAccessor(containerBuilder);
+            })
+            .UseServiceProviderFactory(new AbpAutofacServiceProviderFactory(containerBuilder));
+    }
+}
+```
+
+Compared to the `AbpApplicationCreationOptions` overload this one **constructs the `ContainerBuilder` eagerly** so it can be captured by the factory closure and shared with `services.AddObjectAccessor`. The signature is what the ASP.NET Core 6+ templates call:
+
+```csharp
+// templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Blazor.Server/Program.cs (excerpt)
+var builder = WebApplication.CreateBuilder(args);
+builder.Host.AddAppSettingsSecretsJson()
+    .UseAutofac()
+    .UseSerilog();
+await builder.AddApplicationAsync<MyProjectNameBlazorModule>();
+var app = builder.Build();
+await app.InitializeApplicationAsync();
+await app.RunAsync();
+```
+
+<Note>
+  Every ASP.NET Core entry point in the layered template — `AuthServer`, `HttpApi.Host`, `Blazor.Server`, `Blazor.WebApp`, `Blazor.WebApp.Tiered` and the no-layers `Host`, `Mvc`, `Blazor.Server` — wires Autofac with this exact `builder.Host.UseAutofac()` line (see `grep -rn "UseAutofac" templates/`).
+</Note>
+
+### `GetContainerBuilder()` helper
+
+When a module needs to register something directly with Autofac (for example a module-scoped lifetime tag), `framework/src/Volo.Abp.Autofac/Microsoft/Extensions/DependencyInjection/AbpAutofacServiceCollectionExtensions.cs` exposes a helper that pulls the `ContainerBuilder` back out of the `IServiceCollection`:
+
+```csharp
+public static ContainerBuilder GetContainerBuilder([NotNull] this IServiceCollection services)
+{
+    Check.NotNull(services, nameof(services));
+
+    var builder = services.GetObjectOrNull<ContainerBuilder>();
+    if (builder == null)
+    {
+        throw new AbpException($"Could not find ContainerBuilder. Be sure that you have called {nameof(AbpAutofacAbpApplicationCreationOptionsExtensions.UseAutofac)} method before!");
+    }
+
+    return builder;
+}
+```
+
+The exception message tells you that you forgot the `UseAutofac()` call; the lookup uses `GetObjectOrNull<ContainerBuilder>()`, which reads the `ObjectAccessor<ContainerBuilder>` registered earlier.
+
+The same file ships `BuildAutofacServiceProvider`, which the unit tests use to spin up an `AutofacServiceProvider` from a plain `IServiceCollection`:
+
+```csharp
+public static IServiceProvider BuildAutofacServiceProvider([NotNull] this IServiceCollection services, Action<ContainerBuilder>? builderAction = null)
+{
+    return services.BuildServiceProviderFromFactory(builderAction);
+}
+```
+
+## `AbpAutofacServiceProviderFactory`
+
+`framework/src/Volo.Abp.Autofac/Volo/Abp/Autofac/AbpAutofacServiceProviderFactory.cs` is intentionally minimal — it is the contract the host uses to delegate provider construction:
+
+```csharp
+public class AbpAutofacServiceProviderFactory : IServiceProviderFactory<ContainerBuilder>
+{
+    private readonly ContainerBuilder _builder;
+    private IServiceCollection _services = default!;
+
+    public AbpAutofacServiceProviderFactory(ContainerBuilder builder)
+    {
+        _builder = builder;
+    }
+
+    public ContainerBuilder CreateBuilder(IServiceCollection services)
+    {
+        _services = services;
+
+        _builder.Populate(services);
+
+        return _builder;
+    }
+
+    public IServiceProvider CreateServiceProvider(ContainerBuilder containerBuilder)
+    {
+        Check.NotNull(containerBuilder, nameof(containerBuilder));
+
+        return new AutofacServiceProvider(containerBuilder.Build());
+    }
+}
+```
+
+Two responsibilities:
+
+- `CreateBuilder` forwards every `ServiceDescriptor` from `services` into the `ContainerBuilder` via the `Populate` extension (see [`AutofacRegistration`](#registration-translator-autofacregistration) below).
+- `CreateServiceProvider` calls `containerBuilder.Build()` and returns the result wrapped in `AutofacServiceProvider`, which is an `IServiceProvider` from `Autofac.Extensions.DependencyInjection`. The host stores this as `IHost.Services`.
+
+The fact that this class **stores the `ContainerBuilder` it was constructed with** is what makes both the WebAssembly extension and `services.GetContainerBuilder()` viable — the same builder instance is passed around and mutated by every consumer until `Build()` is called.
+
+## The `AbpAutofacModule`
+
+`framework/src/Volo.Abp.Autofac/Volo/Abp/Autofac/AbpAutofacModule.cs` is a one-line ABP module:
+
+```csharp
+[DependsOn(typeof(AbpCastleCoreModule))]
+public class AbpAutofacModule : AbpModule
+{
+
+}
+```
+
+It does not override `ConfigureServices`; its only job is to pull in `AbpCastleCoreModule`, which registers `AbpAsyncDeterminationInterceptor<>` as a transient open generic — the wrapper that turns ABP's `IAbpInterceptor` implementations into Castle DynamicProxy interceptors. The class is **not** depended on automatically by application modules. The test module shows how application modules opt in:
+
+```csharp
+// framework/test/Volo.Abp.Autofac.Tests/Volo/Abp/Autofac/AutofacTestModule.cs
+[DependsOn(typeof(AbpAutofacModule))]
+public class AutofacTestModule : AbpModule
+{
+
+}
+```
+
+In templates, the host module never declares `[DependsOn(typeof(AbpAutofacModule))]`. The container substitution is purely a hosting concern and is performed at the composition root (`Program.cs`) through `UseAutofac()`. Pulling in `AbpAutofacModule` becomes interesting if your module ships types — like `AutoFacInjectPropertiesService` — that need to be available regardless of which host the module is plugged into.
+
+## Registration translator: `AutofacRegistration`
+
+`framework/src/Volo.Abp.Autofac/Autofac/Extensions/DependencyInjection/AutofacRegistration.cs` is a heavily-modified fork of the upstream Autofac.Extensions.DependencyInjection registration code. ABP keeps the original copyright header and then layers ABP-specific concerns on top.
+
+### `Populate`
+
+`Populate` is the entry point that `AbpAutofacServiceProviderFactory.CreateBuilder` calls. It registers Autofac's own `IServiceProvider`/`IServiceScopeFactory` plumbing and then delegates to `Register`:
+
+```csharp
+builder.RegisterType<AutofacServiceProvider>()
+    .As<IServiceProvider>()
+    .As<IServiceProviderIsService>()
+    .As<IKeyedServiceProvider>()
+    .As<IServiceProviderIsKeyedService>()
+    .ExternallyOwned();
+
+// Issue #83: IServiceScopeFactory must be a singleton and scopes must be flat, not hierarchical.
+builder
+    .RegisterType(autofacServiceScopeFactory)
+    .As<IServiceScopeFactory>()
+    .SingleInstance();
+
+// Shims for keyed service compatibility.
+builder.RegisterSource<AnyKeyRegistrationSource>();
+builder.ComponentRegistryBuilder.Registered += AddFromKeyedServiceParameterMiddleware;
+
+Register(builder, services, lifetimeScopeTagForSingletons);
+```
+
+`autofacServiceScopeFactory` is loaded reflectively from `typeof(AutofacServiceProvider).Assembly.GetType("Autofac.Extensions.DependencyInjection.AutofacServiceScopeFactory")` with an `AbpException` thrown if the lookup fails. The `Registered` event handler `AddFromKeyedServiceParameterMiddleware` enables `[FromKeyedServices]` attributes to flow through Autofac's resolve pipeline; it inspects constructors via `reflectionActivator.ConstructorFinder.FindConstructors(...)` and only attaches the keyed-service middleware when at least one constructor parameter carries the attribute.
+
+### Lifecycle mapping
+
+The core of the conventional bridge is `ConfigureLifecycle`. Every `ServiceDescriptor.Lifetime` value is rewritten into the matching Autofac registration call:
+
+```csharp
+private static IRegistrationBuilder<object, TActivatorData, TRegistrationStyle> ConfigureLifecycle<TActivatorData, TRegistrationStyle>(
+    this IRegistrationBuilder<object, TActivatorData, TRegistrationStyle> registrationBuilder,
+    ServiceLifetime lifecycleKind,
+    object? lifetimeScopeTagForSingleton)
+{
+    switch (lifecycleKind)
+    {
+        case ServiceLifetime.Singleton:
+            if (lifetimeScopeTagForSingleton == null)
+            {
+                registrationBuilder.SingleInstance();
+            }
+            else
+            {
+                registrationBuilder.InstancePerMatchingLifetimeScope(lifetimeScopeTagForSingleton);
+            }
+
+            break;
+        case ServiceLifetime.Scoped:
+            registrationBuilder.InstancePerLifetimeScope();
+            break;
+        case ServiceLifetime.Transient:
+            registrationBuilder.InstancePerDependency();
+            break;
+    }
+
+    return registrationBuilder;
+}
+```
+
+This is the only piece of the package that maps ABP/MSDI lifetimes to Autofac lifetimes:
+
+| ABP/MSDI lifetime | Source attribute | `ServiceLifetime` | Autofac call |
+| --- | --- | --- | --- |
+| Transient | `ITransientDependency` | `ServiceLifetime.Transient` | `InstancePerDependency()` |
+| Scoped | `IScopedDependency` | `ServiceLifetime.Scoped` | `InstancePerLifetimeScope()` |
+| Singleton (default) | `ISingletonDependency` | `ServiceLifetime.Singleton` | `SingleInstance()` |
+| Singleton (when called with a tag) | — | `ServiceLifetime.Singleton` | `InstancePerMatchingLifetimeScope(tag)` |
+
+ABP's own conventional discovery (in `Volo.Abp.Core`) is what writes the `ServiceLifetime` into the descriptor; once the descriptor lands in this switch, it speaks pure Autofac. The `lifetimeScopeTagForSingleton` parameter is documented as a way to isolate ASP.NET Core registrations in a child scope — none of ABP's standard hosts use it, but it is preserved for parity with upstream Autofac.
+
+### Service-type mapping
+
+`ConfigureServiceType` decides whether the registration is keyed or unkeyed: keyed descriptors call `registrationBuilder.Keyed(descriptor.ServiceKey!, descriptor.ServiceType)` and unkeyed descriptors call `registrationBuilder.As(descriptor.ServiceType)`. The `AutoFac_OnRegistred_Tests` test exercises this path by registering `ServiceDescriptor.KeyedTransient<MyServer, MyServer>("key")` and asserting the key flows into the `OnServiceRegistredContext` callback.
+
+### The registration loop
+
+`Register` walks every `ServiceDescriptor` and picks one of four branches. The full method lives in `AutofacRegistration.cs`; the shape is:
+
+```csharp
+foreach (var descriptor in services)
+{
+    var implementationType = descriptor.NormalizedImplementationType();
+    if (implementationType != null)
+    {
+        var serviceTypeInfo = descriptor.ServiceType.GetTypeInfo();
+        if (serviceTypeInfo.IsGenericTypeDefinition)
+        {
+            builder.RegisterGeneric(implementationType)
+                .ConfigureServiceType(descriptor)
+                .ConfigureLifecycle(descriptor.Lifetime, lifetimeScopeTagForSingletons)
+                .ConfigureAbpConventions(descriptor, moduleContainer, registrationActionList, activatedActionList);
+        }
+        else
+        {
+            builder.RegisterType(implementationType)
+                .ConfigureServiceType(descriptor)
+                .ConfigureLifecycle(descriptor.Lifetime, lifetimeScopeTagForSingletons)
+                .ConfigureAbpConventions(descriptor, moduleContainer, registrationActionList, activatedActionList);
+        }
+        continue;
+    }
+    // ... keyed factory branch (RegistrationBuilder.ForDelegate, //TODO: ConfigureAbpConventions ?)
+    // ... unkeyed factory branch (RegistrationBuilder.ForDelegate, //TODO: ConfigureAbpConventions ?)
+    // ... instance branch (RegisterInstance, ConfigureLifecycle(..., null))
+}
+```
+
+The decisions taken here, in order:
+
+| Branch | `ServiceDescriptor` shape | Autofac call | ABP conventions applied? |
+| --- | --- | --- | --- |
+| 1 | Concrete `ImplementationType`, non-generic | `RegisterType` | Yes (`ConfigureAbpConventions`) |
+| 1 | Open generic `ImplementationType` | `RegisterGeneric` | Yes (`ConfigureAbpConventions`) |
+| 2 | `IsKeyedService` + `KeyedImplementationFactory` | `RegistrationBuilder.ForDelegate` | No — source carries `//TODO: ConfigureAbpConventions ?` |
+| 3 | Unkeyed + `ImplementationFactory` | `RegistrationBuilder.ForDelegate` | No — same TODO |
+| 4 | Pre-built instance | `RegisterInstance` | No — lifetime forced to ignore singleton tag |
+
+The `services.GetSingletonInstance<IModuleContainer>()`, `services.GetRegistrationActionList()`, and `services.GetServiceActivatedActionList()` calls at the top of the method pull the three pieces of state that ABP modules wrote into the container during `ConfigureServices`. Those are forwarded into `ConfigureAbpConventions` so the per-descriptor wiring code can see them.
+
+## `ConfigureAbpConventions` — bridge to ABP semantics
+
+The per-registration hook lives in `framework/src/Volo.Abp.Autofac/Autofac/Builder/AbpRegistrationBuilderExtensions.cs`:
+
+```csharp
+public static IRegistrationBuilder<TLimit, TActivatorData, TRegistrationStyle> ConfigureAbpConventions<TLimit, TActivatorData, TRegistrationStyle>(
+        this IRegistrationBuilder<TLimit, TActivatorData, TRegistrationStyle> registrationBuilder,
+        ServiceDescriptor serviceDescriptor,
+        IModuleContainer moduleContainer,
+        ServiceRegistrationActionList registrationActionList,
+        ServiceActivatedActionList activatedActionList)
+    where TActivatorData : ReflectionActivatorData
+{
+    registrationBuilder = registrationBuilder.InvokeActivatedActions(activatedActionList, serviceDescriptor);
+
+    var serviceType = registrationBuilder.RegistrationData.Services.OfType<IServiceWithType>().FirstOrDefault()?.ServiceType;
+    if (serviceType == null)
+    {
+        return registrationBuilder;
+    }
+
+    var implementationType = registrationBuilder.ActivatorData.ImplementationType;
+    if (implementationType == null)
+    {
+        return registrationBuilder;
+    }
+
+    registrationBuilder = registrationBuilder.EnablePropertyInjection(moduleContainer, implementationType);
+    registrationBuilder = registrationBuilder.InvokeRegistrationActions(registrationActionList, serviceType, implementationType, serviceDescriptor.ServiceKey);
+
+    return registrationBuilder;
+}
+```
+
+This is the call site that decides:
+
+- whether to attach `OnActivated` callbacks,
+- whether to enable property injection,
+- whether to fire ABP's `OnServiceRegistredContext` handlers,
+- whether to inject Castle DynamicProxy interceptors.
+
+The three side-effects map cleanly to three private helpers.
+
+### `InvokeActivatedActions`
+
+Reads ABP's `ServiceActivatedActionList` (populated through `services.OnActivated(serviceDescriptor, ...)`) and hooks every callback into Autofac's `OnActivated`:
+
+```csharp
+var actions = activatedActionList.GetActions(serviceDescriptor);
+if (actions.Any())
+{
+    registrationBuilder.OnActivated(context =>
+    {
+        var serviceActivatedContext = new OnServiceActivatedContext(context.Instance!);
+        foreach (var action in actions)
+        {
+            action.Invoke(serviceActivatedContext);
+        }
+    });
+}
+```
+
+The unit test `AutoFac_OnActivated_Tests` registers two callbacks that append `"1"` and `"2"` to `MyServer.Name` and asserts the final value is `"MyServer12"` — proving the `foreach` loop preserves registration order. **`OnActivated` only works under Autofac**: the default Microsoft.Extensions.DependencyInjection provider has no equivalent extension point.
+
+### `EnablePropertyInjection`
+
+Property injection is one of the two headline reasons applications swap to Autofac. The implementation is conservative — it only opts in when both conditions hold:
+
+```csharp
+private static IRegistrationBuilder<TLimit, TActivatorData, TRegistrationStyle> EnablePropertyInjection<TLimit, TActivatorData, TRegistrationStyle>(
+        this IRegistrationBuilder<TLimit, TActivatorData, TRegistrationStyle> registrationBuilder,
+        IModuleContainer moduleContainer,
+        Type implementationType)
+    where TActivatorData : ReflectionActivatorData
+{
+    // Enable Property Injection only for types in an assembly containing an AbpModule and without a DisablePropertyInjection attribute on class or properties.
+    if (moduleContainer.Modules.Any(m => m.AllAssemblies.Contains(implementationType.Assembly)) &&
+        implementationType.GetCustomAttributes(typeof(DisablePropertyInjectionAttribute), true).IsNullOrEmpty())
+    {
+        registrationBuilder = registrationBuilder.PropertiesAutowired(new AbpPropertySelector(false));
+    }
+
+    return registrationBuilder;
+}
+```
+
+Two checks:
+
+- The implementation must live in an assembly that contains an `AbpModule` (so framework-internal Autofac/MSDI plumbing types are skipped).
+- The implementation class must not carry `[DisablePropertyInjection]`.
+
+When both pass, Autofac's `PropertiesAutowired` is enabled with `AbpPropertySelector`. The selector adds a per-property opt-out:
+
+```csharp
+// framework/src/Volo.Abp.Autofac/Volo/Abp/Autofac/AbpPropertySelector.cs
+public class AbpPropertySelector : DefaultPropertySelector
+{
+    public AbpPropertySelector(bool preserveSetValues)
+        : base(preserveSetValues)
+    {
+    }
+
+    public override bool InjectProperty(PropertyInfo propertyInfo, object instance)
+    {
+        return propertyInfo.GetCustomAttributes(typeof(DisablePropertyInjectionAttribute), true).IsNullOrEmpty() &&
+               base.InjectProperty(propertyInfo, instance);
+    }
+}
+```
+
+`DefaultPropertySelector` from Autofac handles read-only/indexer/static-property exclusion; the override adds the `[DisablePropertyInjection]` short-circuit.
+
+#### `IInjectPropertiesService`
+
+Beyond the auto-injection at construction time, ABP also exposes an `IInjectPropertiesService` that injects properties on **pre-existing** instances. The Autofac-backed implementation `AutoFacInjectPropertiesService` is `ITransientDependency`, so when `AbpAutofacModule` is in the dependency graph this implementation **replaces** the null/no-op default automatically:
+
+```csharp
+public class AutoFacInjectPropertiesService : IInjectPropertiesService, ITransientDependency
+{
+    protected IServiceProvider ServiceProvider { get; }
+
+    public virtual TService InjectProperties<TService>(TService instance) where TService : notnull
+        => InjectProperties(instance, false);
+
+    public virtual TService InjectUnsetProperties<TService>(TService instance) where TService : notnull
+        => InjectProperties(instance, true);
+
+    protected virtual TService InjectProperties<TService>(TService instance, bool onlyForUnsetProperties)
+        where TService : notnull
+    {
+        if (ServiceProvider is not AutofacServiceProvider)
+        {
+            throw new AbpException($"The {nameof(ServiceProvider)} must be an instance of {nameof(AutofacServiceProvider)}!");
+        }
+
+        return onlyForUnsetProperties
+            ? ServiceProvider.As<AutofacServiceProvider>().LifetimeScope.InjectUnsetProperties(instance)
+            : ServiceProvider.As<AutofacServiceProvider>().LifetimeScope.InjectProperties(instance);
+    }
+}
+```
+
+The test `AutoFacInjectingPropertiesService_Tests.AutoFacInjectingPropertiesService_Should_Replaces_NullInjectingPropertiesService` proves the replacement happens. The runtime check `if (ServiceProvider is not AutofacServiceProvider)` ensures you cannot accidentally consume this service when the host is still using MSDI.
+
+The same test file contrasts `InjectProperties` (overwrites everything) and `InjectUnsetProperties` (preserves non-null values) — `serviceB.NotNullTestServiceA.Name` is asserted to be `"My Name"` after `InjectUnsetProperties` because the pre-set value is preserved, but becomes `"Default Name"` after `InjectProperties` because the property is overwritten.
+
+### `InvokeRegistrationActions` and interception
+
+The third helper is where Castle DynamicProxy plugs in:
+
+```csharp
+var serviceRegistredArgs = new OnServiceRegistredContext(serviceType, implementationType, serviceKey);
+
+foreach (var registrationAction in registrationActionList)
+{
+    registrationAction.Invoke(serviceRegistredArgs);
+}
+
+if (serviceRegistredArgs.Interceptors.Any())
+{
+    var disableAbpFeaturesAttribute = serviceRegistredArgs.ImplementationType.GetCustomAttribute<DisableAbpFeaturesAttribute>(true);
+    if (disableAbpFeaturesAttribute == null || !disableAbpFeaturesAttribute.DisableInterceptors)
+    {
+        registrationBuilder = registrationBuilder.AddInterceptors(
+            registrationActionList,
+            serviceType,
+            serviceRegistredArgs.Interceptors
+        );
+    }
+}
+```
+
+Sequence:
+
+1. Build a fresh `OnServiceRegistredContext` for this descriptor.
+2. Fire every `IOnServiceRegistredAction` callback that any module registered (auditing, authorization, validation, unit-of-work, feature-checking — each ABP cross-cutting concern subscribes here to add its own interceptor type).
+3. If at least one interceptor was added **and** the implementation does not carry `[DisableAbpFeatures(DisableInterceptors = true)]`, call `AddInterceptors`.
+
+The `AddInterceptors` helper finally translates the interceptor list into Castle proxy wiring:
+
+```csharp
+if (serviceType.IsInterface)
+{
+    registrationBuilder = registrationBuilder.EnableInterfaceInterceptors();
+}
+else
+{
+    if (serviceRegistrationActionList.IsClassInterceptorsDisabled ||
+        serviceRegistrationActionList.DisabledClassInterceptorsSelectors.Any(selector => selector.Predicate(serviceType)))
+    {
+        return registrationBuilder;
+    }
+
+    (registrationBuilder as IRegistrationBuilder<TLimit, ConcreteReflectionActivatorData, TRegistrationStyle>)?.EnableClassInterceptors();
+}
+
+foreach (var interceptor in interceptors)
+{
+    registrationBuilder.InterceptedBy(
+        typeof(AbpAsyncDeterminationInterceptor<>).MakeGenericType(interceptor)
+    );
+}
+```
+
+| Service shape | Proxy style | Method called |
+| --- | --- | --- |
+| Interface (`serviceType.IsInterface`) | Interface proxy with target | `EnableInterfaceInterceptors()` |
+| Concrete class, class interception enabled | Class proxy | `EnableClassInterceptors()` |
+| Concrete class, `IsClassInterceptorsDisabled == true` | None — bail out early | _none_ |
+| Concrete class, predicate match in `DisabledClassInterceptorsSelectors` | None — bail out early | _none_ |
+
+`InterceptedBy` is then called once per ABP interceptor type, but each interceptor `T` is wrapped in `AbpAsyncDeterminationInterceptor<T>`. The wrapper is defined in `framework/src/Volo.Abp.Castle.Core/Volo/Abp/Castle/DynamicProxy/AbpAsyncDeterminationInterceptor.cs`:
+
+```csharp
+public class AbpAsyncDeterminationInterceptor<TInterceptor> : AsyncDeterminationInterceptor
+    where TInterceptor : IAbpInterceptor
+{
+    public AbpAsyncDeterminationInterceptor(TInterceptor abpInterceptor)
+        : base(new CastleAsyncAbpInterceptorAdapter<TInterceptor>(abpInterceptor))
+    {
+
+    }
+}
+```
+
+It is registered as an open generic transient by `AbpCastleCoreModule`:
+
+```csharp
+public class AbpCastleCoreModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddTransient(typeof(AbpAsyncDeterminationInterceptor<>));
+    }
+}
+```
+
+This is why `AbpAutofacModule` depends on `AbpCastleCoreModule`: without that open-generic transient registration, `InterceptedBy(typeof(AbpAsyncDeterminationInterceptor<>).MakeGenericType(interceptor))` would fail to resolve.
+
+The end-to-end interception test is `Autofac_Interception_Test`:
+
+```csharp
+public class Autofac_Interception_Test : AbpInterceptionTestBase<AutofacTestModule>
+{
+    protected override Task<Action<AbpApplicationCreationOptions>> SetAbpApplicationCreationOptionsAsync()
+    {
+        return Task.FromResult<Action<AbpApplicationCreationOptions>>(options => options.UseAutofac());
+    }
+}
+```
+
+It inherits the full interception assertion suite from `AbpInterceptionTestBase` and supplies `UseAutofac()` as the only configuration delta.
+
+## Putting it together: an interception decision table
+
+When you read the source you can summarise the interception decision as:
+
+| Scenario | Result |
+| --- | --- |
+| No module registered an `IOnServiceRegistredAction` for the service type | No proxy is created. |
+| At least one action adds an interceptor + service is an interface | `EnableInterfaceInterceptors` + `InterceptedBy(AbpAsyncDeterminationInterceptor<T>)` for each interceptor. |
+| Interceptor added + concrete class + class interception not globally disabled | `EnableClassInterceptors` + `InterceptedBy(...)`. |
+| Interceptor added + concrete class + `IsClassInterceptorsDisabled == true` | Interceptors silently dropped. |
+| Interceptor added + class matches `DisabledClassInterceptorsSelectors` predicate | Interceptors silently dropped. |
+| Interceptor added + implementation has `[DisableAbpFeatures(DisableInterceptors = true)]` | Whole interception block skipped (above `AddInterceptors`). |
+| Factory-registered service (`ImplementationFactory` / `KeyedImplementationFactory`) | Today: no ABP conventions, no interception (see `//TODO: ConfigureAbpConventions ?`). |
+| Instance-registered service (`RegisterInstance`) | Lifetime forced to `SingleInstance` semantics, no interception. |
+
+## How templates call it
+
+The three patterns observed in `templates/` are:
+
+```csharp
+// 1. ASP.NET Core host (WebApplication / WebHost)
+builder.Host
+    .UseAutofac()                // IHostBuilder extension
+    .UseSerilog();
+```
+
+```csharp
+// 2. AbpApplicationFactory (DbMigrator, console worker)
+using (var application = await AbpApplicationFactory.CreateAsync<TStartupModule>(options =>
+{
+    options.UseAutofac();        // AbpApplicationCreationOptions extension
+}))
+```
+
+```csharp
+// 3. Blazor WebAssembly client (Client / Blazor.WebApp.Client / Blazor.WebApp.Tiered.Client)
+var builder = WebAssemblyHostBuilder.CreateDefault(args);
+var application = await builder.AddApplicationAsync<TStartupModule>(options =>
+{
+    options.UseAutofac();        // AbpWebAssemblyApplicationCreationOptions extension
+});
+```
+
+Patterns (1) and (2) are served by this page; pattern (3) calls into `Volo.Abp.Autofac.WebAssembly`, which is documented separately in [WASM Autofac](/framework/hosting/autofac-webassembly).
+
+## Common pitfalls and source-level guarantees
+
+<AccordionGroup>
+  <Accordion title="Forgetting UseAutofac() but expecting interception">
+    Without `UseAutofac()`, the host uses Microsoft's default provider, which has no proxy hook. ABP's `IOnServiceRegistredAction` callbacks will still run (they live in the framework core), but the interceptor list they produce is dropped because nothing calls `EnableInterfaceInterceptors`/`EnableClassInterceptors`. Symptom: authorization, auditing, validation and UoW interceptors silently no-op.
+  </Accordion>
+  <Accordion title="Calling services.GetContainerBuilder() too early">
+    The helper in `AbpAutofacServiceCollectionExtensions` throws `AbpException("Could not find ContainerBuilder. Be sure that you have called UseAutofac method before!")` if `UseAutofac()` has not run yet — that is, if `services.AddObjectAccessor(containerBuilder)` has not been invoked. Always call `UseAutofac()` before any `ConfigureServices` step that needs the raw builder.
+  </Accordion>
+  <Accordion title="[DisablePropertyInjection] vs. [DisableAbpFeatures]">
+    Two separate switches. `[DisablePropertyInjection]` is read by both `AbpPropertySelector` and `EnablePropertyInjection`. `[DisableAbpFeatures(DisableInterceptors = true)]` is read in `InvokeRegistrationActions` and only disables interception — property injection still works.
+  </Accordion>
+  <Accordion title="Factory registrations get no interception">
+    `Register` adds a `//TODO: ConfigureAbpConventions ?` comment on both the keyed-factory and unkeyed-factory branches. If a cross-cutting concern matters, register the service as a type (`AddTransient<TInterface, TImpl>()`) instead of as a factory.
+  </Accordion>
+  <Accordion title="Singleton with lifetime tag is opt-in">
+    `Populate(builder, services, lifetimeScopeTagForSingletons)` is the overload that rewrites `Singleton` to `InstancePerMatchingLifetimeScope(tag)`. ABP's hosts never pass a non-null tag, so the rewrite only happens if you call `Populate` yourself.
+  </Accordion>
+</AccordionGroup>
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="WASM Autofac" href="/framework/hosting/autofac-webassembly" icon="globe">
+    The `Volo.Abp.Autofac.WebAssembly` companion package and how it adapts `WebAssemblyHostBuilder.ConfigureContainer`.
+  </Card>
+  <Card title="Castle DynamicProxy core" href="/framework/core/exception-handling" icon="puzzle-piece">
+    `AbpCastleCoreModule` registers `AbpAsyncDeterminationInterceptor<>`, the wrapper that turns `IAbpInterceptor` into a Castle interceptor.
+  </Card>
+</CardGroup>

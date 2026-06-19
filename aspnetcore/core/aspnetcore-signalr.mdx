@@ -1,0 +1,398 @@
+---
+title: "Volo.Abp.AspNetCore.SignalR — ABP-Aware Hubs"
+sidebarTitle: "SignalR"
+description: "AbpHub base class, automatic hub mapping, AbpUserIdProvider, dynamic claims refresh, auditing filter and the per-invocation hub context accessor."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.SignalR` is ABP's integration with ASP.NET Core SignalR. It:
+
+- Provides an `AbpHub` / `AbpHub<T>` base class with ABP's lazy service-provider sugar
+  (`CurrentUser`, `CurrentTenant`, `L`, `Logger`, `Clock`, …).
+- **Auto-registers and auto-maps** every class derived from `Hub` to a kebab-cased route.
+- Plugs three `IHubFilter`s into the SignalR options pipeline: context accessor,
+  authentication / dynamic-claims refresh, and auditing.
+- Maps SignalR users by ABP user-id via `AbpSignalRUserIdProvider`.
+
+```csharp
+namespace Volo.Abp.AspNetCore.SignalR;
+
+[DependsOn(typeof(AbpAspNetCoreModule))]
+public class AbpAspNetCoreSignalRModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddConventionalRegistrar(new AbpSignalRConventionalRegistrar());
+        AutoAddHubTypes(context.Services);
+    }
+
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var routePatterns = new List<string> { "/signalr-hubs" };
+        var signalRServerBuilder = context.Services.AddSignalR(options =>
+        {
+            options.DisableImplicitFromServicesParameters = true;
+            options.AddFilter<AbpHubContextAccessorHubFilter>();
+            options.AddFilter<AbpAuthenticationHubFilter>();
+            options.AddFilter<AbpAuditHubFilter>();
+        });
+
+        context.Services.ExecutePreConfiguredActions(signalRServerBuilder);
+
+        // … see below: endpoint mapping + auditing ignored URLs
+    }
+}
+```
+
+<Note>
+`DisableImplicitFromServicesParameters = true` keeps the `[FromServices]` semantics explicit
+on hub method parameters — required for ABP's authorization filters to see method arguments
+predictably. Pull dependencies through `LazyServiceProvider` instead.
+</Note>
+
+## Hub auto-discovery
+
+`AbpSignalRConventionalRegistrar` opts every `Hub`-derived type **in** for conventional
+registration (the default registrar excludes them), and `AutoAddHubTypes` hooks into ABP's
+`IServiceCollection.OnRegistered` event to remember every hub type. After DI configuration
+the module fills `AbpSignalROptions.Hubs` with an `HubConfig` per discovered type — unless
+the hub is decorated with `[DisableAutoHubMap]`.
+
+```csharp
+public class AbpSignalRConventionalRegistrar : DefaultConventionalRegistrar
+{
+    protected override bool IsConventionalRegistrationDisabled(Type type)
+    {
+        return !IsHub(type) || base.IsConventionalRegistrationDisabled(type);
+    }
+
+    private static bool IsHub(Type type) => typeof(Hub).IsAssignableFrom(type);
+
+    protected override ServiceLifetime? GetDefaultLifeTimeOrNull(Type type) => ServiceLifetime.Transient;
+}
+```
+
+`DisableAutoHubMapAttribute` is a plain marker attribute (no properties) you stick on a hub
+when you want to map it manually.
+
+### Routing
+
+Endpoint mapping happens through `AbpEndpointRouterOptions.EndpointConfigureActions` so it
+participates in the same `UseConfiguredEndpoints()` block as everything else. The default
+pattern is derived from the hub class name:
+
+```csharp
+public class HubRouteAttribute : Attribute
+{
+    public string RoutePattern { get; set; }
+    public HubRouteAttribute(string routePattern) { RoutePattern = routePattern; }
+
+    public static string GetRoutePattern(Type hubType)
+    {
+        var routeAttribute = hubType.GetSingleAttributeOrNull<HubRouteAttribute>();
+        if (routeAttribute != null)
+            return routeAttribute.GetRoutePatternForType(hubType);
+
+        return "/signalr-hubs/" + hubType.Name.RemovePostFix("Hub").ToKebabCase();
+    }
+}
+```
+
+So `MyAppNotificationHub` maps to `/signalr-hubs/my-app-notification`. Override with
+`[HubRoute("/realtime/notifications")]` if you need a custom path.
+
+### `HubConfig` / `HubConfigList`
+
+```csharp
+public class HubConfig
+{
+    public Type   HubType      { get; }
+    public string RoutePattern { get; set; }
+    public List<Action<HttpConnectionDispatcherOptions>> ConfigureActions { get; set; } = new();
+
+    public static HubConfig Create(Type hubType) => new(hubType, HubRouteAttribute.GetRoutePattern(hubType));
+}
+
+public class HubConfigList : List<HubConfig>
+{
+    public void AddOrUpdate<THub>(Action<HubConfig>? configAction = null) => AddOrUpdate(typeof(THub), configAction);
+
+    public void AddOrUpdate(Type hubType, Action<HubConfig>? configAction = null)
+    {
+        var hubConfig = this.GetOrAdd(c => c.HubType == hubType, () => HubConfig.Create(hubType));
+        configAction?.Invoke(hubConfig);
+    }
+}
+```
+
+You manipulate the list via `Configure<AbpSignalROptions>`:
+
+```csharp
+Configure<AbpSignalROptions>(options =>
+{
+    options.Hubs.AddOrUpdate<NotificationHub>(cfg =>
+    {
+        cfg.RoutePattern = "/realtime/notifications";
+        cfg.ConfigureActions.Add(opts => opts.LongPolling.PollTimeout = TimeSpan.FromSeconds(15));
+    });
+});
+```
+
+The module enforces uniqueness: registering two hubs with the same `(HubType, RoutePattern)`
+throws `AbpException("The hub type X is already registered with route pattern Y")`.
+
+### Auditing ignore list
+
+After all routes are discovered, the module appends them to
+`AbpAspNetCoreAuditingOptions.IgnoredUrls` so SignalR negotiation traffic doesn't show up in
+the audit log:
+
+```csharp
+Configure<AbpAspNetCoreAuditingOptions>(options =>
+{
+    foreach (var routePattern in routePatterns)
+    {
+        options.IgnoredUrls.AddIfNotContains(
+            x => routePattern.StartsWith(x, StringComparison.OrdinalIgnoreCase),
+            () => routePattern);
+    }
+});
+```
+
+## `AbpSignalROptions`
+
+```csharp
+public class AbpSignalROptions
+{
+    public HubConfigList Hubs { get; } = new();
+
+    /// <summary>Default: 5 seconds.</summary>
+    public TimeSpan? CheckDynamicClaimsInterval { get; set; } = TimeSpan.FromSeconds(5);
+}
+```
+
+| Property                       | Default        | Effect                                                                 |
+| ------------------------------ | -------------- | ---------------------------------------------------------------------- |
+| `Hubs`                         | populated via auto-discovery | Hub configurations applied during endpoint mapping       |
+| `CheckDynamicClaimsInterval`   | `5s`           | Throttle for dynamic-claims refresh per connection (see filter below)  |
+
+## `AbpHub` / `AbpHub<T>`
+
+The hub base class uses `IAbpLazyServiceProvider` so dependency resolution happens on first
+property access — no constructor explosion:
+
+```csharp
+public abstract class AbpHub : Hub
+{
+    public IAbpLazyServiceProvider LazyServiceProvider { get; set; } = default!;
+
+    [Obsolete("Use LazyServiceProvider instead.")]
+    public IServiceProvider ServiceProvider { get; set; } = default!;
+
+    protected ILoggerFactory? LoggerFactory       => LazyServiceProvider.LazyGetService<ILoggerFactory>();
+    protected ILogger        Logger              => LazyServiceProvider.LazyGetService<ILogger>(
+        sp => LoggerFactory?.CreateLogger(GetType().FullName!) ?? NullLogger.Instance);
+
+    protected ICurrentUser           CurrentUser            => LazyServiceProvider.LazyGetService<ICurrentUser>()!;
+    protected ICurrentTenant         CurrentTenant          => LazyServiceProvider.LazyGetService<ICurrentTenant>()!;
+    protected IAuthorizationService  AuthorizationService   => LazyServiceProvider.LazyGetService<IAuthorizationService>()!;
+    protected IClock                 Clock                  => LazyServiceProvider.LazyGetService<IClock>()!;
+    protected IStringLocalizerFactory StringLocalizerFactory => LazyServiceProvider.LazyGetService<IStringLocalizerFactory>()!;
+
+    protected IStringLocalizer L { get { _localizer ??= CreateLocalizer(); return _localizer; } }
+    private   IStringLocalizer? _localizer;
+
+    protected Type? LocalizationResource
+    {
+        get => _localizationResource;
+        set { _localizationResource = value; _localizer = null; }
+    }
+    private Type? _localizationResource = typeof(DefaultResource);
+}
+```
+
+`AbpHub<T>` adds typed strongly-typed client invocations (`Hub<T>`-style) — identical
+service catalog otherwise.
+
+### Localization in hubs
+
+The same `L["MyKey"]` pattern as controllers: assign `LocalizationResource = typeof(MyResource)`
+in your hub's constructor (or rely on the `DefaultResource`).
+
+```csharp
+public class NotificationHub : AbpHub
+{
+    public async Task BroadcastWelcome()
+    {
+        Logger.LogInformation("Welcoming user {Id}", CurrentUser.Id);
+        await Clients.Caller.SendAsync("welcome", L["Welcome"].Value);
+    }
+}
+```
+
+## Hub filters
+
+SignalR processes filters in registration order. ABP injects three (all
+`IHubFilter` implementations):
+
+| Filter                                       | Order | Hooks `InvokeMethodAsync`? | Hooks `OnConnectedAsync`? | Purpose                                                       |
+| -------------------------------------------- | ----- | -------------------------- | -------------------------- | ------------------------------------------------------------- |
+| `AbpHubContextAccessorHubFilter`             | 1     | ✓                          | —                          | Sets `IAbpHubContextAccessor.Context` for the invocation      |
+| `AbpAuthenticationHubFilter`                 | 2     | ✓                          | ✓                          | Pushes `ClaimsPrincipal` to `ICurrentPrincipalAccessor`, refreshes dynamic claims |
+| `AbpAuditHubFilter`                          | 3     | ✓                          | —                          | Wraps the invocation in `IAuditingManager.BeginScope()`       |
+
+### `AbpHubContextAccessorHubFilter`
+
+```csharp
+public virtual async ValueTask<object?> InvokeMethodAsync(
+    HubInvocationContext invocationContext,
+    Func<HubInvocationContext, ValueTask<object?>> next)
+{
+    var hubContextAccessor = invocationContext.ServiceProvider.GetRequiredService<IAbpHubContextAccessor>();
+    using (hubContextAccessor.Change(new AbpHubContext(
+               invocationContext.ServiceProvider,
+               invocationContext.Hub,
+               invocationContext.HubMethod,
+               invocationContext.HubMethodArguments)))
+    {
+        return await next(invocationContext);
+    }
+}
+```
+
+### `AbpAuthenticationHubFilter` — dynamic claims
+
+Refreshes the claims principal **on connect** (always) and **on each invocation** (subject
+to `AbpSignalROptions.CheckDynamicClaimsInterval`).
+
+```csharp
+protected virtual async Task HandleDynamicClaimsPrincipalAsync(
+    ClaimsPrincipal? claimsPrincipal,
+    IServiceProvider serviceProvider,
+    HubCallerContext hubCallerContext,
+    bool skipCheckDynamicClaimsInterval)
+{
+    if (claimsPrincipal?.Identity is { IsAuthenticated: true } &&
+        serviceProvider.GetRequiredService<IOptions<AbpClaimsPrincipalFactoryOptions>>().Value
+            .IsDynamicClaimsEnabled)
+    {
+        var checkDynamicClaimsInterval = serviceProvider
+            .GetRequiredService<IOptions<AbpSignalROptions>>().Value.CheckDynamicClaimsInterval;
+
+        if (!skipCheckDynamicClaimsInterval &&
+            checkDynamicClaimsInterval.HasValue &&
+            hubCallerContext.Items.TryGetValue(nameof(HandleDynamicClaimsPrincipalAsync),
+                out var last) && last is DateTime lastTime)
+        {
+            if (DateTime.UtcNow.Subtract(lastTime) < checkDynamicClaimsInterval.Value)
+                return;   // Throttled
+        }
+
+        hubCallerContext.Items[nameof(HandleDynamicClaimsPrincipalAsync)] = DateTime.UtcNow;
+
+        claimsPrincipal = await serviceProvider.GetRequiredService<IAbpClaimsPrincipalFactory>()
+            .CreateDynamicAsync(claimsPrincipal);
+
+        if (claimsPrincipal.Identity?.IsAuthenticated == false)
+            hubCallerContext.Abort();   // Lost dynamic auth → kick the connection
+    }
+}
+```
+
+The filter also wraps every invocation in `currentPrincipalAccessor.Change(claimsPrincipal!)`
+so `ICurrentUser`, `ICurrentTenant` and downstream policies see the refreshed identity.
+
+### `AbpAuditHubFilter`
+
+Mirrors the MVC auditing filter — calls `IAuditingManager.BeginScope()`, collects
+exceptions and consults the same `AbpAuditingOptions.AlwaysLogSelectors` /
+`AlwaysLogOnException` knobs. The companion
+`AspNetCoreSignalRAuditLogContributor` rewrites the audit `Url` field to
+`ServiceName.MethodName` instead of the negotiate path and clears the irrelevant
+HTTP status code.
+
+## `IAbpHubContextAccessor` / `AbpHubContext`
+
+```csharp
+public interface IAbpHubContextAccessor
+{
+    AbpHubContext Context { get; }
+    IDisposable Change(AbpHubContext context);
+}
+
+public class AbpHubContext
+{
+    public IServiceProvider           ServiceProvider     { get; }
+    public Hub                        Hub                 { get; }
+    public MethodInfo                 HubMethod           { get; }
+    public IReadOnlyList<object?>     HubMethodArguments  { get; }
+}
+```
+
+`DefaultAbpHubContextAccessor` is the singleton implementation backed by `AsyncLocal<>`,
+so contributors (auditing, exception filters, …) can grab the current hub invocation
+without taking a `HubCallerContext` dependency.
+
+## `AbpSignalRUserIdProvider`
+
+Maps the SignalR notion of "user id" (used for `Clients.User("…").SendAsync(...)`) to the
+ABP `ICurrentUser.Id`:
+
+```csharp
+public class AbpSignalRUserIdProvider : IUserIdProvider, ITransientDependency
+{
+    public virtual string? GetUserId(HubConnectionContext connection)
+    {
+        using (_currentPrincipalAccessor.Change(connection.User))
+        {
+            return _currentUser.Id?.ToString();
+        }
+    }
+}
+```
+
+`Change(connection.User)` makes sure tenant/dynamic claims also resolve correctly inside
+`ICurrentUser`. ABP does **not** auto-register this provider as `IUserIdProvider` (SignalR
+caches the provider very early). Tooling that needs it (the notification module, for
+instance) registers it explicitly via `services.AddSingleton<IUserIdProvider, AbpSignalRUserIdProvider>()`.
+
+## Module dependency chart
+
+```mermaid
+flowchart TD
+    Self["AbpAspNetCoreSignalRModule"]
+    Self --> AspNetCore["AbpAspNetCoreModule"]
+```
+
+The module only depends on the ASP.NET Core base — auditing, authentication and
+multi-tenancy hook in through their normal options without explicit dependencies.
+
+## Client-side usage
+
+```csharp
+using (var connection = new HubConnectionBuilder()
+           .WithUrl("/signalr-hubs/notification",
+                    options => options.AccessTokenProvider = () => Task.FromResult(token))
+           .Build())
+{
+    await connection.StartAsync();
+    await connection.InvokeAsync("BroadcastWelcome");
+}
+```
+
+<Tip>
+When using JWT bearer auth, the SignalR JS client passes the token via query string
+(`?access_token=…`); make sure `JwtBearerEvents.OnMessageReceived` is configured to pick it
+up for hub routes — most ABP templates already do this in `MyAppHttpApiHostModule`.
+</Tip>
+
+## Related pages
+
+<Card title="Auditing" href="/auditing/auditing">
+  How `AbpAuditHubFilter` integrates with `IAuditingManager`.
+</Card>
+
+<Card title="Volo.Abp.AspNetCore.MultiTenancy" href="/aspnetcore/core/aspnetcore-mvc-multitenancy">
+  Tenant resolution that hubs read via `CurrentTenant`.
+</Card>

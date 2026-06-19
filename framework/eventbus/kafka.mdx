@@ -1,0 +1,312 @@
+---
+title: "Kafka Distributed Event Bus for ABP Application Modules"
+description: "Use Apache Kafka as the transport for the ABP distributed event bus with topic, partition and consumer-group routing via Volo.Abp.EventBus.Kafka."
+sidebarTitle: "Kafka Bus"
+keywords: ["ABP", "Kafka", "EventBus", "KafkaDistributedEventBus", "AbpKafkaEventBusOptions", "IProducerPool", "IKafkaMessageConsumer", "Confluent.Kafka"]
+---
+
+`Volo.Abp.EventBus.Kafka` adapts `IDistributedEventBus` to Apache Kafka via the official `Confluent.Kafka` client. The bus produces to **one topic** with the event name in the message `Key`, and consumes from the same topic using a single `groupId` so multiple replicas of a service load-balance partitions naturally.
+
+## Module
+
+```csharp
+[DependsOn(typeof(AbpEventBusModule), typeof(AbpKafkaModule))]
+public class AbpEventBusKafkaModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+        Configure<AbpKafkaEventBusOptions>(configuration.GetSection("Kafka:EventBus"));
+    }
+
+    public override void OnApplicationInitialization(ApplicationInitializationContext context)
+    {
+        context.ServiceProvider
+            .GetRequiredService<KafkaDistributedEventBus>()
+            .Initialize();
+    }
+}
+```
+
+The module reads options from `Kafka:EventBus`, then calls `KafkaDistributedEventBus.Initialize()` on application start to declare the consumer.
+
+## Options
+
+```csharp
+public class AbpKafkaEventBusOptions
+{
+    public string? ConnectionName { get; set; }
+    public string TopicName { get; set; } = default!;
+    public string GroupId { get; set; } = default!;
+}
+```
+
+| Property | Description |
+| --- | --- |
+| `ConnectionName` | Logical name of the producer/consumer connection registered in `AbpKafkaOptions.Connections`. `null` falls back to the default connection. |
+| `TopicName` | Single topic used for **all** distributed events. The CLR event name lives in `Message.Key` and selects the handler on the receiving side. |
+| `GroupId` | Consumer group id for this service. Identical replicas should share the group id; different services should use different group ids so each receives a full copy of the stream. |
+
+Example `appsettings.json`:
+
+```json
+{
+  "Kafka": {
+    "Connections": {
+      "Default": { "BootstrapServers": "kafka:9092" }
+    },
+    "EventBus": {
+      "TopicName": "abp-events",
+      "GroupId": "orders-service"
+    }
+  }
+}
+```
+
+## Routing conventions
+
+| Concept | Wire value | Source |
+| --- | --- | --- |
+| Topic | `AbpKafkaEventBusOptions.TopicName` | Same for every event. |
+| Message key | `EventNameAttribute.GetNameOrDefault(eventType)` | Doubles as the routing identifier on the consumer side. |
+| Message value | `IKafkaSerializer.Serialize(eventData)` | JSON by default; can be replaced. |
+| Headers | `messageId`, `correlation-id` | Both UTF-8 string-encoded. |
+| Partitioning | Default — Kafka hashes the key | Same event name therefore lands on a single partition, preserving order per event type. |
+
+`MessageExtensions` reads the headers back on the consumer side:
+
+```csharp
+public static string? GetMessageId<TKey, TValue>(this Message<TKey, TValue> message)
+{
+    if (message.Headers.TryGetLastBytes("messageId", out var bytes))
+        return System.Text.Encoding.UTF8.GetString(bytes);
+    return null;
+}
+
+public static string? GetCorrelationId<TKey, TValue>(this Message<TKey, TValue> message)
+{
+    if (message.Headers.TryGetLastBytes(EventBusConsts.CorrelationIdHeaderName, out var bytes))
+        return System.Text.Encoding.UTF8.GetString(bytes);
+    return null;
+}
+```
+
+## Bootstrapping: `Initialize`
+
+```csharp
+public void Initialize()
+{
+    Consumer = MessageConsumerFactory.Create(
+        AbpKafkaEventBusOptions.TopicName,
+        AbpKafkaEventBusOptions.GroupId,
+        AbpKafkaEventBusOptions.ConnectionName);
+    Consumer.OnMessageReceived(ProcessEventAsync);
+
+    SubscribeHandlers(AbpDistributedEventBusOptions.Handlers);
+}
+```
+
+`IKafkaMessageConsumerFactory.Create` returns an `IKafkaMessageConsumer` that internally:
+
+- creates a `Confluent.Kafka.IConsumer<string, byte[]>` with the configured group id,
+- starts a long-running poll loop,
+- delivers each `Message<string, byte[]>` to the registered callback.
+
+The same `Consumer` instance is reused for every subscribed event type — no per-event topic creation.
+
+## Producing
+
+`PublishAsync` reaches into `IProducerPool` for a cached `IProducer<string, byte[]>` and sends a single message:
+
+```csharp
+private Task<DeliveryResult<string, byte[]>> PublishAsync(
+    string topicName, string eventName, byte[] body, Headers headers)
+{
+    var producer = ProducerPool.Get(AbpKafkaEventBusOptions.ConnectionName);
+
+    return producer.ProduceAsync(
+        topicName,
+        new Message<string, byte[]>
+        {
+            Key = eventName,
+            Value = body,
+            Headers = headers
+        });
+}
+```
+
+The result is checked for `PersistenceStatus.Persisted` — anything else throws so the outbox sender retries the event later.
+
+## Outbox publication
+
+```csharp
+public override async Task PublishManyFromOutboxAsync(
+    IEnumerable<OutgoingEventInfo> outgoingEvents, OutboxConfig outboxConfig)
+{
+    var producer = ProducerPool.Get(AbpKafkaEventBusOptions.ConnectionName);
+
+    foreach (var outgoingEvent in outgoingEvents.ToArray())
+    {
+        var messageId = outgoingEvent.Id.ToString("N");
+        var headers = new Headers
+        {
+            { "messageId", System.Text.Encoding.UTF8.GetBytes(messageId)}
+        };
+
+        if (outgoingEvent.GetCorrelationId() != null)
+        {
+            headers.Add(EventBusConsts.CorrelationIdHeaderName,
+                System.Text.Encoding.UTF8.GetBytes(outgoingEvent.GetCorrelationId()!));
+        }
+
+        var result = await producer.ProduceAsync(
+            AbpKafkaEventBusOptions.TopicName,
+            new Message<string, byte[]>
+            {
+                Key = outgoingEvent.EventName,
+                Value = outgoingEvent.EventData,
+                Headers = headers
+            });
+
+        if (result.Status != PersistenceStatus.Persisted)
+        {
+            throw new AbpException(
+                $"Failed to publish event '{outgoingEvent.EventName}' to topic '{AbpKafkaEventBusOptions.TopicName}'. " +
+                $"Status: {result.Status}");
+        }
+
+        using (CorrelationIdProvider.Change(outgoingEvent.GetCorrelationId()))
+        {
+            await TriggerDistributedEventSentAsync(new DistributedEventSent
+            {
+                Source = DistributedEventSource.Outbox,
+                EventName = outgoingEvent.EventName,
+                EventData = outgoingEvent.EventData
+            });
+        }
+    }
+}
+```
+
+Each event is sent as its own message — Kafka achieves throughput via batching/compression at the producer level, not at the application level.
+
+## Consuming
+
+```csharp
+private async Task ProcessEventAsync(Message<string, byte[]> message)
+{
+    var eventName = message.Key;
+    var eventType = EventTypes.GetOrDefault(eventName);
+    if (eventType == null) return;
+
+    var messageId = message.GetMessageId();
+    var eventData = Serializer.Deserialize(message.Value, eventType);
+    var correlationId = message.GetCorrelationId();
+
+    if (await AddToInboxAsync(messageId, eventName, eventType, eventData, correlationId))
+    {
+        return;
+    }
+
+    using (CorrelationIdProvider.Change(correlationId))
+    {
+        await TriggerHandlersDirectAsync(eventType, eventData);
+    }
+}
+```
+
+`EventTypes` is populated on subscribe: when the framework registers a handler the event name is mapped to the CLR type:
+
+```csharp
+private List<IEventHandlerFactory> GetOrCreateHandlerFactories(Type eventType)
+{
+    return HandlerFactories.GetOrAdd(eventType, type =>
+    {
+        var eventName = EventNameAttribute.GetNameOrDefault(type);
+        EventTypes.GetOrAdd(eventName, eventType);
+        return new List<IEventHandlerFactory>();
+    });
+}
+```
+
+If an unknown event name arrives (e.g. another service producer changes the contract) it is silently dropped after `EventTypes.GetOrDefault` returns null — make sure your `[EventName]` taxonomy is stable across services.
+
+## Sequence: publish through Kafka
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Svc as Producer
+    participant Bus as KafkaDistributedEventBus
+    participant Out as EfCoreEventOutbox
+    participant Send as OutboxSender
+    participant P as IProducer<string,byte[]>
+    participant T as Kafka topic (TopicName)
+    participant C as IKafkaMessageConsumer
+    participant CBus as Consumer's KafkaDistributedEventBus
+    participant In as EfCoreEventInbox
+    participant H as IDistributedEventHandler
+
+    Svc->>Bus: PublishAsync(event, useOutbox:true)
+    Bus->>Out: EnqueueAsync(OutgoingEventInfo)
+    loop OutboxSender cycle
+        Send->>Bus: PublishManyFromOutboxAsync(batch)
+        Bus->>P: ProduceAsync(topic, Key=eventName, headers: messageId, correlation-id)
+        P->>T: Persisted ✔
+    end
+    T-->>C: poll() -> Message<string, byte[]>
+    C->>CBus: ProcessEventAsync(msg)
+    CBus->>In: AddToInboxAsync(messageId, eventName)
+    Note over In,H: InboxProcessor runs handlers asynchronously
+    CBus->>H: HandleEventAsync(event)
+```
+
+## Inboxing semantics
+
+Because Kafka stores messages durably, the inbox is mainly used for **idempotency** (the producer may resend the same `messageId` on retry) and **handler isolation** (the inbox lets you process events in your own DB transaction). With `AddToInboxAsync`:
+
+- Messages already present (by `messageId`) are silently dropped — safe re-delivery.
+- Otherwise the row is stored and the `InboxProcessor` runs handlers; failures trigger the configured `InboxProcessorFailurePolicy`.
+
+If you want the lowest possible latency and accept at-least-once delivery you can leave the inbox out — the bus then calls `TriggerHandlersDirectAsync` inline.
+
+## Operational considerations
+
+<AccordionGroup>
+  <Accordion title="Partition ordering">
+    Kafka preserves order per partition; events with the same Key (i.e. same event name) hit the same partition. Different event types may be reordered across partitions.
+  </Accordion>
+  <Accordion title="Topic creation">
+    The module does not create the topic — provision it via Kafka tooling with the expected partition count and retention. Use the same topic across services so producers and consumers stay symmetrical.
+  </Accordion>
+  <Accordion title="Group id strategy">
+    All replicas of a service share the same `GroupId` to load-balance partitions. Use different group ids per service to receive a full copy of the stream.
+  </Accordion>
+  <Accordion title="Schema evolution">
+    Events flow as raw bytes — the serializer is replaceable (`IKafkaSerializer`). Use Avro/Protobuf with Schema Registry if you need versioned schemas instead of the default JSON.
+  </Accordion>
+  <Accordion title="Failure / retry">
+    A producer failure marked as non-persisted throws — the OutboxSender keeps the row and retries on the next cycle. Consumer failures route through the inbox's failure policy (`Retry`, `RetryLater`, `ThrowException`).
+  </Accordion>
+</AccordionGroup>
+
+## Inheritance
+
+Like RabbitMQ, the Kafka implementation supports `IsAssignableFrom` inheritance for in-process dispatch but the **broker delivers one message per event type**. Subscribing to base types still works for messages received through the same consumer; subscribing across services requires explicit `[EventName]` contracts.
+
+## Related references
+
+<CardGroup cols={2}>
+  <Card title="Distributed Bus" icon="bell" href="/framework/eventbus/distributed-eventbus">
+    Inbox/outbox semantics shared by every broker.
+  </Card>
+  <Card title="Kafka Integration" icon="bolt-lightning" href="/framework/messaging/kafka-integration">
+    Low-level <code>Volo.Abp.Kafka</code> abstractions.
+  </Card>
+  <Card title="RabbitMQ Bus" icon="rabbit" href="/framework/eventbus/rabbitmq">
+    Alternative transport.
+  </Card>
+  <Card title="Azure Service Bus" icon="cloud" href="/framework/eventbus/azure-servicebus">
+    Managed broker on Azure.
+  </Card>
+</CardGroup>

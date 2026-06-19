@@ -1,0 +1,400 @@
+---
+title: "Quartz Jobs — Replacing the Job Manager with Quartz.NET"
+sidebarTitle: "Quartz Jobs"
+description: "Reference for Volo.Abp.BackgroundJobs.Quartz and Volo.Abp.Quartz: QuartzBackgroundJobManager, QuartzJobExecutionAdapter<TArgs>, AbpBackgroundJobQuartzOptions retry strategy, AbpQuartzModule, AbpQuartzOptions, QuartzBackgroundJobManageExtensions.ReEnqueueAsync."
+---
+
+## Purpose
+
+`Volo.Abp.BackgroundJobs.Quartz` plugs Quartz.NET into ABP's `IBackgroundJobManager` interface. Each call to `EnqueueAsync<TArgs>` builds an `IJobDetail` for `QuartzJobExecutionAdapter<TArgs>`, attaches an `ITrigger` (immediate or delayed), and hands the pair to the shared `IScheduler`. The adapter — when fired by Quartz — calls the same `IBackgroundJobExecuter` you read about in [Background Jobs Core](./background-jobs-core), so tenant resolution, cancellation propagation, and exception notification are identical to the in-process worker. The difference is that Quartz now owns scheduling, retry refire control, and concurrency.
+
+The lower-level `Volo.Abp.Quartz` package is what actually bootstraps Quartz (`services.AddQuartz`, an `IScheduler` singleton, and the `AbpQuartzOptions.StartSchedulerFactory` startup hook).
+
+Source paths:
+
+* [`framework/src/Volo.Abp.BackgroundJobs.Quartz/Volo/Abp/BackgroundJobs/Quartz/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.BackgroundJobs.Quartz/Volo/Abp/BackgroundJobs/Quartz)
+* [`framework/src/Volo.Abp.Quartz/Volo/Abp/Quartz/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.Quartz/Volo/Abp/Quartz)
+
+## Key types
+
+| Type | File | Role |
+| --- | --- | --- |
+| `QuartzBackgroundJobManager` | `BackgroundJobs.Quartz/QuartzBackgroundJobManager.cs` | `IBackgroundJobManager` that schedules a Quartz job. |
+| `QuartzJobExecutionAdapter<TArgs>` | `BackgroundJobs.Quartz/QuartzJobExecutionAdapter.cs` | Quartz `IJob` that deserialises args and calls `IBackgroundJobExecuter`. |
+| `AbpBackgroundJobQuartzOptions` | `BackgroundJobs.Quartz/AbpBackgroundJobQuartzOptions.cs` | `RetryCount`, `RetryIntervalMillisecond`, customisable `RetryStrategy` delegate. |
+| `QuartzBackgroundJobManageExtensions` | `BackgroundJobs.Quartz/QuartzBackgroundJobManageExtensions.cs` | `EnqueueAsync(retryCount, retryIntervalMillisecond)` extension on `IBackgroundJobManager`. |
+| `AbpBackgroundJobsQuartzModule` | `BackgroundJobs.Quartz/AbpBackgroundJobsQuartzModule.cs` | Brings the adapter into DI; disables the scheduler when job execution is off. |
+| `AbpQuartzModule` | `Quartz/AbpQuartzModule.cs` | Calls `services.AddQuartz(...)` with safe defaults; resolves the singleton `IScheduler`. |
+| `AbpQuartzOptions` | `Quartz/AbpQuartzOptions.cs` | `Properties`, `Configurator`, `StartDelay`, `StartSchedulerFactory`. |
+
+## `QuartzBackgroundJobManager`
+
+```csharp
+[Dependency(ReplaceServices = true)]
+public class QuartzBackgroundJobManager : IBackgroundJobManager, ITransientDependency
+{
+    public const string JobDataPrefix = "Abp";
+    public const string RetryIndex    = "RetryIndex";
+
+    public virtual async Task<string> EnqueueAsync<TArgs>(TArgs args,
+        BackgroundJobPriority priority = BackgroundJobPriority.Normal, TimeSpan? delay = null)
+        => await ReEnqueueAsync(args, Options.RetryCount, Options.RetryIntervalMillisecond, priority, delay);
+
+    public virtual async Task<string> ReEnqueueAsync<TArgs>(TArgs args, int retryCount, int retryIntervalMillisecond,
+        BackgroundJobPriority priority = BackgroundJobPriority.Normal, TimeSpan? delay = null)
+    {
+        var jobDataMap = new JobDataMap
+        {
+            { nameof(TArgs), JsonSerializer.Serialize(args!) },
+            { JobDataPrefix + nameof(Options.RetryCount), retryCount.ToString() },
+            { JobDataPrefix + nameof(Options.RetryIntervalMillisecond), retryIntervalMillisecond.ToString() },
+            { JobDataPrefix + RetryIndex, "0" }
+        };
+
+        var jobDetail = JobBuilder.Create<QuartzJobExecutionAdapter<TArgs>>()
+            .RequestRecovery()
+            .SetJobData(jobDataMap)
+            .Build();
+
+        var trigger = !delay.HasValue
+            ? TriggerBuilder.Create().StartNow().Build()
+            : TriggerBuilder.Create().StartAt(new DateTimeOffset(DateTime.Now.Add(delay.Value))).Build();
+
+        await Scheduler.ScheduleJob(jobDetail, trigger);
+        return jobDetail.Key.ToString();
+    }
+}
+```
+
+Notes:
+
+* `RequestRecovery()` tells Quartz that if the process crashes mid-execution, the job should be re-fired on recovery.
+* The args are serialised through ABP's `IJsonSerializer` and parked in `JobDataMap` under the literal key `"TArgs"` so the adapter can deserialise generically.
+* Three `Abp`-prefixed entries carry the retry budget and counter through the job data map — this is how `AbpBackgroundJobQuartzOptions.DefaultRetryStrategy` knows when to give up.
+* `BackgroundJobPriority` is **ignored** by this manager (Quartz's own priority is on the trigger; ABP does not surface it). For prioritisation, configure multiple Quartz schedulers / thread pools instead.
+
+### `ReEnqueueAsync` and the extension
+
+```csharp
+public static async Task<string?> EnqueueAsync<TArgs>(this IBackgroundJobManager backgroundJobManager,
+    TArgs args, int retryCount, int retryIntervalMillisecond,
+    BackgroundJobPriority priority = BackgroundJobPriority.Normal, TimeSpan? delay = null)
+{
+    if (backgroundJobManager is QuartzBackgroundJobManager quartzBackgroundJobManager)
+        return await quartzBackgroundJobManager.ReEnqueueAsync(args, retryCount, retryIntervalMillisecond, priority, delay);
+    return null;
+}
+```
+
+Used like this when you need a per-call override of the default retry budget:
+
+```csharp
+await _backgroundJobManager.EnqueueAsync(
+    new EmailSendingArgs { /* ... */ },
+    retryCount: 10,
+    retryIntervalMillisecond: 30_000,
+    priority: BackgroundJobPriority.Normal,
+    delay: TimeSpan.FromSeconds(15));
+```
+
+If the underlying manager is not Quartz (e.g. the test fixture uses `DefaultBackgroundJobManager`), the extension returns `null` instead of throwing.
+
+## `QuartzJobExecutionAdapter<TArgs>`
+
+```csharp
+public class QuartzJobExecutionAdapter<TArgs> : IJob
+{
+    public async Task Execute(IJobExecutionContext context)
+    {
+        using (var scope = ServiceScopeFactory.CreateScope())
+        {
+            var args = JsonSerializer.Deserialize<TArgs>(context.JobDetail.JobDataMap.GetString(nameof(TArgs))!);
+            var jobType = Options.GetJob(typeof(TArgs)).JobType;
+            var jobContext = new JobExecutionContext(scope.ServiceProvider, jobType, args!, context.CancellationToken);
+
+            try
+            {
+                await JobExecuter.ExecuteAsync(jobContext);
+            }
+            catch (Exception exception)
+            {
+                var jobExecutionException = new JobExecutionException(exception);
+
+                var retryIndex = context.JobDetail.JobDataMap
+                    .GetString(QuartzBackgroundJobManager.JobDataPrefix + QuartzBackgroundJobManager.RetryIndex)!.To<int>();
+                retryIndex++;
+                context.JobDetail.JobDataMap.Put(
+                    QuartzBackgroundJobManager.JobDataPrefix + QuartzBackgroundJobManager.RetryIndex,
+                    retryIndex.ToString());
+
+                await BackgroundJobQuartzOptions.RetryStrategy.Invoke(retryIndex, context, jobExecutionException);
+                throw jobExecutionException;
+            }
+        }
+    }
+}
+```
+
+Important behaviours:
+
+* The adapter creates a **fresh DI scope per execution** — `IBackgroundJobExecuter` resolves the handler against this scope, so each Quartz misfire restart gets clean scoped services.
+* `IJobExecutionContext.CancellationToken` is forwarded into `JobExecutionContext`, so Quartz's `interrupt(JobKey)` reaches the handler through `ICancellationTokenProvider`.
+* On failure the adapter **increments `RetryIndex`** in the job data map, calls the configurable `RetryStrategy`, then **rethrows** the `JobExecutionException` so Quartz acts on `RefireImmediately` / `UnscheduleAllTriggers` flags set by the strategy.
+
+## `AbpBackgroundJobQuartzOptions`
+
+```csharp
+public class AbpBackgroundJobQuartzOptions
+{
+    public int RetryCount               { get; set; } = 3;
+    public int RetryIntervalMillisecond { get; set; } = 3000;
+
+    [NotNull]
+    public Func<int, IJobExecutionContext, JobExecutionException, Task> RetryStrategy { get; set; } = DefaultRetryStrategy;
+
+    private async Task DefaultRetryStrategy(int retryIndex, IJobExecutionContext executionContext, JobExecutionException exception)
+    {
+        exception.RefireImmediately = true;
+
+        var retryCount = executionContext.JobDetail.JobDataMap
+            .GetString(QuartzBackgroundJobManager.JobDataPrefix + nameof(RetryCount))!.To<int>();
+
+        if (retryIndex > retryCount)
+        {
+            exception.RefireImmediately   = false;
+            exception.UnscheduleAllTriggers = true;
+            return;
+        }
+
+        var retryInterval = executionContext.JobDetail.JobDataMap
+            .GetString(QuartzBackgroundJobManager.JobDataPrefix + nameof(RetryIntervalMillisecond))!.To<int>();
+        await Task.Delay(retryInterval);
+    }
+}
+```
+
+### Retry strategy semantics
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `RetryCount` | `3` | Stored in job data on enqueue. The default strategy refires until `retryIndex > RetryCount`. |
+| `RetryIntervalMillisecond` | `3000` | Default `await Task.Delay(...)` between refires. |
+| `RetryStrategy` | `DefaultRetryStrategy` | Receives `(retryIndex, IJobExecutionContext, JobExecutionException)` and decides what Quartz should do with the failure. |
+
+The default strategy implements *immediate refire with delay between attempts*. Once the budget is exhausted, it sets `UnscheduleAllTriggers = true` so Quartz removes the job from the schedule entirely.
+
+Override globally:
+
+```csharp
+Configure<AbpBackgroundJobQuartzOptions>(o =>
+{
+    o.RetryCount               = 10;
+    o.RetryIntervalMillisecond = 30_000; // 30 seconds
+
+    o.RetryStrategy = async (retryIndex, ctx, ex) =>
+    {
+        var max = ctx.JobDetail.JobDataMap.GetString("AbpRetryCount")!.To<int>();
+        if (retryIndex > max)
+        {
+            ex.RefireImmediately = false;
+            ex.UnscheduleAllTriggers = true;
+            return;
+        }
+
+        // exponential back-off: 30s, 60s, 120s, ...
+        ex.RefireImmediately = true;
+        var wait = TimeSpan.FromMilliseconds(30_000 * Math.Pow(2, retryIndex - 1));
+        await Task.Delay(wait);
+    };
+});
+```
+
+Override per call by using `ReEnqueueAsync(args, retryCount, retryIntervalMillisecond)`.
+
+## `AbpBackgroundJobsQuartzModule`
+
+```csharp
+[DependsOn(
+    typeof(AbpBackgroundJobsAbstractionsModule),
+    typeof(AbpQuartzModule))]
+public class AbpBackgroundJobsQuartzModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        context.Services.AddTransient(typeof(QuartzJobExecutionAdapter<>));
+    }
+
+    public override void OnPreApplicationInitialization(ApplicationInitializationContext context)
+    {
+        var options = context.ServiceProvider.GetRequiredService<IOptions<AbpBackgroundJobOptions>>().Value;
+        if (!options.IsJobExecutionEnabled)
+        {
+            var quartzOptions = context.ServiceProvider.GetRequiredService<IOptions<AbpQuartzOptions>>().Value;
+            quartzOptions.StartSchedulerFactory = scheduler => Task.CompletedTask;
+        }
+    }
+}
+```
+
+* Open-generic registration lets Quartz's `MicrosoftDependencyInjectionJobFactory` resolve `QuartzJobExecutionAdapter<MyArgs>` on demand.
+* The `OnPreApplicationInitialization` branch is the enqueue-only mode: setting `StartSchedulerFactory` to a no-op stops the scheduler from running on this host (other nodes can still pick the persisted jobs up if Quartz is using a persistent JobStore).
+
+## `AbpQuartzModule`
+
+```csharp
+public class AbpQuartzModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var options = context.Services.ExecutePreConfiguredActions<AbpQuartzOptions>();
+
+        context.Services.AddQuartz(options.Properties, build =>
+        {
+            if (options.Properties[StdSchedulerFactory.PropertySchedulerTypeLoadHelperType] == null) build.UseSimpleTypeLoader();
+            if (options.Properties[StdSchedulerFactory.PropertyJobStoreType] == null)              build.UseInMemoryStore();
+            if (options.Properties[StdSchedulerFactory.PropertyThreadPoolType] == null)            build.UseDefaultThreadPool(tp => tp.MaxConcurrency = 10);
+            if (options.Properties["quartz.plugin.timeZoneConverter.type"] == null)                build.UseTimeZoneConverter();
+
+            options.Configurator?.Invoke(build);
+        });
+
+        context.Services.AddSingleton(serviceProvider =>
+            AsyncHelper.RunSync(() => serviceProvider.GetRequiredService<ISchedulerFactory>().GetScheduler()));
+
+        Configure<AbpQuartzOptions>(quartzOptions =>
+        {
+            quartzOptions.Properties = options.Properties;
+            quartzOptions.StartDelay = options.StartDelay;
+        });
+    }
+
+    public override async Task OnApplicationInitializationAsync(ApplicationInitializationContext context)
+    {
+        var options = context.ServiceProvider.GetRequiredService<IOptions<AbpQuartzOptions>>().Value;
+        _scheduler = context.ServiceProvider.GetRequiredService<IScheduler>();
+        await options.StartSchedulerFactory.Invoke(_scheduler);
+    }
+
+    public override async Task OnApplicationShutdownAsync(ApplicationShutdownContext context)
+    {
+        if (_scheduler.IsStarted) await _scheduler.Shutdown();
+    }
+}
+```
+
+Two takeaways:
+
+* `Configurator` runs **after** the defaults, so you can override any of them (e.g. swap `UseInMemoryStore` for `UsePersistentStore`).
+* `StartSchedulerFactory` is invoked at application initialization — `AbpBackgroundJobsQuartzModule` swaps it out when `IsJobExecutionEnabled` is `false`.
+
+## `AbpQuartzOptions`
+
+```csharp
+public class AbpQuartzOptions
+{
+    public NameValueCollection Properties { get; set; } = new();
+    public Action<IServiceCollectionQuartzConfigurator>? Configurator { get; set; }
+    public TimeSpan StartDelay { get; set; } = TimeSpan.Zero;
+
+    [NotNull]
+    public Func<IScheduler, Task> StartSchedulerFactory { get; set; } = StartSchedulerAsync;
+
+    private async Task StartSchedulerAsync(IScheduler scheduler)
+    {
+        if (StartDelay.Ticks > 0) await scheduler.StartDelayed(StartDelay);
+        else                      await scheduler.Start();
+    }
+}
+```
+
+| Property | Notes |
+| --- | --- |
+| `Properties` | Native Quartz `NameValueCollection`; honoured by `StdSchedulerFactory`. |
+| `Configurator` | Strongly-typed fluent configuration over `IServiceCollectionQuartzConfigurator`. |
+| `StartDelay` | Default `0`; honoured by the default `StartSchedulerFactory`. |
+| `StartSchedulerFactory` | Replace to take full control of starting the scheduler. |
+
+### Configure a persistent JobStore (SQL Server)
+
+```csharp
+Configure<AbpQuartzOptions>(options =>
+{
+    options.Configurator = builder =>
+    {
+        builder.UsePersistentStore(s =>
+        {
+            s.UseProperties      = true;
+            s.UseJsonSerializer();
+            s.UseSqlServer(_configuration.GetConnectionString("Quartz")!);
+            s.UseClustering(c =>
+            {
+                c.CheckinInterval = TimeSpan.FromSeconds(10);
+            });
+        });
+    };
+});
+```
+
+Combine with `UseClustering` so multiple ABP hosts cooperate over the same set of Quartz tables.
+
+## End-to-end module
+
+```csharp
+[DependsOn(
+    typeof(AbpBackgroundJobsQuartzModule),  // pulls AbpQuartzModule + AbpBackgroundJobsAbstractionsModule
+    typeof(AbpAspNetCoreModule))]
+public class MyWebModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<AbpBackgroundJobQuartzOptions>(o =>
+        {
+            o.RetryCount               = 5;
+            o.RetryIntervalMillisecond = 10_000;
+        });
+
+        Configure<AbpQuartzOptions>(options =>
+        {
+            options.Configurator = b =>
+            {
+                b.UsePersistentStore(s =>
+                {
+                    s.UseProperties = true;
+                    s.UseJsonSerializer();
+                    s.UseSqlServer(_configuration.GetConnectionString("Quartz")!);
+                    s.UseClustering();
+                });
+            };
+        });
+    }
+}
+```
+
+```csharp
+// Enqueue
+await _backgroundJobManager.EnqueueAsync(new EmailSendingArgs { /* ... */ });
+
+// Per-call retry override
+await _backgroundJobManager.EnqueueAsync(
+    new EmailSendingArgs { /* ... */ },
+    retryCount: 10,
+    retryIntervalMillisecond: 60_000);
+```
+
+## Comparison with the default manager
+
+| Concern | `DefaultBackgroundJobManager` | `QuartzBackgroundJobManager` |
+| --- | --- | --- |
+| Persistence | `IBackgroundJobStore` (in-memory by default) | Quartz `JobStore` (in-memory or `RAMJobStore` / `AdoJobStore`) |
+| Delay | `Clock.Now.Add(delay)` and `NextTryTime` | `TriggerBuilder.StartAt(...)` |
+| Priority | `BackgroundJobPriority` honoured in `GetWaitingJobsAsync` order | **Ignored** — use Quartz trigger priority instead |
+| Retry | Exponential back-off via `AbpBackgroundJobWorkerOptions` | `RetryStrategy` delegate + Quartz `RefireImmediately` |
+| Cancellation | `StoppingToken` from `BackgroundWorkerBase` | `IJobExecutionContext.CancellationToken` |
+| Clustering | Distributed lock around the in-process worker | Native Quartz clustering when `UseClustering()` is enabled |
+
+## Related pages
+
+* [Background Jobs Core](./background-jobs-core) — `IBackgroundJobExecuter` and `AbpBackgroundJobOptions` are reused as-is.
+* [Quartz Workers](./quartz-workers) — Quartz for **background workers** (recurring/scheduled).
+* [Hangfire Jobs](./hangfire-jobs) — alternative provider.
+* [TickerQ Jobs](./tickerq-jobs) — alternative provider.

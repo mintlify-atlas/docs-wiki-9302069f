@@ -1,0 +1,661 @@
+---
+title: "Release Pipeline — deploy/ Scripts End-to-End"
+sidebarTitle: "Deploy Scripts"
+description: "Walk-through of the eight numbered PowerShell scripts plus _run_all.ps1 that publish an ABP release: fetch + build, NuGet pack and push, NPM publish for MVC and Angular, git commit, GitHub release (publish-github-release.ps1 and the New-GitHubRelease helper in new-github-release-function.psm1), and the SSH-driven release-zip download."
+---
+
+## Purpose
+
+[`deploy/`](https://github.com/abpframework/abp/tree/dev/deploy) is the manually-triggered
+release pipeline. It is **not** invoked by CI — a maintainer runs `_run_all.ps1` from the
+folder when cutting a version. The scripts are numbered so the order is unambiguous, and
+each one is independently re-runnable:
+
+```
+deploy/
+├── _run_all.ps1                       # Orchestrator
+├── 1-fetch-and-build.ps1              # git pull + build-all-release
+├── 2-nuget-pack.ps1                   # dotnet pack everything
+├── 3-nuget-push.ps1                   # push to nuget.org
+├── 4-npm-publish-mvc.ps1              # publish MVC NPM packages
+├── 5-npm-publish-angular.ps1          # publish Angular NPM packages
+├── 6-git-commit.ps1                   # git add + commit + push
+├── 7-publish-github-release.ps1       # GitHub release via REST
+├── 8-download-release-zip.ps1         # SSH into Natro and trigger archive build
+├── new-github-release-function.psm1   # Reusable New-GitHubRelease cmdlet
+├── plink.exe                          # PuTTY's ssh client (used by step 8)
+└── readme.md                          # Maintainer checklist
+```
+
+All scripts dot-source `..\nupkg\common.ps1` to pick up `Write-Info`, `Get-Current-Version`,
+`Get-Current-Branch`, `Read-File`, and the `$projects` / `$solutions` lists used by the
+NuGet pack/push step. The relevant entry points from that file:
+
+```powershell nupkg/common.ps1 (excerpts)
+function Get-Current-Version {
+    $commonPropsFilePath = resolve-path "../common.props"
+    $commonPropsXmlCurrent = [xml](Get-Content $commonPropsFilePath )
+    $currentVersion = $commonPropsXmlCurrent.Project.PropertyGroup.Version.Trim()
+    return $currentVersion
+}
+
+function Get-Current-Branch {
+    return git branch --show-current
+}
+```
+
+The version comes from `common.props` at the repo root; the branch from `git`.
+
+<Info>
+  Before you start: the maintainer creates three local-only files in `deploy/` —
+  `npm-auth-token.txt`, `nuget-api-key.txt`, and `ssh-password.txt`. They're git-ignored.
+  See `deploy/readme.md`.
+</Info>
+
+## `_run_all.ps1` — the orchestrator
+
+```powershell deploy/_run_all.ps1
+param(
+  [string]$branch,
+  [string]$newVersion,
+  [string]$isRcVersion
+)
+
+. ..\nupkg\common.ps1
+
+Start-Transcript -Append _run_all_log.txt
+
+if (!$branch)
+{
+    $branch = Read-Host "Enter the branch name"
+}
+
+if (!$newVersion)
+{
+    $currentVersion = Get-Current-Version
+    $newVersion = Read-Host "Current version is '$currentVersion'. Enter the new version (empty for no change) "
+    if($newVersion -eq "")
+    {
+        $newVersion = $currentVersion
+    }
+}
+
+if ($isRcVersion -eq "")
+{
+    $isRcVersion = Read-Host "Is this a RC/Preview version? (y/n)"
+}
+
+$publishGithubReleaseParams = @{
+    branchName=$branch
+    isRcVersion=$isRcVersion
+}
+
+
+./1-fetch-and-build.ps1 $branch $newVersion
+./2-nuget-pack.ps1
+./3-nuget-push.ps1
+./4-npm-publish-mvc.ps1
+./5-npm-publish-angular.ps1
+./6-git-commit.ps1
+./7-publish-github-release.ps1 @publishGithubReleaseParams
+./8-download-release-zip.ps1
+
+Stop-Transcript
+```
+
+Three interactive prompts:
+
+1. **Branch** (e.g. `rel-9.0`) — used both to `git switch` and as the `target_commitish`
+   for the GitHub release.
+2. **New version** (e.g. `9.0.0-rc.2`) — written into `common.props`. Empty input keeps
+   the current value.
+3. **RC/Preview?** — flips the `prerelease` flag on the GitHub release.
+
+`Start-Transcript -Append _run_all_log.txt` captures the full session log next to the
+scripts. Every release run leaves an auditable trail.
+
+## 1 — `1-fetch-and-build.ps1`
+
+```powershell deploy/1-fetch-and-build.ps1
+param(
+  [string]$branch,
+  [string]$newVersion
+)
+
+. ..\nupkg\common.ps1
+
+if (!$branch) { $branch = Read-Host "Enter the branch name" }
+
+#----------- Read the current version from common.props -----------
+$commonPropsFilePath = resolve-path "../common.props"
+$commonPropsXmlCurrent = [xml](Get-Content $commonPropsFilePath )
+$currentVersion = $commonPropsXmlCurrent.Project.PropertyGroup.Version.Trim()
+
+if (!$newVersion)
+{
+    $newVersion = Read-Host "Current version is '$currentVersion'. Enter the new version (empty for no change) "
+    if($newVersion -eq "")
+    {
+        $newVersion = $currentVersion
+    }
+}
+
+if ($newVersion -ne $currentVersion){
+    # Update common.props for version attribute
+    $commonPropsXmlCurrent.Project.PropertyGroup.Version = $newVersion
+    $commonPropsXmlCurrent.Save( $commonPropsFilePath )
+    #check if it's updated...
+    $commonPropsXmlNew = [xml](Get-Content $commonPropsFilePath )
+    $newVersionAfterUpdate = $commonPropsXmlNew.Project.PropertyGroup.Version
+    echo "`n`nNew version updated as '$newVersionAfterUpdate' in $commonPropsFilePath`n"
+}
+
+
+################################################################
+Write-Info "Pulling ABP $branch branch from GitHub"
+cd ..
+git switch $branch
+git pull origin
+
+################################################################
+Write-Info "Building ABP repository"
+cd build
+.\build-all-release.ps1
+
+Write-Info "Completed: Building ABP repository"
+cd ..\deploy #always return to the deploy directory
+```
+
+What it does:
+
+| Phase | Effect |
+| --- | --- |
+| Read `common.props` | XML-parse the repo's central props file; pull the `<Version>` element. |
+| Maybe update `<Version>` | If `$newVersion` differs, write it back. **This is the single source of truth** — every csproj inherits from `common.props`. |
+| `git switch` + `git pull origin` | Move HEAD to the release branch and fast-forward. No fetch/merge of unrelated branches. |
+| `.\build-all-release.ps1` | Forwards to the [build scripts page](/tooling/build/build-scripts#build-all-release-ps1) — two-pass Debug + Release build of the full solution list. |
+| `cd ..\deploy` | Every script ends with this idiom so the next one starts from a known cwd. |
+
+If the build fails this script propagates the error and `_run_all.ps1` aborts — the
+remaining steps don't run.
+
+## 2 — `2-nuget-pack.ps1`
+
+```powershell deploy/2-nuget-pack.ps1
+. ..\nupkg\common.ps1
+Write-Info "Creating NuGet packages"
+
+echo "`n-----=====[ CREATING NUGET PACKAGES ]=====-----`n"
+cd ..\nupkg
+powershell -File pack.ps1
+echo "`n-----=====[ CREATING NUGET PACKAGES COMPLETED ]=====-----`n"
+
+Write-Info "Completed: Creating NuGet packages"
+cd ..\deploy #always return to the deploy directory
+```
+
+Thin shim around `nupkg/pack.ps1`. The real work lives there:
+
+```powershell nupkg/pack.ps1
+. ".\common.ps1"
+del *.nupkg
+
+foreach($solution in $solutions) {
+    $solutionFolder = Join-Path $rootFolder $solution
+    Set-Location $solutionFolder
+    dotnet restore
+}
+
+$i = 0
+$projectsCount = $projects.length
+Write-Info "Running dotnet pack on $projectsCount projects..."
+
+foreach($project in $projects) {
+    $i += 1
+    $projectFolder = Join-Path $rootFolder $project
+    $projectName = ($project -split '/')[-1]
+
+    Write-Info "[$i / $projectsCount] - Packing project: $projectName"
+    Set-Location $projectFolder
+
+    dotnet pack -c Release --no-build -- /maxcpucount
+
+    if (-Not $?) {
+        Write-Error "Packaging failed for the project: $projectName"
+        exit $LASTEXITCODE
+    }
+
+    $projectName = $project.Substring($project.LastIndexOf("/") + 1)
+    $projectPackPath = Join-Path $projectFolder ("/bin/Release/" + $projectName + ".*.nupkg")
+    Move-Item -Force $projectPackPath $packFolder
+
+    Seperator
+}
+
+Set-Location $packFolder
+```
+
+Two important details:
+
+- **`del *.nupkg`** wipes the prior pack output so step 3 doesn't push stale packages.
+- **`dotnet pack -c Release --no-build`** assumes the Release pass from step 1 has already
+  produced the assemblies. If you skipped step 1, this fails with "build output not found".
+- Every successful `.nupkg` is moved into `nupkg/` itself — that's where step 3 reads from.
+
+The `$projects` array in `nupkg/common.ps1` is the **canonical NuGet-published list** —
+130-plus entries covering `framework/src`, every module's `src`, and the Blazor/MAUI
+theming packages. Test projects are absent by design.
+
+## 3 — `3-nuget-push.ps1`
+
+```powershell deploy/3-nuget-push.ps1
+param(
+  [string]$nugetApiKey
+)
+
+. ..\nupkg\common.ps1
+
+if (!$nugetApiKey)
+{
+    $passwordFileName = "nuget-api-key.txt"
+    $pathExists = Test-Path -Path $passwordFileName -PathType Leaf
+    if ($pathExists)
+    {
+        $nugetApiKey = Get-Content $passwordFileName
+        echo "Using NuGet API Key from $passwordFileName ..."
+    }
+}
+
+if (!$nugetApiKey)
+{
+    $nugetApiKey = Read-Host "Enter the NuGet API KEY"
+}
+
+Write-Info "Pushing packages to NuGet"
+echo "`n-----=====[ PUSHING PACKAGES TO NUGET ]=====-----`n"
+cd ..\nupkg
+powershell -File push_packages.ps1 $nugetApiKey
+echo "`n-----=====[ PUSHING PACKAGES TO NUGET COMPLETED ]=====-----`n"
+Write-Info "Completed: Pushing packages to NuGet"
+
+cd ..\deploy
+```
+
+API-key precedence: explicit parameter → `nuget-api-key.txt` → interactive prompt. The
+push itself uses `dotnet nuget push --skip-duplicate`:
+
+```powershell nupkg/push_packages.ps1 (excerpt)
+$nugetUrl = "https://api.nuget.org/v3/index.json"
+
+foreach($project in $projects) {
+    $i += 1
+    $projectName = ($project -split '/')[-1]
+    $nugetPackageName = $projectName + "." + $version + ".nupkg"
+    $nugetPackageExists = Test-Path $nugetPackageName -PathType leaf
+
+    Write-Info "[$i / $totalProjectsCount] - Pushing: $nugetPackageName"
+
+    if ($nugetPackageExists)
+    {
+        dotnet nuget push $nugetPackageName --skip-duplicate -s $nugetUrl --api-key "$apiKey"
+    }
+    else
+    {
+        Write-Host ("********** ERROR PACKAGE NOT FOUND: " + $nugetPackageName) -ForegroundColor red
+        $errorCount += 1
+    }
+}
+```
+
+`--skip-duplicate` means re-running the script after a partial failure is safe — already-
+published versions return 409 and the script keeps going. The "package not found" branch
+is an internal sanity check: if the `.nupkg` is missing on disk the script reports it but
+continues; it does **not** abort the whole batch.
+
+## 4 — `4-npm-publish-mvc.ps1`
+
+```powershell deploy/4-npm-publish-mvc.ps1
+param(
+  [string]$npmAuthToken
+)
+
+. ..\nupkg\common.ps1
+
+if (!$npmAuthToken)
+{
+    $passwordFileName = "npm-auth-token.txt"
+    $pathExists = Test-Path -Path $passwordFileName -PathType Leaf
+    if ($pathExists)
+    {
+        $npmAuthToken = Get-Content $passwordFileName
+        echo "Using NPM Auth Token from $passwordFileName ..."
+    }
+}
+
+if (!$npmAuthToken)
+{
+    $npmAuthToken = Read-Host "Enter the NPM Auth Token"
+}
+
+cd ..\npm
+
+echo "`nSetting npmjs.org auth-token token`n"
+npm set //registry.npmjs.org/:_authToken $npmAuthToken
+
+Write-Info "Pushing MVC packages to NPM"
+echo "`n-----=====[ PUSHING MVC PACKS TO NPM ]=====-----`n"
+powershell -File publish-mvc.ps1
+echo "`n-----=====[ PUSHING MVC PACKS TO NPM COMPLETED ]=====-----`n"
+Write-Info "Completed: Pushing MVC packages to NPM"
+
+cd ..\deploy
+```
+
+The crucial line is the `npm set //registry.npmjs.org/:_authToken` — it pins the auth
+token to npmjs.org for the duration of the session. The real work happens in
+`npm/publish-mvc.ps1` (not in `deploy/`), which iterates the MVC NPM packages and runs
+`npm publish` per package.
+
+## 5 — `5-npm-publish-angular.ps1`
+
+```powershell deploy/5-npm-publish-angular.ps1
+param(
+  [string]$npmAuthToken
+)
+
+# ... identical token-resolution block ...
+
+cd ..\npm
+
+echo "`nSetting npmjs.org auth-token token`n"
+npm set //registry.npmjs.org/:_authToken $npmAuthToken
+
+Write-Info "Pushing MVC packages to NPM"
+echo "`n-----=====[ PUSHING MVC PACKS TO NPM ]=====-----`n"
+powershell -File publish-ng.ps1
+echo "`n-----=====[ PUSHING MVC PACKS TO NPM COMPLETED ]=====-----`n"
+Write-Info "Completed: Pushing MVC packages to NPM"
+
+cd ..\deploy
+```
+
+Identical to step 4 except it calls `publish-ng.ps1` instead of `publish-mvc.ps1`. The
+banner text still says "MVC" — a known cosmetic bug, doesn't affect behaviour.
+
+<Warning>
+  Both NPM scripts unconditionally write the auth token into the global `npm` config. After
+  the release, run `npm config delete //registry.npmjs.org/:_authToken` on the release box
+  if you don't want a long-lived token there.
+</Warning>
+
+## 6 — `6-git-commit.ps1`
+
+```powershell deploy/6-git-commit.ps1
+. ..\nupkg\common.ps1
+
+cd ..
+
+Write-Info "Committing changes to GitHub"
+echo "`n-----=====[ COMMITTING CHANGES ]=====-----`n"
+git add .
+git commit -m Update_NPM_Package_Versions
+git push
+
+echo "`n-----=====[ COMMITTING CHANGES COMPLETED ]=====-----`n"
+Write-Info "Completed: Committing changes to GitHub"
+
+cd deploy
+```
+
+Three things:
+
+1. **`git add .` from the repo root.** Picks up the `common.props` version bump *and* the
+   NPM `package.json` version bumps that `publish-mvc.ps1` / `publish-ng.ps1` write.
+2. **Commit message is hard-coded** as `Update_NPM_Package_Versions`. Looks odd — that's
+   because historically only NPM packages had their versions written into the repo
+   (NuGet versions come from `common.props`). Today the same commit captures the
+   `common.props` bump too, but the message hasn't been updated.
+3. **`git push`** without a remote name uses the upstream of the current branch — which is
+   the release branch that step 1 switched to.
+
+## 7 — `7-publish-github-release.ps1`
+
+```powershell deploy/7-publish-github-release.ps1
+param(
+  [string]$branchName,
+  [string]$version,
+  [string]$isRcVersion,
+  [string]$isDraft,
+  [string]$gitHubApiKey
+)
+
+. ..\nupkg\common.ps1
+
+Write-Info "Publishing GitHub Release..."
+
+if ($isRcVersion -eq "")    { $isRcVersion = Read-Host "Is this a RC/Preview version? (y/n)" }
+
+if ($gitHubApiKey -eq "")
+{
+    $gitHubApiKey = Read-File "github-api-key.txt"
+    echo "GitHub API Key assigned from github-api-key.txt"
+}
+
+if (!$gitHubApiKey) { $gitHubApiKey = Read-Host "Enter the GitHub API Key" }
+
+if ($version -eq "")       { $version = Get-Current-Version }
+if ($branchName -eq "")    { $branchName = Get-Current-Branch }
+
+if ($isDraft -eq "") { $draft = $FALSE }
+else                  { $draft = [boolean]::Parse($isDraft) }
+
+##############################################################################
+$preRelease = ( ($isRcVersion -eq "true") -or ($isRcVersion -eq "y") -or ($isRcVersion -eq "rc") )
+$gitHubUsername = 'abpframework'
+$gitHubRepository = 'abp'
+$releaseNotes = ''
+##############################################################################
+
+echo "Current version: $version"
+echo "Current branch: $branchName"
+echo "Preview version: $preRelease"
+echo "Draft: $draft"
+
+##############################################################################
+
+$releaseData = @{
+   tag_name = $version;
+   target_commitish = $branchName;
+   name = $version;
+   body = $releaseNotes;
+   draft = $draft;
+   prerelease = $preRelease;
+}
+
+$releaseParams = @{
+   Uri = "https://api.github.com/repos/$gitHubUsername/$gitHubRepository/releases";
+   Method = 'POST';
+   Headers = @{
+     Authorization = 'Basic ' + [Convert]::ToBase64String(
+       [Text.Encoding]::ASCII.GetBytes($gitHubApiKey + ":x-oauth-basic"));
+   }
+   ContentType = 'application/json';
+   Body = (ConvertTo-Json $releaseData -Compress)
+}
+
+$response = Invoke-RestMethod @releaseParams
+
+echo "$version has been successfully released."
+```
+
+Key facts:
+
+- The tag and the release name are both `$version` (e.g. `9.0.0-rc.2`).
+- `target_commitish` is the release branch — the tag will be created at the branch's HEAD.
+- **`body = ''`** — release notes are intentionally empty. The maintainer's workflow is to
+  edit the release on GitHub afterwards and click "Auto-generate release notes" (see
+  `deploy/readme.md`).
+- The auth header uses HTTP Basic with `:x-oauth-basic` — GitHub still accepts this for
+  personal access tokens, though the modern path is `Authorization: token <PAT>`.
+
+If the API call fails the script throws (PowerShell's default `Invoke-RestMethod`
+behaviour) and `_run_all.ps1` aborts.
+
+## `new-github-release-function.psm1` — a reusable cmdlet
+
+`7-publish-github-release.ps1` is an inline implementation, but the folder also ships a
+much fuller `New-GitHubRelease` cmdlet in `new-github-release-function.psm1`. It's not
+called by `_run_all.ps1` today; it exists so a maintainer can use a richer flow
+interactively — uploading release assets, getting structured success/error info back.
+
+Parameter surface:
+
+```powershell deploy/new-github-release-function.psm1 (excerpt)
+function New-GitHubRelease
+{
+    [CmdletBinding()]
+    param
+    (
+        [Parameter(Mandatory=$true)] [string] $GitHubUsername,
+        [Parameter(Mandatory=$true)] [string] $GitHubRepositoryName,
+        [Parameter(Mandatory=$true)] [string] $GitHubAccessToken,
+        [Parameter(Mandatory=$true)] [string] $TagName,
+        [Parameter(Mandatory=$false)][string] $ReleaseName,
+        [Parameter(Mandatory=$false)][string] $ReleaseNotes,
+        [Parameter(Mandatory=$false)][string[]] $AssetFilePaths,
+        [Parameter(Mandatory=$false)][string] $Commitish,
+        [Parameter(Mandatory=$false)][bool] $IsDraft = $false,
+        [Parameter(Mandatory=$false)][bool] $IsPreRelease = $false
+    )
+    # ...
+}
+```
+
+The body posts to `/repos/{user}/{repo}/releases`, captures the returned
+`upload_url`, and then loops over `$AssetFilePaths` uploading each one via
+`Send-FilesToGitHubRelease`:
+
+```powershell deploy/new-github-release-function.psm1 (excerpt)
+[string] $urlToUploadFilesTo = $createReleaseWebRequestResults.upload_url -replace '{.+}'
+
+$filePathsToUpload | ForEach-Object {
+    $filePath = $_
+    $fileName = Get-Item $filePath | Select-Object -ExpandProperty Name
+
+    $uploadAssetWebRequestParameters = @{
+        Uri         = $urlToUploadFilesTo + "?name=$fileName"
+        Method      = 'POST'
+        Headers     = $authHeader
+        ContentType = 'application/zip'
+        InFile      = $filePath
+    }
+
+    Invoke-RestMethodAndThrowDescriptiveErrorOnFailure $uploadAssetWebRequestParameters > $null
+}
+```
+
+The return value is a hashtable with `Succeeded`, `ReleaseCreationSucceeded`,
+`AllAssetUploadsSucceeded`, `ReleaseUrl`, and `ErrorMessage` so consumers can
+differentiate "release was created but asset upload failed" from "release wasn't created
+at all". The credit attribution is in the module's `.NOTES` block:
+
+> Based on the script at https://github.com/majkinetor/au/blob/master/scripts/Github-CreateRelease.ps1.
+
+`readme.md` notes that the step "is not active" — maintainers currently make the GitHub
+release manually so they can use the "Auto-generate release notes" button. The module is
+kept for future automation.
+
+## 8 — `8-download-release-zip.ps1`
+
+```powershell deploy/8-download-release-zip.ps1
+param(
+  [string]$password
+)
+
+. ..\nupkg\common.ps1
+
+if (!$password)
+{
+    $sshPasswordFileName = "ssh-password.txt"
+    $password = Get-Content $sshPasswordFileName
+    echo "Using SSH password from $sshPasswordFileName ..."
+}
+
+if (!$password)
+{
+    $password = Read-Host "Enter the Natro jenkins user password"
+}
+
+# Get the current version
+[xml]$commonPropsXml = Get-Content "../common.props"
+$version = $commonPropsXml.Project.PropertyGroup.Version
+echo "`n---===[ Current version: $version ]===---"
+
+#---------------------------------------------------------------------
+Write-Info "Downloading release zip into Natro"
+echo "`n---===[ Running SSH commands on NATRO ]===---"
+echo "`nDownloading release file into Natro..."
+
+plink.exe -ssh jenkins@94.73.164.234 -pw $password -P 22 -batch `
+    "powershell -File c:\ci\scripts\download-latest-abp-release.ps1 ${version}"
+
+Write-Info "Completed: Downloading release zip into Natro completed"
+```
+
+What this is actually doing:
+
+1. **`plink.exe`** is PuTTY's ssh client, vendored next to the script for Windows
+   convenience. (`plink.exe` is committed to the repo so maintainers don't have to install
+   PuTTY.)
+2. **`jenkins@94.73.164.234`** is the Volosoft hosting box at Natro (the company that
+   hosts `abp.io`). The script SSHs in as the `jenkins` user.
+3. **`-batch`** forces non-interactive mode — no host key prompts. The first time you run
+   this you must have already accepted the host key out-of-band.
+4. **The remote command** runs a Windows-side PowerShell script at
+   `c:\ci\scripts\download-latest-abp-release.ps1`, passing the version as a positional
+   parameter. That remote script (not in this repo) fetches the freshly-pushed NuGets and
+   prepares the release-zip artifact served from `abp.io/get-started`.
+
+The IP and the path are hard-coded; this script is **only** useful to the official
+maintainers. Forks should comment out the step or replace it with their own artifact-publish
+logic.
+
+## What the maintainer checklist says
+
+From `deploy/readme.md`:
+
+> **1) Set your secret keys**
+> The following files are ignored from GitHub, therefore you need to create these files in your local environment.
+> - create `npm-auth-token.txt` file in this folder and write the npmjs.org auth token. it's a GUID type.
+> - create `nuget-api-key.txt` file this folder and write your nuget.org API key.
+> - create `ssh-password.txt` file and write `jenkins`  user SSH password.
+
+The numbered steps in the readme drift from the script names slightly (it mentions
+`6-new-github-release.ps1`, but the file is `7-publish-github-release.ps1`) — the readme
+predates the script renumbering. Trust the file system, not the readme, when in doubt.
+
+## End-to-end timeline
+
+For a typical release on a maintainer's machine:
+
+| Step | Wall clock |
+| --- | --- |
+| 1 — fetch + build | 15–25 min (depends on cache) |
+| 2 — pack ~130 NuGets | 5–10 min |
+| 3 — push to nuget.org | 10–20 min (network-bound) |
+| 4 — MVC NPM publish | 1–2 min |
+| 5 — Angular NPM publish | 1–2 min |
+| 6 — git commit + push | &lt;1 min |
+| 7 — create GitHub release | &lt;1 min |
+| 8 — trigger remote zip build | &lt;1 min |
+
+Total: roughly 35–60 minutes if nothing fails. Failures are recoverable — every step is
+re-runnable, and `_run_all_log.txt` is the audit trail.
+
+## Related
+
+- [Build Scripts](/tooling/build/build-scripts) — what step 1 calls.
+- [NuGet Tools](/tooling/build/nuget-tools) — the `tools/nuget/nuget.exe` binary used by
+  step 2's pack.
+- [Changelog Generator](/tooling/build/changelog-generator) — generate the body that gets
+  pasted into the GitHub release (currently a manual step).

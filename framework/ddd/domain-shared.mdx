@@ -1,0 +1,382 @@
+---
+title: "Volo.Abp.Ddd.Domain.Shared"
+sidebarTitle: "Domain Shared"
+description: "The cross-cutting domain contracts package — distributed entity events (ETOs), tenant-aware event metadata, and the bootstrap module that sits at the bottom of the DDD dependency graph."
+---
+
+## Purpose
+
+`Volo.Abp.Ddd.Domain.Shared` is the smallest package in the DDD stack. Its job is to expose the
+**types that both the producer side (the Domain layer that raises domain events) and the consumer
+side (background workers, integration handlers, other microservices) need to agree on**, without
+forcing either side to depend on the rich domain model.
+
+Concretely, the package contains:
+
+- The [`AbpDddDomainSharedModule`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp.Ddd.Domain.Shared/Volo/Abp/Domain/AbpDddDomainSharedModule.cs) bootstrap module.
+- The **Entity Transfer Object (ETO)** primitives — `EntityEto`, `EntityCreatedEto<T>`, `EntityUpdatedEto<T>`, `EntityDeletedEto<T>`.
+- The configuration objects that map domain entities to their ETO representations: `AbpDistributedEntityEventOptions`, `EtoMappingDictionary`, `EtoMappingDictionaryItem`, and `AutoEntityDistributedEventSelectorList`.
+- The contract `IEntityToEtoMapper`, used by the publishing pipeline to translate aggregates to wire-friendly events.
+
+Because this assembly is shared by clients that may not reference EF Core, repositories, or even
+the full ABP runtime, it deliberately depends only on multi-tenancy and event-bus abstractions.
+
+<Info>
+The Domain.Shared package corresponds to the **"shared kernel"** in the DDD layered solution.
+ABP solution templates expose a separate `MyProject.Domain.Shared` project that depends on this
+package and adds your own constants, enums, error codes, and localization keys (these per-project
+artifacts live in the application template, not in this framework package).
+</Info>
+
+## Module definition
+
+The bootstrap module is intentionally empty — it only registers a dependency edge so that any
+module depending on Domain.Shared automatically pulls in multi-tenancy and event-bus
+abstractions.
+
+```csharp Volo/Abp/Domain/AbpDddDomainSharedModule.cs
+using Volo.Abp.EventBus.Abstractions;
+using Volo.Abp.Modularity;
+using Volo.Abp.MultiTenancy;
+
+namespace Volo.Abp.Domain;
+
+[DependsOn(
+    typeof(AbpMultiTenancyAbstractionsModule),
+    typeof(AbpEventBusAbstractionsModule)
+)]
+public class AbpDddDomainSharedModule : AbpModule
+{
+
+}
+```
+
+| Dependency | Reason |
+| --- | --- |
+| `AbpMultiTenancyAbstractionsModule` | `IMultiTenant` / `ICurrentTenant` types are used inside the ETOs so they can detect and forward `TenantId`. |
+| `AbpEventBusAbstractionsModule` | `IEventDataMayHaveTenantId` and `GenericEventNameAttribute` are pulled from the abstractions assembly so message subscribers do not have to take a heavy event-bus runtime dependency. |
+
+## Entity Transfer Objects (ETOs)
+
+ABP distinguishes between **local domain events** (in-process, type-safe, fast — defined on the
+aggregate itself) and **distributed events** (cross-process, serialized, potentially routed over a
+message broker). The Domain.Shared package owns the data shapes for the second category.
+
+```mermaid
+classDiagram
+    class EtoBase
+    class EntityEto {
+        +string EntityType
+        +string KeysAsString
+    }
+    class IEntityEto~TKey~ {
+        +TKey Id
+    }
+    class EntityEto~TKey~
+    EtoBase <|-- EntityEto
+    IEntityEto~TKey~ <|.. EntityEto~TKey~
+    class EntityCreatedEto~T~ {
+        +T Entity
+    }
+    class EntityUpdatedEto~T~ {
+        +T Entity
+    }
+    class EntityDeletedEto~T~ {
+        +T Entity
+    }
+    class IEventDataMayHaveTenantId
+    IEventDataMayHaveTenantId <|.. EntityCreatedEto~T~
+    IEventDataMayHaveTenantId <|.. EntityUpdatedEto~T~
+    IEventDataMayHaveTenantId <|.. EntityDeletedEto~T~
+```
+
+### `EntityEto` — the generic shape
+
+When ABP needs to publish an event for an entity that does *not* have a dedicated ETO mapped via
+`EtoMappings`, it falls back to the generic `EntityEto` shape:
+
+```csharp Volo/Abp/Domain/Entities/Events/Distributed/EntityEto.cs
+[Serializable]
+public class EntityEto : EtoBase
+{
+    public string EntityType { get; set; } = default!;
+
+    public string KeysAsString { get; set; } = default!;
+
+    public EntityEto()
+    {
+
+    }
+
+    public EntityEto(string entityType, string keysAsString)
+    {
+        EntityType = entityType;
+        KeysAsString = keysAsString;
+    }
+}
+
+public abstract class EntityEto<TKey> : IEntityEto<TKey>
+{
+    public TKey Id { get; set; } = default!;
+}
+```
+
+`EntityType` is the assembly-qualified-style identifier of the entity class, and `KeysAsString`
+is the composite key serialized to text — sufficient information for a remote subscriber to know
+*what changed* without serializing the entire aggregate graph.
+
+For strongly typed scenarios, derive from `EntityEto<TKey>`:
+
+```csharp
+public class ProductEto : EntityEto<Guid>
+{
+    public string Name { get; set; }
+    public decimal Price { get; set; }
+}
+```
+
+### Created / Updated / Deleted wrappers
+
+The three lifecycle ETOs are thin generic wrappers around any ETO payload. They share the same
+shape and implement `IEventDataMayHaveTenantId` so the event-bus middleware can route events to
+the correct tenant scope.
+
+```csharp Volo/Abp/Domain/Entities/Events/Distributed/EntityCreatedEto.cs
+[Serializable]
+[GenericEventName(Postfix = ".Created")]
+public class EntityCreatedEto<TEntityEto> : IEventDataMayHaveTenantId
+{
+    public TEntityEto Entity { get; set; }
+
+    public EntityCreatedEto(TEntityEto entity)
+    {
+        Entity = entity;
+    }
+
+    public virtual bool IsMultiTenant(out Guid? tenantId)
+    {
+        if (Entity is IMultiTenant multiTenantEntity)
+        {
+            tenantId = multiTenantEntity.TenantId;
+            return true;
+        }
+
+        tenantId = null;
+        return false;
+    }
+}
+```
+
+The `[GenericEventName(Postfix = ".Created")]` attribute drives the topic name generation: an
+event of type `EntityCreatedEto<ProductEto>` will be published under the name
+`<ProductEto-fully-qualified-name>.Created`. `EntityUpdatedEto<T>` (`.Updated` postfix) and
+`EntityDeletedEto<T>` (`.Deleted` postfix) are byte-for-byte identical apart from the constant.
+
+| Event type | Generic name postfix | Raised when |
+| --- | --- | --- |
+| `EntityCreatedEto<T>` | `.Created` | A new aggregate root is inserted via a repository. |
+| `EntityUpdatedEto<T>` | `.Updated` | An aggregate root is updated and the unit of work commits. |
+| `EntityDeletedEto<T>` | `.Deleted` | An aggregate root is removed (hard delete or soft delete). |
+
+### Multi-tenant routing
+
+`IsMultiTenant(out Guid? tenantId)` is the contract the distributed event bus uses to decide
+whether the event needs to be enqueued under a specific tenant scope. If the wrapped entity
+implements `IMultiTenant`, its `TenantId` flows out via the `out` parameter; otherwise the event
+is treated as host-level.
+
+## Mapping aggregates to ETOs
+
+`AbpDistributedEntityEventOptions` is the host-side configuration object. It is registered with
+the options system and consumed by the publishing pipeline.
+
+```csharp Volo/Abp/Domain/Entities/Events/Distributed/AbpDistributedEntityEventOptions.cs
+public class AbpDistributedEntityEventOptions
+{
+    public IAutoEntityDistributedEventSelectorList AutoEventSelectors { get; }
+
+    public IAutoEntityDistributedEventSelectorList IgnoredEventSelectors { get; }
+
+    public EtoMappingDictionary EtoMappings { get; set; }
+
+    public AbpDistributedEntityEventOptions()
+    {
+        AutoEventSelectors = new AutoEntityDistributedEventSelectorList();
+        IgnoredEventSelectors = new AutoEntityDistributedEventSelectorList();
+        EtoMappings = new EtoMappingDictionary();
+    }
+}
+```
+
+### Selectors
+
+`AutoEventSelectors` and `IgnoredEventSelectors` are both `IList<NamedTypeSelector>` collections.
+A `NamedTypeSelector` carries a name + a `Func<Type, bool>` predicate; the publisher iterates the
+selector list to decide whether a given entity should auto-publish events.
+
+```csharp Volo/Abp/Domain/Entities/Events/Distributed/AutoEntityDistributedEventSelectorList.cs
+public class AutoEntityDistributedEventSelectorList
+    : List<NamedTypeSelector>, IAutoEntityDistributedEventSelectorList
+{
+
+}
+```
+
+```csharp Volo/Abp/Domain/Entities/Events/Distributed/IAutoEntityDistributedEventSelectorList.cs
+public interface IAutoEntityDistributedEventSelectorList : IList<NamedTypeSelector>
+{
+}
+```
+
+`IgnoredEventSelectors` always wins when a selector matches in both lists — an entity is published
+only if it matches at least one auto selector **and** matches no ignore selector.
+
+### Mapping dictionary
+
+`EtoMappingDictionary` is a `Dictionary<Type, EtoMappingDictionaryItem>` whose key is the
+*domain entity type* and whose value records the destination ETO type plus an optional mapping
+context.
+
+```csharp Volo/Abp/Domain/Entities/Events/Distributed/EtoMappingDictionary.cs
+public class EtoMappingDictionary : Dictionary<Type, EtoMappingDictionaryItem>
+{
+    public void Add<TEntity, TEntityEto>(Type? objectMappingContextType = null)
+    {
+        this[typeof(TEntity)] = new EtoMappingDictionaryItem(
+            typeof(TEntityEto), objectMappingContextType);
+    }
+}
+```
+
+```csharp Volo/Abp/Domain/Entities/Events/Distributed/EtoMappingDictionaryItem.cs
+public class EtoMappingDictionaryItem
+{
+    public Type EtoType { get; }
+
+    public Type? ObjectMappingContextType { get; }
+
+    public EtoMappingDictionaryItem(Type etoType, Type? objectMappingContextType = null)
+    {
+        EtoType = etoType;
+        ObjectMappingContextType = objectMappingContextType;
+    }
+}
+```
+
+The `objectMappingContextType` lets you route the mapping through a specific
+`IObjectMapper<TContext>` registration. See [Object Mapping](/framework/ddd/object-mapping) for
+how the context-scoped mapper is resolved.
+
+### Configuring at startup
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    Configure<AbpDistributedEntityEventOptions>(options =>
+    {
+        // Auto-publish events for every aggregate root in the Catalog assembly.
+        options.AutoEventSelectors.Add<Product>();
+        options.AutoEventSelectors.AddNamespace("MyCompany.Shop.Catalog");
+
+        // But exclude a write-heavy log entity.
+        options.IgnoredEventSelectors.Add<AuditLog>();
+
+        // Map domain → ETO.
+        options.EtoMappings.Add<Product, ProductEto>();
+        options.EtoMappings.Add<Order, OrderEto>(typeof(IntegrationServicesMapperContext));
+    });
+}
+```
+
+## The entity-to-ETO mapper contract
+
+```csharp Volo/Abp/Domain/Entities/Events/Distributed/IEntityToEtoMapper.cs
+public interface IEntityToEtoMapper
+{
+    object? Map(object entityObj);
+}
+```
+
+The publishing infrastructure resolves an `IEntityToEtoMapper` to translate an entity instance
+into its mapped ETO. Returning `null` signals "no mapping registered — fall back to the generic
+`EntityEto` shape". Custom implementations can be registered to integrate with bespoke
+serialization rules.
+
+## `IEntityEto<TKey>`
+
+```csharp Volo/Abp/Domain/Entities/Events/Distributed/IEntityEto.cs
+public interface IEntityEto<TKey>
+{
+    /// <summary>
+    /// Unique identifier for this entity.
+    /// </summary>
+    TKey Id { get; set; }
+}
+```
+
+A minimal marker — any ETO type that has a single-property primary key should implement it. The
+auto-mapping machinery uses this contract to copy `Id` from a domain entity onto its ETO without
+reflecting against every field.
+
+## What ABP solution templates add on top
+
+A typical `MyProject.Domain.Shared` project (generated by `abp new`) layers the following on top
+of this framework package:
+
+- `MyProjectConsts` — string constants shared between Domain and clients (max-length values,
+  default cache durations).
+- `MyProjectDbProperties` — connection-string name and DB schema constants used by EF Core
+  registrations.
+- Enum types referenced by both the domain and the client SDK.
+- `MyProjectDomainErrorCodes` — string constants used by `BusinessException` to identify error
+  conditions.
+- An XML/JSON localization resource (`Localization/MyProject/...`) and the
+  `MyProjectDomainSharedModule` that registers it.
+
+These per-project artifacts are scaffolded by the templates — they are not part of the
+framework — but they live in a `*.Domain.Shared` assembly that depends on the framework
+`Volo.Abp.Ddd.Domain.Shared` package described on this page.
+
+## Where Domain.Shared sits in the dependency graph
+
+```mermaid
+flowchart BT
+    DomainShared[Volo.Abp.Ddd.Domain.Shared]
+    Domain[Volo.Abp.Ddd.Domain]
+    AppContracts[Volo.Abp.Ddd.Application.Contracts]
+    App[Volo.Abp.Ddd.Application]
+    MTAbs[AbpMultiTenancyAbstractionsModule]
+    EvtAbs[AbpEventBusAbstractionsModule]
+
+    DomainShared --> MTAbs
+    DomainShared --> EvtAbs
+    Domain --> DomainShared
+    AppContracts --> DomainShared
+    App --> Domain
+    App --> AppContracts
+```
+
+Every other DDD package transitively depends on Domain.Shared. Clients that only need to react to
+distributed entity events (for example, a microservice that maintains a read model) can reference
+Domain.Shared alone and never pull in EF Core, repositories, or the application services
+runtime.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Domain Layer" icon="cube" href="/framework/ddd/domain-layer">
+    Entities, aggregates, value objects, repositories, and domain services that *raise* the
+    distributed events declared here.
+  </Card>
+  <Card title="Distributed Event Bus" icon="tower-broadcast" href="/framework/eventbus/distributed-eventbus">
+    The transport that picks up `EntityCreatedEto<T>` / `EntityUpdatedEto<T>` /
+    `EntityDeletedEto<T>` and delivers them to remote subscribers.
+  </Card>
+  <Card title="Object Mapping" icon="arrows-turn-to-dots" href="/framework/ddd/object-mapping">
+    How `EtoMappingDictionaryItem.ObjectMappingContextType` selects which `IObjectMapper<TContext>`
+    is used to translate aggregates to their ETOs.
+  </Card>
+  <Card title="Modularity" icon="cubes" href="/framework/core/modularity">
+    How `[DependsOn]` on the module class drives the registration order described in this page.
+  </Card>
+</CardGroup>

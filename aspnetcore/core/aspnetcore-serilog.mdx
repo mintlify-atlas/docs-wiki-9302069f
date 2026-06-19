@@ -1,0 +1,284 @@
+---
+title: "Volo.Abp.AspNetCore.Serilog — Ambient Log Enrichment"
+sidebarTitle: "Serilog Web"
+description: "AbpSerilogMiddleware enriches Serilog's LogContext with TenantId, UserId, ClientId and CorrelationId per request, with configurable property names."
+---
+
+## Purpose
+
+`Volo.Abp.AspNetCore.Serilog` adds an **HTTP middleware** that pushes ABP's ambient identity
+into Serilog's `LogContext` for the lifetime of each request. The result: every
+`Log.Information("...")`, `_logger.LogInformation(...)` and inner-service log line written
+during a request automatically carries `TenantId`, `UserId`, `ClientId` and `CorrelationId`
+properties — without you having to remember to pass them through.
+
+```csharp
+namespace Volo.Abp.AspNetCore.Serilog;
+
+[DependsOn(
+    typeof(AbpMultiTenancyModule),
+    typeof(AbpAspNetCoreModule)
+)]
+public class AbpAspNetCoreSerilogModule : AbpModule
+{
+}
+```
+
+<Note>
+The module itself does not call `services.AddSerilog(...)`. ABP assumes you've already
+called `UseSerilog(...)` on the `WebApplicationBuilder` (or installed it via
+`Log.Logger = new LoggerConfiguration()…`). This package only adds the middleware that
+**enriches** logs — it doesn't choose Serilog for you.
+</Note>
+
+## Registering the middleware
+
+```csharp
+public static class AbpAspNetCoreSerilogApplicationBuilderExtensions
+{
+    public static IApplicationBuilder UseAbpSerilogEnrichers(this IApplicationBuilder app)
+    {
+        return app.UseMiddleware<AbpSerilogMiddleware>();
+    }
+}
+```
+
+Wire it after authentication and tenancy so the ambient services are populated by the time
+the middleware reads them:
+
+```csharp
+public override void OnApplicationInitialization(ApplicationInitializationContext context)
+{
+    var app = context.GetApplicationBuilder();
+    app.UseAuthentication();
+    app.UseMultiTenancy();
+    app.UseAbpSerilogEnrichers();   // ← here, after identity + tenancy resolved
+    app.UseAuthorization();
+    app.UseConfiguredEndpoints();
+}
+```
+
+## `AbpSerilogMiddleware`
+
+```csharp
+public class AbpSerilogMiddleware : AbpMiddlewareBase, ITransientDependency
+{
+    private readonly ICurrentClient        _currentClient;
+    private readonly ICurrentTenant        _currentTenant;
+    private readonly ICurrentUser          _currentUser;
+    private readonly ICorrelationIdProvider _correlationIdProvider;
+    private readonly AbpAspNetCoreSerilogOptions _options;
+
+    public AbpSerilogMiddleware(
+        ICurrentTenant         currentTenant,
+        ICurrentUser           currentUser,
+        ICurrentClient         currentClient,
+        ICorrelationIdProvider correlationIdProvider,
+        IOptions<AbpAspNetCoreSerilogOptions> options)
+    {
+        _currentTenant         = currentTenant;
+        _currentUser           = currentUser;
+        _currentClient         = currentClient;
+        _correlationIdProvider = correlationIdProvider;
+        _options               = options.Value;
+    }
+
+    public async override Task InvokeAsync(HttpContext context, RequestDelegate next)
+    {
+        var enrichers = new List<ILogEventEnricher>();
+
+        if (_currentTenant?.Id != null)
+            enrichers.Add(new PropertyEnricher(_options.EnricherPropertyNames.TenantId, _currentTenant.Id));
+
+        if (_currentUser?.Id != null)
+            enrichers.Add(new PropertyEnricher(_options.EnricherPropertyNames.UserId, _currentUser.Id));
+
+        if (_currentClient?.Id != null)
+            enrichers.Add(new PropertyEnricher(_options.EnricherPropertyNames.ClientId, _currentClient.Id));
+
+        var correlationId = _correlationIdProvider.Get();
+        if (!string.IsNullOrEmpty(correlationId))
+            enrichers.Add(new PropertyEnricher(_options.EnricherPropertyNames.CorrelationId, correlationId));
+
+        using (LogContext.Push(enrichers.ToArray()))
+        {
+            await next(context);
+        }
+    }
+}
+```
+
+### Behaviour highlights
+
+| Property        | Source                                  | Skipped when…                          |
+| --------------- | --------------------------------------- | -------------------------------------- |
+| `TenantId`      | `ICurrentTenant.Id`                     | tenant unresolved (host)               |
+| `UserId`        | `ICurrentUser.Id`                       | anonymous request                      |
+| `ClientId`      | `ICurrentClient.Id`                     | no client (no OpenIddict `client_id`)  |
+| `CorrelationId` | `ICorrelationIdProvider.Get()`          | provider returns null/empty            |
+
+The middleware never *creates* values; it only attaches whatever the ABP accessors already
+hold. Everything you push lives inside the `using (LogContext.Push(...))` block, so the
+properties are automatically removed after the request completes — they never leak across
+requests on the same thread.
+
+## `AbpAspNetCoreSerilogOptions`
+
+```csharp
+public class AbpAspNetCoreSerilogOptions
+{
+    public AllEnricherPropertyNames EnricherPropertyNames { get; } = new();
+
+    public class AllEnricherPropertyNames
+    {
+        /// <summary>Default value: "TenantId".</summary>
+        public string TenantId       { get; set; } = "TenantId";
+
+        /// <summary>Default value: "UserId".</summary>
+        public string UserId         { get; set; } = "UserId";
+
+        /// <summary>Default value: "ClientId".</summary>
+        public string ClientId       { get; set; } = "ClientId";
+
+        /// <summary>Default value: "CorrelationId".</summary>
+        public string CorrelationId  { get; set; } = "CorrelationId";
+    }
+}
+```
+
+The only configuration knob is **property naming** — useful when your log destination
+expects different field names (for example `tenant_id` for an Elasticsearch index template,
+or `traceId` to align with OpenTelemetry):
+
+```csharp
+Configure<AbpAspNetCoreSerilogOptions>(options =>
+{
+    options.EnricherPropertyNames.TenantId      = "tenant_id";
+    options.EnricherPropertyNames.UserId        = "user_id";
+    options.EnricherPropertyNames.ClientId      = "client_id";
+    options.EnricherPropertyNames.CorrelationId = "trace_id";
+});
+```
+
+## Serilog sink configuration example
+
+```csharp
+public class Program
+{
+    public static int Main(string[] args)
+    {
+        Log.Logger = new LoggerConfiguration()
+            .Enrich.FromLogContext()           // <-- mandatory; picks up LogContext.Push
+            .WriteTo.Async(c => c.File("Logs/logs.txt"))
+            .WriteTo.Async(c => c.Elasticsearch(new ElasticsearchSinkOptions(new Uri("http://es:9200"))
+            {
+                IndexFormat = "myapp-{0:yyyy.MM.dd}",
+                CustomFormatter = new EcsTextFormatter()
+            }))
+            .CreateLogger();
+
+        try
+        {
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Host.UseSerilog();
+            builder.Services.AddApplicationAsync<MyHttpApiHostModule>().Wait();
+            var app = builder.Build();
+            app.InitializeApplicationAsync().Wait();
+            app.Run();
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Log.Fatal(ex, "Host terminated unexpectedly!");
+            return 1;
+        }
+        finally
+        {
+            Log.CloseAndFlush();
+        }
+    }
+}
+```
+
+Without `Enrich.FromLogContext()` Serilog will not surface the properties pushed by the
+middleware — this is the most common misconfiguration.
+
+## Property example in output
+
+```json
+{
+  "Timestamp": "2024-09-12T10:14:22.401Z",
+  "Level": "Information",
+  "MessageTemplate": "Created identity user {UserName}",
+  "Properties": {
+    "UserName": "alice",
+    "TenantId": "9f4a…",
+    "UserId":   "2c8e…",
+    "ClientId": "MyApp_App",
+    "CorrelationId": "8e2f4c9b3f9e4f01b6f3a4c8e1d2b3e4",
+    "SourceContext": "Volo.Abp.Identity.IdentityUserManager"
+  }
+}
+```
+
+Because the enrichers are pushed at the request boundary, **inner background tasks
+spawned during the request** (UoW-completed handlers, distributed event handlers within
+the same scope, …) inherit the same properties.
+
+## Common log destinations
+
+<CodeGroup>
+```csharp Elasticsearch
+.WriteTo.Async(c => c.Elasticsearch(new ElasticsearchSinkOptions(new Uri("http://es:9200"))
+{
+    IndexFormat = "myapp-{0:yyyy.MM.dd}",
+    CustomFormatter = new EcsTextFormatter()
+}))
+```
+
+```csharp Seq
+.WriteTo.Seq("http://seq:5341",
+    apiKey: builder.Configuration["Serilog:Seq:ApiKey"])
+```
+
+```csharp Application Insights
+.WriteTo.ApplicationInsights(
+    services.GetRequiredService<TelemetryConfiguration>(),
+    TelemetryConverter.Traces)
+```
+
+```csharp File rolling
+.WriteTo.Async(c => c.File(
+    path: "Logs/logs-.txt",
+    rollingInterval: RollingInterval.Day,
+    retainedFileCountLimit: 31))
+```
+</CodeGroup>
+
+Every sink that supports structured properties will index `TenantId`, `UserId`, `ClientId`
+and `CorrelationId` automatically — letting you filter or facet by tenant in Kibana, Seq or
+Application Insights without extra plumbing.
+
+## Module dependency chart
+
+```mermaid
+flowchart TD
+    Self["AbpAspNetCoreSerilogModule"]
+    Self --> Mt["AbpMultiTenancyModule"]
+    Self --> AspNetCore["AbpAspNetCoreModule"]
+```
+
+<Tip>
+Pair this module with `Volo.Abp.AspNetCore.Tracing` (correlation ID middleware) so requests
+issued by the same caller share a `CorrelationId` across the entire microservice mesh.
+</Tip>
+
+## Related pages
+
+<Card title="Tracing & correlation IDs" href="/aspnetcore/core/aspnetcore-tracing">
+  Where `ICorrelationIdProvider` comes from.
+</Card>
+
+<Card title="Auditing" href="/auditing/auditing">
+  Persists similar tenant/user info to a structured audit log.
+</Card>

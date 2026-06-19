@@ -1,0 +1,110 @@
+---
+title: "AWS S3 BLOB provider"
+sidebarTitle: "AWS S3"
+description: "Volo.Abp.BlobStoring.Aws stores blobs in Amazon S3 using AWSSDK.S3, with credential, profile, temporary STS, and federated STS authentication modes."
+---
+
+`Volo.Abp.BlobStoring.Aws` is the ABP integration for Amazon S3. It is the richest provider in the family in terms of authentication: besides static access keys, it also handles AWS CLI profiles, STS `GetSessionToken`, and STS `GetFederationToken` (with the resulting temporary credentials cached encrypted via `IStringEncryptionService`).
+
+## Public surface
+
+| Type | Role |
+| --- | --- |
+| `AbpBlobStoringAwsModule` | `[DependsOn(typeof(AbpBlobStoringModule), typeof(AbpCachingModule))]` — depends on caching for the STS credentials cache. |
+| `AwsBlobProvider` | `BlobProviderBase, ITransientDependency` implementation that talks to `AmazonS3Client`. |
+| `AwsBlobContainerConfigurationExtensions` | `UseAws(...)` / `GetAwsConfiguration()`. |
+| `AwsBlobProviderConfiguration` | Typed view over the configuration bag — see the table below. |
+| `AwsBlobProviderConfigurationNames` | Constants (`"Aws.AccessKeyId"`, `"Aws.SecretAccessKey"`, …). |
+| `AwsBlobNamingNormalizer` | Enforces S3 bucket naming rules (lowercase, 3–63 chars, hyphens). |
+| `IAmazonS3ClientFactory` / `DefaultAmazonS3ClientFactory` | Builds an `AmazonS3Client` for a given configuration, picking the right credential mode. |
+| `IAwsBlobNameCalculator` / `DefaultAwsBlobNameCalculator` | Builds the per‑tenant object key. |
+| `AwsTemporaryCredentialsCacheItem` | DTO held in `IDistributedCache` — encrypted `AccessKeyId`, `SecretAccessKey`, `SessionToken`. |
+
+## NuGet dependencies
+
+| Package | Purpose |
+| --- | --- |
+| `Volo.Abp.BlobStoring` | Core abstractions. |
+| `Volo.Abp.Caching` | Distributed cache for temporary credentials. |
+| `Volo.Abp.Security` | `IStringEncryptionService` for encrypting cached tokens. |
+| `AWSSDK.S3` | S3 client. |
+| `AWSSDK.SecurityToken` | STS client for temporary / federated credentials. |
+
+## Configuration
+
+```csharp
+public static BlobContainerConfiguration UseAws(
+    this BlobContainerConfiguration containerConfiguration,
+    Action<AwsBlobProviderConfiguration> awsConfigureAction)
+{
+    containerConfiguration.ProviderType = typeof(AwsBlobProvider);
+    containerConfiguration.NamingNormalizers.TryAdd<AwsBlobNamingNormalizer>();
+    awsConfigureAction(new AwsBlobProviderConfiguration(containerConfiguration));
+    return containerConfiguration;
+}
+```
+
+| Option | Type | Default | Config key | Notes |
+| --- | --- | --- | --- | --- |
+| `AccessKeyId` | `string?` | `null` | `Aws.AccessKeyId` | Direct credential. Used when no `Use*` flag is set, and as the STS caller credential when temporary modes are used. |
+| `SecretAccessKey` | `string?` | `null` | `Aws.SecretAccessKey` | Pair of `AccessKeyId`. |
+| `UseCredentials` | `bool` | `false` | `Aws.UseCredentials` | Use the AWS CLI shared credential file via `CredentialProfileStoreChain`. |
+| `UseTemporaryCredentials` | `bool` | `false` | `Aws.UseTemporaryCredentials` | Call STS `GetSessionToken` and cache the result. |
+| `UseTemporaryFederatedCredentials` | `bool` | `false` | `Aws.UseTemporaryFederatedCredentials` | Call STS `GetFederationToken` with `Name` + `Policy`. |
+| `ProfileName` | `string?` | `null` | `Aws.ProfileName` | Profile inside the AWS credential file. Required when `UseCredentials`/`UseTemporaryCredentials` rely on shared credentials. |
+| `ProfilesLocation` | `string?` | `null` | `Aws.ProfilesLocation` | Custom path to the credential file. |
+| `DurationSeconds` | `int` | `0` | `Aws.DurationSeconds` | Validity of the STS session. Range: 900–129600. |
+| `Name` | `string` | – | `Aws.Name` | Federated session name (required when `UseTemporaryFederatedCredentials`). |
+| `Policy` | `string?` | `null` | `Aws.Policy` | Inline IAM policy attached to the federated session. |
+| `Region` | `string` | – (required) | `Aws.Region` | System name, e.g. `"eu-west-1"`. |
+| `ContainerName` | `string?` | `null` | `Aws.ContainerName` | Override the S3 bucket name; otherwise the ABP container name is used. |
+| `CreateContainerIfNotExists` | `bool` | `false` | `Aws.CreateContainerIfNotExists` | When `true`, the bucket is created on first `SaveAsync`. |
+| `TemporaryCredentialsCacheKey` | `string?` | random GUID | `Aws.TemporaryCredentialsCacheKey` | Cache key for `IDistributedCache<AwsTemporaryCredentialsCacheItem>`. |
+
+```csharp
+Configure<AbpBlobStoringOptions>(options =>
+{
+    options.Containers.ConfigureDefault(container =>
+    {
+        container.UseAws(aws =>
+        {
+            aws.AccessKeyId = configuration["Aws:AccessKeyId"];
+            aws.SecretAccessKey = configuration["Aws:SecretAccessKey"];
+            aws.Region = "eu-west-1";
+            aws.ContainerName = "my-app-default";
+            aws.CreateContainerIfNotExists = true;
+        });
+    });
+});
+```
+
+## Client factory
+
+`DefaultAmazonS3ClientFactory.GetAmazonS3Client` picks the credential mode in this priority order:
+
+```csharp
+if (configuration.UseCredentials)                  // AWS CLI profile chain
+    ...
+if (configuration.UseTemporaryCredentials)         // STS GetSessionToken
+    return new AmazonS3Client(await GetTemporaryCredentialsAsync(configuration), region);
+if (configuration.UseTemporaryFederatedCredentials) // STS GetFederationToken
+    return new AmazonS3Client(await GetTemporaryFederatedCredentialsAsync(configuration), region);
+
+Check.NotNullOrWhiteSpace(configuration.AccessKeyId, …);
+Check.NotNullOrWhiteSpace(configuration.SecretAccessKey, …);
+return new AmazonS3Client(configuration.AccessKeyId, configuration.SecretAccessKey, region);
+```
+
+For the two temporary modes, the resulting `Credentials` are encrypted with `IStringEncryptionService.Encrypt` and stored in `IDistributedCache<AwsTemporaryCredentialsCacheItem>` under `TemporaryCredentialsCacheKey` with `AbsoluteExpirationRelativeToNow = DurationSeconds - 10` seconds. Subsequent calls decrypt the cached values and skip the STS round‑trip.
+
+Override `IAmazonS3ClientFactory` to plug in IMDS / IRSA‑based credentials when running on EC2 or EKS.
+
+## Object key layout
+
+`DefaultAwsBlobNameCalculator` matches the Azure layout: a `host/` or `tenants/{id}/` prefix in front of the blob name. `GetContainerName` uses `AwsBlobProviderConfiguration.ContainerName` (normalised) when set, otherwise the ABP container name.
+
+## When to use
+
+* Production deployments on AWS, or any S3‑compatible service that accepts the official AWS SDK protocol.
+* When you need short‑lived STS credentials — both `UseTemporaryCredentials` (per‑application session) and `UseTemporaryFederatedCredentials` (per‑user, policy‑restricted) are first‑class.
+* If you target a non‑AWS S3 backend (DigitalOcean Spaces, Wasabi, Backblaze) prefer this provider with the appropriate `Region` and a `ServiceURL`‑capable subclass of `DefaultAmazonS3ClientFactory`, or use the [MinIO provider](/framework/blobs/minio-provider) for self‑hosted MinIO.

@@ -1,0 +1,267 @@
+---
+title: "Application.Contracts Project"
+description: "Application.Contracts defines the public surface of the application layer — service interfaces, DTOs, permissions, and DTO extensions consumed by HttpApi, HttpApi.Client, and UI hosts."
+seoTitle: "ABP Application.Contracts — DTOs, Permissions, Service Interfaces"
+seoDescription: "Walkthrough of MyCompanyName.MyProjectName.Application.Contracts: module references, IRemoteService interfaces, MyProjectNamePermissions, permission groups, DTO extensions, and HTTP API proxy generation."
+---
+
+## Purpose
+
+`MyCompanyName.MyProjectName.Application.Contracts` is the **public interface** of your application services. Three audiences consume it:
+
+1. The **`HttpApi`** project — turns the service interfaces into HTTP endpoints via ABP's "auto API controllers".
+2. The **`HttpApi.Client`** project — generates HTTP client proxies (`AddHttpClientProxies`) from the same interfaces, so other .NET clients (Blazor WebAssembly, MAUI, console apps) get a strongly‑typed remote service.
+3. The **UI host** projects — depend on `Application.Contracts` to render forms based on DTOs and to check permissions through `MyProjectNamePermissions`.
+
+Everything in this project must be **serializable** and **infrastructure‑free**: no EF Core, no MongoDB, no `HttpContext`.
+
+<Info>
+A common rule of thumb: if it can be sent over the wire (as JSON, as a permission name, as a setting name), it goes here. If it has behavior or holds state, it belongs in `Application` or `Domain`.
+</Info>
+
+## Project file layout
+
+| Path                                                        | Purpose                                                        |
+| ----------------------------------------------------------- | -------------------------------------------------------------- |
+| `MyProjectNameApplicationContractsModule.cs`                | ABP module — depends on every `*.Application.Contracts`.       |
+| `MyProjectNameDtoExtensions.cs`                             | Adds extra properties to DTOs from depended modules.           |
+| `Permissions/MyProjectNamePermissions.cs`                   | Constant names of permissions defined by this app.             |
+| `Permissions/MyProjectNamePermissionDefinitionProvider.cs`  | Provider that registers the permissions with ABP.              |
+
+## csproj — package references
+
+```xml MyCompanyName.MyProjectName.Application.Contracts.csproj
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Domain.Shared\MyCompanyName.MyProjectName.Domain.Shared.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Volo.Abp.ObjectExtending" />
+    <PackageReference Include="Volo.Abp.Account.Application.Contracts" />
+    <PackageReference Include="Volo.Abp.Identity.Application.Contracts" />
+    <PackageReference Include="Volo.Abp.PermissionManagement.Application.Contracts" />
+    <PackageReference Include="Volo.Abp.TenantManagement.Application.Contracts" />
+    <PackageReference Include="Volo.Abp.FeatureManagement.Application.Contracts" />
+    <PackageReference Include="Volo.Abp.SettingManagement.Application.Contracts" />
+  </ItemGroup>
+
+</Project>
+```
+
+| Reference                                              | Why                                                                |
+| ------------------------------------------------------ | ------------------------------------------------------------------ |
+| `MyProjectName.Domain.Shared`                          | Constants, error codes, localization resource.                     |
+| `Volo.Abp.ObjectExtending`                             | `ExtensibleObject`, `ObjectExtensionManager` for DTO extensions.   |
+| `Volo.Abp.Account.Application.Contracts`               | `IAccountAppService`, `RegisterDto`, `LoginDto`, `ProfileDto`.     |
+| `Volo.Abp.Identity.Application.Contracts`              | `IIdentityUserAppService`, `IdentityUserDto`, `IdentityRoleDto`.   |
+| `Volo.Abp.PermissionManagement.Application.Contracts`  | `IPermissionAppService`, `PermissionGrantInfoDto`.                |
+| `Volo.Abp.TenantManagement.Application.Contracts`      | `ITenantAppService`, `TenantDto`.                                  |
+| `Volo.Abp.FeatureManagement.Application.Contracts`     | `IFeatureAppService`, `FeatureGroupDto`.                          |
+| `Volo.Abp.SettingManagement.Application.Contracts`     | `ISettingManagementAppService`, `EmailingSettingsDto`.            |
+
+## The `MyProjectNameApplicationContractsModule`
+
+```csharp MyProjectNameApplicationContractsModule.cs
+[DependsOn(
+    typeof(MyProjectNameDomainSharedModule),
+    typeof(AbpAccountApplicationContractsModule),
+    typeof(AbpFeatureManagementApplicationContractsModule),
+    typeof(AbpIdentityApplicationContractsModule),
+    typeof(AbpPermissionManagementApplicationContractsModule),
+    typeof(AbpSettingManagementApplicationContractsModule),
+    typeof(AbpTenantManagementApplicationContractsModule),
+    typeof(AbpObjectExtendingModule)
+)]
+public class MyProjectNameApplicationContractsModule : AbpModule
+{
+    public override void PreConfigureServices(ServiceConfigurationContext context)
+    {
+        MyProjectNameDtoExtensions.Configure();
+    }
+}
+```
+
+The module's only job is to:
+
+1. Aggregate the `.Application.Contracts` modules of every dependency.
+2. Run `MyProjectNameDtoExtensions.Configure()` **before** any other service configuration, so DTO extensions are wired up before consumers read them. This is the same pattern as the entity‑extension configurator in `Domain.Shared`.
+
+## DTO extensions
+
+```csharp MyProjectNameDtoExtensions.cs
+public static class MyProjectNameDtoExtensions
+{
+    private static readonly OneTimeRunner OneTimeRunner = new OneTimeRunner();
+
+    public static void Configure()
+    {
+        OneTimeRunner.Run(() =>
+        {
+            /* You can add extension properties to DTOs
+             * defined in the depended modules.
+             *
+             * Example:
+             *
+             * ObjectExtensionManager.Instance
+             *   .AddOrUpdateProperty<IdentityRoleDto, string>("Title");
+             */
+        });
+    }
+}
+```
+
+This is the **DTO mirror** of the `MyProjectNameModuleExtensionConfigurator` in `Domain.Shared`. If you add a column to the `IdentityUser` entity, you typically also add the matching property to `IdentityUserDto`, `IdentityUserCreateDto`, and `IdentityUserUpdateDto` here so the UI can read and write it.
+
+The `OneTimeRunner` guarantees the configuration happens exactly once even if the module is loaded multiple times (tests, plug‑ins).
+
+## Permissions
+
+The application defines its permissions in two parts: a constants class and a definition provider.
+
+### `MyProjectNamePermissions` — the constant names
+
+```csharp Permissions/MyProjectNamePermissions.cs
+public static class MyProjectNamePermissions
+{
+    public const string GroupName = "MyProjectName";
+
+    //Add your own permission names. Example:
+    //public const string MyPermission1 = GroupName + ".MyPermission1";
+}
+```
+
+The convention: every permission name is namespaced under `GroupName`, e.g. `"MyProjectName.Books.Create"`.
+
+### `MyProjectNamePermissionDefinitionProvider` — registration
+
+```csharp Permissions/MyProjectNamePermissionDefinitionProvider.cs
+public class MyProjectNamePermissionDefinitionProvider : PermissionDefinitionProvider
+{
+    public override void Define(IPermissionDefinitionContext context)
+    {
+        var myGroup = context.AddGroup(MyProjectNamePermissions.GroupName);
+        //Define your own permissions here. Example:
+        //myGroup.AddPermission(MyProjectNamePermissions.MyPermission1, L("Permission:MyPermission1"));
+    }
+
+    private static LocalizableString L(string name)
+    {
+        return LocalizableString.Create<MyProjectNameResource>(name);
+    }
+}
+```
+
+What a real permission registration looks like in the wild:
+
+```csharp
+var booksGroup = context.AddGroup(MyProjectNamePermissions.GroupName);
+
+var booksPermission = booksGroup.AddPermission(
+    MyProjectNamePermissions.Books.Default, L("Permission:Books"));
+
+booksPermission.AddChild(
+    MyProjectNamePermissions.Books.Create, L("Permission:Books.Create"));
+booksPermission.AddChild(
+    MyProjectNamePermissions.Books.Edit, L("Permission:Books.Edit"));
+booksPermission.AddChild(
+    MyProjectNamePermissions.Books.Delete, L("Permission:Books.Delete"));
+```
+
+The `L(name)` helper creates a `LocalizableString` rooted at the `MyProjectNameResource`, so the permission UI shows translated labels.
+
+## Defining application service interfaces
+
+This is where you put your `IXxxAppService` interfaces and their DTOs. The template doesn't ship any business services, but the shape is always:
+
+```csharp
+public interface IBookAppService
+    : ICrudAppService<BookDto, Guid, PagedAndSortedResultRequestDto, CreateUpdateBookDto>
+{
+}
+
+public class BookDto : AuditedEntityDto<Guid>
+{
+    public string Name { get; set; }
+    public BookType Type { get; set; }
+    public DateTime PublishDate { get; set; }
+    public float Price { get; set; }
+}
+
+public class CreateUpdateBookDto
+{
+    [Required] [StringLength(128)]
+    public string Name { get; set; }
+    public BookType Type { get; set; } = BookType.Undefined;
+    public DateTime PublishDate { get; set; } = DateTime.Now;
+    public float Price { get; set; }
+}
+```
+
+Because interfaces derive from `IApplicationService` (or `IRemoteService`), the `MyProjectNameHttpApiHostModule.ConfigureConventionalControllers` call wires them up as REST endpoints automatically — there's no controller for you to write.
+
+<Tip>
+Use `ICrudAppService<TEntityDto, TKey, TGetListInput, TCreateUpdateInput>` whenever you can; ABP generates `GetAsync`, `GetListAsync`, `CreateAsync`, `UpdateAsync`, `DeleteAsync` and applies authorization, validation, and unit‑of‑work for you.
+</Tip>
+
+## How HttpApi.Client uses this project
+
+The `HttpApi.Client` module calls:
+
+```csharp
+context.Services.AddHttpClientProxies(
+    typeof(MyProjectNameApplicationContractsModule).Assembly,
+    RemoteServiceName);
+```
+
+ABP scans this assembly for every interface that derives from `IRemoteService`, then generates a dynamic `HttpClient`‑backed proxy that implements it. That's why **you write your service interfaces here, not in `HttpApi`**.
+
+## How HttpApi uses this project
+
+`MyProjectNameHttpApiModule` references `Application.Contracts` but **not** `Application`. The `ConventionalControllers.Create(typeof(MyProjectNameApplicationModule).Assembly)` call in the host then scans the `Application` assembly for concrete services implementing those interfaces and exposes them as controllers.
+
+This split is what allows a tiered deployment: the AuthServer/Web host can ship without `Application` and call a remote API, while the all‑in‑one host loads `Application` locally.
+
+## Conventions
+
+<CardGroup cols={2}>
+  <Card title="No business logic" icon="ban">
+    DTOs hold data + validation attributes only. Mapping and validation rules with side effects live in `Application`.
+  </Card>
+  <Card title="One interface per service" icon="plug">
+    Define `IXxxAppService : IApplicationService` here, implement in `Application`.
+  </Card>
+  <Card title="DataAnnotations for validation" icon="check">
+    Use `[Required]`, `[StringLength]`, etc. — they flow through to client‑side and server‑side validation.
+  </Card>
+  <Card title="Group permissions" icon="folder">
+    Nest permissions with `AddChild` so the UI renders a clean hierarchy and inherits checks.
+  </Card>
+</CardGroup>
+
+## Permission usage from the client and server
+
+Once defined, the same string is used everywhere:
+
+```csharp
+// In the application layer:
+[Authorize(MyProjectNamePermissions.Books.Create)]
+public Task<BookDto> CreateAsync(CreateUpdateBookDto input) { ... }
+
+// In Razor/Blazor:
+@if (await AuthorizationService.IsGrantedAsync(MyProjectNamePermissions.Books.Create))
+{
+    <button class="btn btn-primary" @onclick="OpenCreateModal">Create Book</button>
+}
+
+// In the permission‑management UI: the same name appears under group "MyProjectName".
+```

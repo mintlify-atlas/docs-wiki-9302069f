@@ -1,0 +1,169 @@
+---
+title: "Tenant management HTTP endpoints"
+sidebarTitle: "Tenant management endpoints"
+description: "Reference for Volo.Abp.TenantManagement.HttpApi — TenantController CRUD endpoints plus the default-connection-string management endpoints."
+icon: "building"
+keywords:
+  - "TenantController"
+  - "/api/multi-tenancy/tenants"
+  - "TenantDto"
+  - "TenantCreateDto"
+  - "TenantUpdateDto"
+  - "default-connection-string"
+  - "ITenantAppService"
+  - "AbpTenantManagement"
+---
+
+`Volo.Abp.TenantManagement.HttpApi` exposes the **host-side** REST surface that lets host operators (super-admins) create, list, edit and delete tenants — including their per-tenant connection strings. The implementation is a single `TenantController` that forwards every call to `ITenantAppService`.
+
+Source: [`modules/tenant-management/src/Volo.Abp.TenantManagement.HttpApi/Volo/Abp/TenantManagement/TenantController.cs`](https://github.com/abpframework/abp/blob/dev/modules/tenant-management/src/Volo.Abp.TenantManagement.HttpApi/Volo/Abp/TenantManagement/TenantController.cs).
+
+```csharp
+[Controller]
+[RemoteService(Name = TenantManagementRemoteServiceConsts.RemoteServiceName)]
+[Area(TenantManagementRemoteServiceConsts.ModuleName)]
+[Route("api/multi-tenancy/tenants")]
+public class TenantController : AbpControllerBase, ITenantAppService
+```
+
+| Constant | Value |
+| --- | --- |
+| `RemoteServiceName` | `"AbpTenantManagement"` |
+| `ModuleName` | `"multi-tenancy"` |
+
+## Endpoints
+
+### CRUD
+
+| Verb | Path | Method | Returns | Permission |
+| --- | --- | --- | --- | --- |
+| `GET` | `/api/multi-tenancy/tenants/{id}` | `GetAsync(Guid id)` | `TenantDto` | `AbpTenantManagement.Tenants` |
+| `GET` | `/api/multi-tenancy/tenants` | `GetListAsync(GetTenantsInput input)` | `PagedResultDto<TenantDto>` | `AbpTenantManagement.Tenants` |
+| `POST` | `/api/multi-tenancy/tenants` | `CreateAsync(TenantCreateDto input)` | `TenantDto` | `AbpTenantManagement.Tenants.Create` |
+| `PUT` | `/api/multi-tenancy/tenants/{id}` | `UpdateAsync(Guid id, TenantUpdateDto input)` | `TenantDto` | `AbpTenantManagement.Tenants.Update` |
+| `DELETE` | `/api/multi-tenancy/tenants/{id}` | `DeleteAsync(Guid id)` | `204` | `AbpTenantManagement.Tenants.Delete` |
+
+### Default connection string
+
+| Verb | Path | Method | Returns | Permission |
+| --- | --- | --- | --- | --- |
+| `GET` | `/api/multi-tenancy/tenants/{id}/default-connection-string` | `GetDefaultConnectionStringAsync(Guid id)` | `string?` | `AbpTenantManagement.Tenants.ManageConnectionStrings` |
+| `PUT` | `/api/multi-tenancy/tenants/{id}/default-connection-string?defaultConnectionString=...` | `UpdateDefaultConnectionStringAsync(Guid id, string defaultConnectionString)` | `204` | same |
+| `DELETE` | `/api/multi-tenancy/tenants/{id}/default-connection-string` | `DeleteDefaultConnectionStringAsync(Guid id)` | `204` | same |
+
+The endpoints store the value under the canonical name `"Default"` (`Data.ConnectionStrings.DefaultConnectionStringName`). To manage *named* (non-default) connection strings — e.g. a separate reporting database per tenant — Pro-tier modules ship `/api/multi-tenancy/tenants/{id}/connection-strings/{name}` overloads.
+
+## DTOs
+
+### `GetTenantsInput`
+
+```csharp
+public class GetTenantsInput : PagedAndSortedResultRequestDto
+{
+    public string Filter { get; set; }   // matches Name / NormalizedName via SQL LIKE
+}
+```
+
+`MaxResultCount` defaults to 10, `SkipCount` to 0. `Sorting` honours `Name` and `NormalizedName`.
+
+### `TenantDto`
+
+```csharp
+public class TenantDto : ExtensibleAuditedEntityDto<Guid>
+{
+    public string Name { get; set; }
+    public int EntityVersion { get; set; }
+    public string ConcurrencyStamp { get; set; }
+}
+```
+
+`ExtensibleAuditedEntityDto<Guid>` brings `CreationTime`, `CreatorId`, `LastModificationTime`, `LastModifierId`, `IsDeleted` (only when soft-delete is queried explicitly), `DeleterId`, `DeletionTime` and `ExtraProperties`.
+
+### `TenantCreateDto`
+
+```csharp
+public class TenantCreateDto : TenantCreateOrUpdateDtoBase
+{
+    public string AdminEmailAddress { get; set; }   // required, max 256
+    public string AdminPassword { get; set; }       // required, IdentityOptions complexity
+}
+```
+
+`TenantCreateOrUpdateDtoBase`:
+
+```csharp
+public abstract class TenantCreateOrUpdateDtoBase : ExtensibleObject
+{
+    public string Name { get; set; }     // required, max TenantConsts.MaxNameLength (64)
+}
+```
+
+The base class is shared between create and update so extensibility (`ExtraProperties`) flows uniformly.
+
+### `TenantUpdateDto`
+
+```csharp
+public class TenantUpdateDto : TenantCreateOrUpdateDtoBase
+{
+    public string ConcurrencyStamp { get; set; }
+}
+```
+
+## Permissions
+
+Defined in `TenantManagementPermissions`:
+
+```csharp
+public static class TenantManagementPermissions
+{
+    public const string GroupName = "AbpTenantManagement";
+
+    public static class Tenants
+    {
+        public const string Default = GroupName + ".Tenants";
+        public const string Create  = Default + ".Create";
+        public const string Update  = Default + ".Update";
+        public const string Delete  = Default + ".Delete";
+        public const string ManageConnectionStrings = Default + ".ManageConnectionStrings";
+        public const string ManageFeatures          = Default + ".ManageFeatures";
+    }
+}
+```
+
+`ManageFeatures` is consumed by the [feature-management endpoints](./feature-management-endpoints.mdx) when toggling tenant feature values from the tenant-management dashboard.
+
+## Side-effects on create
+
+`TenantManager.CreateAsync` and the application-service layer run several side effects when a tenant is created:
+
+1. `ITenantValidator` (default [`AbpTenantValidator`](https://github.com/abpframework/abp/blob/dev/modules/tenant-management/src/Volo.Abp.TenantManagement.Domain/Volo/Abp/TenantManagement/AbpTenantValidator.cs)) validates uniqueness of `NormalizedName`.
+2. The `Tenant` row is persisted.
+3. If `AdminEmailAddress`/`AdminPassword` are provided, the application service publishes a `TenantCreatedEto` integration event so the Identity module (or any other tenant-bootstrap contributor) can seed the tenant's `admin` user.
+4. `TenantConfigurationCacheItemInvalidator` invalidates `ITenantStore` cache so resolution sees the new tenant immediately.
+
+## Update concurrency
+
+`PUT /api/multi-tenancy/tenants/{id}` requires the `ConcurrencyStamp` returned by the previous `GET`. If two operators edit the same tenant the second `PUT` returns `409` with code `Volo.Abp:DbConcurrencyException` and the caller must reload.
+
+## Headers and tenant resolution
+
+These endpoints are inherently **host-side**. The framework enforces this through the permission group `AbpTenantManagement` which is granted only to host roles. Calls made with a `__tenant` header attached are still allowed if the caller has the permission, but `ICurrentTenant.Id` is set to `null` for the duration of the action (configured in `AbpAspNetCoreMultiTenancyOptions.TenantResolvers` exclusions).
+
+## Error responses
+
+| Status | Code | Cause |
+| --- | --- | --- |
+| `400` | `Volo.Abp:Validation` | Missing required field, invalid email, weak password, name too long. |
+| `403` | `Volo.Abp.Authorization:010001` | Missing permission. |
+| `404` | `Volo.Abp:EntityNotFound` | Tenant id does not exist. |
+| `409` | `Volo.Abp:DbConcurrencyException` | Stale `ConcurrencyStamp`. |
+| `409` | `Volo.Abp.TenantManagement:010001` / `010002` | Tenant name validation (length / uniqueness). |
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Tenant entities" icon="building" href="../models/tenant-entities" />
+  <Card title="Feature management endpoints" icon="toggle-on" href="./feature-management-endpoints" />
+  <Card title="Permission management endpoints" icon="lock" href="./permission-management-endpoints" />
+  <Card title="ABP application configuration endpoint" icon="sliders" href="./abp-application-configuration-endpoint" />
+</CardGroup>

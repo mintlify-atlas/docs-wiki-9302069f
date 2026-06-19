@@ -1,0 +1,425 @@
+---
+title: "Autofac for Blazor WebAssembly clients with ABP hosting"
+sidebarTitle: "WASM Autofac"
+description: "How Volo.Abp.Autofac.WebAssembly bridges Autofac to WebAssemblyHostBuilder.ConfigureContainer and what differs from the server-side integration."
+---
+
+Blazor WebAssembly clients use `WebAssemblyHostBuilder` instead of `IHostBuilder`. The shape of the host is different — there is no `UseServiceProviderFactory` — so swapping the DI container needs a slightly different shim. `Volo.Abp.Autofac.WebAssembly` is a 35-line package that provides that shim by reusing the server-side `AbpAutofacServiceProviderFactory` and connecting it to `WebAssemblyHostBuilder.ConfigureContainer`.
+
+<Info>
+  Sources walked on this page:
+  `framework/src/Volo.Abp.Autofac.WebAssembly/Microsoft/AspNetCore/Components/WebAssembly/Hosting/AbpWebAssemblyApplicationCreationOptionsAutofacExtensions.cs`,
+  `framework/src/Volo.Abp.Autofac.WebAssembly/Volo/Abp/Autofac/WebAssembly/AbpAutofacWebAssemblyModule.cs`,
+  `framework/src/Volo.Abp.AspNetCore.Components.WebAssembly/Volo/Abp/AspNetCore/Components/WebAssembly/AbpWebAssemblyApplicationCreationOptions.cs`,
+  `framework/src/Volo.Abp.AspNetCore.Components.WebAssembly/Microsoft/AspNetCore/Components/WebAssembly/Hosting/AbpWebAssemblyHostBuilderExtensions.cs`,
+  plus the server-side `framework/src/Volo.Abp.Autofac/Volo/Abp/AbpAutofacAbpApplicationCreationOptionsExtensions.cs`
+  (which the WASM extension calls into).
+</Info>
+
+## Package layout
+
+The package only ships two source files and depends on both the server-side `Volo.Abp.Autofac` package and the shared `Volo.Abp.AspNetCore.Components.WebAssembly` package. The csproj shows the minimal surface:
+
+```xml
+<!-- framework/src/Volo.Abp.Autofac.WebAssembly/Volo.Abp.Autofac.WebAssembly.csproj -->
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <Import Project="..\..\..\configureawait.props" />
+    <Import Project="..\..\..\common.props" />
+
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+        <Nullable>enable</Nullable>
+        <WarningsAsErrors>Nullable</WarningsAsErrors>
+        <RootNamespace />
+    </PropertyGroup>
+
+    <ItemGroup>
+      <ProjectReference Include="..\Volo.Abp.AspNetCore.Components.WebAssembly\Volo.Abp.AspNetCore.Components.WebAssembly.csproj" />
+      <ProjectReference Include="..\Volo.Abp.Autofac\Volo.Abp.Autofac.csproj" />
+    </ItemGroup>
+
+</Project>
+```
+
+| File | Symbol | Purpose |
+| --- | --- | --- |
+| `Microsoft/AspNetCore/Components/WebAssembly/Hosting/AbpWebAssemblyApplicationCreationOptionsAutofacExtensions.cs` | `UseAutofac(this AbpWebAssemblyApplicationCreationOptions, Action<ContainerBuilder>?)` | Entry point used from `Program.Main` in every Blazor WebAssembly client template. |
+| `Volo/Abp/Autofac/WebAssembly/AbpAutofacWebAssemblyModule.cs` | `AbpAutofacWebAssemblyModule : AbpModule` | Empty module that depends on `AbpAutofacModule` and `AbpAspNetCoreComponentsWebAssemblyModule`. |
+
+Note that this package **does not** ship its own `IServiceProviderFactory<ContainerBuilder>`. It reuses `AbpAutofacServiceProviderFactory` from `Volo.Abp.Autofac` (see [Autofac integration](/framework/hosting/autofac-integration)), and its only job is to feed that factory to the WebAssembly host builder.
+
+## Why a separate package?
+
+`IHostBuilder` exposes `UseServiceProviderFactory(IServiceProviderFactory<TContainerBuilder>)`, which both stores the factory **and** rewires the host's `IServiceProvider` build step. `WebAssemblyHostBuilder` does not have that method — it exposes `ConfigureContainer(IServiceProviderFactory<TBuilder> factory, Action<TBuilder>? configure)` instead. The signatures differ in two important ways:
+
+| Concern | `IHostBuilder.UseServiceProviderFactory` | `WebAssemblyHostBuilder.ConfigureContainer` |
+| --- | --- | --- |
+| Factory binding | Implicit; stored on the builder | Caller must supply the factory instance |
+| Container customisation | Done indirectly via the supplied factory | Accepts an explicit `Action<TBuilder>` |
+| `Services` lifetime | Built at `Build()` time only | Built at `Build()` time only |
+| Lookup helper | Not needed | Caller must resolve the factory themselves |
+
+`Volo.Abp.Autofac.WebAssembly` exists to translate from the IHostBuilder mental model used by the rest of ABP to the explicit-factory model used by the WebAssembly host.
+
+## End-to-end startup flow
+
+```mermaid
+flowchart TD
+    A["Program.Main"] --> B["WebAssemblyHostBuilder.CreateDefault(args)"]
+    B --> C["builder.AddApplicationAsync<TStartupModule>"]
+    C --> D["new AbpWebAssemblyApplicationCreationOptions(builder, opts)"]
+    D --> E["options.UseAutofac()"]
+    E --> F["options.HostBuilder.Services.AddAutofacServiceProviderFactory()"]
+    F --> G["services.AddSingleton((IServiceProviderFactory<ContainerBuilder>)factory)"]
+    E --> H["options.HostBuilder.ConfigureContainer(\n  services.GetSingletonInstance<...>(),\n  configure)"]
+    H --> I["builder.Build()"]
+    I --> J["AbpAutofacServiceProviderFactory.CreateBuilder(services)"]
+    J --> K["AutofacRegistration.Populate(services)"]
+    K --> L["AbpAutofacServiceProviderFactory.CreateServiceProvider"]
+    L --> M["AutofacServiceProvider"]
+    M --> N["host.Services is AutofacServiceProvider"]
+    N --> O["application.InitializeApplicationAsync(host.Services)"]
+```
+
+## The entry point
+
+`framework/src/Volo.Abp.Autofac.WebAssembly/Microsoft/AspNetCore/Components/WebAssembly/Hosting/AbpWebAssemblyApplicationCreationOptionsAutofacExtensions.cs` is the entire surface of this package:
+
+```csharp
+using System;
+using Autofac;
+using JetBrains.Annotations;
+using Microsoft.Extensions.DependencyInjection;
+using Volo.Abp;
+using Volo.Abp.AspNetCore.Components.WebAssembly;
+
+namespace Microsoft.AspNetCore.Components.WebAssembly.Hosting;
+
+public static class AbpWebAssemblyApplicationCreationOptionsAutofacExtensions
+{
+    public static void UseAutofac(
+        [NotNull] this AbpWebAssemblyApplicationCreationOptions options,
+        Action<ContainerBuilder>? configure = null)
+    {
+        options.HostBuilder.Services.AddAutofacServiceProviderFactory();
+        options.HostBuilder.ConfigureContainer(
+            options.HostBuilder.Services.GetSingletonInstance<IServiceProviderFactory<ContainerBuilder>>(),
+            configure
+        );
+    }
+}
+```
+
+Two lines do all the work, and they are sequenced deliberately. Let's read them in order.
+
+### Step 1 — register the factory
+
+```csharp
+options.HostBuilder.Services.AddAutofacServiceProviderFactory();
+```
+
+This calls back into the server-side package (`framework/src/Volo.Abp.Autofac/Volo/Abp/AbpAutofacAbpApplicationCreationOptionsExtensions.cs`):
+
+```csharp
+public static AbpAutofacServiceProviderFactory AddAutofacServiceProviderFactory(this IServiceCollection services)
+{
+    return services.AddAutofacServiceProviderFactory(new ContainerBuilder());
+}
+
+public static AbpAutofacServiceProviderFactory AddAutofacServiceProviderFactory(this IServiceCollection services, ContainerBuilder containerBuilder)
+{
+    var factory = new AbpAutofacServiceProviderFactory(containerBuilder);
+
+    services.AddObjectAccessor(containerBuilder);
+    services.AddSingleton((IServiceProviderFactory<ContainerBuilder>)factory);
+
+    return factory;
+}
+```
+
+Three side-effects after this line runs:
+
+- A fresh `ContainerBuilder` instance has been allocated.
+- `ObjectAccessor<ContainerBuilder>` is in `IServiceCollection` so any module can later call `services.GetContainerBuilder()`.
+- The `AbpAutofacServiceProviderFactory` is registered as a singleton **service** in the WebAssembly host's `IServiceCollection`. It is not yet wired to the host builder.
+
+### Step 2 — resolve and bind the factory
+
+```csharp
+options.HostBuilder.ConfigureContainer(
+    options.HostBuilder.Services.GetSingletonInstance<IServiceProviderFactory<ContainerBuilder>>(),
+    configure
+);
+```
+
+`GetSingletonInstance<T>` is the helper from `framework/src/Volo.Abp.Core/Microsoft/Extensions/DependencyInjection/ServiceCollectionCommonExtensions.cs`:
+
+```csharp
+public static T GetSingletonInstance<T>(this IServiceCollection services)
+{
+    var service = services.GetSingletonInstanceOrNull<T>();
+    if (service == null)
+    {
+        throw new InvalidOperationException("Could not find singleton service: " + typeof(T).AssemblyQualifiedName);
+    }
+
+    return service;
+}
+```
+
+It walks `services` looking for a `ServiceDescriptor` whose `ServiceType` is the requested type and returns the pre-created instance. That is exactly what `AddAutofacServiceProviderFactory` registered in step 1, which is why the call sequence matters — flipping the two lines would throw `InvalidOperationException("Could not find singleton service...")`.
+
+Once retrieved, the factory is passed to `WebAssemblyHostBuilder.ConfigureContainer`, which is the WASM-specific extension point. The optional `configure` callback bubbles up so consumer code can register Autofac modules or run `containerBuilder.RegisterModule(...)` calls at build time:
+
+```csharp
+options.UseAutofac(builder =>
+{
+    builder.RegisterModule<MyAutofacModule>();
+});
+```
+
+The two-step structure is what lets the WASM package stay tiny — the actual `ContainerBuilder.Populate(services)` work, and the `AutofacServiceProvider` wrapping, still happen inside `AbpAutofacServiceProviderFactory` exactly the way they do on the server.
+
+## The `AbpAutofacWebAssemblyModule`
+
+`framework/src/Volo.Abp.Autofac.WebAssembly/Volo/Abp/Autofac/WebAssembly/AbpAutofacWebAssemblyModule.cs`:
+
+```csharp
+using Volo.Abp.AspNetCore.Components.WebAssembly;
+using Volo.Abp.Modularity;
+
+namespace Volo.Abp.Autofac.WebAssembly;
+
+[DependsOn(
+    typeof(AbpAutofacModule),
+    typeof(AbpAspNetCoreComponentsWebAssemblyModule)
+    )]
+public class AbpAutofacWebAssemblyModule : AbpModule
+{
+
+}
+```
+
+It does not override any method. Its only purpose is to be declared as a `[DependsOn]` on the Blazor client startup module so that:
+
+1. `AbpAutofacModule` is in the dependency graph — which transitively pulls in `AbpCastleCoreModule` and therefore registers `AbpAsyncDeterminationInterceptor<>` (covered in detail on [Autofac integration](/framework/hosting/autofac-integration)).
+2. `AbpAspNetCoreComponentsWebAssemblyModule` is in the dependency graph — which is the WASM-specific core that registers the `IAbpAccessTokenProvider`, the multi-tenancy URL provider, `WebAssemblyAuthenticationStateProvider`, the JS interop shims and more.
+
+Without this module, calling `options.UseAutofac()` would still swap the container, but the application module graph would not include the ABP+Autofac glue types like `AutoFacInjectPropertiesService`.
+
+The standard `Program.Main` from the template stays minimal because all the heavy lifting is in the module's `[DependsOn]` list:
+
+```csharp
+// templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Blazor.Client/MyProjectNameBlazorClientModule.cs (excerpt)
+using Volo.Abp.Autofac.WebAssembly;
+// ...
+[DependsOn(
+    typeof(AbpAutofacWebAssemblyModule),
+    typeof(MyProjectNameHttpApiClientModule),
+    typeof(AbpAspNetCoreComponentsWebAssemblyLeptonXLiteThemeModule),
+    typeof(AbpIdentityBlazorWebAssemblyModule),
+    typeof(AbpTenantManagementBlazorWebAssemblyModule),
+    typeof(AbpSettingManagementBlazorWebAssemblyModule)
+)]
+public class MyProjectNameBlazorClientModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var environment = context.Services.GetSingletonInstance<IWebAssemblyHostEnvironment>();
+        var builder = context.Services.GetSingletonInstance<WebAssemblyHostBuilder>();
+        // ...
+    }
+}
+```
+
+The same `[DependsOn(typeof(AbpAutofacWebAssemblyModule), ...)]` declaration is repeated in `MyProjectNameBlazorClientModule` for the WebApp.Client and WebApp.Tiered.Client templates, and in `MyProjectNameBlazorModule` for the no-layers template. Every Blazor WebAssembly client shipped by ABP routes through this module.
+
+## How the WebAssembly host builder consumes it
+
+`AbpWebAssemblyApplicationCreationOptions` (in `framework/src/Volo.Abp.AspNetCore.Components.WebAssembly/Volo/Abp/AspNetCore/Components/WebAssembly/AbpWebAssemblyApplicationCreationOptions.cs`) is the options object the extension receives:
+
+```csharp
+public class AbpWebAssemblyApplicationCreationOptions
+{
+    public WebAssemblyHostBuilder HostBuilder { get; }
+
+    public AbpApplicationCreationOptions ApplicationCreationOptions { get; }
+
+    public AbpWebAssemblyApplicationCreationOptions(
+        WebAssemblyHostBuilder hostBuilder,
+        AbpApplicationCreationOptions applicationCreationOptions)
+    {
+        HostBuilder = hostBuilder;
+        ApplicationCreationOptions = applicationCreationOptions;
+    }
+}
+```
+
+It is constructed inside `AbpWebAssemblyHostBuilderExtensions.AddApplicationAsync<TStartupModule>` in `framework/src/Volo.Abp.AspNetCore.Components.WebAssembly/Microsoft/AspNetCore/Components/WebAssembly/Hosting/AbpWebAssemblyHostBuilderExtensions.cs`:
+
+```csharp
+public async static Task<IAbpApplicationWithExternalServiceProvider> AddApplicationAsync<TStartupModule>(
+    [NotNull] this WebAssemblyHostBuilder builder,
+    Action<AbpWebAssemblyApplicationCreationOptions> options)
+    where TStartupModule : IAbpModule
+{
+    Check.NotNull(builder, nameof(builder));
+
+    // Related this commit(https://github.com/dotnet/aspnetcore/commit/b99d805bc037fcac56afb79abeb7d5a43141c85e)
+    // Microsoft.AspNetCore.Blazor.BuildTools has been removed in net 5.0.
+    // This call may be removed when we find a suitable solution.
+    // System.Runtime.CompilerServices.AsyncStateMachineAttribute
+    Castle.DynamicProxy.Generators.AttributesToAvoidReplicating.Add<AsyncStateMachineAttribute>();
+
+    builder.Services.AddSingleton<IConfiguration>(builder.Configuration);
+    builder.Services.AddSingleton(builder);
+
+    var application = await builder.Services.AddApplicationAsync<TStartupModule>(opts =>
+    {
+        options?.Invoke(new AbpWebAssemblyApplicationCreationOptions(builder, opts));
+        if (opts.Environment.IsNullOrWhiteSpace())
+        {
+            opts.Environment = builder.HostEnvironment.Environment;
+        }
+    });
+
+    return application;
+}
+```
+
+Three behaviours here are relevant to `UseAutofac` on WebAssembly:
+
+- The line `Castle.DynamicProxy.Generators.AttributesToAvoidReplicating.Add<AsyncStateMachineAttribute>();` patches Castle DynamicProxy to skip replicating `[AsyncStateMachine]` onto generated proxies. This is required because `Microsoft.AspNetCore.Blazor.BuildTools` no longer exists on .NET 5+, and without the patch class-proxy generation fails on async methods. **Interception under Blazor WebAssembly only works because of this static side-effect**, which is why no separate `AbpAutofacWebAssemblyServiceProviderFactory` is needed.
+- `builder.Services.AddSingleton(builder)` puts the `WebAssemblyHostBuilder` itself into the IoC container, which is how the template's `MyProjectNameBlazorClientModule.ConfigureServices` can call `context.Services.GetSingletonInstance<WebAssemblyHostBuilder>()` later.
+- The `options` callback is invoked **before** `AddApplicationAsync<TStartupModule>` performs the module discovery scan. That ordering matters: `UseAutofac()` must run before the module graph populates `IServiceCollection`, otherwise some of those registrations would be missed when `ContainerBuilder.Populate` runs at `builder.Build()` time.
+
+## Differences from the server-side integration
+
+Even though both packages eventually run the same `AbpAutofacServiceProviderFactory`, several details differ on WASM. The table below lists every observable delta you can derive from the two source trees.
+
+| Concern | `Volo.Abp.Autofac` (server) | `Volo.Abp.Autofac.WebAssembly` (WASM) |
+| --- | --- | --- |
+| Host builder type | `IHostBuilder` | `WebAssemblyHostBuilder` |
+| Wiring method | `IHostBuilder.UseServiceProviderFactory(factory)` | `WebAssemblyHostBuilder.ConfigureContainer(factory, configure)` |
+| Container-builder allocation | Eager in `AbpAutofacHostBuilderExtensions.UseAutofac` | Eager inside `AddAutofacServiceProviderFactory()` (called from WASM extension) |
+| Factory storage | Closure captured by `IHostBuilder` | Singleton in `IServiceCollection`, fetched via `GetSingletonInstance` |
+| Customisation hook | None on the extension; caller mutates `services.GetContainerBuilder()` from a module | `Action<ContainerBuilder>? configure` parameter on `UseAutofac` |
+| Module that has to be declared | Not required at the host (`Program.cs` swaps container without modules knowing) | `AbpAutofacWebAssemblyModule` declared as `[DependsOn]` on every Blazor client startup module |
+| `Castle.DynamicProxy.AttributesToAvoidReplicating` patch | Not applied (server-side BCL handles it) | Required, applied in `AbpWebAssemblyHostBuilderExtensions.AddApplicationAsync` |
+| `Environment` propagation | None | `opts.Environment = builder.HostEnvironment.Environment` after the `UseAutofac` callback runs |
+| `IConfiguration` registration | Done by the generic host | Done explicitly by `builder.Services.AddSingleton<IConfiguration>(builder.Configuration)` |
+| `WebAssemblyHostBuilder` available as a service | N/A | Yes — `builder.Services.AddSingleton(builder)` makes it resolvable via `IServiceProvider` |
+| `IServiceProviderFactory<ContainerBuilder>` lookup | Indirect (`UseServiceProviderFactory` stores it) | Direct (`services.GetSingletonInstance<IServiceProviderFactory<ContainerBuilder>>()`) |
+
+## Worked example from the template
+
+Every Blazor WebAssembly client template ships the same `Program.Main`:
+
+```csharp
+// templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Blazor.Client/Program.cs
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Components.WebAssembly.Hosting;
+
+namespace MyCompanyName.MyProjectName.Blazor.Client;
+
+public class Program
+{
+    public async static Task Main(string[] args)
+    {
+        var builder = WebAssemblyHostBuilder.CreateDefault(args);
+        var application = await builder.AddApplicationAsync<MyProjectNameBlazorClientModule>(options =>
+        {
+            options.UseAutofac();
+        });
+
+        var host = builder.Build();
+
+        await application.InitializeApplicationAsync(host.Services);
+
+        await host.RunAsync();
+    }
+}
+```
+
+Step-by-step:
+
+1. `WebAssemblyHostBuilder.CreateDefault(args)` — vanilla Microsoft API.
+2. `builder.AddApplicationAsync<MyProjectNameBlazorClientModule>(options => ...)` — ABP's WASM-specific extension; it constructs `AbpWebAssemblyApplicationCreationOptions(builder, opts)` and invokes the callback.
+3. Inside the callback, `options.UseAutofac()` runs the two lines from this package: `AddAutofacServiceProviderFactory()` followed by `ConfigureContainer(factory, configure)`.
+4. The module graph runs (`MyProjectNameBlazorClientModule` declares `[DependsOn(typeof(AbpAutofacWebAssemblyModule), ...)]`), so all ABP modules contribute their conventional registrations to `builder.Services`.
+5. `builder.Build()` — the WebAssembly host calls `AbpAutofacServiceProviderFactory.CreateBuilder(builder.Services)` (which runs `ContainerBuilder.Populate`), executes any registered `configure` callback, then calls `CreateServiceProvider(...)` to produce the final `AutofacServiceProvider`.
+6. `application.InitializeApplicationAsync(host.Services)` finishes the ABP boot — see `InitializeApplicationAsync` in `AbpWebAssemblyHostBuilderExtensions`:
+
+```csharp
+public async static Task InitializeApplicationAsync(
+    [NotNull] this IAbpApplicationWithExternalServiceProvider application,
+    [NotNull] IServiceProvider serviceProvider)
+{
+    Check.NotNull(application, nameof(application));
+    Check.NotNull(serviceProvider, nameof(serviceProvider));
+
+    ((ComponentsClientScopeServiceProviderAccessor)serviceProvider
+        .GetRequiredService<IClientScopeServiceProviderAccessor>()).ServiceProvider = serviceProvider;
+
+    await application.InitializeAsync(serviceProvider);
+}
+```
+
+By the time `application.InitializeAsync(serviceProvider)` is reached, `serviceProvider` is already the `AutofacServiceProvider`, so any `IInjectPropertiesService` resolution will return `AutoFacInjectPropertiesService` (because that type is `ITransientDependency` and the Autofac registration translator picked it up).
+
+### Customising the container
+
+The optional `Action<ContainerBuilder>` parameter is what you reach for when you need to register an Autofac module or a delegate-only registration that does not have a clean MSDI representation:
+
+```csharp
+var application = await builder.AddApplicationAsync<MyProjectNameBlazorClientModule>(options =>
+{
+    options.UseAutofac(containerBuilder =>
+    {
+        containerBuilder.RegisterModule<DiagnosticsAutofacModule>();
+    });
+});
+```
+
+The `containerBuilder` instance handed to the callback is the **same** instance allocated inside `AddAutofacServiceProviderFactory`, and is the **same** instance `ContainerBuilder.Populate` will mutate at `builder.Build()` time. That makes the call order safe: anything you do in `configure` is applied to the final container.
+
+## What this package deliberately does not do
+
+Reading the source reveals a couple of deliberate non-features that are worth calling out:
+
+<AccordionGroup>
+  <Accordion title="No AbpAutofacWebAssemblyServiceProviderFactory">
+    The package reuses `AbpAutofacServiceProviderFactory` from the server-side package verbatim. There is no WASM-specific subclass. Anything you read on [Autofac integration](/framework/hosting/autofac-integration) about `ConfigureServiceType`, `ConfigureLifecycle`, `ConfigureAbpConventions`, property injection and Castle interception applies identically here.
+  </Accordion>
+  <Accordion title="No singleton-scope tag override">
+    The server-side `Populate(builder, services, lifetimeScopeTagForSingletons)` overload is never reached from this package. WebAssembly applications use the default singleton semantics (`SingleInstance()` for any `ServiceLifetime.Singleton` descriptor).
+  </Accordion>
+  <Accordion title="No host-level interception extra setup">
+    `AbpWebAssemblyHostBuilderExtensions.AddApplicationAsync` already calls `AttributesToAvoidReplicating.Add<AsyncStateMachineAttribute>()`. The Autofac package does not need to repeat or extend that — it is shared between both modes (`AddApplicationAsync` and `AddApplication`) and runs before any module ConfigureServices code, so by the time `ContainerBuilder.Populate` runs, Castle is already configured for WASM.
+  </Accordion>
+  <Accordion title="No Web Worker variant">
+    `WebAssemblyHostBuilder` itself is the only target host for this package. Server-side Blazor (Blazor Server / Blazor WebApp) reuses the regular `Volo.Abp.Autofac` package because those projects host via `WebApplicationBuilder.Host` — see e.g. `templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Blazor.WebApp/Program.cs` which calls `builder.Host.UseAutofac()`.
+  </Accordion>
+</AccordionGroup>
+
+## Calling-pattern cheat sheet
+
+| Where you are | Call to make | Source file |
+| --- | --- | --- |
+| `WebApplicationBuilder` (Web/MVC/Blazor.Server) | `builder.Host.UseAutofac();` | `Microsoft/Extensions/Hosting/AbpAutofacHostBuilderExtensions.cs` |
+| `AbpApplicationFactory.CreateAsync` (DbMigrator, console) | `options.UseAutofac();` | `Volo/Abp/AbpAutofacAbpApplicationCreationOptionsExtensions.cs` |
+| `WebAssemblyHostBuilder.AddApplicationAsync` | `options.UseAutofac();` (or with a `ContainerBuilder` lambda) | `Microsoft/AspNetCore/Components/WebAssembly/Hosting/AbpWebAssemblyApplicationCreationOptionsAutofacExtensions.cs` |
+
+For Blazor WebAssembly clients, do not forget to declare `[DependsOn(typeof(AbpAutofacWebAssemblyModule))]` on the startup module — `UseAutofac()` alone swaps the container but does not bring `AutoFacInjectPropertiesService` and the other ABP-Autofac glue into the module graph.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Autofac integration" href="/framework/hosting/autofac-integration" icon="cube">
+    The server-side package that defines `AbpAutofacServiceProviderFactory`, the registration translator, property injection and interception wiring that this package re-uses.
+  </Card>
+  <Card title="ABP application startup" href="/flows/application-startup" icon="play">
+    End-to-end boot flow that explains where `AddApplicationAsync` / `InitializeAsync` sit in the lifecycle.
+  </Card>
+</CardGroup>

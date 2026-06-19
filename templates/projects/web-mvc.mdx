@@ -1,0 +1,394 @@
+---
+title: "Web (MVC non-tiered)"
+description: "Reference for the Web project — ABP's all-in-one ASP.NET Core MVC + Razor Pages host that runs the UI, the HTTP API, and the OpenIddict authorization server in a single process."
+icon: "browser"
+keywords: ["abp", "mvc", "razor pages", "Web project", "non-tiered", "monolithic"]
+---
+
+The `Web` project is the **non-tiered MVC** host produced by `abp new -t app -u mvc`. It is the simplest deployable shape ABP offers for MVC: a **single process** that contains the Razor Pages UI, the auto-generated HTTP API, and the OpenIddict authorization server. There is no separate `HttpApi.Host`, no separate `AuthServer`, no cross-service HTTP hop for authentication.
+
+<Info>
+Source: `templates/app/aspnet-core/src/MyCompanyName.MyProjectName.Web/`. If you generate the **tiered** MVC template instead, the API and UI split apart and you get [`Web.Host`](./web-host) + `HttpApi.Host` + [`AuthServer`](./auth-server).
+</Info>
+
+## When to use this template
+
+<CardGroup cols={2}>
+  <Card title="Use the non-tiered Web project when…" icon="check">
+    You want the lowest-friction MVC monolith: one process, one deployment, in-proc service calls, in-proc OpenIddict. Ideal for SMB SaaS, internal apps, and most prototypes.
+  </Card>
+  <Card title="Pick tiered instead when…" icon="x">
+    You need the API to scale independently of the UI, you have multiple front-ends sharing one identity provider, or compliance forbids the UI and the token issuer being co-located.
+  </Card>
+</CardGroup>
+
+## Project file
+
+```xml MyCompanyName.MyProjectName.Web.csproj
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <Import Project="..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <RootNamespace>MyCompanyName.MyProjectName.Web</RootNamespace>
+    <UserSecretsId>MyCompanyName.MyProjectName-4681b4fd-151f-4221-84a4-929d86723e4c</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup Condition="Exists('./openiddict.pfx')">
+    <None Remove="openiddict.pfx" />
+    <EmbeddedResource Include="openiddict.pfx">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </EmbeddedResource>
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Serilog.AspNetCore" Version="9.0.0" />
+    <PackageReference Include="Serilog.Sinks.Async" Version="2.1.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Volo.Abp.AspNetCore.Mvc.UI.Theme.LeptonXLite" Version="5.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.Application\MyCompanyName.MyProjectName.Application.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.HttpApi\MyCompanyName.MyProjectName.HttpApi.csproj" />
+    <ProjectReference Include="..\MyCompanyName.MyProjectName.EntityFrameworkCore\MyCompanyName.MyProjectName.EntityFrameworkCore.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Autofac\Volo.Abp.Autofac.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.Swashbuckle\Volo.Abp.Swashbuckle.csproj" />
+    <ProjectReference Include="..\..\..\..\..\framework\src\Volo.Abp.AspNetCore.Serilog\Volo.Abp.AspNetCore.Serilog.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\identity\src\Volo.Abp.Identity.Web\Volo.Abp.Identity.Web.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\account\src\Volo.Abp.Account.Web.OpenIddict\Volo.Abp.Account.Web.OpenIddict.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\tenant-management\src\Volo.Abp.TenantManagement.Web\Volo.Abp.TenantManagement.Web.csproj" />
+    <ProjectReference Include="..\..\..\..\..\modules\setting-management\src\Volo.Abp.SettingManagement.Web\Volo.Abp.SettingManagement.Web.csproj" />
+  </ItemGroup>
+
+</Project>
+```
+
+| Reference | Role |
+| --- | --- |
+| `Application` + `EntityFrameworkCore` + `HttpApi` | Lets this one process run application services in-proc *and* expose them as REST endpoints. |
+| `Volo.Abp.Identity.Web` | Razor Pages for user/role admin (`/Identity/Users`, `/Identity/Roles`). |
+| `Volo.Abp.TenantManagement.Web` | Razor Pages for tenant admin (`/TenantManagement/Tenants`). |
+| `Volo.Abp.SettingManagement.Web` | Settings management UI. |
+| `Volo.Abp.Account.Web.OpenIddict` | Login + OpenIddict authorization server (since this is the only host). |
+| `Volo.Abp.Swashbuckle` | Swagger for the auto-generated API. |
+
+## Program.cs
+
+```csharp Program.cs
+public class Program
+{
+    public async static Task<int> Main(string[] args)
+    {
+        Log.Logger = new LoggerConfiguration()
+#if DEBUG
+            .MinimumLevel.Debug()
+#else
+            .MinimumLevel.Information()
+#endif
+            .MinimumLevel.Override("Microsoft", LogEventLevel.Information)
+            .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
+            .Enrich.FromLogContext()
+            .WriteTo.Async(c => c.File("Logs/logs.txt"))
+            .WriteTo.Async(c => c.Console())
+            .CreateLogger();
+
+        try
+        {
+            Log.Information("Starting web host.");
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Host.AddAppSettingsSecretsJson()
+                .UseAutofac()
+                .UseSerilog();
+            await builder.AddApplicationAsync<MyProjectNameWebModule>();
+            var app = builder.Build();
+            await app.InitializeApplicationAsync();
+            await app.RunAsync();
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            if (ex is HostAbortedException) { throw; }
+            Log.Fatal(ex, "Host terminated unexpectedly!");
+            return 1;
+        }
+        finally
+        {
+            Log.CloseAndFlush();
+        }
+    }
+}
+```
+
+## The module class
+
+```csharp
+[DependsOn(
+    typeof(MyProjectNameHttpApiModule),
+    typeof(MyProjectNameApplicationModule),
+    typeof(MyProjectNameEntityFrameworkCoreModule),
+    typeof(AbpAutofacModule),
+    typeof(AbpIdentityWebModule),
+    typeof(AbpSettingManagementWebModule),
+    typeof(AbpAccountWebOpenIddictModule),
+    typeof(AbpAspNetCoreMvcUiLeptonXLiteThemeModule),
+    typeof(AbpTenantManagementWebModule),
+    typeof(AbpAspNetCoreSerilogModule),
+    typeof(AbpSwashbuckleModule)
+)]
+public class MyProjectNameWebModule : AbpModule { /* ... */ }
+```
+
+### PreConfigureServices
+
+Two things happen here — wiring the data-annotation localization resource and configuring OpenIddict's token validation + production certificate:
+
+```csharp
+public override void PreConfigureServices(ServiceConfigurationContext context)
+{
+    var hostingEnvironment = context.Services.GetHostingEnvironment();
+
+    context.Services.PreConfigure<AbpMvcDataAnnotationsLocalizationOptions>(options =>
+    {
+        options.AddAssemblyResource(
+            typeof(MyProjectNameResource),
+            typeof(MyProjectNameDomainModule).Assembly,
+            typeof(MyProjectNameDomainSharedModule).Assembly,
+            typeof(MyProjectNameApplicationModule).Assembly,
+            typeof(MyProjectNameApplicationContractsModule).Assembly,
+            typeof(MyProjectNameWebModule).Assembly);
+    });
+
+    PreConfigure<OpenIddictBuilder>(builder =>
+    {
+        builder.AddValidation(options =>
+        {
+            options.AddAudiences("MyProjectName");
+            options.UseLocalServer();   // same process → no HTTP discovery hop
+            options.UseAspNetCore();
+        });
+    });
+
+    if (!hostingEnvironment.IsDevelopment())
+    {
+        PreConfigure<AbpOpenIddictAspNetCoreOptions>(options =>
+        {
+            options.AddDevelopmentEncryptionAndSigningCertificate = false;
+        });
+        PreConfigure<OpenIddictServerBuilder>(serverBuilder =>
+        {
+            serverBuilder.AddProductionEncryptionAndSigningCertificate(
+                "openiddict.pfx", "00000000-0000-0000-0000-000000000000");
+        });
+    }
+}
+```
+
+<Warning>
+Replace the embedded password before deploying. Treat `openiddict.pfx` as a secret — keep it out of source control or generate it on first boot from a key vault.
+</Warning>
+
+### ConfigureServices
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    var hostingEnvironment = context.Services.GetHostingEnvironment();
+    var configuration = context.Services.GetConfiguration();
+
+    ConfigureAuthentication(context);
+    ConfigureUrls(configuration);
+    ConfigureBundles();
+    ConfigureVirtualFileSystem(hostingEnvironment);
+    ConfigureNavigationServices();
+    ConfigureAutoApiControllers();
+    ConfigureSwaggerServices(context.Services);
+
+    context.Services.AddMapperlyObjectMapper<MyProjectNameWebModule>();
+}
+```
+
+<AccordionGroup>
+  <Accordion title="Authentication wiring" icon="key">
+    Like the API host, bearer tokens are validated through OpenIddict's local validation. Cookies (set by the Razor login pages) are handled by `AbpAccountWebOpenIddictModule`'s default cookie scheme.
+
+    ```csharp
+    context.Services.ForwardIdentityAuthenticationForBearer(
+        OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme);
+    context.Services.Configure<AbpClaimsPrincipalFactoryOptions>(options =>
+    {
+        options.IsDynamicClaimsEnabled = true;
+    });
+    ```
+  </Accordion>
+  <Accordion title="Navigation contributor" icon="bars">
+    The `MyProjectNameMenuContributor` is wired into ABP's navigation system:
+
+    ```csharp
+    Configure<AbpNavigationOptions>(options =>
+    {
+        options.MenuContributors.Add(new MyProjectNameMenuContributor());
+    });
+    ```
+
+    The contributor lives in `Menus/MyProjectNameMenuContributor.cs` and decides which items appear in the LeptonX Lite sidebar.
+  </Accordion>
+  <Accordion title="Auto API controllers" icon="route">
+    The same call you saw in the API host generates HTTP controllers from your application services so the UI can use the dynamic HTTP client without writing controller code:
+
+    ```csharp
+    Configure<AbpAspNetCoreMvcOptions>(options =>
+    {
+        options.ConventionalControllers
+               .Create(typeof(MyProjectNameApplicationModule).Assembly);
+    });
+    ```
+  </Accordion>
+  <Accordion title="Mapperly object mapper" icon="arrows-left-right">
+    `AddMapperlyObjectMapper<MyProjectNameWebModule>()` registers the [Mapperly](https://github.com/riok/mapperly)-based source-generated mappers declared via partial mapper classes (see `MyProjectNameWebMappers.cs`).
+  </Accordion>
+  <Accordion title="Swagger" icon="book">
+    Swagger here is gen-only — there is no OAuth flow on the dev Swagger because the same host issues the cookie:
+
+    ```csharp
+    services.AddAbpSwaggerGen(options =>
+    {
+        options.SwaggerDoc("v1", new OpenApiInfo { Title = "MyProjectName API", Version = "v1" });
+        options.DocInclusionPredicate((docName, description) => true);
+        options.CustomSchemaIds(type => type.FullName);
+    });
+    ```
+  </Accordion>
+</AccordionGroup>
+
+### OnApplicationInitialization
+
+```csharp
+public override void OnApplicationInitialization(ApplicationInitializationContext context)
+{
+    var app = context.GetApplicationBuilder();
+    var env = context.GetEnvironment();
+
+    if (env.IsDevelopment()) app.UseDeveloperExceptionPage();
+    app.UseAbpRequestLocalization();
+    if (!env.IsDevelopment()) app.UseErrorPage();
+
+    app.UseCorrelationId();
+    app.MapAbpStaticAssets();
+    app.UseRouting();
+    app.UseAuthentication();
+    app.UseAbpOpenIddictValidation();
+
+    if (MultiTenancyConsts.IsEnabled) app.UseMultiTenancy();
+
+    app.UseUnitOfWork();
+    app.UseDynamicClaims();
+    app.UseAuthorization();
+
+    app.UseSwagger();
+    app.UseAbpSwaggerUI(options =>
+    {
+        options.SwaggerEndpoint("/swagger/v1/swagger.json", "MyProjectName API");
+    });
+
+    app.UseAuditing();
+    app.UseAbpSerilogEnrichers();
+    app.UseConfiguredEndpoints();
+}
+```
+
+No `UseCors()` — there is no cross-origin client in this topology. If you later expose this same host to a SPA, add CORS.
+
+## appsettings.json
+
+```json appsettings.json
+{
+  "App": {
+    "SelfUrl": "https://localhost:44303"
+  },
+  "ConnectionStrings": {
+    "Default": "Server=(LocalDb)\\MSSQLLocalDB;Database=MyProjectName;Trusted_Connection=True;TrustServerCertificate=True"
+  },
+  "StringEncryption": {
+    "DefaultPassPhrase": "gsKnGZ041HLL4IM8"
+  }
+}
+```
+
+Compare with the [tiered Web.Host](./web-host) — there is no `AuthServer` section because **this host is the authority**. The OpenIddict server is local, the SPA scopes are local, and Swagger UI signs in via cookie.
+
+## File layout
+
+```
+MyCompanyName.MyProjectName.Web/
+├── Components/                          # Razor view components used across pages
+├── Menus/
+│   ├── MyProjectNameMenuContributor.cs
+│   └── MyProjectNameMenus.cs
+├── Pages/
+│   ├── Index.cshtml                     # Home page
+│   ├── Index.cshtml.cs
+│   ├── Index.css                        # Page-scoped CSS
+│   ├── Index.js                         # Page-scoped JS
+│   ├── MyProjectNamePageModel.cs        # Base class for Razor Pages
+│   └── _ViewImports.cshtml
+├── Views/                               # Shared layouts and partials overrides
+├── Properties/launchSettings.json
+├── wwwroot/
+│   ├── global-styles.css
+│   ├── libs/                            # Restored by `abp install-libs`
+│   └── images/
+├── appsettings.json
+├── appsettings.Development.json
+├── abp.resourcemapping.js               # npm → wwwroot/libs mapping
+├── package.json
+├── web.config
+├── MyProjectNameBrandingProvider.cs
+├── MyProjectNameWebMappers.cs           # Mapperly partial mapper definitions
+├── MyProjectNameWebModule.cs
+└── Program.cs
+```
+
+## Menus contributor
+
+```csharp Menus/MyProjectNameMenuContributor.cs (excerpt)
+public class MyProjectNameMenuContributor : IMenuContributor
+{
+    public async Task ConfigureMenuAsync(MenuConfigurationContext context)
+    {
+        if (context.Menu.Name == StandardMenus.Main)
+        {
+            await ConfigureMainMenuAsync(context);
+        }
+    }
+}
+```
+
+Add new menu items by inserting `ApplicationMenuItem`s in `ConfigureMainMenuAsync`. Items participate in localization (via `IStringLocalizer<MyProjectNameResource>`) and permission filtering automatically.
+
+## Endpoints exposed
+
+<CardGroup cols={2}>
+  <Card title="UI (Razor Pages)" icon="window">
+    `/` (home), `/Identity/Users`, `/Identity/Roles`, `/TenantManagement/Tenants`, `/SettingManagement`, `/Account/Login`, `/Account/Register`, `/Account/Manage`.
+  </Card>
+  <Card title="HTTP API" icon="plug">
+    `/api/app/*` (auto-generated from app services) plus `/api/identity/*`, `/api/account/*`, `/api/multi-tenancy/*`, `/api/setting-management/*` from the depended modules.
+  </Card>
+  <Card title="OpenIddict" icon="key">
+    `/connect/authorize`, `/connect/token`, `/connect/userinfo`, `/connect/logout`, `/.well-known/openid-configuration`.
+  </Card>
+  <Card title="Swagger" icon="book">
+    `/swagger/index.html`, `/swagger/v1/swagger.json` — cookie-authenticated.
+  </Card>
+</CardGroup>
+
+## Related templates
+
+- [Web.Host](./web-host) — the tiered MVC client that delegates auth to a separate AuthServer.
+- [HttpApi.Host (HostWithIds)](./http-api-host-with-ids) — the equivalent of "one host for API + IDS" for SPA/mobile clients.
+- [DbMigrator](./db-migrator) — seeds the OpenIddict client used by this host (`MyProjectName_Web`).

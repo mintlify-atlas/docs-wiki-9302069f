@@ -1,0 +1,328 @@
+---
+title: "ImageSharp Provider — Managed Resize and Compress"
+sidebarTitle: "ImageSharp"
+description: "How Volo.Abp.Imaging.ImageSharp implements IImageResizerContributor and IImageCompressorContributor using SixLabors.ImageSharp, including resize-mode mapping and per-format encoders."
+---
+
+## Overview
+
+`Volo.Abp.Imaging.ImageSharp` plugs the pure-managed
+[SixLabors.ImageSharp](https://docs.sixlabors.com/api/imagesharp/) library into
+ABP's [imaging abstractions](/framework/imaging/imaging-abstractions). It is the
+easiest provider to deploy — no native binaries, single NuGet, runs identically
+on Windows, Linux and macOS — at the cost of being a touch slower than the
+native alternatives ([SkiaSharp](/framework/imaging/skiasharp-provider) or
+[Magick.NET](/framework/imaging/magicknet-provider)) on large images.
+
+| File | Role |
+| --- | --- |
+| `AbpImagingImageSharpModule.cs` | `AbpModule` depending on `AbpImagingAbstractionsModule`. |
+| `ImageSharpCompressOptions.cs` | Per-format `IImageEncoder` overrides plus `DefaultQuality`. |
+| `ImageSharpImageResizerContributor.cs` | `IImageResizerContributor` — JPEG/PNG/GIF/BMP/TIFF/WebP. |
+| `ImageSharpImageCompressorContributor.cs` | `IImageCompressorContributor` — JPEG/PNG/WebP. |
+
+Both contributors are `ITransientDependency`, so adding the module is the only
+step required to wire them into `IImageResizer` / `IImageCompressor`.
+
+## `AbpImagingImageSharpModule`
+
+```csharp
+[DependsOn(typeof(AbpImagingAbstractionsModule))]
+public class AbpImagingImageSharpModule : AbpModule
+{
+}
+```
+
+No `ConfigureServices` overload — everything is convention-based. Drop the
+module into your `[DependsOn(...)]` chain and the contributors register
+themselves.
+
+## `ImageSharpCompressOptions`
+
+```csharp
+public class ImageSharpCompressOptions
+{
+    public IImageEncoder JpegEncoder { get; set; }
+    public IImageEncoder PngEncoder  { get; set; }
+    public IImageEncoder WebpEncoder { get; set; }
+
+    public int DefaultQuality { get; set; } = 75;
+
+    public ImageSharpCompressOptions()
+    {
+        JpegEncoder = new JpegEncoder { Quality = DefaultQuality };
+        PngEncoder  = new PngEncoder  {
+            CompressionLevel = PngCompressionLevel.BestCompression,
+            SkipMetadata     = true
+        };
+        WebpEncoder = new WebpEncoder { Quality = DefaultQuality };
+    }
+}
+```
+
+| Property | Default | Notes |
+| --- | --- | --- |
+| `DefaultQuality` | `75` | Seeds JPEG and WebP encoders at construction; mutating this property after construction does **not** rebuild the encoders. |
+| `JpegEncoder` | `new JpegEncoder { Quality = 75 }` | Replace to set chroma subsampling, progressive, or a different quality. |
+| `PngEncoder` | `BestCompression`, `SkipMetadata = true` | Lossless. Replace to keep metadata or trade compression for speed. |
+| `WebpEncoder` | `new WebpEncoder { Quality = 75 }` | Replace to switch to lossless WebP (`FileFormat = WebpFileFormatType.Lossless`). |
+
+Because the encoders are seeded once in the constructor, the canonical way to
+customise quality is to assign a new encoder:
+
+```csharp
+Configure<ImageSharpCompressOptions>(o =>
+{
+    o.JpegEncoder = new JpegEncoder { Quality = 60, Interleaved = true };
+    o.WebpEncoder = new WebpEncoder { Quality = 60, FileFormat = WebpFileFormatType.Lossy };
+});
+```
+
+## `ImageSharpImageResizerContributor`
+
+### Supported MIME types
+
+```csharp
+protected virtual bool CanResize(string? mimeType)
+{
+    return mimeType switch {
+        MimeTypes.Image.Jpeg => true,
+        MimeTypes.Image.Png  => true,
+        MimeTypes.Image.Gif  => true,
+        MimeTypes.Image.Bmp  => true,
+        MimeTypes.Image.Tiff => true,
+        MimeTypes.Image.Webp => true,
+        _ => false
+    };
+}
+```
+
+If `mimeType` is `null` the contributor lets ImageSharp probe the stream; if it
+cannot decode the format the resizer falls back to
+`ImageProcessState.Unsupported`. If `mimeType` is supplied and is unknown the
+contributor short-circuits *without* loading the image — cheap.
+
+### Resize-mode mapping
+
+The abstractions' `ImageResizeMode` is mapped 1:1 onto ImageSharp's `ResizeMode`:
+
+```csharp
+protected Dictionary<ImageResizeMode, ResizeMode> ResizeModeMap = new() {
+    { ImageResizeMode.None,    default },
+    { ImageResizeMode.Stretch, ResizeMode.Stretch },
+    { ImageResizeMode.BoxPad,  ResizeMode.BoxPad },
+    { ImageResizeMode.Min,     ResizeMode.Min },
+    { ImageResizeMode.Max,     ResizeMode.Max },
+    { ImageResizeMode.Crop,    ResizeMode.Crop },
+    { ImageResizeMode.Pad,     ResizeMode.Pad }
+};
+```
+
+`ImageResizeMode.Default` is **not** mapped — by the time a contributor sees the
+args, the orchestrator has already swapped `Default` for the value of
+[`ImageResizeOptions.DefaultResizeMode`](/framework/imaging/imaging-abstractions#imageresizeoptions).
+If an unknown mode slips through the contributor throws `NotSupportedException`:
+
+```csharp
+if (ResizeModeMap.TryGetValue(resizeArgs.Mode, out var resizeMode))
+{
+    image.Mutate(x => x.Resize(new ResizeOptions { Size = GetSize(resizeArgs), Mode = resizeMode }));
+}
+else
+{
+    throw new NotSupportedException("Resize mode " + resizeArgs.Mode + "is not supported!");
+}
+```
+
+### Stream pipeline
+
+```csharp
+public virtual async Task<ImageResizeResult<Stream>> TryResizeAsync(
+    Stream stream, ImageResizeArgs resizeArgs,
+    string? mimeType = null, CancellationToken cancellationToken = default)
+{
+    if (!string.IsNullOrWhiteSpace(mimeType) && !CanResize(mimeType))
+        return new ImageResizeResult<Stream>(stream, ImageProcessState.Unsupported);
+
+    using var image = await Image.LoadAsync(stream, cancellationToken);
+
+    if (!CanResize(image.Metadata.DecodedImageFormat!.DefaultMimeType))
+        return new ImageResizeResult<Stream>(stream, ImageProcessState.Unsupported);
+
+    image.Mutate(x => x.Resize(new ResizeOptions { Size = GetSize(resizeArgs), Mode = resizeMode }));
+
+    var memoryStream = new MemoryStream();
+    await image.SaveAsync(memoryStream, image.Metadata.DecodedImageFormat, cancellationToken: cancellationToken);
+    memoryStream.Position = 0;
+    return new ImageResizeResult<Stream>(memoryStream, ImageProcessState.Done);
+}
+```
+
+Three details:
+
+* **Re-encoded back to the source format** — `image.Metadata.DecodedImageFormat`
+  drives the save call, so a PNG in goes to a PNG out, JPEG to JPEG, etc.
+* **`MemoryStream.Position = 0`** — the result is rewound and the caller can
+  read immediately without seeking.
+* **Source stream is *not* disposed** — the contributor only owns the
+  `MemoryStream` it returns; the caller still owns the input.
+
+The byte-array overload forwards into the stream overload:
+
+```csharp
+public virtual async Task<ImageResizeResult<byte[]>> TryResizeAsync(
+    byte[] bytes, ImageResizeArgs resizeArgs,
+    string? mimeType = null, CancellationToken cancellationToken = default)
+{
+    if (!string.IsNullOrWhiteSpace(mimeType) && !CanResize(mimeType))
+        return new ImageResizeResult<byte[]>(bytes, ImageProcessState.Unsupported);
+
+    using var ms = new MemoryStream(bytes);
+    var result = await TryResizeAsync(ms, resizeArgs, mimeType, cancellationToken);
+
+    if (result.State != ImageProcessState.Done)
+        return new ImageResizeResult<byte[]>(bytes, result.State);
+
+    var newBytes = await result.Result.GetAllBytesAsync(cancellationToken);
+    await result.Result.DisposeAsync();
+    return new ImageResizeResult<byte[]>(newBytes, result.State);
+}
+```
+
+### `GetSize`
+
+```csharp
+private static Size GetSize(ImageResizeArgs resizeArgs)
+{
+    var size = new Size();
+    if (resizeArgs.Width  > 0) size.Width  = (int)resizeArgs.Width;
+    if (resizeArgs.Height > 0) size.Height = (int)resizeArgs.Height;
+    return size;
+}
+```
+
+`Size` defaults to `(0, 0)`. Leaving a dimension at `0` instructs ImageSharp to
+compute it from the source aspect ratio.
+
+## `ImageSharpImageCompressorContributor`
+
+### Supported MIME types
+
+```csharp
+protected virtual bool CanCompress(string? mimeType)
+{
+    return mimeType switch {
+        MimeTypes.Image.Jpeg => true,
+        MimeTypes.Image.Png  => true,
+        MimeTypes.Image.Webp => true,
+        _ => false
+    };
+}
+```
+
+Note the narrower set — only JPEG, PNG and WebP. GIF, BMP and TIFF go through
+the resizer but are not re-encoded by the compressor (no encoder configured).
+
+### Reject-if-larger semantics
+
+```csharp
+public virtual async Task<ImageCompressResult<Stream>> TryCompressAsync(
+    Stream stream, string? mimeType = null,
+    CancellationToken cancellationToken = default)
+{
+    if (!string.IsNullOrWhiteSpace(mimeType) && !CanCompress(mimeType))
+        return new ImageCompressResult<Stream>(stream, ImageProcessState.Unsupported);
+
+    using var image = await Image.LoadAsync(stream, cancellationToken);
+
+    if (!CanCompress(image.Metadata.DecodedImageFormat!.DefaultMimeType))
+        return new ImageCompressResult<Stream>(stream, ImageProcessState.Unsupported);
+
+    var memoryStream = await GetStreamFromImageAsync(image, image.Metadata.DecodedImageFormat, cancellationToken);
+
+    if (memoryStream.Length < stream.Length)
+    {
+        return new ImageCompressResult<Stream>(memoryStream, ImageProcessState.Done);
+    }
+
+    await memoryStream.DisposeAsync();
+    return new ImageCompressResult<Stream>(stream, ImageProcessState.Canceled);
+}
+```
+
+This is an important contract:
+
+* If the compressed output is **smaller** than the input → `Done` with the new
+  bytes/stream.
+* If the compressed output is **not smaller** (already optimised, or quality
+  setting too high for the source) → `Canceled` with the *original* stream and
+  the new buffer is disposed.
+
+So callers can blindly trust `result.Result` — it is always at least as small
+as what they passed in.
+
+### Encoder selection
+
+```csharp
+protected virtual IImageEncoder GetEncoder(IImageFormat format)
+{
+    switch (format.DefaultMimeType)
+    {
+        case MimeTypes.Image.Jpeg: return Options.JpegEncoder;
+        case MimeTypes.Image.Png:  return Options.PngEncoder;
+        case MimeTypes.Image.Webp: return Options.WebpEncoder;
+        default:
+            throw new NotSupportedException(
+                $"No encoder available for the given format: {format.Name}");
+    }
+}
+```
+
+Customise the encoders in your module's `ConfigureServices` to tune quality vs
+file size for your workload.
+
+## Choosing ImageSharp over the alternatives
+
+| Aspect | ImageSharp | SkiaSharp | Magick.NET |
+| --- | --- | --- | --- |
+| Deployment | Pure managed — no native bins. | Native `libSkiaSharp.so` / `.dll`. | Native `Magick.NET-Q8-AnyCPU.so` / `.dll`. |
+| Speed (large JPEG) | OK. | Best. | Good. |
+| Format coverage | JPEG/PNG/GIF/BMP/TIFF/WebP (resize); JPEG/PNG/WebP (compress). | JPEG/PNG/WebP. | JPEG/PNG/GIF/BMP/TIFF/WebP. |
+| License | Apache 2.0 (or Six Labors Split). | MIT. | Apache 2.0 + ImageMagick. |
+| Best fit | Container images where you control the runtime image and want zero native dependencies. | Linux containers handling large JPEG batches. | Workloads that already use ImageMagick (CMS, document conversion). |
+
+## Wiring example
+
+```csharp
+[DependsOn(
+    typeof(AbpImagingAbstractionsModule),
+    typeof(AbpImagingImageSharpModule))]
+public class MyModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        Configure<ImageResizeOptions>(o => o.DefaultResizeMode = ImageResizeMode.Max);
+
+        Configure<ImageSharpCompressOptions>(o =>
+        {
+            o.JpegEncoder = new JpegEncoder { Quality = 70, Interleaved = true };
+            o.WebpEncoder = new WebpEncoder { Quality = 70 };
+        });
+    }
+}
+```
+
+From this point any `IImageResizer` / `IImageCompressor` consumer (including
+the [`[ResizeImage]`/`[CompressImage]`](/framework/imaging/imaging-aspnetcore)
+action filters) uses ImageSharp transparently.
+
+## Related pages
+
+* [Imaging abstractions](/framework/imaging/imaging-abstractions) — interfaces,
+  args and result envelopes.
+* [SkiaSharp provider](/framework/imaging/skiasharp-provider) — native
+  alternative with `SkiaSharpResizerOptions`.
+* [Magick.NET provider](/framework/imaging/magicknet-provider) — ImageMagick
+  alternative with optimal/lossless compression.
+* [ASP.NET Core integration](/framework/imaging/imaging-aspnetcore) — action
+  filters that apply the resizer/compressor to MVC parameters.

@@ -1,0 +1,554 @@
+---
+title: "RabbitMQ Integration"
+description: "Use the Volo.Abp.RabbitMQ package to manage AMQP connections, channels, exchanges, queues and message consumers in ABP applications."
+sidebarTitle: "RabbitMQ"
+keywords: ["ABP", "RabbitMQ", "AMQP", "ConnectionPool", "ChannelPool", "AbpRabbitMqOptions", "ExchangeDeclareConfiguration", "QueueDeclareConfiguration"]
+---
+
+The `Volo.Abp.RabbitMQ` package provides a thin, opinionated wrapper around the official `RabbitMQ.Client` library. It centralizes connection configuration through the `AbpRabbitMqOptions` system, pools long‑lived `IConnection` and `IChannel` instances, and gives you a factory for declarative consumers that automatically declare exchanges and queues.
+
+It is the same primitive that powers the ABP RabbitMQ distributed event bus, but you can use it stand‑alone whenever you need raw AMQP access (for example to integrate with non‑ABP producers, build custom RPC patterns, or work with headers/topic exchanges directly).
+
+<Info>
+This page documents the public surface of the `Volo.Abp.RabbitMQ` package. If you only need pub/sub events between ABP services, prefer the higher‑level **RabbitMQ Distributed Event Bus** which is built on top of these primitives.
+</Info>
+
+## Installation
+
+<Steps>
+  <Step title="Install the package">
+    Add `Volo.Abp.RabbitMQ` to the module project that owns the messaging configuration.
+    ```bash
+    dotnet add package Volo.Abp.RabbitMQ
+    ```
+  </Step>
+  <Step title="Depend on the module">
+    ```csharp
+    [DependsOn(typeof(AbpRabbitMqModule))]
+    public class MyMessagingModule : AbpModule { }
+    ```
+  </Step>
+  <Step title="Configure connections">
+    Bind the `RabbitMQ` section of `appsettings.json` (the module does this automatically) or call `Configure<AbpRabbitMqOptions>` from your module.
+  </Step>
+</Steps>
+
+## `AbpRabbitMqModule`
+
+The module is responsible for binding configuration and for releasing pool resources at shutdown.
+
+```csharp
+[DependsOn(
+    typeof(AbpJsonModule),
+    typeof(AbpThreadingModule)
+)]
+public class AbpRabbitMqModule : AbpModule
+{
+    public override void ConfigureServices(ServiceConfigurationContext context)
+    {
+        var configuration = context.Services.GetConfiguration();
+        Configure<AbpRabbitMqOptions>(configuration.GetSection("RabbitMQ"));
+        Configure<AbpRabbitMqOptions>(options =>
+        {
+            foreach (var connectionFactory in options.Connections.Values)
+            {
+                connectionFactory.AutomaticRecoveryEnabled = false;
+            }
+        });
+    }
+
+    public async override Task OnApplicationShutdownAsync(ApplicationShutdownContext context)
+    {
+        await context.ServiceProvider.GetRequiredService<IChannelPool>().DisposeAsync();
+        await context.ServiceProvider.GetRequiredService<IConnectionPool>().DisposeAsync();
+    }
+}
+```
+
+<Note>
+ABP explicitly disables `AutomaticRecoveryEnabled` on every configured connection factory. The `ChannelPool` detects closed channels on `AcquireAsync` and recreates them on demand, which avoids the well‑known issues with the AMQP client's auto‑recovery silently re‑declaring entities behind your back.
+</Note>
+
+## Configuration
+
+### `AbpRabbitMqOptions`
+
+The root options class is intentionally minimal — it just exposes a `RabbitMqConnections` dictionary keyed by connection name.
+
+```csharp
+public class AbpRabbitMqOptions
+{
+    public RabbitMqConnections Connections { get; }
+
+    public AbpRabbitMqOptions()
+    {
+        Connections = new RabbitMqConnections();
+    }
+}
+```
+
+### `RabbitMqConnections`
+
+A `Dictionary<string, ConnectionFactory>` where every entry is a fully populated `RabbitMQ.Client.ConnectionFactory`. The dictionary always has a `Default` entry pre‑populated with an empty factory.
+
+```csharp
+[Serializable]
+public class RabbitMqConnections : Dictionary<string, ConnectionFactory>
+{
+    public const string DefaultConnectionName = "Default";
+
+    [NotNull]
+    public ConnectionFactory Default {
+        get => this[DefaultConnectionName];
+        set => this[DefaultConnectionName] = Check.NotNull(value, nameof(value));
+    }
+
+    public RabbitMqConnections()
+    {
+        Default = new ConnectionFactory();
+    }
+
+    public ConnectionFactory GetOrDefault(string connectionName)
+    {
+        if (TryGetValue(connectionName, out var connectionFactory))
+        {
+            return connectionFactory;
+        }
+
+        return Default;
+    }
+}
+```
+
+### `appsettings.json` shape
+
+Because each entry is a stock `ConnectionFactory`, every public property the AMQP client supports binds out of the box.
+
+```json
+{
+  "RabbitMQ": {
+    "Connections": {
+      "Default": {
+        "HostName": "localhost",
+        "Port": 5672,
+        "UserName": "guest",
+        "Password": "guest",
+        "VirtualHost": "/"
+      },
+      "Audit": {
+        "HostName": "rmq-1;rmq-2;rmq-3",
+        "Port": 5672,
+        "UserName": "audit",
+        "Password": "***"
+      }
+    }
+  }
+}
+```
+
+| Property | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `HostName` | `string` | `localhost` | When set to a `;`‑separated list, `ConnectionPool` calls `CreateConnectionAsync(hostnames)` and treats it as a cluster. |
+| `Port` | `int` | `5672` | AMQP port. |
+| `UserName` / `Password` | `string` | `guest` | Credentials. |
+| `VirtualHost` | `string` | `/` | RabbitMQ vhost. |
+| `AutomaticRecoveryEnabled` | `bool` | `false` | Force‑disabled by `AbpRabbitMqModule`. Use the channel pool's recreate‑on‑closed behavior instead. |
+| `RequestedHeartbeat` | `TimeSpan` | client default | Heartbeat interval. |
+| `Ssl` | `SslOption` | disabled | Bind the standard SSL fields under `Ssl`. |
+
+## Connection Pooling
+
+### `IConnectionPool`
+
+A simple async‑disposable interface that returns the underlying AMQP connection by logical name.
+
+```csharp
+public interface IConnectionPool : IAsyncDisposable
+{
+    Task<IConnection> GetAsync(string? connectionName = null);
+}
+```
+
+### `ConnectionPool`
+
+The default singleton implementation maintains one `IConnection` per connection name, recreates it if a previously cached one is closed, and supports clustered hostnames via a `;`‑separated `HostName`.
+
+```csharp
+public class ConnectionPool : IConnectionPool, ISingletonDependency
+{
+    public virtual async Task<IConnection> GetAsync(string? connectionName = null)
+    {
+        using (await Semaphore.LockAsync())
+        {
+            connectionName ??= RabbitMqConnections.DefaultConnectionName;
+
+            if (Connections.TryGetValue(connectionName, out var existing) && existing.IsOpen)
+            {
+                return existing;
+            }
+
+            if (existing != null)
+            {
+                await existing.DisposeAsync();
+            }
+
+            var factory = Options.Connections.GetOrDefault(connectionName);
+            var connection = await GetConnectionAsync(connectionName, factory);
+            Connections[connectionName] = connection;
+            return connection;
+        }
+    }
+
+    protected virtual async Task<IConnection> GetConnectionAsync(
+        string connectionName, ConnectionFactory factory)
+    {
+        var hostnames = factory.HostName.TrimEnd(';').Split(';');
+        return hostnames.Length == 1
+            ? await factory.CreateConnectionAsync()
+            : await factory.CreateConnectionAsync(hostnames);
+    }
+}
+```
+
+Key properties:
+
+- A `SemaphoreSlim` guards creation so two callers asking for the same connection name will share the same `IConnection`.
+- The pool is registered as a singleton; do **not** dispose returned connections yourself — the module disposes the pool on application shutdown.
+- A closed connection is replaced on the next `GetAsync` call, which is how ABP recovers from broker restarts without using the AMQP auto‑recovery feature.
+
+### `IChannelPool` & `ChannelPool`
+
+The channel pool reuses one `IChannel` per `(channelName, connectionName)` tuple. Acquiring a channel returns an `IChannelAccessor` that, when disposed, releases the channel back to the pool — the underlying `IChannel` is **not** closed.
+
+```csharp
+public interface IChannelPool : IAsyncDisposable
+{
+    Task<IChannelAccessor> AcquireAsync(string? channelName = null, string? connectionName = null);
+}
+
+public interface IChannelAccessor : IDisposable
+{
+    IChannel Channel { get; }
+    string Name { get; }
+}
+```
+
+The implementation uses a `ChannelPoolItem` wrapper that exposes `Acquire` / `Release` semantics via a `Monitor`, so only one caller at a time can use a given channel name — exactly the AMQP guarantee you want, because `IChannel` is not thread‑safe.
+
+```csharp
+public virtual async Task<IChannelAccessor> AcquireAsync(
+    string? channelName = null, string? connectionName = null)
+{
+    CheckDisposed();
+    channelName ??= "";
+
+    ChannelPoolItem poolItem;
+    if (Channels.TryGetValue(channelName, out var existing))
+    {
+        poolItem = existing;
+    }
+    else
+    {
+        using (await Semaphore.LockAsync())
+        {
+            poolItem = Channels.GetOrAdd(channelName,
+                _ => new ChannelPoolItem(await CreateChannelAsync(channelName, connectionName)));
+        }
+    }
+
+    poolItem.Acquire();
+
+    if (poolItem.Channel.IsClosed)
+    {
+        await poolItem.DisposeAsync();
+        Channels.TryRemove(channelName, out _);
+        // recreate under semaphore and re-acquire ...
+    }
+
+    return new ChannelAccessor(poolItem.Channel, channelName, () => poolItem.Release());
+}
+```
+
+### Pool topology
+
+```mermaid
+flowchart LR
+    A[Caller] -->|AcquireAsync<br/>channelName, connectionName| CP[IChannelPool]
+    CP -->|cache miss| Sem{Semaphore}
+    Sem --> ConnP[IConnectionPool]
+    ConnP -->|GetAsync connectionName| Conn[(IConnection<br/>per connection name)]
+    Conn -->|CreateChannelAsync| Ch[(IChannel<br/>per channel name)]
+    CP -->|wrap| Acc[IChannelAccessor]
+    Acc --> A
+    A -->|Dispose accessor| Rel[Release back to pool]
+    Rel --> CP
+```
+
+| Pool | Lifetime | Granularity | Disposal |
+| --- | --- | --- | --- |
+| `ConnectionPool` | Singleton | One `IConnection` per **connection name** | Disposed by `AbpRabbitMqModule.OnApplicationShutdownAsync` |
+| `ChannelPool` | Singleton | One `IChannel` per **channel name** (bound to a connection name) | Disposed before the connection pool at shutdown |
+| `IChannelAccessor` | Per `AcquireAsync` call | Owns mutex on the pooled channel | Caller disposes; releases mutex, keeps channel alive |
+
+### Usage example
+
+```csharp
+public class OutboundPublisher : ITransientDependency
+{
+    private readonly IChannelPool _channelPool;
+    private readonly IRabbitMqSerializer _serializer;
+
+    public OutboundPublisher(IChannelPool channelPool, IRabbitMqSerializer serializer)
+    {
+        _channelPool = channelPool;
+        _serializer = serializer;
+    }
+
+    public async Task PublishAsync<T>(string exchange, string routingKey, T payload)
+    {
+        using var accessor = await _channelPool.AcquireAsync(
+            channelName: $"publisher-{exchange}",
+            connectionName: "Default");
+
+        var props = new BasicProperties
+        {
+            Persistent = true,
+            DeliveryMode = (DeliveryModes)RabbitMqConsts.DeliveryModes.Persistent
+        };
+
+        var body = _serializer.Serialize(payload!);
+        await accessor.Channel.BasicPublishAsync(exchange, routingKey, false, props, body);
+    }
+}
+```
+
+## Declaring Exchanges and Queues
+
+### `ExchangeDeclareConfiguration`
+
+```csharp
+public class ExchangeDeclareConfiguration
+{
+    public string ExchangeName { get; }
+    public string Type { get; }
+    public bool Durable { get; set; }
+    public bool AutoDelete { get; set; }
+    public IDictionary<string, object?> Arguments { get; }
+
+    public ExchangeDeclareConfiguration(
+        string exchangeName,
+        string type,
+        bool durable = false,
+        bool autoDelete = false,
+        IDictionary<string, object?>? arguments = null) { /* ... */ }
+}
+```
+
+Use the constants on `RabbitMqConsts.ExchangeTypes` for the `Type` argument: `Direct`, `Topic`, `Fanout`, `Headers`.
+
+### `QueueDeclareConfiguration`
+
+```csharp
+public class QueueDeclareConfiguration
+{
+    [NotNull] public string QueueName { get; }
+    public bool Durable { get; set; }
+    public bool Exclusive { get; set; }
+    public bool AutoDelete { get; set; }
+    public ushort? PrefetchCount { get; set; }
+    public IDictionary<string, object?> Arguments { get; }
+
+    public virtual async Task<QueueDeclareOk> DeclareAsync(IChannel channel)
+    {
+        return await channel.QueueDeclareAsync(
+            queue: QueueName,
+            durable: Durable,
+            exclusive: Exclusive,
+            autoDelete: AutoDelete,
+            arguments: Arguments
+        );
+    }
+}
+```
+
+The `DeclareAsync` helper lets you push the queue declaration through the same `IChannel` you publish or consume on, which is the supported pattern.
+
+### Constants reference
+
+```csharp
+public static class RabbitMqConsts
+{
+    public static class DeliveryModes
+    {
+        public const int NonPersistent = 1;
+        public const int Persistent = 2;
+    }
+
+    public static class ExchangeTypes
+    {
+        public const string Direct  = "direct";
+        public const string Topic   = "topic";
+        public const string Fanout  = "fanout";
+        public const string Headers = "headers";
+    }
+}
+```
+
+| Exchange type | Routing semantics | Typical use |
+| --- | --- | --- |
+| `direct` | Exact routing‑key match | Per‑recipient command queues |
+| `topic` | Wildcard routing‑key match (`*`, `#`) | Hierarchical events (`order.created.eu`) |
+| `fanout` | Broadcast to all bound queues | Domain event broadcast |
+| `headers` | Match on AMQP headers, not routing key | Content‑based routing |
+
+## Consuming Messages
+
+### `IRabbitMqMessageConsumerFactory`
+
+```csharp
+public interface IRabbitMqMessageConsumerFactory
+{
+    IRabbitMqMessageConsumer Create(
+        ExchangeDeclareConfiguration exchange,
+        QueueDeclareConfiguration queue,
+        string? connectionName = null);
+}
+```
+
+### `RabbitMqMessageConsumerFactory`
+
+```csharp
+public class RabbitMqMessageConsumerFactory
+    : IRabbitMqMessageConsumerFactory, ISingletonDependency, IDisposable
+{
+    protected IServiceScope ServiceScope { get; }
+
+    public RabbitMqMessageConsumerFactory(IServiceScopeFactory serviceScopeFactory)
+    {
+        ServiceScope = serviceScopeFactory.CreateScope();
+    }
+
+    public IRabbitMqMessageConsumer Create(
+        ExchangeDeclareConfiguration exchange,
+        QueueDeclareConfiguration queue,
+        string? connectionName = null)
+    {
+        var consumer = ServiceScope.ServiceProvider.GetRequiredService<RabbitMqMessageConsumer>();
+        consumer.Initialize(exchange, queue, connectionName);
+        return consumer;
+    }
+
+    public void Dispose() => ServiceScope?.Dispose();
+}
+```
+
+<Warning>
+The factory caches consumers in an internal `IServiceScope` that survives until the application shuts down. Treat returned `IRabbitMqMessageConsumer` instances as long‑lived — create one per logical subscription, not one per message.
+</Warning>
+
+### Subscribing
+
+```csharp
+public class OrderEventsSubscriber : ITransientDependency
+{
+    private readonly IRabbitMqMessageConsumerFactory _factory;
+    private readonly IRabbitMqSerializer _serializer;
+
+    public OrderEventsSubscriber(
+        IRabbitMqMessageConsumerFactory factory,
+        IRabbitMqSerializer serializer)
+    {
+        _factory = factory;
+        _serializer = serializer;
+    }
+
+    public IRabbitMqMessageConsumer Subscribe()
+    {
+        var exchange = new ExchangeDeclareConfiguration(
+            "orders",
+            RabbitMqConsts.ExchangeTypes.Topic,
+            durable: true);
+
+        var queue = new QueueDeclareConfiguration(
+            "orders.audit",
+            durable: true,
+            prefetchCount: 32);
+
+        var consumer = _factory.Create(exchange, queue);
+        consumer.OnMessageReceived(async ea =>
+        {
+            var dto = _serializer.Deserialize<OrderCreatedEto>(ea.Body.ToArray());
+            // handle ...
+            await Task.CompletedTask;
+        });
+
+        return consumer;
+    }
+}
+```
+
+## Serialization
+
+### `IRabbitMqSerializer`
+
+```csharp
+public interface IRabbitMqSerializer
+{
+    byte[] Serialize(object obj);
+    object Deserialize(byte[] value, Type type);
+    T Deserialize<T>(byte[] value);
+}
+```
+
+### `Utf8JsonRabbitMqSerializer`
+
+The default registered implementation forwards to ABP's `IJsonSerializer` and encodes as UTF‑8 JSON:
+
+```csharp
+public class Utf8JsonRabbitMqSerializer : IRabbitMqSerializer, ITransientDependency
+{
+    public byte[] Serialize(object obj)
+        => Encoding.UTF8.GetBytes(_jsonSerializer.Serialize(obj));
+
+    public object Deserialize(byte[] value, Type type)
+        => _jsonSerializer.Deserialize(type, Encoding.UTF8.GetString(value));
+
+    public T Deserialize<T>(byte[] value)
+        => _jsonSerializer.Deserialize<T>(Encoding.UTF8.GetString(value));
+}
+```
+
+To swap the wire format (e.g. MessagePack, Protobuf) replace the registration:
+
+```csharp
+context.Services.Replace(
+    ServiceDescriptor.Transient<IRabbitMqSerializer, MyProtobufRabbitMqSerializer>());
+```
+
+## Public API Summary
+
+| Type | Kind | Lifetime | Purpose |
+| --- | --- | --- | --- |
+| `AbpRabbitMqModule` | Module | — | Binds config, disposes pools on shutdown |
+| `AbpRabbitMqOptions` | Options | Singleton | Holds the connection dictionary |
+| `RabbitMqConnections` | Collection | — | `Dictionary<string, ConnectionFactory>` keyed by name |
+| `IConnectionPool` / `ConnectionPool` | Service | Singleton | Pools `IConnection` per connection name |
+| `IChannelPool` / `ChannelPool` | Service | Singleton | Pools `IChannel` per channel name |
+| `IChannelAccessor` | Handle | Per acquire | Owns the channel mutex; release on dispose |
+| `IRabbitMqMessageConsumerFactory` / `RabbitMqMessageConsumerFactory` | Service | Singleton | Builds long‑lived consumers in an internal scope |
+| `IRabbitMqMessageConsumer` / `RabbitMqMessageConsumer` | Service | Transient | One per subscription, owns exchange/queue/binding |
+| `ExchangeDeclareConfiguration` | DTO | — | Declarative exchange specification |
+| `QueueDeclareConfiguration` | DTO | — | Declarative queue specification with `DeclareAsync` helper |
+| `IRabbitMqSerializer` / `Utf8JsonRabbitMqSerializer` | Service | Transient | UTF‑8 JSON over `IJsonSerializer` by default |
+| `RabbitMqConsts` | Constants | — | Exchange types and delivery modes |
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Kafka Integration" href="/framework/messaging/kafka-integration">
+    The Confluent.Kafka equivalent — producer/consumer pools and topics.
+  </Card>
+  <Card title="Azure Service Bus Integration" href="/framework/messaging/azure-servicebus-integration">
+    Publisher/processor pools over `ServiceBusClient`.
+  </Card>
+</CardGroup>

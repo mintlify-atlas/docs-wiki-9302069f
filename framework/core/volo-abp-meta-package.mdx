@@ -1,0 +1,238 @@
+---
+title: "Volo.Abp Meta-Package — A Name Holder for Volo.Abp.Core"
+sidebarTitle: "Volo.Abp"
+description: "Why Volo.Abp exists as a separate NuGet, what it references, and how solutions choose between Volo.Abp and Volo.Abp.Core."
+---
+
+## Purpose
+
+`Volo.Abp` is **a name-holder package**. It ships no types, no resources, and no module — it
+exists only to provide a public NuGet identifier that maps to the framework's root assembly.
+The official statement is in [`framework/src/Volo.Abp/README.md`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp/README.md):
+
+> This package is a name holder. It just references to the `Volo.Abp.Core` package.
+
+In practice almost nobody references `Volo.Abp` directly anymore — every layered template,
+module, and tier in the ABP solution graph references the typed packages
+(`Volo.Abp.Ddd.Application`, `Volo.Abp.EntityFrameworkCore`, `Volo.Abp.AutoMapper`, …) which
+all transitively depend on `Volo.Abp.Core`. The `Volo.Abp` package is kept primarily for
+**historical compatibility** with the earliest pre-1.0 application code.
+
+## The csproj — one project reference
+
+[`framework/src/Volo.Abp/Volo.Abp.csproj`](https://github.com/abpframework/abp/blob/dev/framework/src/Volo.Abp/Volo.Abp.csproj):
+
+```xml Volo.Abp.csproj
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <Import Project="..\..\..\configureawait.props" />
+  <Import Project="..\..\..\common.props" />
+
+  <PropertyGroup>
+    <TargetFrameworks>netstandard2.0;netstandard2.1;net8.0;net9.0;net10.0</TargetFrameworks>
+    <AssemblyName>Volo.Abp</AssemblyName>
+    <PackageId>Volo.Abp</PackageId>
+    <AssetTargetFallback>$(AssetTargetFallback);portable-net45+win8+wp8+wpa81;</AssetTargetFallback>
+    <GenerateAssemblyConfigurationAttribute>false</GenerateAssemblyConfigurationAttribute>
+    <GenerateAssemblyCompanyAttribute>false</GenerateAssemblyCompanyAttribute>
+    <GenerateAssemblyProductAttribute>false</GenerateAssemblyProductAttribute>
+    <RootNamespace />
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Volo.Abp.Core\Volo.Abp.Core.csproj" />
+  </ItemGroup>
+</Project>
+```
+
+There is exactly **one** `<ItemGroup>` and exactly **one** reference: `Volo.Abp.Core`.
+There is no `.cs` source file in the package besides Fody's weaver configuration
+(`FodyWeavers.xml`, `FodyWeavers.xsd`), which is empty of weaving directives.
+
+| Field | Value | Notes |
+| --- | --- | --- |
+| `AssemblyName` | `Volo.Abp` | The DLL emitted is literally `Volo.Abp.dll`. |
+| `PackageId` | `Volo.Abp` | Public NuGet id. |
+| `TargetFrameworks` | `netstandard2.0;netstandard2.1;net8.0;net9.0;net10.0` | Same multi-targeting matrix as Core — so this façade can drop into any consumer regardless of TFM. |
+| `RootNamespace` | *(empty)* | No namespace claim — there is no code to namespace. |
+| `GenerateAssemblyCompanyAttribute` / `GenerateAssemblyProductAttribute` / `GenerateAssemblyConfigurationAttribute` | `false` | Avoid auto-generating those attributes; SDK defaults are skipped because this assembly is purely synthetic. |
+
+<Note>
+Because the package only contains a `ProjectReference` (no `PackageReference` and no
+`module.cs`), it does **not** itself extend the "standard module set" that you sometimes hear
+referred to in older ABP docs. The standard runtime set — Audit Logging, BLOB Storing, Caching,
+Localization, Multi-Tenancy abstractions, etc. — lives instead in template-side modules like
+`Volo.Abp.Account`, `Volo.Abp.AuditLogging`, and the framework module groups under
+[`framework/src/`](https://github.com/abpframework/abp/tree/dev/framework/src).
+</Note>
+
+## DependsOn graph
+
+There is no `AbpModule` in this package. To verify, list the package source:
+
+```text framework/src/Volo.Abp/
+FodyWeavers.xml
+FodyWeavers.xsd
+README.md
+Volo.Abp.csproj
+```
+
+No `*.cs` files at all. Therefore the package contributes **no `DependsOnAttribute` edges**
+into a host's module graph — adding `<PackageReference Include="Volo.Abp" />` to your
+`.csproj` is equivalent to writing `<PackageReference Include="Volo.Abp.Core" />`.
+
+```mermaid
+graph LR
+    A["Your project<br/>&lt;PackageReference Volo.Abp /&gt;"]
+    B["Volo.Abp<br/>(name holder, no types)"]
+    C["Volo.Abp.Core<br/>(AbpModule, AbpApplicationBase, …)"]
+    A -->|nupkg| B
+    B -->|ProjectReference| C
+```
+
+## Volo.Abp vs Volo.Abp.Core — which to depend on
+
+For new code the recommendation is:
+
+| Scenario | Recommended reference |
+| --- | --- |
+| Authoring a framework-level module (you write `AbpModule`, `[DependsOn]`, `IAbpInterceptor`, …) | `Volo.Abp.Core` |
+| Authoring an application module (you also need `AbpApplicationFactory.Create<T>()`, hosting glue, etc.) | `Volo.Abp.Core` |
+| Legacy compatibility — pre‑1.0 references that say `using Volo.Abp;` everywhere | `Volo.Abp` is fine; it resolves to the same types. |
+| Pulling in higher-level capability (auditing, caching, MVC, …) | Reference the **specific** module package, e.g. `Volo.Abp.AuditLogging`. The full transitive graph including `Volo.Abp.Core` will arrive automatically. |
+
+The framework itself follows that rule: search `framework/src` for `Volo.Abp.Core.csproj` —
+every internal module references **Core directly**, not the meta-package.
+
+## How the meta-package is published
+
+Because the csproj has `<PackageId>Volo.Abp</PackageId>` and a `<ProjectReference>` to
+`Volo.Abp.Core`, the NuGet `pack` step:
+
+1. Produces `Volo.Abp.nupkg`.
+2. Records `Volo.Abp.Core` as a dependency (because of the `ProjectReference`).
+3. Emits an empty `lib/<tfm>/Volo.Abp.dll` for every framework in `TargetFrameworks`.
+
+Consumers therefore see a tiny package with one dependency on Core, exactly mirroring the
+on-disk csproj. The `Fody` files are *not* used for IL weaving here — they're present so the
+project builds with the same shared `common.props` as the rest of the framework, which adds
+the Fody MSBuild SDK at the solution level.
+
+## Practical guidance for solution templates
+
+The official ABP layered solution template
+(`abp new MyProject -t app`) does not put `Volo.Abp` into any csproj. Instead it adds the
+specific module packages each layer needs:
+
+- **`MyProject.Domain.Shared`** → `Volo.Abp.Validation` + `Volo.Abp.MultiTenancy` (which both
+  transitively depend on `Volo.Abp.Core`).
+- **`MyProject.Domain`** → `Volo.Abp.Ddd.Domain` + `Volo.Abp.Auditing` + ….
+- **`MyProject.Application`** → `Volo.Abp.Ddd.Application` + `Volo.Abp.AutoMapper` + ….
+- **`MyProject.HttpApi.Host`** → `Volo.Abp.AspNetCore.Mvc.UI.Bundling` + `Volo.Abp.Autofac` + ….
+
+If you ever see `Volo.Abp` in a modern `.csproj`, it was almost certainly inherited from a
+legacy sample. Replacing it with `Volo.Abp.Core` (or removing it entirely in favour of the
+specific feature packages already present) has zero runtime effect.
+
+<Warning>
+Do **not** confuse `Volo.Abp` (this meta-package) with `Volo.Abp.AspNetCore`,
+`Volo.Abp.AspNetCore.Mvc`, or `Volo.Abp.Modularity.PlugIns`. Those are real, fully-implemented
+modules with their own `AbpModule` types. `Volo.Abp` alone has no types.
+</Warning>
+
+## Verifying the package is empty
+
+To confirm with the source tree itself:
+
+```bash
+$ ls framework/src/Volo.Abp/
+FodyWeavers.xml  FodyWeavers.xsd  README.md  Volo.Abp.csproj
+
+$ grep -R "AbpModule" framework/src/Volo.Abp/
+# (no output — no module here)
+
+$ grep "PackageReference" framework/src/Volo.Abp/Volo.Abp.csproj
+# (no output — only ProjectReference, no PackageReference)
+```
+
+Anything else you "get" from this package is purely whatever `Volo.Abp.Core` exposes —
+documented exhaustively on [Volo.Abp.Core](./volo-abp-core).
+
+## What you actually get transitively
+
+Even though `Volo.Abp` itself adds nothing, depending on it pulls in **everything** that
+`Volo.Abp.Core` ships. The list (already covered in detail on the
+[Volo.Abp.Core](./volo-abp-core) page) is:
+
+- The bootstrap pipeline — `AbpApplicationBase`, `AbpApplicationFactory.Create<T>`,
+  `IAbpApplication`, `IAbpHostEnvironment`.
+- Modularity — `AbpModule`, `DependsOnAttribute`, `AdditionalAssemblyAttribute`,
+  `ModuleLoader`, `ModuleManager`, `IPreConfigureServices` / `IPostConfigureServices`,
+  `IOnApplicationInitialization` / `IOnApplicationShutdown`, `PlugIns/`.
+- Dependency injection — `ITransientDependency` / `IScopedDependency` / `ISingletonDependency`,
+  `ExposeServicesAttribute`, `DependencyAttribute`, `ConventionalRegistrarBase`,
+  `DefaultConventionalRegistrar`, `ObjectAccessor<T>`, the lazy/cached service providers,
+  `ServiceRegistrationActionList` for interception hooks.
+- Aspects & interception — `IAbpInterceptor`, `IAbpMethodInvocation`, `ProxyHelper`,
+  `DynamicProxyIgnoreTypes`, `AbpCrossCuttingConcerns`.
+- Exception handling — `AbpException`, `BusinessException`, `UserFriendlyException`,
+  `IHasErrorCode` / `IHasErrorDetails` / `IHasHttpStatusCode` / `IHasLogLevel`,
+  `IExceptionNotifier`, `ExceptionSubscriber`.
+- Options — `AbpOptionsFactory<T>`, `AbpUnnamedOptionsManager<T>`, `AbpDynamicOptionsManager<T>`,
+  `PreConfigureActionList<T>`, and the `PreConfigure<TOptions>` extension method.
+- Threading — `AsyncHelper`, `InternalAsyncHelper`, `OneTimeRunner`, `AsyncOneTimeRunner`,
+  `KeyedLock`, `SemaphoreSlimExtensions`, `LockExtensions`, `TaskCache`.
+- Reflection & collections — `ITypeList<T>` / `TypeList<T>`, `NamedObjectList<T>`,
+  `AssemblyFinder`, `TypeFinder`, `TypeHelper`, `ReflectionHelper`.
+- IO / Content — `FileHelper`, `DirectoryHelper`, `IRemoteStreamContent`,
+  `RemoteStreamContent`, `MimeTypes`.
+- The `SimpleStateChecking` and `StaticDefinitions` subsystems.
+- Cross-cutting infrastructure — `Volo.Abp.Tracing` (`ICorrelationIdProvider`,
+  `AbpCorrelationIdOptions`), `Volo.Abp.Logging` (`IInitLogger`, `AbpInitLogEntry`),
+  `Volo.Abp.Bundling` (`IBundleContributor`, `BundleContext`).
+
+In short: anything you can `using Volo.Abp.…` is available — `Volo.Abp` is just an extra step
+between you and `Volo.Abp.Core`.
+
+## When a package called `Volo.Abp` might cause confusion
+
+A few situations where developers expect more from this package than it provides:
+
+| Expectation | Reality |
+| --- | --- |
+| "Adding `Volo.Abp` should activate auditing/UoW interceptors." | No — those interceptors live in `Volo.Abp.Auditing`, `Volo.Abp.Uow`. |
+| "Adding `Volo.Abp` should give me Autofac." | No — `Volo.Abp.Autofac` is a separate package. |
+| "Removing `Volo.Abp` will cut Core." | No — every framework module references `Volo.Abp.Core` directly; removing `Volo.Abp` from a leaf csproj is a no-op as long as anything still references a typed module. |
+| "`Volo.Abp` is faster because it's smaller." | The on-disk DLL is empty, but the build/restore graph is otherwise identical — both pull the same transitive references. |
+| "`Volo.Abp` is the runtime; `Volo.Abp.Core` is just abstractions." | Reverse — `Volo.Abp.Core` is the runtime. `Volo.Abp` is the empty alias. |
+
+## Verifying transitive references in your project
+
+```bash
+$ dotnet list MyProject.csproj package --include-transitive | grep "Volo.Abp"
+   > Volo.Abp                3.x.x
+   > Volo.Abp.Core           3.x.x
+   > Volo.Abp.Ddd.Application 3.x.x
+   > ...
+```
+
+The presence of `Volo.Abp.Core` even when only `Volo.Abp.Ddd.Application` is direct-referenced
+confirms the rule from the [csproj](#the-csproj-—-one-project-reference) section: every typed
+module bypasses the meta-package and depends on Core directly.
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Volo.Abp.Core" icon="cube" href="./volo-abp-core">
+    The actual framework root: AbpApplicationBase, modules, DI, aspects.
+  </Card>
+  <Card title="Modularity" icon="cubes" href="./modularity">
+    How DependsOn graphs are loaded — the mechanism this package opts out of.
+  </Card>
+  <Card title="Dependency Injection" icon="syringe" href="./dependency-injection">
+    The conventional-registration system available transitively via Volo.Abp.Core.
+  </Card>
+  <Card title="Aspects" icon="layer-group" href="./dynamic-proxy-and-aspects">
+    Castle DynamicProxy integration — opt in via Volo.Abp.Castle.Core / Volo.Abp.Autofac.
+  </Card>
+</CardGroup>

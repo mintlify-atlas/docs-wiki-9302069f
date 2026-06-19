@@ -1,0 +1,455 @@
+---
+title: "Reflection & Collections — TypeList, AssemblyFinder, State Checkers"
+sidebarTitle: "Reflection"
+description: "TypeList/ITypeList, NamedObjectList, AssemblyFinder/TypeFinder, ReflectionHelper, TypeHelper, and the SimpleStateChecking subsystem."
+---
+
+## Purpose
+
+Three related collections of primitives:
+
+- **`Volo.Abp.Collections`** — `ITypeList<T>` and `TypeList<T>` (the typed-list workhorse used
+  everywhere options need "a list of `IFoo` implementations"), plus `NamedObjectList<T>` and
+  `NamedActionList<T>`.
+- **`Volo.Abp.Reflection`** — `AssemblyFinder` and `TypeFinder` (the runtime view of "every
+  module's assemblies and every type in them"), `TypeHelper`, `ReflectionHelper`.
+- **`Volo.Abp.SimpleStateChecking`** — a generic enabled/disabled state-checker pipeline that
+  many ABP subsystems (Features, Toggle Settings, BLOB containers) build on.
+
+All in
+[`framework/src/Volo.Abp.Core/Volo/Abp/`](https://github.com/abpframework/abp/tree/dev/framework/src/Volo.Abp.Core/Volo/Abp).
+
+## Type inventory
+
+| Namespace | Type | File | Role |
+| --- | --- | --- | --- |
+| `Volo.Abp.Collections` | `ITypeList` / `ITypeList<TBase>` | `ITypeList.cs` | `IList<Type>` constrained to a base type with `Add<T>() where T : TBase`. |
+| `Volo.Abp.Collections` | `TypeList` / `TypeList<TBase>` | `TypeList.cs` | Default implementation. |
+| `Volo.Abp.Collections` | `NamedObjectList<T>` / `NamedActionList<T>` | `NamedActionList.cs` (NamedObjectList in `Volo.Abp.AI`) | Lookup by name, used by bundling, ordered contributor lists. |
+| `Volo.Abp.Reflection` | `IAssemblyFinder` / `AssemblyFinder` | `IAssemblyFinder.cs`, `AssemblyFinder.cs` | All assemblies across all loaded modules. |
+| `Volo.Abp.Reflection` | `ITypeFinder` / `TypeFinder` | `ITypeFinder.cs`, `TypeFinder.cs` | All types across all assemblies (resilient to `ReflectionTypeLoadException`). |
+| `Volo.Abp.Reflection` | `AssemblyHelper` | `AssemblyHelper.cs` | `LoadAssemblies(folder)`, `GetAllTypes(assembly)`. |
+| `Volo.Abp.Reflection` | `TypeHelper` | `TypeHelper.cs` | `IsPrimitiveExtended`, `IsNullable`, `IsEnumerable`, `IsDictionary`, `GetDefaultValue`, `GetFullNameHandlingNullableAndGenerics`. |
+| `Volo.Abp.Reflection` | `ReflectionHelper` | `ReflectionHelper.cs` | `IsAssignableToGenericType`, `GetImplementedGenericTypes`, `GetSingleAttributeOrDefault`. |
+| `Volo.Abp.SimpleStateChecking` | `ISimpleStateChecker<TState>` | `ISimpleStateChecker.cs` | Single `IsEnabledAsync` method. |
+| `Volo.Abp.SimpleStateChecking` | `ISimpleBatchStateChecker<TState>` | `ISimpleBatchStateChecker.cs` | Batch flavor — returns a `SimpleStateCheckerResult<TState>` (a `Dictionary<TState, bool>`). |
+| `Volo.Abp.SimpleStateChecking` | `IHasSimpleStateCheckers<TState>` | `IHasSimpleStateCheckers.cs` | Marker carrying `List<ISimpleStateChecker<TState>> StateCheckers`. |
+| `Volo.Abp.SimpleStateChecking` | `ISimpleStateCheckerManager<TState>` / `SimpleStateCheckerManager<TState>` | `*.cs` | Driver that runs per-state and global checkers. |
+| `Volo.Abp.SimpleStateChecking` | `AbpSimpleStateCheckerOptions<TState>` | `AbpSimpleStateCheckerOptions.cs` | `ITypeList<ISimpleStateChecker<TState>> GlobalStateCheckers`. |
+| `Volo.Abp.SimpleStateChecking` | `SimpleStateCheckerContext<TState>` / `SimpleBatchStateCheckerContext<TState>` | `*.cs` | Per-call context carrying SP + state(s). |
+| `Volo.Abp.SimpleStateChecking` | `ISimpleStateCheckerSerializer` | `*.cs` | Lets state-checker types serialize themselves for persistence. |
+
+## `ITypeList<TBase>` — typed list of types
+
+```csharp Volo/Abp/Collections/ITypeList.cs
+public interface ITypeList : ITypeList<object> { }
+
+public interface ITypeList<in TBaseType> : IList<Type>
+{
+    void Add<T>() where T : TBaseType;
+    bool TryAdd<T>() where T : TBaseType;
+    bool Contains<T>() where T : TBaseType;
+    void Remove<T>() where T : TBaseType;
+}
+```
+
+Implementation:
+
+```csharp Volo/Abp/Collections/TypeList.cs
+public class TypeList : TypeList<object>, ITypeList { }
+
+public class TypeList<TBaseType> : ITypeList<TBaseType>
+{
+    private readonly List<Type> _typeList = new();
+    public Type this[int index] {
+        get => _typeList[index];
+        set { CheckType(value); _typeList[index] = value; }
+    }
+    public void Add<T>() where T : TBaseType => _typeList.Add(typeof(T));
+    public void Add(Type item) { CheckType(item); _typeList.Add(item); }
+
+    private static void CheckType(Type item)
+    {
+        if (!typeof(TBaseType).GetTypeInfo().IsAssignableFrom(item))
+            throw new ArgumentException(
+                $"Given type ({item.AssemblyQualifiedName}) should be instance of " +
+                $"{typeof(TBaseType).AssemblyQualifiedName} ", nameof(item));
+    }
+    // ... TryAdd, Insert, Contains, Remove, RemoveAt, Clear, CopyTo, GetEnumerator ...
+}
+```
+
+The runtime check in `CheckType` is what makes `ITypeList<T>` valuable over a plain
+`List<Type>` — invalid types are rejected at insertion time with a useful message.
+
+Used pervasively by options classes: `AbpModuleLifecycleOptions.Contributors`,
+`AbpSimpleStateCheckerOptions<T>.GlobalStateCheckers`,
+`AbpAntiForgeryOptions.AuthCookieSchemes`, and many more.
+
+## `NamedObjectList<T>` and `NamedActionList<T>`
+
+`NamedObjectList<T>` extends `List<NamedObject<T>>` with name-keyed lookups; `NamedActionList<T>`
+is its action-typed sibling:
+
+```csharp Volo/Abp/Collections/NamedActionList.cs
+public class NamedActionList<T> : NamedObjectList<NamedAction<T>>
+{
+    public void Add(Action<T> action) => Add(Guid.NewGuid().ToString("N"), action);
+    public void Add(string name, Action<T> action) => Add(new NamedAction<T>(name, action));
+}
+```
+
+`Add(Action<T>)` defaults the name to a GUID-N string — convenient for "I just want to append a
+callback" cases. Named variants are used wherever insertion order *and* later replacement by
+name both matter, e.g. UI bundling contributors.
+
+## `AssemblyFinder` and `TypeFinder`
+
+`AssemblyFinder` lazily collects every assembly mentioned by every loaded module:
+
+```csharp Volo/Abp/Reflection/AssemblyFinder.cs
+public class AssemblyFinder : IAssemblyFinder
+{
+    private readonly IModuleContainer _moduleContainer;
+    private readonly Lazy<IReadOnlyList<Assembly>> _assemblies;
+
+    public AssemblyFinder(IModuleContainer moduleContainer)
+    {
+        _moduleContainer = moduleContainer;
+        _assemblies = new Lazy<IReadOnlyList<Assembly>>(
+            FindAll, LazyThreadSafetyMode.ExecutionAndPublication);
+    }
+
+    public IReadOnlyList<Assembly> Assemblies => _assemblies.Value;
+
+    public IReadOnlyList<Assembly> FindAll()
+    {
+        var assemblies = new List<Assembly>();
+        foreach (var module in _moduleContainer.Modules)
+            assemblies.AddRange(module.AllAssemblies);   // main + AdditionalAssembly
+        return assemblies.Distinct().ToImmutableList();
+    }
+}
+```
+
+`TypeFinder` flattens that into types, *defending against `ReflectionTypeLoadException`*:
+
+```csharp Volo/Abp/Reflection/TypeFinder.cs
+public class TypeFinder : ITypeFinder
+{
+    private IReadOnlyList<Type> FindAll()
+    {
+        var allTypes = new List<Type>();
+        foreach (var assembly in _assemblyFinder.Assemblies)
+        {
+            try
+            {
+                var typesInThisAssembly = AssemblyHelper.GetAllTypes(assembly);
+                if (!typesInThisAssembly.Any()) continue;
+                allTypes.AddRange(typesInThisAssembly.Where(type => type != null));
+            }
+            catch (ReflectionTypeLoadException e)
+            {
+                allTypes = e.Types.Select(x => x!).ToList();
+                _logger.LogException(e);
+            }
+            catch (Exception e) { _logger.LogException(e); }
+        }
+        return allTypes;
+    }
+}
+```
+
+The `ReflectionTypeLoadException` clause is what keeps the framework alive when an optional
+assembly has unloadable types — those are skipped, the others returned, an error is logged. This
+is why ABP applications start even when a misconfigured plug-in has missing transitive
+dependencies.
+
+Both are registered as `TryAddSingleton` in `AddCoreAbpServices` so they appear in DI:
+
+```csharp Volo/Abp/Internal/InternalServiceCollectionExtensions.cs
+services.TryAddSingleton<IAssemblyFinder>(assemblyFinder);
+services.TryAddSingleton<ITypeFinder>(new TypeFinder(services.GetInitLogger<TypeFinder>(), assemblyFinder));
+```
+
+## `TypeHelper`
+
+```csharp Volo/Abp/Reflection/TypeHelper.cs
+public static class TypeHelper
+{
+    public static bool IsNonNullablePrimitiveType(Type type);    // byte..ulong, bool, float, decimal, DateTime, DateTimeOffset, TimeSpan, Guid
+    public static bool IsPrimitiveExtended(Type type, bool includeNullables = true, bool includeEnums = false);
+    public static bool IsNullable(Type type);
+    public static bool IsNullableEnum(Type type);
+    public static bool IsEnumerable(Type type, out Type? itemType, bool includePrimitives = true);
+    public static bool IsDictionary(Type type, out Type? keyType, out Type? valueType);
+    public static T? GetDefaultValue<T>();
+    public static object? GetDefaultValue(Type type);
+    public static string GetFullNameHandlingNullableAndGenerics(Type type);
+    public static TProperty? ChangeTypePrimitiveExtended<TProperty>(object? value);
+}
+```
+
+A few details worth knowing:
+
+- `IsPrimitiveExtended` treats `string`, `decimal`, `DateTime`, `DateTimeOffset`, `DateOnly`,
+  `TimeOnly`, `TimeSpan`, `Guid` as primitives — matching how ABP serialises DTOs.
+- `IsDictionary` recognises `IDictionary<,>`, `IReadOnlyDictionary<,>`,
+  `IImmutableDictionary<,>`, *and* the non-generic `IDictionary`.
+- `GetFullNameHandlingNullableAndGenerics` produces `System.Nullable<System.Int32>` and
+  `System.Collections.Generic.List<System.String>` style names, which the audit log writer
+  uses for clean class names.
+
+## `ReflectionHelper`
+
+The two heaviest hitters:
+
+```csharp Volo/Abp/Reflection/ReflectionHelper.cs
+public static bool IsAssignableToGenericType(Type givenType, Type genericType)
+{
+    var givenTypeInfo = givenType.GetTypeInfo();
+
+    if (givenTypeInfo.IsGenericType && givenType.GetGenericTypeDefinition() == genericType)
+        return true;
+
+    foreach (var interfaceType in givenTypeInfo.GetInterfaces())
+        if (interfaceType.GetTypeInfo().IsGenericType &&
+            interfaceType.GetGenericTypeDefinition() == genericType)
+            return true;
+
+    if (givenTypeInfo.BaseType == null) return false;
+    return IsAssignableToGenericType(givenTypeInfo.BaseType, genericType);
+}
+
+public static List<Type> GetImplementedGenericTypes(Type givenType, Type genericType)
+{
+    var result = new List<Type>();
+    AddImplementedGenericTypes(result, givenType, genericType);
+    return result;
+}
+```
+
+`IsAssignableToGenericType` is the answer to "does this class derive from
+`IRepository<TEntity>` or `EntityFrameworkCoreRepository<,>`?" without binding to a concrete
+type argument. `GetImplementedGenericTypes` is what `TypeHelper.IsEnumerable` and
+`TypeHelper.IsDictionary` call to extract the closed generic types.
+
+`GetSingleAttributeOrDefault<TAttribute>(memberInfo, default, inherit)` is the conventional
+"first matching attribute, else default" lookup; ABP uses this for `[Audited]`, `[UnitOfWork]`,
+`[Authorize]` discovery on methods inside interceptors.
+
+## `SimpleStateChecking` — pluggable enabled/disabled pipeline
+
+The pattern: a domain object that can be enabled or disabled by some combination of
+**self-attached checkers** plus **globally registered checkers**. Features, settings,
+and toggle UI tiles all use this.
+
+### Contracts
+
+```csharp Volo/Abp/SimpleStateChecking/ISimpleStateChecker.cs
+public interface ISimpleStateChecker<TState>
+    where TState : IHasSimpleStateCheckers<TState>
+{
+    Task<bool> IsEnabledAsync(SimpleStateCheckerContext<TState> context);
+}
+```
+
+```csharp Volo/Abp/SimpleStateChecking/IHasSimpleStateCheckers.cs
+public interface IHasSimpleStateCheckers<TState>
+    where TState : IHasSimpleStateCheckers<TState>
+{
+    List<ISimpleStateChecker<TState>> StateCheckers { get; }
+}
+```
+
+```csharp Volo/Abp/SimpleStateChecking/SimpleStateCheckerContext.cs
+public class SimpleStateCheckerContext<TState>
+    where TState : IHasSimpleStateCheckers<TState>
+{
+    public IServiceProvider ServiceProvider { get; }
+    public TState State { get; }
+}
+```
+
+The batch flavour returns a typed dictionary so consumers can ask about many states at once:
+
+```csharp Volo/Abp/SimpleStateChecking/SimpleStateCheckerResult.cs
+public class SimpleStateCheckerResult<TState> : Dictionary<TState, bool>
+    where TState : IHasSimpleStateCheckers<TState>
+{
+    public SimpleStateCheckerResult(IEnumerable<TState> states, bool initValue = true)
+    {
+        foreach (var state in states) Add(state, initValue);
+    }
+}
+```
+
+### The manager
+
+```csharp Volo/Abp/SimpleStateChecking/SimpleStateCheckerManager.cs
+public class SimpleStateCheckerManager<TState> : ISimpleStateCheckerManager<TState>
+    where TState : IHasSimpleStateCheckers<TState>
+{
+    public virtual async Task<bool> IsEnabledAsync(TState state)
+        => await InternalIsEnabledAsync(state, true);
+
+    public virtual async Task<SimpleStateCheckerResult<TState>> IsEnabledAsync(TState[] states)
+    {
+        var result = new SimpleStateCheckerResult<TState>(states);
+
+        using (var scope = ServiceProvider.CreateScope())
+        {
+            // 1. Run batch checkers attached to states.
+            var batchStateCheckers = states.SelectMany(x => x.StateCheckers)
+                .Where(x => x is ISimpleBatchStateChecker<TState>)
+                .Cast<ISimpleBatchStateChecker<TState>>()
+                .GroupBy(x => x)
+                .Select(x => x.Key);
+
+            foreach (var stateChecker in batchStateCheckers) { ... }
+
+            // 2. Run global batch checkers.
+            foreach (ISimpleBatchStateChecker<TState> globalStateChecker
+                in Options.GlobalStateCheckers
+                    .Where(x => typeof(ISimpleBatchStateChecker<TState>).IsAssignableFrom(x))
+                    .Select(x => ServiceProvider.GetRequiredService(x))) { ... }
+
+            // 3. For survivors, run the per-state single-checker path.
+            foreach (var state in states)
+                if (result[state]) result[state] = await InternalIsEnabledAsync(state, false);
+
+            return result;
+        }
+    }
+}
+```
+
+The algorithm short-circuits early: if **all** results are already `false` after the per-state
+batch step, the global batch pass is skipped (`return result;`). Per-state checkers are tried
+last, only on states that survived both batch rounds.
+
+### Wiring
+
+The open generic is registered in `AddCoreAbpServices`:
+
+```csharp
+services.AddTransient(typeof(ISimpleStateCheckerManager<>), typeof(SimpleStateCheckerManager<>));
+```
+
+So any state type can inject `ISimpleStateCheckerManager<MyState>` without explicit
+registration. Globals are added via options:
+
+```csharp
+public override void ConfigureServices(ServiceConfigurationContext context)
+{
+    Configure<AbpSimpleStateCheckerOptions<MyState>>(options =>
+    {
+        options.GlobalStateCheckers.Add<MyTenantStateChecker>();   // ITypeList<ISimpleStateChecker<MyState>>
+    });
+}
+```
+
+### Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Caller
+    participant Mgr as SimpleStateCheckerManager&lt;MyState&gt;
+    participant Scope as IServiceScope
+    participant Batch as IBatchChecker (per-state)
+    participant GBatch as Global IBatchChecker
+    participant Single as ISimpleStateChecker (per-state)
+
+    Caller->>Mgr: IsEnabledAsync(states)
+    Mgr->>Scope: CreateScope()
+    Mgr->>Batch: IsEnabledAsync(batchContext) (grouped distinct)
+    Batch-->>Mgr: per-state bool
+    Mgr->>Mgr: if all false → return result
+    Mgr->>GBatch: IsEnabledAsync(globalBatchContext)
+    GBatch-->>Mgr: per-state bool
+    Mgr->>Single: IsEnabledAsync per state (survivors only)
+    Single-->>Mgr: bool
+    Mgr-->>Caller: SimpleStateCheckerResult<TState>
+```
+
+## Practical recipes
+
+### Define a typed list as an options field
+
+```csharp
+public class MyOptions
+{
+    public ITypeList<IMyContributor> Contributors { get; } = new TypeList<IMyContributor>();
+}
+```
+
+### Enumerate every type that implements an open-generic interface
+
+```csharp
+public class StartupScanner : ITransientDependency
+{
+    private readonly ITypeFinder _typeFinder;
+    public StartupScanner(ITypeFinder typeFinder) => _typeFinder = typeFinder;
+
+    public IEnumerable<Type> AllRepositories()
+    {
+        return _typeFinder.Types.Where(t => !t.IsAbstract
+            && ReflectionHelper.IsAssignableToGenericType(t, typeof(IRepository<,>)));
+    }
+}
+```
+
+### Implement a custom state with checkers
+
+```csharp
+public class FeatureState : IHasSimpleStateCheckers<FeatureState>
+{
+    public string Name { get; }
+    public List<ISimpleStateChecker<FeatureState>> StateCheckers { get; } = new();
+
+    public FeatureState(string name) { Name = name; }
+    public FeatureState RequireTenant() {
+        StateCheckers.Add(new RequireTenantChecker());
+        return this;
+    }
+}
+
+public class RequireTenantChecker : ISimpleStateChecker<FeatureState>
+{
+    public Task<bool> IsEnabledAsync(SimpleStateCheckerContext<FeatureState> context)
+    {
+        var currentTenant = context.ServiceProvider.GetRequiredService<ICurrentTenant>();
+        return Task.FromResult(currentTenant.Id.HasValue);
+    }
+}
+
+// usage
+var enabled = await checkerManager.IsEnabledAsync(myFeatureState);
+```
+
+### Determine if a property type is collection-shaped
+
+```csharp
+if (TypeHelper.IsEnumerable(prop.PropertyType, out var itemType, includePrimitives: false))
+{
+    // itemType has the element type
+}
+```
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Modularity" icon="cubes" href="./modularity">
+    IModuleContainer.Modules feeds AssemblyFinder and TypeFinder.
+  </Card>
+  <Card title="Dependency Injection" icon="syringe" href="./dependency-injection">
+    ConventionalRegistrarBase uses AssemblyHelper.GetAllTypes to seed registrations.
+  </Card>
+  <Card title="Options & Static Definitions" icon="sliders" href="./options-and-static-definitions">
+    AbpSimpleStateCheckerOptions&lt;TState&gt; is configured via Configure&lt;X&gt;.
+  </Card>
+  <Card title="Threading & Async" icon="microchip" href="./threading-and-async">
+    TypeHelper IsTaskOrTaskOfT — used by AsyncHelper at the interceptor seam.
+  </Card>
+</CardGroup>
